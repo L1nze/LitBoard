@@ -138,4 +138,4 @@ async function listDirectory(target, offset) {
   return { entries, more: false };
 }
 
-module.exports = { checkedPath, resolveTarget, listDirectory, regularDocument, validName, reservedOutput };
+module.exports = { checkedPath, resolveTarget, listDirectory, sensitivePath, regularDocument, validName, reservedOutput };

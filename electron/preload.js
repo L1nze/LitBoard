@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('litboardDesktop', {
   storePdf: function (options) { return ipcRenderer.invoke('files:store-pdf', options); },
   storeAttachment: function (options) { return ipcRenderer.invoke('files:store-attachment', options); },
   agentReadFile: input => ipcRenderer.invoke('agent-file:read', input),
+  agentSearchFiles: input => ipcRenderer.invoke('agent-file:search', input),
   agentPreviewEdit: input => ipcRenderer.invoke('agent-file:preview', input),
   agentDecideEdit: input => ipcRenderer.invoke('agent-file:decide', input),
   agentOpenOutput: url => ipcRenderer.invoke('agent-file:open-output', url),

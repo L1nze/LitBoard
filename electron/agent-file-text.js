@@ -26,7 +26,7 @@ async function readState(file) {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
     checkText(text);
     return { raw, text, bom: raw.subarray(0, 3).equals(Buffer.from([239, 187, 191])), mode: stat.mode,
-      hash: crypto.createHash('sha256').update(raw).digest('hex'), identity: stat.dev + '/' + stat.ino };
+      hash: crypto.createHash('sha256').update(raw).digest('hex'), identity: stat.dev + '/' + stat.ino, mtimeMs: stat.mtimeMs };
   } finally { await fd.close(); }
 }
 

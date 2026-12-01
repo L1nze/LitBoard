@@ -17,7 +17,7 @@ const vendorDir = path.join(root, 'vendor');
 const outFile = path.join(vendorDir, 'SHA256SUMS');
 const checkOnly = process.argv.includes('--check');
 
-const EXTS = new Set(['.js', '.mjs', '.wasm', '.json', '.css', '.xml', '.csl', '.txt', '.node']);
+const EXTS = new Set(['.js', '.mjs', '.wasm', '.json', '.css', '.xml', '.csl', '.txt', '.node', '.exe']);
 
 function walk(dir) {
   const out = [];
@@ -25,7 +25,7 @@ function walk(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walk(full));
     else if (entry.isFile() && entry.name !== 'SHA256SUMS' &&
-      (EXTS.has(path.extname(entry.name)) || /^(LICENSE|COPYING|NOTICE)([._-].*)?$/i.test(entry.name))) out.push(full);
+      (EXTS.has(path.extname(entry.name)) || /^(UNLICENSE|LICENSE|COPYING|NOTICE)([._-].*)?$/i.test(entry.name))) out.push(full);
   }
   return out;
 }

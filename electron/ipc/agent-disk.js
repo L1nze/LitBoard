@@ -10,10 +10,10 @@ const outputs = require('../agent-outputs.js');
 let access;
 
 /** 读取敏感位置前展示实际目标。 */
-async function approveRead(target, input) {
+async function approveRead(target, input, searching = false) {
   const answer = await dialog.showMessageBox(ctx.mainWindow, {
     type: 'question', buttons: [ctx.T('取消'), ctx.T('允许读取')], defaultId: 0, cancelId: 0,
-    message: ctx.T('允许此会话将该位置的内容提供给模型？'),
+    message: searching ? ctx.T('允许递归检索此位置并将命中结果提供给模型？') : ctx.T('允许此会话将该位置的内容提供给模型？'),
     detail: [input.sessionTitle, target.title, target.file].filter(Boolean).join('\n')
   });
   return answer.response === 1;
@@ -59,6 +59,7 @@ function register(sessionRoot) {
       process.env['ProgramFiles(x86)']].filter(Boolean)
   });
   ctx.handle('agent-file:read', (_event, input) => invoke('read', input));
+  ctx.handle('agent-file:search', (_event, input) => invoke('search', input));
   ctx.handle('agent-file:preview', (_event, input) => invoke('preview', input));
   ctx.handle('agent-file:decide', (_event, input) => invoke('decide', input));
   ctx.handle('agent-file:open-output', (_event, url) => outputs.open(url, ctx.agentSessions, ctx.libraryDb, shell));

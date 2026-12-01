@@ -6,6 +6,7 @@
 
 | 组件 | 版本 | 来源 | 许可证 | 主要文件（SHA-256 前 16 位） |
 |---|---|---|---|---|
+| ripgrep | 16.0.0 | [官方 Windows x64 MSVC 发行包](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0) | MIT 或 Unlicense，见 `vendor/ripgrep/` | `rg.exe` a140ac0ec5346e6a |
 | MuPDF.js | 1.28.1 | https://github.com/ArtifexSoftware/mupdf.js （官方 npm 产物） | AGPL-3.0-or-later | `mupdf.js` / `mupdf-wasm.js` / `mupdf-wasm.wasm`（完整值见 SHA256SUMS） |
 | PaddleOCR.js SDK（@paddleocr/paddleocr-js，esbuild 0.25.12 构建；内含 OpenCV.js 4.10 与 clipper-lib / js-yaml） | 0.4.2 | 源码 scripts/ocr-bundle/（复现构建见其注释）；上游 https://github.com/PaddlePaddle/PaddleOCR（paddleocr-js） | Apache-2.0（钉版信息见 `vendor/paddleocr/package.paddleocr-js.json`） | `paddleocr.js`（主线程驱动，OpenCV 已 stub 剥离）；`worker-entry.js`（module worker，含 OpenCV；已 patch 浏览器 file: 守卫，见构建脚本） |
 | onnxruntime-web（OCR 推理 wasm） | 1.24.3 | https://github.com/microsoft/onnxruntime | MIT（指津见 `vendor/paddleocr/LICENSE.onnxruntime-web.txt`） | `ort/ort-wasm-simd-threaded{,.jsep}.{mjs,wasm}`（完整值见 SHA256SUMS） |

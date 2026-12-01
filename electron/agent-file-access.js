@@ -9,6 +9,7 @@ const paths = require('./agent-file-paths.js');
 const text = require('./agent-file-text.js');
 const operations = require('./agent-operations.js');
 const policy = require('../js/agentpermissions.js');
+const { searchFiles } = require('./agent-file-search.js');
 
 /** 校验调用绑定的会话与轮次。 */
 function requireId(id) {
@@ -165,6 +166,30 @@ class FileAccess {
     const start = Math.min(data.text.length, offset), end = Math.min(start + 4000, data.text.length);
     return { name: target.name, text: data.text.slice(start, end), revision: version(state, target, data),
       offset: start, nextOffset: end < data.text.length ? end : null, totalChars: data.text.length };
+  }
+
+  /** 绑定检索根与审批档位，返回前复核权限和路径。 */
+  async search(input, signal) {
+    requireId(input.turnId);
+    const state = this.session(input.sessionId), options = this.options;
+    const request = { sessionId: input.sessionId, path: input.path ?? '.' };
+    const target = await paths.resolveTarget(options, request, false);
+    const mode = policy.normalize(options.mode()), dirs = options.sensitiveDirs();
+    const identity = await fs.stat(target.file);
+    const rootSensitive = target.sensitive;
+    this.active(input, state, signal);
+    if (policy.needsApproval(mode, false, rootSensitive) && !await options.approveRead(target, input, true)) {
+      throw new Error('用户未批准检索');
+    }
+    this.active(input, state, signal);
+    if (policy.normalize(options.mode()) !== mode) throw new Error('文件权限已变更');
+    const result = await searchFiles(target, input, mode === 'full' || rootSensitive ? null : dirs, signal);
+    const fresh = await paths.resolveTarget(options, request, false), live = await fs.stat(fresh.file);
+    this.active(input, state, signal);
+    if (!sameTarget(target, fresh) || live.dev !== identity.dev || live.ino !== identity.ino || policy.normalize(options.mode()) !== mode) {
+      throw new Error('检索目标或权限已变更，请重新搜索');
+    }
+    return result;
   }
 
   /** 没有指定位置的调研文件先选择一次目的地。 */

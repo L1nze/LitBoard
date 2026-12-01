@@ -32,6 +32,10 @@ jobs:
 
       # 测试是纯 Node（node:test），不加载 Electron，也不需要 npm install：
       # 这正是「项目目录零 node_modules」约定成立的前提，请勿在此处加装依赖。
+      - name: Ensure Linux ripgrep for file search tests
+        if: runner.os == 'Linux'
+        run: test -x /usr/bin/rg || (sudo apt-get update && sudo apt-get install -y ripgrep)
+
       - name: Run test suite
         run: npm test
 
@@ -94,7 +98,7 @@ jobs:
       - name: Smoke packaged binary + lifecycle
         shell: pwsh
         run: |
-          node scripts/smoke-lifecycle.js
+          node scripts/smoke-lifecycle.js (Join-Path $env:GITHUB_WORKSPACE 'dist\win-unpacked\LitBoard.exe')
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::smoke-lifecycle failed with $LASTEXITCODE"; exit $LASTEXITCODE }
           node scripts/smoke.js (Join-Path $env:GITHUB_WORKSPACE 'dist\win-unpacked\LitBoard.exe')
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::smoke failed with $LASTEXITCODE"; exit $LASTEXITCODE }

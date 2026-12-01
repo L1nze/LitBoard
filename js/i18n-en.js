@@ -8,6 +8,7 @@
 })(typeof window !== 'undefined' ? window : null, function (register) {
   'use strict';
   register('en', {
+    "允许递归检索此位置并将命中结果提供给模型？": "Allow a recursive search of this location and share matches with the model?",
     "手动下载": "Download manually",
     "请求受限（HTTP {status}），可在 {time} 后重试": "Rate limited (HTTP {status}). Retry after {time}",
     "访问被拒绝": "Access denied",

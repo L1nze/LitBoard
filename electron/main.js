@@ -255,6 +255,8 @@ function createWindow() {
             const written = await desk.agentDecideEdit({ ...bound, token: report.token, automatic: true });
             if (![saved, written].every(r => window.LitAgentOutputs.parse(r.link))) throw new Error('Missing output link');
             await desk.setSetting('agentPermissionMode', 'full');
+            const hits = await desk.agentSearchFiles({ ...bound, path: saved.attachment.path, glob: '*.md', pattern: '隔离总结' });
+            if (hits.matches[0]?.line !== 1) throw new Error('Packaged file search failed');
             const reloaded = await window.litboardDesktop.loadLibrary();
             return { written: stats.papersWritten, countAfterSave: reloaded.papers.length };
           })()`);
@@ -401,7 +403,7 @@ function createWindow() {
               !!document.querySelector('#sync-openalex-email') &&
               !!document.querySelector('#sync-agent-session-root'),
             agentApiPresent: !!window.litboardDesktop.agentChat && !!window.litboardDesktop.agentCancel &&
-              !!window.litboardDesktop.agentOpenOutput && !!window.litboardDesktop.agentReadFile &&
+              !!window.litboardDesktop.agentOpenOutput && !!window.litboardDesktop.agentReadFile && !!window.litboardDesktop.agentSearchFiles &&
               !!window.litboardDesktop.agentPreviewEdit && !!window.litboardDesktop.agentDecideEdit &&
               !!window.litboardDesktop.researchQuery && !!window.litboardDesktop.researchSearchOpenalex &&
               !!window.litboardDesktop.sessionList && !!window.litboardDesktop.sessionFork && !!window.litboardDesktop.onAgentEvent,
@@ -422,7 +424,7 @@ function createWindow() {
               const persisted = select.value === 'ask' && await desk.getSetting('agentPermissionMode') === 'ask';
               select.value = 'auto'; select.dispatchEvent(new Event('change'));
               return shown && (await pending) === false && checked && persisted &&
-                tools.includes('read_file') && tools.includes('edit_file') && agent.isWriteTool('edit_file');
+                tools.includes('read_file') && tools.includes('search_files') && tools.includes('edit_file') && agent.isWriteTool('edit_file');
             })(),
             // M9 二期：向量嵌入区 / Elsevier 凭据 / 回填 / 补登记 / 语义检索与 PDF 两步 IPC 面
             agentPhase2Present: !!document.querySelector('#sync-embed-model') && !!document.querySelector('#sync-embed-build') &&
