@@ -130,7 +130,7 @@ function createUpdateManager(deps) {
     checkPromise = (async function () {
       setStatus({ status: 'checking', error: '' });
       try {
-        const release = await fetchRelease();
+        const release = await fetchRelease(currentVersion, isPortable);
         const info = LitUpdate.releaseInfo(release, currentVersion, isPortable);
         if (!info) {
           setStatus({ status: 'up-to-date', version: '', url: '', fileName: '', progress: null, error: '' });
@@ -148,7 +148,7 @@ function createUpdateManager(deps) {
         downloadNow().catch(function () {});
       } catch (error) {
         setStatus({ status: 'error', error: String(error && error.message || error) });
-        throw error;
+        log('update: check failed: ' + status.error);
       }
     })();
     try { await checkPromise; } finally { checkPromise = null; }

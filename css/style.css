@@ -670,6 +670,7 @@ body, .topbar, .library-sidebar, .detail-sidebar, .drawer, .tile, .chart-card,
 }
 /* 品牌区旁的版本号 + 检查更新入口；同 .brand 一样禁止收缩（防文字逐字竖排） */
 .brand-update { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.brand-update a { color: var(--accent-text); font-size: 12px; white-space: nowrap; -webkit-app-region: no-drag; }
 .brand-version { font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
 .topbar-actions {
   display: flex; gap: 6px; align-items: center;

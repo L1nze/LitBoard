@@ -8,6 +8,22 @@
 })(typeof window !== 'undefined' ? window : null, function (register) {
   'use strict';
   register('en', {
+    "手动下载": "Download manually",
+    "请求受限（HTTP {status}），可在 {time} 后重试": "Rate limited (HTTP {status}). Retry after {time}",
+    "访问被拒绝": "Access denied",
+    "未找到发布资源": "Release resource not found",
+    "连接超时": "Connection timed out",
+    "未识别到本仓库的正式版本标签": "Could not identify a stable release tag for this repository",
+    "发布页缺少对应的安装包：": "Installer missing from the release page: ",
+    "发布信息缺少对应的安装包": "Installer missing from the release metadata",
+    "附件列表跳转到非预期地址": "The asset list redirected to an unexpected address",
+    "GitHub API：{api}。备用发布页：{page}。": "GitHub API: {api}. Release page fallback: {page}.",
+    "读取安装包校验清单失败": "Could not read the installer checksum manifest",
+    "DNS 解析失败": "DNS lookup failed",
+    "代理连接失败": "Proxy connection failed",
+    "证书校验失败": "Certificate verification failed",
+    "开发版跳过自动更新，可到发布页手动下载。": "Development builds skip automatic updates. Use the releases page to download manually.",
+    "更新服务尚未就绪": "The update service is not ready",
     "助手权限": "Assistant permissions",
     "请求批准": "Ask for approval",
     "自动批准": "Approve for me",

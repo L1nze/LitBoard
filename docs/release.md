@@ -21,3 +21,5 @@ Get-FileHash -LiteralPath '.\LitBoard-Setup-<版本>-x64.exe' -Algorithm SHA256
 应用支持检查正式版本、后台下载和校验；安装版点击「立即更新」启动安装，便携版定位下载文件供替换。升级前可在「数据与备份」创建快照。
 
 操作示例见[功能导览](feature-tour.md)，源码构建见[发布流程](releasing.md)。
+
+GitHub API 限流或不可用时，客户端会改查官方发布页。两条线路均失败时，顶栏提供「手动下载」链接，手动检查会显示各线路的失败原因。

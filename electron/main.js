@@ -18,6 +18,7 @@ const { createDataPathManager } = require('./data-paths.js');
 const { createBackupManager } = require('./backup.js');
 const { createWebFetchNet } = require('./webfetch-net.js');
 const { createUpdateManager } = require('./update-check.js');
+const { createReleaseFetcher } = require('./update-release.js');
 /* 界面语言：与渲染层共用 js/i18n.js + js/i18n-en.js（UMD 双出口）。
  * 键 = 中文源串；语言存 settings 表 uiLang（渲染层切换时经 settings:set 写入）。 */
 const LitI18n = require('../js/i18n.js');
@@ -1911,6 +1912,14 @@ function createWindow() {
         // 那一刻定格的 bootToFinishLoadMs（此前在整段断言之后现取，量成「启动+全部断言」）
         result.mainBootMs = bootToFinishLoadMs || (Date.now() - BOOT_T0);
         // 顶栏在最小窗宽（minWidth 1080）下必须仍单行且不横向溢出——顶栏加按钮后守住这条
+        mainWindow.webContents.send('update:status', { packaged: true, status: 'error', error: 'fixture: HTTP 403 / DNS' });
+        result.updateFailureLink = await mainWindow.webContents.executeJavaScript(`(async function () {
+          const link = document.querySelector('#topbar-update-download');
+          for (let n = 0; link && link.hidden && n < 30; n++) await new Promise(r => setTimeout(r, 15));
+          return !!link && !link.hidden && link.href === 'https://github.com/L1nze/LitBoard/releases/latest' &&
+            link.target === '_blank' && document.querySelector('#topbar-check-update').title.includes('HTTP 403 / DNS');
+        })()`);
+        mainWindow.webContents.send('update:status', { packaged: true, status: 'up-to-date' });
         const sizeBefore = mainWindow.getContentSize();
         mainWindow.setContentSize(1080, sizeBefore[1]);
         await new Promise(function (resolve) { setTimeout(resolve, 300); });
@@ -2091,7 +2100,7 @@ function createWindow() {
           result.agentProviderEditorWorks === true && result.agentProviderWideLayout === true &&
           result.embeddingZhipuPresetPresent === true && result.inlineStatusCompact === true && result.agentModelMenuWorks === true &&
           result.agentPhase2Present && result.agentGraphPresent && result.graphViewerWorks === true &&
-          result.agentWebSearchPresent && result.sourceApiLinksPresent && result.updateCheckPresent &&
+          result.agentWebSearchPresent && result.sourceApiLinksPresent && result.updateCheckPresent && result.updateFailureLink &&
           result.agentReaderPresent && result.agentFindLiteraturePresent &&
           result.agentChatRendered === true && result.chatBodyIsFlexColumn === true &&
           result.chatMathRendered === true &&
@@ -2607,18 +2616,10 @@ if (hasSingleInstanceLock) app.whenReady().then(async function () {
     currentVersion: app.getVersion(),
     isPackaged: app.isPackaged,
     isPortable: !!process.env.PORTABLE_EXECUTABLE_FILE,
-    fetchRelease: async function () {
-      const response = await net.fetch('https://api.github.com/repos/L1nze/LitBoard/releases/latest', {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'LitBoard' },
-        signal: AbortSignal.timeout(10000)
-      });
-      if (response.status === 404) return null; // 尚未发布正式 Release
-      if (!response.ok) throw new Error('GitHub Release: HTTP ' + response.status);
-      return response.json();
-    },
+    fetchRelease: createReleaseFetcher((url, init) => net.fetch(url, init)),
     fetchText: async function (url) {
       const response = await net.fetch(url, { headers: { 'User-Agent': 'LitBoard' }, signal: AbortSignal.timeout(30000) });
-      if (!response.ok) throw new Error('HTTP ' + response.status);
+      if (!response.ok) throw new Error(T('读取安装包校验清单失败') + ' · HTTP ' + response.status);
       return response.text();
     },
     netFetch: function (url, init) { return net.fetch(url, init); },

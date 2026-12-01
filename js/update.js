@@ -21,14 +21,21 @@
     return false;
   }
 
+  var releaseRoot = 'https://github.com/L1nze/LitBoard/releases';
+
+  /** 生成指定版本与发行形态对应的公开附件。 */
+  function installerAsset(tagName, portable) {
+    var version = versionParts(tagName).join('.');
+    var name = 'LitBoard-' + (portable ? 'Portable-' : 'Setup-') + version + '-x64.exe';
+    return { name: name, browser_download_url: releaseRoot + '/download/' + encodeURIComponent(tagName) + '/' + name };
+  }
+
   function releaseInfo(release, currentVersion, portable) {
     if (!release || release.draft || release.prerelease || !newer(release.tag_name, currentVersion)) return null;
     var version = versionParts(release.tag_name).join('.');
-    var expectedName = 'LitBoard-' + (portable ? 'Portable-' : 'Setup-') + version + '-x64.exe';
+    var expected = installerAsset(release.tag_name, portable);
     var asset = Array.isArray(release.assets) && release.assets.find(function (item) {
-      return item && item.name === expectedName && item.state === 'uploaded' &&
-        item.browser_download_url === 'https://github.com/L1nze/LitBoard/releases/download/' +
-          encodeURIComponent(release.tag_name) + '/' + expectedName;
+      return item && item.name === expected.name && item.state === 'uploaded' && item.browser_download_url === expected.browser_download_url;
     });
     if (!asset) return null;
     var digest = /^sha256:([a-f0-9]{64})$/i.exec(String(asset.digest || ''));
@@ -38,7 +45,7 @@
 
   /* 同 Release 的 SHA256SUMS.txt 直链（发布链 release-checksums 产出），用于下载后校验安装包。 */
   function sumsUrl(tagName) {
-    return 'https://github.com/L1nze/LitBoard/releases/download/' + encodeURIComponent(tagName) + '/SHA256SUMS.txt';
+    return releaseRoot + '/download/' + encodeURIComponent(tagName) + '/SHA256SUMS.txt';
   }
 
   /** SHA256SUMS.txt → { 文件名: 哈希 }；# 注释行与空行跳过 */
@@ -63,5 +70,6 @@
     };
   }
 
-  return { newer: newer, releaseInfo: releaseInfo, sumsUrl: sumsUrl, parseSha256Sums: parseSha256Sums, cacheSweepPlan: cacheSweepPlan };
+  return { newer: newer, releaseRoot: releaseRoot, installerAsset: installerAsset, releaseInfo: releaseInfo,
+    sumsUrl: sumsUrl, parseSha256Sums: parseSha256Sums, cacheSweepPlan: cacheSweepPlan };
 });

@@ -9329,6 +9329,7 @@
   // 这里只把状态映射成按钮与提醒；就绪的 toast 按版本去重，重启后仍能再次提醒。
   var appUpdateState = null;
   var appUpdateToastKey = '';
+  var manualUpdatePending = false;
 
   function applyAppUpdate() {
     if (!desktop || !desktop.applyAppUpdate) return;
@@ -9357,7 +9358,20 @@
   function describeUpdateStatus(status, manual) {
     if (!status) return;
     appUpdateState = status;
-    if (status.packaged === false) { if (manual) toast(T('当前已是最新版本')); return; }
+    var failed = status.status === 'error', link = $('#topbar-update-download');
+    var reason = failed ? T('⚠ 检查更新失败：') + status.error : '';
+    link.hidden = !failed;
+    link.title = reason;
+    $('#topbar-check-update').title = failed ? reason : T('检查更新');
+    if (failed && (manual || manualUpdatePending)) {
+      if (appUpdateToastKey !== reason) toast(reason, 20000, { label: T('手动下载'), fn: function () { link.click(); } });
+      appUpdateToastKey = reason;
+    }
+    if (failed || status.status === 'ready' || status.status === 'up-to-date' || status.packaged === false) manualUpdatePending = false;
+    if (status.packaged === false) {
+      if (manual) { link.hidden = false; toast(T('开发版跳过自动更新，可到发布页手动下载。')); }
+      return;
+    }
     if (status.status === 'ready') {
       setUpdateButtonLabel(T('立即更新 ') + status.version);
       var readyKey = 'ready:' + status.version;
@@ -9388,18 +9402,17 @@
       if (manual) toast(T('当前已是最新版本'));
     } else if (status.status === 'error') {
       setUpdateButtonLabel(T('检查更新'));
-      if (manual) toast(T('⚠ 检查更新失败：') + (status.error || ''));
     }
   }
 
   function checkForAppUpdate(manual) {
     if (!desktop || !desktop.checkAppUpdate) return;
     var button = $('#topbar-check-update');
-    if (manual && button) button.disabled = true;
+    if (manual && button) { button.disabled = true; manualUpdatePending = true; appUpdateToastKey = ''; }
     desktop.checkAppUpdate().then(function (status) {
-      describeUpdateStatus(status, manual);
+      describeUpdateStatus(status || { status: 'error', error: T('更新服务尚未就绪') }, manual);
     }).catch(function (error) {
-      if (manual) toast(T('⚠ 检查更新失败：') + (error && error.message || error));
+      describeUpdateStatus({ status: 'error', error: String(error.message || error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') }, manual);
     }).finally(function () { if (button) button.disabled = false; });
   }
 

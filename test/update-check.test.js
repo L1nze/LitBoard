@@ -17,6 +17,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const { createUpdateManager } = require('../electron/update-check.js');
+const { createReleaseFetcher } = require('../electron/update-release.js');
 
 const SETUP_101 = Buffer.from('fake-setup-bytes-1.0.1');
 const SETUP_102 = Buffer.from('fake-setup-bytes-1.0.2-with-more-bytes');
@@ -65,6 +66,7 @@ async function makeEnv(t, opts) {
     isPortable: !!opts.isPortable,
     fetchRelease: async function () {
       calls.fetchRelease += 1;
+      if (opts.fetchRelease) return opts.fetchRelease(...arguments);
       if (state.latest === null) return null;
       const release = releaseFor(state.latest, state.bytes.setup, state.bytes.portable);
       if (opts.digest) release.assets[opts.isPortable ? 1 : 0].digest = opts.digest;
@@ -101,6 +103,62 @@ function cacheFiles(configDir) {
   const dir = path.join(configDir, 'update-cache');
   try { return fsSync.readdirSync(dir).sort(); } catch (error) { return []; }
 }
+
+const site = 'https://github.com/L1nze/LitBoard/releases';
+function webAsset(name, digest) {
+  return '<li><a href="/L1nze/LitBoard/releases/download/v1.0.1/' + name + '">file</a><span>sha256:' + digest + '</span></li>';
+}
+function located(url) {
+  return Object.defineProperty(new Response(''), 'url', { value: url });
+}
+
+test('API 限流后通过官方网页获取两种安装包，按对应附件摘要完成预下载', async t => {
+  for (const portable of [true, false]) {
+    const urls = [];
+    const fetchRelease = createReleaseFetcher(async url => {
+      urls.push(url);
+      if (url.startsWith('https://api.github.com/')) return Response.json({ message: 'API rate limit exceeded' }, { status: 403, headers: { 'x-ratelimit-remaining': '0' } });
+      if (url === site + '/latest') return located(site + '/tag/v1.0.1');
+      assert.equal(url, site + '/expanded_assets/v1.0.1');
+      return new Response(webAsset(setupName('1.0.1'), sha(SETUP_101)) + webAsset(portableName('1.0.1'), sha(PORTABLE_101)));
+    });
+    const env = await makeEnv(t, { isPortable: portable, fetchRelease, digest: 'unused' });
+    await env.manager.checkNow();
+    assert.equal((await env.manager.downloadNow()).status, 'ready');
+    assert.equal(env.calls.downloads[0], site + '/download/v1.0.1/' + (portable ? portableName : setupName)('1.0.1'));
+    await fetchRelease('1.0.1', portable);
+    assert.equal(urls.length, 4, '限流期间只查发布页，已是最新版不再读取附件列表');
+  }
+});
+
+test('双线路失败区分普通 403、限流及网络问题，手动 IPC 可直接返回错误状态', async t => {
+  for (const [status, message, pattern] of [[403, 'Access forbidden', /访问被拒绝/], [429, 'Too many requests', /请求受限/]]) {
+    const fetchRelease = createReleaseFetcher(async url => {
+      if (url.startsWith('https://api.github.com/')) return Response.json({ message }, { status });
+      throw Object.assign(new Error('fetch failed'), { cause: { code: 'ENOTFOUND' } });
+    });
+    const env = await makeEnv(t, { fetchRelease });
+    const result = await env.manager.checkNow();
+    assert.equal(result.status, 'error');
+    assert.match(result.error, pattern);
+    assert.match(result.error, /备用发布页.*DNS.*ENOTFOUND/);
+    assert.equal(env.calls.downloads.length, 0);
+  }
+});
+
+test('发布页必须指向本仓库正式标签，缺少正确安装包时不得报告已是最新版', async () => {
+  for (const [url, reason] of [[site + '/tag/v1.0.1-rc.1', /版本标签/], ['https://example.org/releases/tag/v1.0.1', /版本标签/], [site + '/tag/v1.0.1', /缺少对应的安装包/]]) {
+    const get = createReleaseFetcher(async location => {
+      if (location.startsWith('https://api.github.com/')) return new Response('', { status: 503 });
+      return location === site + '/latest' ? located(url) : new Response(webAsset(portableName('1.0.1'), sha(PORTABLE_101)));
+    });
+    await assert.rejects(get('1.0.0', false), reason);
+  }
+  const get = createReleaseFetcher(async location => location === site + '/latest'
+    ? new Response('<head><meta property="og:url" content="/L1nze/LitBoard/releases/tag/v1.0.1"></head>')
+    : new Response('invalid metadata'));
+  assert.equal((await get('1.0.1', false)).tag_name, 'v1.0.1');
+});
 
 test('下载期间再次检查不替换正在下载版本，完成后仍可检查新版', async function (t) {
   let releaseDownload;
