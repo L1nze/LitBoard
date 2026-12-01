@@ -1172,19 +1172,17 @@ function createWindow() {
           // 设置框拖右下角手柄改尺寸：拖小 → 拖大（撞视口上限即钳制）→ 双击复位回默认
           const settingsModal = settingsMask.querySelector('.sync-modal');
           const grip = document.querySelector('#sync-resize-grip');
-          // 弹窗有 .18s 入场动画（transform: scale(.98)）；隐藏窗口里合成器出帧时机不定，
-          // 量基准尺寸前必须等动画真的结束，否则基准是缩放中间态（745×764 而不是 760×780）
-          for (let i = 0; i < 40 && getComputedStyle(settingsModal).transform !== 'none'; i++) {
-            await new Promise(function (resolve) { setTimeout(resolve, 50); });
-          }
-          const modalRect = settingsModal.getBoundingClientRect();
+          // 手柄改变布局尺寸，入场动画仅缩放绘制层。
+          const layoutSize = () => ({ width: settingsModal.offsetWidth, height: settingsModal.offsetHeight });
+          const modalRect = layoutSize();
           result.settingsResizeUiPresent = !!grip &&
             getComputedStyle(settingsModal).position === 'relative' &&
             getComputedStyle(grip).cursor === 'nwse-resize';
           if (grip) {
             // 弹窗由遮罩居中，尺寸 = 指针到中心的距离 ×2；合成 PointerEvent 走同一条链路
-            const cx = modalRect.left + modalRect.width / 2;
-            const cy = modalRect.top + modalRect.height / 2;
+            const maskRect = settingsMask.getBoundingClientRect();
+            const cx = maskRect.left + maskRect.width / 2;
+            const cy = maskRect.top + maskRect.height / 2;
             const pointer = function (type, x, y) {
               grip.dispatchEvent(new PointerEvent(type, {
                 bubbles: true, cancelable: true, pointerId: 1, clientX: x, clientY: y
@@ -1194,12 +1192,12 @@ function createWindow() {
             pointer('pointermove', cx + 300, cy + 180);
             pointer('pointerup', cx + 300, cy + 180);
             await settle();
-            const small = settingsModal.getBoundingClientRect();
+            const small = layoutSize();
             pointer('pointerdown', cx + small.width / 2, cy + small.height / 2);
             pointer('pointermove', cx + 900, cy + 450);
             pointer('pointerup', cx + 900, cy + 450);
             await settle();
-            const big = settingsModal.getBoundingClientRect();
+            const big = layoutSize();
             result.settingsResizeDiag = {
               before: [Math.round(modalRect.width), Math.round(modalRect.height)],
               small: [Math.round(small.width), Math.round(small.height)],
@@ -1210,9 +1208,9 @@ function createWindow() {
               big.width > small.width + 100 && big.height > small.height + 100;
             grip.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
             await settle();
-            const reset = settingsModal.getBoundingClientRect();
+            const reset = layoutSize();
             result.settingsResizeDiag.reset = [Math.round(reset.width), Math.round(reset.height)];
-            result.settingsResizeResets = !settingsModal.style.width &&
+            result.settingsResizeResets = !settingsModal.style.width && !settingsModal.style.height &&
               Math.abs(reset.width - modalRect.width) < 1 && Math.abs(reset.height - modalRect.height) < 1;
           }
           document.querySelector('#sync-import-zotero').click();
