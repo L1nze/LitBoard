@@ -2,7 +2,7 @@
 
 /* 应用自动更新管理器（预下载 + 单份缓存 + 就绪提醒）：
  * - checkNow()：查 releases/latest；发现更高版本即后台预下载对应安装包（Setup/Portable 按当前形态），
- *   下载完成并经 SHA-256（同 Release 的 SHA256SUMS.txt）校验后才算就绪——用户点「立即更新」时
+ *   下载完成并经 GitHub 附件摘要或旧版校验清单核验后才算就绪——用户点「立即更新」时
  *   安装包已在本地，直接拉起 NSIS 安装界面，不再经过浏览器与下载目录选择。
  * - 单份缓存：只有校验成功才替换旧安装包；隔代升级时新包落盘、旧包即删；.part 残片启动即清。
  *   存储占用不随发布次数增长（任何时刻至多一份安装包 + 一个 state.json）。
@@ -137,11 +137,12 @@ function createUpdateManager(deps) {
           return;
         }
         // 同版本安装包已就绪：直接可用，不重复下载
-        if (readyFile && pending && pending.version === info.version) {
+        if (readyFile && pending && pending.version === info.version && (!info.sha256 || pending.sha256 === info.sha256)) {
           setStatus({ status: 'ready', version: info.version, url: info.url, fileName: pending.fileName, error: '' });
           return;
         }
-        pending = { version: info.version, tagName: info.tagName, fileName: info.fileName, url: info.url, sha256: '' };
+        readyFile = null;
+        pending = { version: info.version, tagName: info.tagName, fileName: info.fileName, url: info.url, sha256: info.sha256 };
         setStatus({ status: 'available', version: info.version, url: info.url, fileName: info.fileName, progress: null, error: '' });
         // 预下载是检查的自然延续：fire-and-forget，失败只反映到状态，不阻塞检查调用方
         downloadNow().catch(function () {});
@@ -163,8 +164,7 @@ function createUpdateManager(deps) {
       setStatus({ status: 'downloading', version: target.version, progress: { done: 0, total: 0 }, error: '' });
       const partPath = path.join(cacheDir(), target.fileName + '.part');
       try {
-        const sumsText = await fetchText(LitUpdate.sumsUrl(target.tagName));
-        const expected = LitUpdate.parseSha256Sums(sumsText)[target.fileName];
+        const expected = target.sha256 || LitUpdate.parseSha256Sums(await fetchText(LitUpdate.sumsUrl(target.tagName)))[target.fileName];
         if (!expected) throw new Error('SHA256SUMS 中缺少 ' + target.fileName);
         await fs.mkdir(cacheDir(), { recursive: true });
         const bytes = await streamDownload(target.url, partPath, function (done, total) {

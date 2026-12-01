@@ -5,7 +5,7 @@
 ## 文件
 
 - 📎 或拖放将文件复制到会话附件；取消待发送引用不删除已保存附件。消息仅含文件标识，正文按需读取。
-- 工具只访问当前会话登记且路径校验通过的附件；`list_session_files` 分页，`read_session_file` 续读，`search_session_file` 返回字面命中与字符偏移。
+- 会话参考文件工具按登记标识读取附件。`list_session_files` 分页，`read_session_file` 续读，`search_session_file` 返回字面命中与字符偏移。通用文件的审批和保存位置见[调研助手](agent.md)。
 - 文本、代码、CSV/TSV、JSON/XML、BibTeX/RIS、PDF、DOCX/XLSX/PPTX 可提取；Office 仅取文字和已有单元格值。
 - 单次 ≤10 文件；单文件 ≤20MiB，图片 ≤8MiB；提取 ≤100 万字符。PDF ≤400 页、每页 ≤20 万字符；Office 解压量有界且在 worker 运行。
 - `render_session_pdf_pages` 每次 ≤3 个物理页，需要视觉模型。覆盖只记录实际返回范围，截断或完整性未知不标记通读。

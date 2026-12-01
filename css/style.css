@@ -860,6 +860,11 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   padding: 6px 9px; border-radius: 6px;
 }
+.ctx-menu.permission-menu { width: min(320px, calc(100vw - 16px)); }
+.permission-menu .menu-item { position: relative; display: block; padding-right: 28px; white-space: normal; text-align: left; }
+.permission-menu .menu-item small { display: block; margin-top: 2px; color: var(--text-secondary); line-height: 1.45; }
+.permission-menu [aria-checked="true"]::after { content: '✓'; position: absolute; right: 9px; top: 7px; }
+#agent-permission-mode { flex: none; padding: 4px 6px; white-space: nowrap; font-size: 11px; }
 .ctx-menu-head {
   max-width: 260px; padding: 5px 9px 4px;
   color: var(--text-muted); font-size: 11px; font-weight: 600;
@@ -1265,6 +1270,7 @@ body.resizing-tags { cursor: row-resize; user-select: none; }
  * 轨道钉死为栏宽，长名字交给 .folder-item-label 省略号。 */
 .library-nav,
 .folder-list { display: grid; gap: 2px; grid-template-columns: minmax(0, 1fr); }
+.folder-list:not(:empty) { padding-bottom: 8px; }
 .library-item,
 .folder-item {
   display: flex;
@@ -1355,9 +1361,19 @@ body.resizing-tags { cursor: row-resize; user-select: none; }
 /* 「放入其中」中段落点：整行高亮 + 文件夹图标着色，让落点意图可辨 */
 .folder-item.drag-over .folder-glyph { color: var(--accent); }
 .folder-item.dragging { opacity: 0.45; }
-/* 插入指示线加粗成「占位条」观感：线与行同色系，两端留出圆角 */
-.folder-item.drag-before { box-shadow: inset 0 3px 0 0 var(--accent); }
-.folder-item.drag-after { box-shadow: inset 0 -3px 0 0 var(--accent); }
+/* 插入线对齐目标层级，悬停时所有行保持原位。 */
+.folder-item.drag-before::before,
+.folder-item.drag-after::before {
+  left: calc(5px + var(--drop-depth, 0) * 19px);
+  right: 4px;
+  width: auto;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.folder-item.drag-before::before { top: 0; bottom: auto; }
+.folder-item.drag-after::before { top: auto; bottom: 0; }
 /* 多选整组拖：主行右上角的计数角标 */
 .folder-item[data-drag-count]::after {
   content: attr(data-drag-count);
@@ -1388,10 +1404,8 @@ body.resizing-tags { cursor: row-resize; user-select: none; }
 }
 #folder-empty.folder-root-drop { color: var(--accent-text); }
 
-/* 文件夹拖拽排序的滑动预览：位移写在各行 style.transform 上，这里提供过渡。
- * 注意：不要给被拖行加 pointer-events:none——dragstart 阶段把拖拽源移出命中测试
- * 会让 Chromium 直接取消本次拖拽；被拖行平移到缺口处，悬停其上时处理器自然早退。 */
-#folder-list.folder-reordering .folder-item { transition: transform .18s ease; }
+#folder-list.folder-reordering .drag-over { background: var(--accent-soft); }
+#folder-list.folder-reordering .drop-flash { animation: none; }
 @keyframes folder-drop-flash {
   0% { box-shadow: inset 0 0 0 2px var(--accent); }
   100% { box-shadow: inset 0 0 0 0 transparent; }
@@ -2784,6 +2798,9 @@ input.key-retained { border-color: var(--accent); background: var(--accent-soft)
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .dlg-input { margin-top: 10px; }
+.dlg:has(.dlg-file-diff:not([hidden])) { width: min(760px, 100%); }
+.dlg-file-diff { max-height: 48vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; }
 .dlg-list {
   max-height: 260px; overflow-y: auto; margin-top: 10px; padding: 4px;
   display: flex; flex-direction: column; gap: 2px;

@@ -8,6 +8,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const ctx = require('./context.js');
 const operations = require('../agent-operations.js');
+const disk = require('./agent-disk.js');
 const references = require('../agent-reference.js').createReferences(function () { return ctx.agentSessions; });
 
 module.exports = { register: register, agentSessionsRoot: agentSessionsRoot };
@@ -16,6 +17,7 @@ module.exports = { register: register, agentSessionsRoot: agentSessionsRoot };
  * 会话是用户长期成果——不落配置目录（不随数据目录迁移），用户可自选任意位置。
  * 注意：createSessions 在启动时以此定根；改设置需重启生效（既有语义保持）。 */
 function agentSessionsRoot() {
+  if (process.env.LITBOARD_SMOKE_TEST === '1') return path.join(app.getPath('userData'), 'smoke-agent-sessions');
   let root = '';
   try { root = String(ctx.libraryDb && ctx.libraryDb.getSetting('agentSessionRoot') || '').trim(); } catch (error) {}
   if (!root || !path.isAbsolute(root)) root = path.join(app.getPath('documents'), 'LitBoard');
@@ -77,6 +79,7 @@ function partsFallbackText(parts) {
 }
 
 function register() {
+  disk.register(agentSessionsRoot);
   ctx.handle('agent:chat', async function (_event, input) {
     if (!ctx.agentNet) throw new Error(ctx.T('AI 助手未就绪'));
     await resolveBodyImages(input && input.body);
@@ -84,6 +87,7 @@ function register() {
   });
   ctx.handle('agent:cancel', function (_event, sessionId, turnId) {
     operations.cancel(sessionId, turnId);
+    disk.cancel(sessionId, turnId);
     return ctx.agentNet ? ctx.agentNet.cancel(sessionId) : false;
   });
   ctx.handle('agent:test', function (_event, input) {
@@ -137,10 +141,12 @@ function register() {
   });
   ctx.handle('session:delete', function (_event, id) {
     if (!ctx.agentSessions) throw new Error(ctx.T('会话存储未就绪'));
+    disk.revoke(id);
     return ctx.agentSessions.remove(id);
   });
   ctx.handle('session:delete-many', function (_event, ids) {
     if (!ctx.agentSessions) throw new Error(ctx.T('会话存储未就绪'));
+    if (Array.isArray(ids)) ids.forEach(id => disk.revoke(id));
     return ctx.agentSessions.removeMany(ids);
   });
   ctx.handle('session:export-md', function (_event, id) {

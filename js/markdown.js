@@ -27,10 +27,11 @@
   if (!LitExcerpt && typeof module === 'object' && module.exports) {
     try { LitExcerpt = require('./excerpt.js'); } catch (e) { LitExcerpt = null; }
   }
-  var api = factory(MarkdownIt, LitExcerpt);
+  var outputs = root && root.LitAgentOutputs || (typeof module === 'object' && module.exports ? require('./agentoutputs.js') : null);
+  var api = factory(MarkdownIt, LitExcerpt, outputs);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.LitMarkdown = api;
-})(typeof window !== 'undefined' ? window : null, function (MarkdownIt, LitExcerpt) {
+})(typeof window !== 'undefined' ? window : null, function (MarkdownIt, LitExcerpt, outputs) {
   'use strict';
 
   var assetBase = ''; // 渲染层启动时设为 file:///<configDir>/（note-assets 相对路径拼接用）
@@ -237,11 +238,10 @@
   if (MarkdownIt) {
     md = MarkdownIt({ html: false, linkify: false });
 
-    // 链接白名单与旧实现一致：只有 http(s) 与 litboard://open/paper/ 成锚，
-    // 其余协议（javascript:、file:、mailto:、相对路径……）一律保持字面文本。
+    // 网络地址、文献定位和受管输出链接可点击；本机路径不直接交给浏览器。
     md.validateLink = function (url) {
       var value = String(url || '');
-      if (/^litboard:\/\//i.test(value)) return /^litboard:\/\/open\/paper\//i.test(value);
+      if (/^litboard:\/\//i.test(value)) return /^litboard:\/\/open\/paper\//i.test(value) || !!(outputs && outputs.parse(value));
       return /^https?:\/\//i.test(value);
     };
 

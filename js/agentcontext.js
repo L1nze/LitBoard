@@ -256,7 +256,7 @@
   }
 
   /** 掩码占位串（单一权威；agentcore.buildRequestBody 经 opts.maskToolMessage 注入使用） */
-  var PROTECTED_TOOL_RESULTS = { update_research_plan: true, collect_papers: true, download_pdfs: true, add_pdfs_to_folder: true, fetch_page: true };
+  var PROTECTED_TOOL_RESULTS = { update_research_plan: true, collect_papers: true, download_pdfs: true, add_pdfs_to_folder: true, fetch_page: true, edit_file: true };
   function preserveToolResult(msg, protectedNames) {
     return !!(msg && (PROTECTED_TOOL_RESULTS[msg.name] || (Array.isArray(protectedNames) && protectedNames.indexOf(msg.name) !== -1)));
   }

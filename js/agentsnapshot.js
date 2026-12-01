@@ -9,6 +9,7 @@
   if (root) root.LitAgentSnapshot = api;
 })(typeof window !== 'undefined' ? window : null, function () {
   'use strict';
+  var outputs = typeof module === 'object' && module.exports ? require('./agentoutputs.js') : window.LitAgentOutputs;
 
   /** core 消息在 assistant-ui 中使用的稳定前缀。摘要没有业务 turnId，展示层以原始
    *  下标生成 tN；编辑回调给的是前驱消息的展示前缀，反向定位必须使用同一规则。 */
@@ -19,6 +20,7 @@
   function convertRun(run) {
     var out = [];
     var messages = run.core.messages;
+    var fileLinks = outputs.displayLinks(messages, run.id);
     var counters = {};
     messages.forEach(function (msg, index) {
       var turnId = messageDisplayKey(msg, index);
@@ -62,6 +64,7 @@
             isError: call.status === 'error'
           });
         });
+        if (fileLinks.has(msg)) fileLinks.get(msg).forEach(text => parts.push({ type: 'text', text: text }));
         out.push({ id: key, role: 'assistant', content: parts, metadata: { custom: { turnId: turnId, forkIndex: index } } });
       } else if (msg.role === 'error') {
         var ekey = turnId + ':e' + (counters[turnId] = (counters[turnId] || 0) + 1);

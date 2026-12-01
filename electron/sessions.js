@@ -20,6 +20,7 @@ const crypto = require('node:crypto');
 const { constants } = require('node:fs');
 const LitResearch = require('../js/research.js');
 const LitAgentFork = require('../js/agentfork.js');
+const outputs = require('./agent-outputs.js');
 
 const FLUSH_DELAY_MS = 1000;
 // 内存会话缓存上限（LRU）：条目含全量会话 data，无上限会随使用时长单调增长。
@@ -345,6 +346,7 @@ function createSessions(options) {
         await fs.mkdir(path.dirname(to), { recursive: true });
         await fs.copyFile(fromReal, to, constants.COPYFILE_EXCL);
       }
+      await outputs.copySessionFiles(data.fileOutputs, sourceReal, targetDir);
       await atomicWrite(sessionPath(dir), JSON.stringify(LitResearch.sanitizeSessionForDisk(data), null, 2));
       await upsertIndexEntry({
         id: newId, title: title, dir: dir,
@@ -389,6 +391,36 @@ function createSessions(options) {
     return entry ? JSON.parse(JSON.stringify(entry.data)) : null;
   }
 
+  /** 提供文件授权所需的会话身份。 */
+  async function fileContext(id) {
+    const entry = await loadEntry(id);
+    return entry ? { title: entry.data.title, turnId: entry.data.turnId } : null;
+  }
+
+  /** 按稳定会话身份解析当前物理目录。 */
+  async function outputDirectory(id) {
+    const entry = await loadEntry(id);
+    if (!entry) throw new Error('会话不存在');
+    return outputs.directory(rootDir, entry.dir);
+  }
+
+  /** 与改名共用写队列，文件成功后才生成链接。 */
+  async function writeOutput(id, turnId, operation) {
+    const entry = await loadEntry(id);
+    if (!entry) throw new Error('会话不存在');
+    return enqueueWrite(entry, async function () {
+      if (entry.data.turnId !== turnId) throw new Error('文件请求的会话轮次已失效');
+      const result = await operation();
+      if (!result.saved) return result;
+      result.link = outputs.record(entry.data, turnId, result);
+      entry.revision = (entry.revision || 0) + 1;
+      entry.dirty = true;
+      try { await flushEntry(entry); }
+      catch (error) { result.notice = '文件已写入，链接记录将在会话检查点重试保存'; }
+      return result;
+    });
+  }
+
   /** 整体替换会话内容（渲染层是状态持有方）；1s 防抖落盘，返回前不阻塞调用方 */
   async function setData(id, data) {
     const entry = await loadEntry(id);
@@ -425,6 +457,8 @@ function createSessions(options) {
    */
   function applyIncomingData(entry, data, id) {
     const incoming = data && typeof data === 'object' ? data : entry.data;
+    if (Array.isArray(entry.data.fileOutputs)) incoming.fileOutputs = entry.data.fileOutputs;
+    else delete incoming.fileOutputs;
     if (Array.isArray(entry.data.attachments) && entry.data.attachments.length) {
       incoming.attachments = entry.data.attachments.slice();
     } else if (!Array.isArray(incoming.attachments)) {
@@ -614,6 +648,9 @@ function createSessions(options) {
     fork: fork,
     list: list,
     read: read,
+    fileContext: fileContext,
+    outputDirectory: outputDirectory,
+    writeOutput: writeOutput,
     setData: setData,
     commit: commit,
     flush: flush,

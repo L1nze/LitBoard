@@ -106,10 +106,20 @@ jobs:
         shell: pwsh
         run: npm run dist:nobump
 
+      - name: Verify release installer, upgrade and uninstall
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.event.head_commit.message, 'release: v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LITBOARD_TEST_RUNNER: ${{ runner.environment }}
+        run: scripts/smoke-installer.ps1
+
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: LitBoard-windows-x64
-          path: dist/*.exe
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7

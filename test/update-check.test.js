@@ -65,9 +65,13 @@ async function makeEnv(t, opts) {
     isPortable: !!opts.isPortable,
     fetchRelease: async function () {
       calls.fetchRelease += 1;
-      return state.latest === null ? null : releaseFor(state.latest, state.bytes.setup, state.bytes.portable);
+      if (state.latest === null) return null;
+      const release = releaseFor(state.latest, state.bytes.setup, state.bytes.portable);
+      if (opts.digest) release.assets[opts.isPortable ? 1 : 0].digest = opts.digest;
+      return release;
     },
     fetchText: async function () {
+      if (opts.digest) throw new Error('GitHub 附件带摘要时无需单独下载清单');
       if (state.sumsOverride != null) return state.sumsOverride;
       return sumsFor(state.latest, state.bytes.setup, state.bytes.portable);
     },
@@ -84,6 +88,14 @@ async function makeEnv(t, opts) {
   const manager = createUpdateManager(deps);
   return { manager: manager, calls: calls, configDir: configDir, state: state };
 }
+
+test('GitHub 附件摘要可独立验证下载，摘要不匹配则拒绝更新', async function (t) {
+  for (const [digest, status] of [[sha(PORTABLE_101), 'ready'], ['0'.repeat(64), 'error']]) {
+    const env = await makeEnv(t, { isPortable: true, digest: 'sha256:' + digest });
+    await env.manager.checkNow();
+    assert.equal((await env.manager.downloadNow()).status, status);
+  }
+});
 
 function cacheFiles(configDir) {
   const dir = path.join(configDir, 'update-cache');

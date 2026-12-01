@@ -45,6 +45,12 @@
     var meta = doc.turnMeta || {};
     doc.turnMeta = {};
     Object.keys(meta).forEach(function (key) { if (keptTurns[key]) doc.turnMeta[key] = meta[key]; });
+    if (doc.fileOutputs && selected !== undefined) {
+      const refs = new Set(doc.messages.filter(m => m.role === 'tool' && m.name === 'edit_file').map(m => {
+        try { return JSON.parse(m.content).link; } catch (error) { return ''; }
+      }));
+      doc.fileOutputs = doc.fileOutputs.filter(item => keptTurns[item.turnId] || refs.has('litboard://open/output/' + source.id + '/' + item.id));
+    }
     doc.id = opts.id;
     doc.title = opts.title || source.title;
     doc.createdAt = doc.updatedAt = opts.now || new Date().toISOString();
@@ -63,7 +69,9 @@
     delete doc.compactBusy;
     delete doc.live;
     function rewrite(value) {
-      if (typeof value === 'string') return value.split('session:' + source.id + '|').join('session:' + opts.id + '|');
+      if (typeof value === 'string') return value.split('session:' + source.id + '|').join('session:' + opts.id + '|')
+        .split('litboard://open/output/' + source.id + '/').join('litboard://open/output/' + opts.id + '/')
+        .split('litboard://open/session-file/' + source.id + '/').join('litboard://open/session-file/' + opts.id + '/');
       if (Array.isArray(value)) return value.map(rewrite);
       if (value && typeof value === 'object') Object.keys(value).forEach(function (key) { value[key] = rewrite(value[key]); });
       return value;

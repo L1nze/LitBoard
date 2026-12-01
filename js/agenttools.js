@@ -20,6 +20,8 @@
 
   var Plan = typeof module === 'object' && module.exports ? require('./agentplan.js') : window.LitAgentPlan;
   var FileContext = typeof module === 'object' && module.exports ? require('./agentfilecontext.js') : window.LitAgentFileContext;
+  var fileTools = typeof module === 'object' && module.exports ? require('./agentfiletools.js') : window.LitAgentFileTools;
+  var outputLinks = typeof module === 'object' && module.exports ? require('./agentoutputs.js') : window.LitAgentOutputs;
 
   var MAX_ITEMS = 20;
   var MAX_ABSTRACT = 2000;
@@ -324,6 +326,7 @@
     },
     {
       name: 'search_papers',
+      network: true,
       def: function () {
         return schema('search_papers', '联网检索发现文献，结果自动存入本地调研库。**OpenAlex 与 Crossref 两源并行、按 DOI/标题合并去重**（Crossref 收录出版商刚登记的最新文献，常比 OpenAlex 更早；OpenAlex 元数据更全）。mode=keyword（默认，词匹配，适合明确的术语/作者/标题）与 mode=semantic（整段自然语言按含义检索，作用于 OpenAlex；Crossref 侧始终按词面匹配）各有所长：查术语用 keyword，找「和这段话同主题」的用 semantic。默认只检索 ' + DEFAULT_MIN_YEAR + ' 年以后的文献（偏新文献）；要找更早的经典文献传 yearFrom: 0。', {
                 query: qProp, yearFrom: yearFromNetProp, yearTo: yearToProp, limit: limitProp,
@@ -456,6 +459,7 @@
     },
     {
       name: 'get_work',
+      network: true,
       def: function () {
         return schema('get_work', '精确解析一篇文献：输入 DOI（含 doi.org 链接）、OpenAlex ID（W 开头）或**精确标题**，返回该文献的元数据并入本地调研库。本地已有所需身份时不联网；DOI 在本地与 OpenAlex 都查不到时会再直查 Crossref 兜底（刚登记、OpenAlex 尚未索引的最新文献常能在这里解析到）。适合用户直接给出 DOI/链接时；不确定的模糊/主题检索请改用 search_papers。', {
                 query: { type: 'string', description: 'DOI / doi.org 或 openalex.org 链接 / W 开头的 OpenAlex ID / 精确标题' }
@@ -479,6 +483,7 @@
     },
     {
       name: 'autocomplete_entity',
+      network: true,
       def: function () {
         return schema('autocomplete_entity', '把作者/期刊/机构/出版商/资助方的**名称**联想成 OpenAlex ID（≤10 条候选）。适合用户说「查某某大学/某期刊的论文」：先用本工具拿 ID，再把 ID 放进检索或引图种子。', {
                 entity: { type: 'string', description: '实体类型：authors | sources | institutions | publishers | funders' },
@@ -499,6 +504,7 @@
     },
     {
       name: 'backfill_abstracts',
+      network: true,
       def: function () {
         return schema('backfill_abstracts', '为调研库里**缺摘要**的文献批量补摘要（Crossref → Elsevier 逐级回退，回填即入库）。做大规模综述前先跑一遍可显著提高后续证据判断质量；返回补到的条数与停止原因。', {
                 limit: { type: 'integer', description: '可选：本轮最多处理多少篇（默认 100）' }
@@ -517,6 +523,7 @@
     },
     {
       name: 'read_work_fulltext',
+      network: true,
       def: function () {
         return schema('read_work_fulltext', '读取一篇调研库文献的**开放获取全文正文**（仅文本参考）：首次调用会联网下载 OA PDF→抽取文本→**PDF 立即删除**，文本缓存在调研库（此后再读不再联网、并可被 search_research 全文命中）；正式库里已收藏的 PDF 请改用 read_pdf_pages。适合：需要具体实验细节、方法学步骤、参数方案而摘要不够时。全文较长，按窗口返回——带 nextFromChar 时用同一 workId + fromChar 续读。', {
                 workId: { type: 'string', description: '调研库文献 ID（W 开头，来自检索结果）' },
@@ -761,7 +768,7 @@
         });
         summaryData.complete = summaryData.nextFrom == null && summaryData.pages.length > 0;
         if (summaryFrom === 1 && summaryFromChar === 0) {
-          summaryData.taskPrompt = '梳理这篇文献从问题到结论的证据链。完整读取可用正文，遇到截断按 nextFrom/nextFromChar 续读，直到 complete=true。依次说明：研究背景与缺口、核心问题或假设、方法与数据、各项实验或分析、关键结果、结果如何支撑结论、作者承认的局限。把作者声称的内容与实际证据对应起来，关键结果标注 PDF 物理页码（EPUB 标注章节序号）。最后给出简短章节地图和三条最值得记住的结论。无法读取的页面、图表或附件单独列出，不当作已核实内容；未读完不得宣称已梳理全文。';
+          summaryData.taskPrompt = '按系统提示中的论文精读要求梳理研究背景与缺口。依据 nextCall 续读，注明实际阅读范围。';
         }
         // 单条工具结果不得被 core 的 12000 字符护栏从 JSON 中间截断；必要时
         // 缩短本批最后一页并回退游标，下次仍从该页的未读位置继续。
@@ -834,6 +841,7 @@
     },
     {
       name: 'semantic_search',
+      network: true,
       when: function (deps, desktop) { return !!deps.includeSemantic; },
       def: function () {
         return schema('semantic_search', '按向量相似度检索本地调研库（需要已配置嵌入模型并构建过索引）。适合「和某个主题相近的文献」这类含义导向的查询。未配置嵌入服务时会自动降级为关键词检索并在结果中说明。', {
@@ -861,6 +869,7 @@
     },
     {
       name: 'find_literature',
+      network: true,
       def: function () {
         return schema('find_literature', '为一段论述/论点找文献并给出**支撑证据**：把文本拆成可检索论点（或直接用你拆好的 claims），多路召回（本地调研库关键词/向量、OpenAlex 语义与关键词、Semantic Scholar、学术网页）后合并去重，再逐论点从摘要里挑出真正支持该论点的句子。**当用户给出一段话问「有没有文献支持」「帮我找依据」「这段话的依据是什么」时用本工具。** 返回里每条候选带 evidence.verdict：supports（摘要里有支持该论点的句子）/ partial（只有标题级或极性存疑）/ none（召回到但不支撑，不要当依据用）。summary.status=not_found 表示确实没找到依据——此时如实告诉用户没有找到，不要用主题相近的文献充当证据。inLibrary 表示该文献已在用户正式库收藏中。', {
                 text: { type: 'string', description: '要为其找文献依据的整段论述（工具会拆成若干论点）；与 claims 二选一' },
@@ -932,6 +941,7 @@
     },
     {
       name: 'search_semanticscholar',
+      network: true,
       when: function (deps, desktop) { return !!(deps.includeSemanticscholar && desktop.researchSearchSemanticscholar); },
       def: function () {
         return schema('search_semanticscholar', '联网检索 Semantic Scholar 索引（与 OpenAlex 互补的发现源：引用数与被引语境常有差异，另提供 OA PDF 直链）。适合交叉验证召回、补充 OpenAlex 漏掉的结果。注意：这是 S2 自己的相关度排序（不是向量语义检索），段落级语义检索请用 find_literature。默认只检索 ' + DEFAULT_MIN_YEAR + ' 年以后的文献；要找更早的文献传 yearFrom: 0。', {
@@ -969,6 +979,7 @@
     },
     {
       name: 'search_crossref',
+      network: true,
       when: function (deps, desktop) { return !!(deps.includeCrossref && desktop.researchSearchCrossref); },
       def: function () {
         return schema('search_crossref', '单独检索 Crossref DOI 注册库（出版商一登记就收录，无需 Key；最新上线的论文常比 OpenAlex / Semantic Scholar 更早出现，也含在线优先与预印本记录）。search_papers 已默认并行包含 Crossref，本工具用于：只要 Crossref 一家的召回（如专门追最新上线）、用 offset 翻页、或交叉验证引用数。citedBy 为 Crossref 引用数。默认只检索 ' + DEFAULT_MIN_YEAR + ' 年以后的文献；要找更早的经典文献传 yearFrom: 0。', {
@@ -1003,6 +1014,7 @@
     },
     {
       name: 'search_scopus',
+      network: true,
       when: function (deps, desktop) { return !!(deps.includeScopus && desktop.researchSearchScopus); },
       def: function () {
         return schema('search_scopus', '联网检索 Elsevier Scopus 索引（需已配置 Elsevier Key）。与 search_papers 互补：Scopus 引用数更权威、召回略有差异；返回 Scopus 引用数但不含摘要。适合：需要权威引用数、OpenAlex 结果偏少想交叉验证、或用户明确提到 Scopus 时。默认只检索 ' + DEFAULT_MIN_YEAR + ' 年以后的文献；查早期文献（Scopus 引用数在此更有参考价值）时传 yearFrom: 0。', {
@@ -1036,10 +1048,10 @@
     },
     {
       name: 'collect_papers',
-      write: true, // 写类工具：执行前必须经用户确认（agentui 的确认门）
+      write: true,
       when: function (deps, desktop) { return !!deps.includeWrite; },
       def: function () {
-        return schema('collect_papers', '把调研库中的文献收藏进用户的正式库（执行前会向用户确认；已存在的自动去重合并）。调研产生了值得保留的结果时使用。', {
+        return schema('collect_papers', '把调研库中的文献收藏进用户的正式库（按当前权限档位审批；已存在的自动去重合并）。调研产生了值得保留的结果时使用。', {
                 workIds: { type: 'array', items: { type: 'string' }, description: '调研库文献 ID 列表（来自 search_research / search_papers / semantic_search）' },
                 folderId: { type: 'string', description: '目标文件夹 ID（可选，缺省用当前文件夹）' }
               }, ['workIds']);
@@ -1052,18 +1064,20 @@
         // A-followup #6：同一取消纪律——取文献与确认框都是异步边界，提交前复核
         var collectStopped = function () { return !!(context.cancelRequested && context.cancelRequested()); };
         if (collectStopped()) return '该轮已停止，未收藏';
-        var cr = await deps.collectWorks(ids, String(a.folderId || '') || null, { isCancelled: collectStopped });
+        var cr = await deps.collectWorks(ids, String(a.folderId || '') || null,
+          { isCancelled: collectStopped, approvalHandled: context.libraryApprovalHandled === true });
         if (cr && cr.stopped) return '该轮已停止，未收藏';
         if (cr && cr.canceled) return '用户取消了收藏';
-        return JSON.stringify({ collected: true, added: cr && cr.added || 0, merged: cr && cr.merged || 0 });
+        return JSON.stringify({ collected: true, added: cr && cr.added || 0, merged: cr && cr.merged || 0, items: cr && cr.items || [] });
       }
     },
     {
       name: 'download_pdfs',
-      write: true, // 写类工具：执行前必须经用户确认（agentui 的确认门）
+      network: true,
+      write: true,
       when: function (deps, desktop) { return !!deps.includeWrite; },
       def: function () {
-        return schema('download_pdfs', '下载开放获取 PDF 到当前会话的附件目录（执行前会向用户确认；无 OA 链接的条目会返回原因）。用户要求「下载这些论文」时使用。', {
+        return schema('download_pdfs', '下载开放获取 PDF 到当前会话的附件目录（按当前权限档位审批；无 OA 链接的条目会返回原因）。用户要求「下载这些论文」时使用。', {
                 workIds: { type: 'array', items: { type: 'string' }, description: '要下载的调研库文献 ID 列表' }
               }, ['workIds']);
       },
@@ -1077,17 +1091,17 @@
           results: (dl.results || []).map(function (r) {
             return r.error
               ? { workId: r.workId, error: r.error }
-              : { workId: r.workId, file: r.file, title: r.title };
+              : { workId: r.workId, file: r.file, title: r.title, link: outputLinks.attachmentLink(context.sessionId, r.file) || undefined };
           })
         });
       }
     },
     {
       name: 'add_pdfs_to_folder',
-      write: true, // 写类工具：执行前必须经用户确认（agentui 的确认门）
+      write: true,
       when: function (deps, desktop) { return !!deps.includeWrite; },
       def: function () {
-        return schema('add_pdfs_to_folder', '把当前会话附件目录里已下载的 PDF 正式收入文献库：复制进受管目录、创建或合并条目并挂附件（执行前会向用户确认）。典型流程：先 download_pdfs，再用本工具收入。', {
+        return schema('add_pdfs_to_folder', '把当前会话附件目录里已下载的 PDF 正式收入文献库：复制进受管目录、创建或合并条目并挂附件（按当前权限档位审批）。典型流程：先 download_pdfs，再用本工具收入。', {
                 files: {
                   type: 'array',
                   items: {
@@ -1120,14 +1134,16 @@
           return JSON.stringify({ staged: 0, errors: (staged.results || []).map(function (r) { return r.error; }).filter(Boolean) });
         }
         // 确认框也是异步边界：isCancelled 交给渲染层在「确认通过后、实际提交前」再核一次
-        var ir = await deps.importStagedPdfs(ok, String(a.folderId || '') || null, { isCancelled: stopped });
+        var ir = await deps.importStagedPdfs(ok, String(a.folderId || '') || null,
+          { isCancelled: stopped, approvalHandled: context.libraryApprovalHandled === true });
         if (ir && ir.stopped) return '该轮已停止，未收入 PDF';
         if (ir && ir.canceled) return '用户取消了收入';
-        return JSON.stringify({ staged: ok.length, added: ir && ir.added || 0, merged: ir && ir.merged || 0 });
+        return JSON.stringify({ staged: ok.length, added: ir && ir.added || 0, merged: ir && ir.merged || 0, files: ir?.files || [] });
       }
     },
     {
       name: 'build_graph',
+      network: true,
       when: function (deps, desktop) { return !!deps.buildGraph; },
       def: function () {
         return schema('build_graph', '基于调研库构建引文网络：以给定文献为种子按引用关系扩邻居（缺的会自动补库），只在集合内部成边后计算并展示（左侧论文列表 + 中间画布 + 右侧详情），同时把离线 HTML 快照存进当前会话附件。用户要求「看引文网络/引用关系图」时使用。种子多而杂时按重要性（被引/PageRank/集合内被引/奠基年份）择优保留。', {
@@ -1163,7 +1179,7 @@
           note: '节点 = 给定文献集合（含扩边），边只在集合内部生成（A→B 表示 A 引用 B）；' +
             '超出节点上限时按重要性（被引 50% + PageRank 25% + 集合内被引 15% + 年份 10%）截取，' +
             'truncated/hidden 即被隐藏的篇数',
-          snapshot: gFile || '（快照保存失败，图已在面板展示）'
+          snapshot: gFile || '（快照保存失败，图已在面板展示）', link: outputLinks.attachmentLink(context.sessionId, gFile) || undefined
         });
       }
     },
@@ -1188,6 +1204,7 @@
     },
     {
       name: 'web_search',
+      network: true,
       when: function (deps, desktop) { return !!deps.includeWebSearch; },
       def: function () {
         return schema('web_search', '联网检索学术网页索引（覆盖预印本聚合页、会议页、机构库、数据集等结构化 API 之外的内容），结果自动存入调研库并关联可收藏的 workId。调研库和 OpenAlex 都没命中、或需要最新/灰色文献时使用。', {
@@ -1221,10 +1238,11 @@
     },
     {
       name: 'fetch_page',
+      network: true,
       write: function (args) { return !!(args && String(args.paperId || '').trim()); },
       when: function (deps, desktop) { return !!deps.includeWebSearch; },
       def: function () {
-        return schema('fetch_page', '抓取公开学术域白名单内 URL 的正文（返回干净 markdown 分块）。仅限 arxiv.org、doi.org、nature.com、*.edu 等学术域名；域外 URL 会被拒绝。正文较长时返回带 nextOffset，传同一 url + offset 续读（命中缓存，不再重复抓取）。paperId 提供时正文会作为该文献的网页快照附件入库并可全文检索（写正式库，执行前会向用户确认）。', {
+        return schema('fetch_page', '抓取公开学术域白名单内 URL 的正文（返回干净 markdown 分块）。仅限 arxiv.org、doi.org、nature.com、*.edu 等学术域名；域外 URL 会被拒绝。正文较长时返回带 nextOffset，传同一 url + offset 续读（命中缓存，不再重复抓取）。paperId 提供时正文会作为该文献的网页快照附件入库并可全文检索（写正式库，按当前权限档位审批）。', {
                 url: { type: 'string', description: '要抓取的公开学术域 URL' },
                 paperId: { type: 'string', description: '可选：正式库文献 ID，提供则正文挂为该文献的网页快照附件' },
                 offset: { type: 'integer', description: '续读偏移（上次返回的 nextOffset）；首次抓取不传' }
@@ -1255,10 +1273,13 @@
           excerpt: fp.markdownExcerpt
         };
         if (fp.attachment) {
-          if (deps.attachSnapshot) deps.attachSnapshot(String(a.paperId), fp.attachment);
-          fpOut.savedAs = '网页快照附件（已入全文索引，可在正式库检索命中）';
+          if (deps.attachSnapshot && await deps.attachSnapshot(String(a.paperId), fp.attachment)) {
+            fpOut.savedAs = '网页快照附件（已入全文索引，可在正式库检索命中）';
+            fpOut.link = outputLinks.paperLink(a.paperId, fp.attachment.id);
+          }
         } else if (fp.file) {
           fpOut.savedTo = fp.file;
+          fpOut.link = outputLinks.attachmentLink(context.sessionId, fp.file);
         }
         return JSON.stringify(fpOut);
       }
@@ -1367,6 +1388,7 @@
     }
   ];
 
+  REGISTRY = REGISTRY.concat(fileTools.definitions(schema));
   var BY_NAME = {};
   REGISTRY.forEach(function (tool) { BY_NAME[tool.name] = tool; });
 
@@ -1389,6 +1411,14 @@
   function isParallelTool(name) {
     var tool = BY_NAME[name];
     return !!(tool && tool.parallel);
+  }
+
+  /** 文件审批由主进程判定，其余操作按工具分类。 */
+  function toolAccess(name, args) {
+    var tool = BY_NAME[name];
+    if (!tool || name === 'edit_file' || name === 'read_file') return { action: false, sensitive: false };
+    var writes = isWriteTool(name, args);
+    return { action: writes || !!tool.network, sensitive: writes || name === 'find_literature' };
   }
 
   /** 长任务步数预算：触发即放宽单轮步数硬顶（summarize_paper 要通读全文，天然多步）。
@@ -1418,6 +1448,6 @@
   }
 
   return { createTools: createTools, REGISTRY: REGISTRY, WRITE_TOOLS: WRITE_TOOLS,
-    isWriteTool: isWriteTool, isParallelTool: isParallelTool, TOOL_STEP_BUDGET: TOOL_STEP_BUDGET,
+    isWriteTool: isWriteTool, isParallelTool: isParallelTool, toolAccess: toolAccess, TOOL_STEP_BUDGET: TOOL_STEP_BUDGET,
     validateResearchPlan: validateResearchPlan, getResearchPlan: getResearchPlan };
 });

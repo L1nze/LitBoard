@@ -46,10 +46,15 @@
     return a <= b ? visibleIds.slice(a, b + 1) : visibleIds.slice(b, a + 1);
   }
 
-  /** 落点判定：上 25% before、下 25% after、中间 50% inside（边界值归 inside） */
-  function dropModeFromRatio(ratio) {
-    if (ratio < 0.25) return 'before';
-    if (ratio > 0.75) return 'after';
+  /** 取行上、中、下落点，容忍同一行边界的轻微抖动。 */
+  function dropModeFromRatio(ratio, previous, tolerance) {
+    var slack = Math.min(0.1, Math.max(0, Number(tolerance) || 0));
+    var top = 0.25, bottom = 0.75;
+    if (previous === 'before') top += slack;
+    if (previous === 'after') bottom -= slack;
+    if (previous === 'inside') { top -= slack; bottom += slack; }
+    if (ratio < top) return 'before';
+    if (ratio > bottom) return 'after';
     return 'inside';
   }
 

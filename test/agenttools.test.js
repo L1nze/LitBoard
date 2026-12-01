@@ -150,7 +150,7 @@ test('phase 2: write tools registered only with includeWrite; semantic only with
   const rw = LitAgent.createTools(Object.assign({}, base, { includeWrite: true, includeSemantic: true }));
   const names2 = rw.tools.map((x) => x.function.name);
   ['collect_papers', 'download_pdfs', 'add_pdfs_to_folder', 'semantic_search'].forEach((n) => assert.ok(names2.includes(n), n));
-  assert.deepEqual(LitAgent.WRITE_TOOLS, { collect_papers: true, download_pdfs: true, add_pdfs_to_folder: true });
+  assert.deepEqual(LitAgent.WRITE_TOOLS, { collect_papers: true, download_pdfs: true, add_pdfs_to_folder: true, edit_file: true });
 });
 
 test('write tools: collect_papers delegates with folder passthrough (incl. user cancel); download_pdfs passes session context; add_pdfs_to_folder stages then imports', async function () {

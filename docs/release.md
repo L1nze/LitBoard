@@ -1,6 +1,6 @@
 # 下载 LitBoard
 
-从 [GitHub Releases](https://github.com/L1nze/LitBoard/releases) 选择正式版本，下载同一 Release 的程序与 `SHA256SUMS.txt`。
+从 [GitHub Releases](https://github.com/L1nze/LitBoard/releases) 选择正式版本，下载安装版或便携版。1.0.25 起应用优先核对 GitHub 附件摘要；本次发布也提供 `SHA256SUMS.txt`，供旧客户端自动更新。
 
 | 文件 | 用途 |
 |---|---|

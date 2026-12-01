@@ -299,6 +299,7 @@
             // 用户停止：保留已生成的半截内容（若有），保证 tool_calls/tool 配对不被破坏
             if (result && result.message && (result.message.content || result.message.reasoning_content || (result.message.tool_calls || []).length)) {
               Core.appendAssistant(run.core, result.message, result.usage);
+              run.core.messages[run.core.messages.length - 1].partial = true;
               // 停止路径同样用安全解析：坏参数调用（流式截断）不抛异常，占位结果照补
               var stopParsed = Core.safePendingToolCalls(run.core);
               Core.appendToolResults(run.core, stopParsed.calls.concat(stopParsed.invalid).map(function (call) { return { callId: call.callId, name: call.name, result: '（已停止，未执行）', error: true }; }));
@@ -353,6 +354,7 @@
           if (!pending.length) {
             if (parsed.invalid.length) continue; // 本批全部坏参数：模型看完错误结果后重新发起
             if ((run.doc.queuedInputs || []).length) continue;
+            if (opts.finishAnswer) opts.finishAnswer(run);
             run.endReason = 'done'; break;
           }
           // 【关键事件点】执行工具之前先把 assistant 消息落盘：

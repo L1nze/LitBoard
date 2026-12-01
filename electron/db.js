@@ -997,47 +997,43 @@ function createLibraryDb(baseDir) {
     }
   }
 
-  /**
-   * 扩展挂载已下载的 PDF：把磁盘文件登记到 paper.attachments 首位，单事务。
-   * 返回 normalize 后的 paper；文献不存在返回 null。
-   */
-  function bridgeAttachPdf(paperId, filePath, fileName) {
+  /** 单事务登记附件，返回最新条目。 */
+  function attachItemFile(paperId, attachment, updating) {
     const d = requireDb();
     const now = Date.now();
+    const isPdf = attachment.kind === 'pdf';
     d.exec('BEGIN');
     try {
-      const row = d.prepare('SELECT data FROM papers WHERE id = ?').get(String(paperId));
-      if (!row) { d.exec('COMMIT'); return null; }
-      let paper;
-      try { paper = JSON.parse(row.data); } catch (error) {
-        throw corruptionError('papers.data 无法解析（id=' + paperId + '）');
-      }
-      paper.attachments = Array.isArray(paper.attachments) ? paper.attachments : [];
-      const exists = paper.attachments.some(function (att) {
-        return att && att.kind === 'pdf' && att.path === filePath;
+      let paper = getPaper(paperId);
+      if (!paper || (!isPdf && paper.deletedAt)) { d.exec('COMMIT'); return null; }
+      const exists = paper.attachments.find(function (att) {
+        return att.id === attachment.id || (isPdf && att.kind === 'pdf' && att.path === attachment.path);
       });
-      if (!exists) {
-        paper.attachments.unshift(LitModel.normalizeAttachment({
-          id: 'at' + crypto.randomBytes(8).toString('hex'),
-          kind: 'pdf',
-          fileName: fileName || path.basename(filePath),
-          path: filePath,
-          fingerprint: '',
-          cloudName: '',
-          syncSignature: '',
-          addedAt: now
-        }));
+      if (updating && (!exists || exists.path !== attachment.path)) { d.exec('COMMIT'); return null; }
+      if (updating) { exists.syncSignature = ''; exists.fingerprint = ''; }
+      else if (!exists) {
+        const item = LitModel.normalizeAttachment(attachment);
+        if (isPdf) paper.attachments.unshift(item);
+        else paper.attachments.push(item);
+      }
+      if (updating || !exists) {
         LitModel.touch(paper);
         paper = LitModel.normalizePaper(paper);
         writePaper(d, paper, now);
         invalidateSignaturesCache();
       }
       d.exec('COMMIT');
-      return LitModel.normalizePaper(paper);
+      return paper;
     } catch (error) {
       try { d.exec('ROLLBACK'); } catch (rollbackError) {}
       throw error;
     }
+  }
+
+  /** 保持扩展 PDF 挂载入口与主附件顺序。 */
+  function bridgeAttachPdf(paperId, filePath, fileName) {
+    return attachItemFile(paperId, { id: 'at' + crypto.randomBytes(8).toString('hex'),
+      kind: 'pdf', fileName: fileName || path.basename(filePath), path: filePath });
   }
 
   /** 按 id 取单篇文献（normalize 后），不存在返回 null */
@@ -1501,6 +1497,7 @@ function createLibraryDb(baseDir) {
     replaceState: replaceState,
     bridgeUpsertPaper: bridgeUpsertPaper,
     bridgeAttachPdf: bridgeAttachPdf,
+    attachItemFile: attachItemFile,
     getPaper: getPaper,
     recordReadAt: recordReadAt,
     snapshotTo: snapshotTo,

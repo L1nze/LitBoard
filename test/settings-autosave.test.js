@@ -45,6 +45,7 @@ const SELF_SAVING = new Set([
   'sync-backup-dir',
   'sync-theme-select',        // 立即生效，写 settings 表
   'sync-lang-select',
+  'sync-agent-permission-mode', // agentpermissions 与输入栏共用 setSetting，当场持久化并联动回显
   'sync-translator-auto',     // 立即生效，写 settings 表
   'sync-web-search-enabled',  // 出境告知确认之后才落盘（见 change 监听）
   'sync-zotero-dir'           // readonly，由「自动检测 / 选择」按钮写值并触发保存

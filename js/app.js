@@ -915,6 +915,7 @@
   }
   /** 等待全部已排队的本地保存落库；resolve 布尔 = 是否全部成功 */
   function waitForLocalSave() {
+    if (pendingFolderMoveSave) pendingFolderMoveSave();
     if (saveNotes && saveNotes.flush) saveNotes.flush();
     if (pdfNotePanel) pdfNotePanel.flush();
     if (epubNotePanel) epubNotePanel.flush();
@@ -1063,8 +1064,10 @@
     var removedAttachmentIndexes = [];
     var addedIds = [];   // M9 二期：新建条目的 id（收藏桥回写 researchIds 用）
     var indexMap = [];   // 与输入 list 逐一对齐：{ kind: 'added'|'merged', id }（收藏桥回写 researchIds 用）
-    list.forEach(function (base) {
-      var hit = window.LitDedupe.findMatch(index, base);
+    list.forEach(function (base, position) {
+      var knownId = options && options.knownPaperIds && options.knownPaperIds[position];
+      var known = knownId && getById(knownId);
+      var hit = known && !known.deletedAt ? { paper: known, reason: 'metadata' } : window.LitDedupe.findMatch(index, base);
       var existing = hit ? hit.paper : null;
       if (existing) {
         // 挂附件：incoming 的 PDF 并入原条目（指纹>路径>id 判重；原无主 PDF 时置首成为主 PDF）
@@ -1600,48 +1603,53 @@
     return false;
   }
 
-  /** 拖动排序统一走 window.LitFolderTree.applyMove（js/foldertree.js），此处不再留第二份实现 */
+  /** 撤销要恢复被拖项及新旧同级组的原始顺序。 */
+  function folderMoveSnapshotIds(ids, targetId, mode) {
+    var dragged = new Set(ids);
+    var parents = new Set(state.folders.filter(f => dragged.has(f.id)).map(f => f.parentId || ''));
+    var target = state.folders.find(f => f.id === targetId);
+    parents.add(mode === 'inside' ? targetId : (target && target.parentId || ''));
+    return state.folders.filter(f => dragged.has(f.id) || f.id === targetId || parents.has(f.parentId || '')).map(f => f.id);
+  }
 
-  function clearFolderDropMarks(keep) {
+  var pendingFolderMoveSave = null;
+
+  /** 先绘制新顺序，关闭窗口或失去绘制机会时也能落盘。 */
+  function queueFolderMoveSave() {
+    if (pendingFolderMoveSave) return;
+    function flush() {
+      if (pendingFolderMoveSave !== flush) return;
+      pendingFolderMoveSave = null;
+      save();
+    }
+    pendingFolderMoveSave = flush;
+    requestAnimationFrame(function () { requestAnimationFrame(flush); });
+    setTimeout(flush, 200);
+  }
+
+  /** 移动文件夹并立即显示最终父级与顺序。 */
+  function moveDraggedFolders(ids, targetId, mode) {
+    var undoIds = { folders: folderMoveSnapshotIds(ids, targetId, mode) };
+    var before = makeSnapshot(undoIds);
+    var result = window.LitFolderTree.applyMove(state.folders, ids, targetId, mode);
+    if (!result.changed) return;
+    var nested = mode === 'inside';
+    commitUndo(nested || mode === 'rootEnd' ? T('移动文件夹') : T('调整文件夹顺序'), before, undoIds);
+    if (nested && state.collapsedFolders[targetId]) {
+      delete state.collapsedFolders[targetId];
+      saveCollapsedFolders();
+    }
+    renderFolders(true);
+    var moved = new Set(ids);
     $all('#folder-list .folder-item').forEach(function (row) {
-      if (row !== keep) row.classList.remove('drag-before', 'drag-after', 'drag-over');
+      if (!moved.has(row.dataset.folder)) return;
+      row.classList.add('drop-flash');
+      setTimeout(function () { row.classList.remove('drop-flash'); }, 600);
     });
-  }
-
-  /**
-   * 拖动排序的实时预览：按插入位给每行写 translateY，被拖行移到缺口、
-   * 中间行让位（过渡动画由 #folder-list.folder-reordering 下的 CSS 承担）。
-   * k 语义 = 被拖行在「剔除自身后的序列」中的插入下标。
-   */
-  function previewFolderOrder(targetRow, mode, dragId) {
-    var list = $('#folder-list');
-    if (!list || !dragId) return;
-    var rows = $all('#folder-list .folder-item[data-folder]');
-    var d = rows.findIndex(function (row) { return row.dataset.folder === dragId; });
-    var t = rows.indexOf(targetRow);
-    if (d === -1 || t === -1) return;
-    var gap = parseFloat(getComputedStyle(list).rowGap) || 0;
-    var unit = rows[d].getBoundingClientRect().height + gap;
-    if (!(unit > 0)) return;
-    var p = t < d ? t : t - 1;              // 目标行在剔除被拖行后的下标
-    var k = mode === 'after' ? p + 1 : p;   // 插入位
-    rows.forEach(function (row, i) {
-      var shift;
-      if (i === d) {
-        shift = k - d;
-      } else {
-        var q = i < d ? i : i - 1;          // 该行在剔除序列中的下标
-        shift = (q >= k ? 1 : 0) - (q >= d ? 1 : 0);
-      }
-      var px = shift * unit;
-      var value = px ? 'translateY(' + px + 'px)' : '';
-      if (row.style.transform !== value) row.style.transform = value;
-    });
-  }
-
-  /** 清除预览位移（保留过渡类时行会滑回原位） */
-  function resetFolderOrderPreview() {
-    $all('#folder-list .folder-item').forEach(function (row) { row.style.transform = ''; });
+    var target = nested && state.folders.find(f => f.id === targetId);
+    toast(ids.length > 1 ? T('✓ 已移动 ') + ids.length + T(' 个文件夹') :
+      (target ? T('✓ 已移入「') + target.name + '」' : (mode === 'rootEnd' ? T('✓ 已移到根级') : T('✓ 已调整顺序'))));
+    queueFolderMoveSave();
   }
 
   function toggleFolder(folderId) {
@@ -1717,10 +1725,7 @@
     reportCurrentFolder();
   }
 
-  /* 文件夹树分区渲染：树结构只在「结构签名」变化时重建（folders 内容走 revision +
-   * length/maxUpdatedAt——兜住 deleteFolders/导入回滚这类「先渲染后保存」的路径；
-   * 折叠/选中/焦点是视图态单独进签名）；普通文献增删只改每行的计数文本节点，
-   * 不再 innerHTML='' 整树重建（重建会丢 DOM 焦点、触发整列重排）。 */
+  /* 普通计数刷新保留树结构；拖动提交在延迟保存前直接对齐新顺序。 */
   var renderFoldersCache = { sig: '' };
   function folderTreeSignature() {
     var maxFolder = 0;
@@ -1731,7 +1736,72 @@
       JSON.stringify(state.collapsedFolders),
       state.activeFolderId, state.activeFolderIds.join(','), state.folderFocusId || ''].join('|');
   }
-  function renderFolders() {
+  /** 建立可复用的树行与其按钮。 */
+  function createFolderRow(id) {
+    var row = document.createElement('div');
+    row.className = 'folder-item';
+    row.dataset.folder = id;
+    row.draggable = true;
+    row.tabIndex = -1;
+    row.setAttribute('role', 'treeitem');
+    row.innerHTML = '<button type="button" class="folder-toggle">›</button><button type="button" class="folder-select">' +
+      '<span class="folder-item-main"><span class="folder-glyph" aria-hidden="true">' + svgUse('lb-i-folder') +
+      '</span><span class="folder-item-label"></span></span><span class="library-count"></span></button>';
+    row.querySelector('.folder-toggle').dataset.toggleFolder = id;
+    row.querySelector('.folder-select').dataset.folder = id;
+    return row;
+  }
+
+  /** 更新选中、焦点与文献计数。 */
+  function updateFolderRowState(row, counts) {
+    var id = row.dataset.folder, active = state.activeFolderId === id;
+    var multi = state.activeFolderIds.indexOf(id) !== -1;
+    row.classList.toggle('active', active);
+    row.classList.toggle('multi-active', multi);
+    row.classList.toggle('focused', state.folderFocusId === id);
+    row.setAttribute('aria-selected', String(active || multi));
+    var count = row.querySelector('.library-count'), value = String(counts.byFolder[id] || 0);
+    if (count.textContent !== value) count.textContent = value;
+  }
+
+  /** 同步树层级、标题与展开按钮。 */
+  function updateFolderRow(row, entry, counts) {
+    var folder = entry.folder, collapsed = !!state.collapsedFolders[folder.id];
+    var expanded = String(entry.hasChildren && !collapsed);
+    row.setAttribute('aria-level', String(entry.depth + 1));
+    row.setAttribute('aria-expanded', expanded);
+    row.style.setProperty('--folder-depth', entry.depth);
+    row.classList.toggle('nested', entry.depth > 0);
+    row.classList.toggle('collapsed', collapsed);
+    var toggle = row.querySelector('.folder-toggle');
+    toggle.disabled = !entry.hasChildren;
+    toggle.classList.toggle('empty', !entry.hasChildren);
+    toggle.setAttribute('aria-expanded', expanded);
+    toggle.setAttribute('aria-label', entry.hasChildren ? (collapsed ? T('展开') : T('收起')) + ' ' + folder.name : T('无子文件夹'));
+    row.querySelector('.folder-select').title = folder.name;
+    var label = row.querySelector('.folder-item-label');
+    if (label.textContent !== folder.name) label.textContent = folder.name;
+    updateFolderRowState(row, counts);
+  }
+
+  /** 按条目身份对齐树行，展开时只插入新出现的子行。 */
+  function syncFolderRows(list, entries, counts) {
+    var visible = new Set(entries.map(entry => entry.folder.id)), existing = new Map();
+    Array.from(list.children).forEach(function (row) {
+      if (visible.has(row.dataset.folder)) existing.set(row.dataset.folder, row);
+      else row.remove();
+    });
+    var cursor = list.firstElementChild;
+    entries.forEach(function (entry) {
+      var row = existing.get(entry.folder.id) || createFolderRow(entry.folder.id);
+      updateFolderRow(row, entry, counts);
+      if (row !== cursor) list.insertBefore(row, cursor);
+      cursor = row.nextElementSibling;
+    });
+  }
+
+  /** 同步侧栏计数和文件夹树，保持焦点与拖动源。 */
+  function renderFolders(forceStructure) {
     var counts = sidebarCounts();
     $('#library-count-all').textContent = counts.all;
     $('#library-count-unfiled').textContent = counts.unfiled;
@@ -1740,87 +1810,17 @@
     $all('#library-nav [data-folder]').forEach(function (item) {
       item.classList.toggle('active', item.dataset.folder === state.activeFolderId);
     });
-    var list = $('#folder-list');
-    var treeSig = folderTreeSignature();
-    if (renderFoldersCache.sig === treeSig && list.children.length) {
-      // 结构未变：仅刷新行级计数与选中/焦点类（文本与类切换，无重排开销）
-      $all('#folder-list .folder-item').forEach(function (row) {
-        var fid = row.dataset.folder;
-        var active = state.activeFolderId === fid;
-        var multi = state.activeFolderIds.indexOf(fid) !== -1;
-        row.classList.toggle('active', active);
-        row.classList.toggle('multi-active', multi);
-        row.classList.toggle('focused', state.folderFocusId === fid);
-        row.setAttribute('aria-selected', String(active || multi));
-        var count = row.querySelector('.library-count');
-        if (count) count.textContent = counts.byFolder[fid] || 0;
-      });
-      $('#folder-empty').hidden = state.folders.length > 0;
+    var list = $('#folder-list'), sig = folderTreeSignature();
+    $('#folder-empty').hidden = state.folders.length > 0;
+    if (!forceStructure && renderFoldersCache.sig === sig && list.children.length) {
+      Array.from(list.children).forEach(row => updateFolderRowState(row, counts));
       return;
     }
-    renderFoldersCache.sig = treeSig;
-    var childCountByParent = {};
-    state.folders.forEach(function (folder) {
-      var pid = folder.parentId || '';
-      childCountByParent[pid] = (childCountByParent[pid] || 0) + 1;
-    });
-    // 键盘导航：重建会丢掉 DOM 焦点，重建前记下、重建后还给聚焦行
-    var hadFocus = document.activeElement === list || list.contains(document.activeElement);
-    list.innerHTML = '';
-    folderTree().forEach(function (entry) {
-      var folder = entry.folder;
-      var row = document.createElement('div');
-      row.className = 'folder-item' + (state.activeFolderId === folder.id ? ' active' : '');
-      if (state.activeFolderIds.indexOf(folder.id) !== -1) row.classList.add('multi-active');
-      row.dataset.folder = folder.id;
-      row.draggable = true;
-      row.tabIndex = -1;
-      row.setAttribute('role', 'treeitem');
-      row.setAttribute('aria-level', String(entry.depth + 1));
-      row.setAttribute('aria-selected', String(state.activeFolderId === folder.id || state.activeFolderIds.indexOf(folder.id) !== -1));
-      row.setAttribute('aria-expanded', entry.hasChildren ? String(!state.collapsedFolders[folder.id]) : 'false');
-      row.style.setProperty('--folder-depth', entry.depth);
-      row.classList.toggle('nested', entry.depth > 0);
-      row.classList.toggle('collapsed', !!state.collapsedFolders[folder.id]);
-      if (state.folderFocusId === folder.id) row.classList.add('focused');
-      var select = document.createElement('button');
-      select.className = 'folder-select';
-      select.dataset.folder = folder.id;
-      select.title = folder.name;
-      var main = document.createElement('span');
-      main.className = 'folder-item-main';
-      var childCount = childCountByParent[folder.id] || 0;
-      var toggle = document.createElement('button');
-      toggle.className = 'folder-toggle' + (childCount ? '' : ' empty');
-      toggle.dataset.toggleFolder = folder.id;
-      toggle.disabled = !childCount;
-      toggle.setAttribute('aria-label', childCount ? (state.collapsedFolders[folder.id] ? T('展开') : T('收起')) + ' ' + folder.name : T('无子文件夹'));
-      toggle.setAttribute('aria-expanded', String(!state.collapsedFolders[folder.id]));
-      toggle.textContent = '›';
-      var glyph = document.createElement('span');
-      glyph.className = 'folder-glyph';
-      glyph.setAttribute('aria-hidden', 'true');
-      glyph.innerHTML = svgUse('lb-i-folder');
-      var label = document.createElement('span');
-      label.className = 'folder-item-label';
-      label.textContent = folder.name;
-      var count = document.createElement('span');
-      count.className = 'library-count';
-      count.textContent = counts.byFolder[folder.id] || 0;
-      main.appendChild(glyph);
-      main.appendChild(label);
-      select.appendChild(main);
-      select.appendChild(count);
-      row.appendChild(toggle);
-      row.appendChild(select);
-      list.appendChild(row);
-    });
-    $('#folder-empty').hidden = state.folders.length > 0;
-    if (hadFocus) {
-      var focusedRow = list.querySelector('.folder-item.focused') ||
-        (state.folderFocusId ? list.querySelector('.folder-item[data-folder="' + state.folderFocusId + '"]') : null);
-      if (focusedRow) focusedRow.focus({ preventScroll: true });
-      else list.focus({ preventScroll: true });
+    var hadFocus = list.contains(document.activeElement);
+    syncFolderRows(list, folderTree(), counts);
+    renderFoldersCache.sig = sig;
+    if (hadFocus && !list.classList.contains('folder-reordering')) {
+      (list.querySelector('.folder-item.focused') || list).focus({ preventScroll: true });
     }
   }
 
@@ -4132,11 +4132,37 @@
 
   /** 通用弹出菜单。opts.anchor（元素 rect）= 贴着该元素展开：空间不够时向上弹，
    *  对话面板底部的模型菜单靠它贴在按钮上方（否则会盖住输入框）。 */
+  /** 为单选菜单显示描述与选中状态。 */
+  function menuLabel(button, item) {
+    button.appendChild(document.createTextNode(item.label));
+    if (!item.description) return;
+    button.setAttribute('role', 'menuitemradio');
+    button.setAttribute('aria-checked', String(!!item.checked));
+    var detail = document.createElement('small');
+    detail.textContent = item.description;
+    button.appendChild(detail);
+  }
+
+  /** 在三档权限间支持方向键与返回焦点。 */
+  function focusRadioMenu(menu, trigger) {
+    var buttons = Array.from(menu.querySelectorAll('[role="menuitemradio"]'));
+    buttons.find(item => item.getAttribute('aria-checked') === 'true')?.focus();
+    menu.addEventListener('keydown', function (event) {
+      var pos = buttons.indexOf(document.activeElement);
+      if (event.key === 'Escape') { hideCtxMenu(); trigger.focus(); }
+      else if (event.key === 'ArrowDown') buttons[(pos + 1) % buttons.length].focus();
+      else if (event.key === 'ArrowUp') buttons[(pos + buttons.length - 1) % buttons.length].focus();
+      else return;
+      event.preventDefault(); event.stopPropagation();
+    });
+  }
+
   function showCtxMenu(x, y, items, opts) {
     hideCtxMenu();
     var el = document.createElement('div');
     el.id = 'ctx-menu';
     el.className = 'ctx-menu';
+    if (opts && opts.radio) { el.classList.add('permission-menu'); el.setAttribute('role', 'menu'); }
     items.forEach(function (item) {
       if (item === 'sep') {
         var sep = document.createElement('hr');
@@ -4162,7 +4188,7 @@
         dot.setAttribute('aria-hidden', 'true');
         btn.appendChild(dot);
       }
-      btn.appendChild(document.createTextNode(item.label));
+      menuLabel(btn, item);
       if (item.children) {
         var arrow = document.createElement('span');
         arrow.className = 'sub-arrow';
@@ -4193,6 +4219,7 @@
       el.style.left = clamp(anchor.left, 8, Math.max(8, window.innerWidth - rect.width - 8)) + 'px';
       el.style.top = clamp(above, 8, Math.max(8, window.innerHeight - rect.height - 8)) + 'px';
       ctxMenuEl = el;
+      if (opts.radio) focusRadioMenu(el, opts.trigger);
       return;
     }
     el.style.left = clamp(x, 8, Math.max(8, window.innerWidth - rect.width - 8)) + 'px';
@@ -6955,11 +6982,18 @@
     } catch (e) { return null; }
   }
 
+  /** 用系统关联的程序打开已登记的输出文件。 */
+  function openOutputLink(url) {
+    if (desktop && desktop.agentOpenOutput) desktop.agentOpenOutput(url).catch(error => toast(T('打开文件失败：') + String(error.message || error)));
+  }
+
   function handleLitboardClick(event) {
     var anchor = event.target && event.target.closest ? event.target.closest('a[href^="litboard://"]') : null;
     if (!anchor) return;
     event.preventDefault();
-    var target = parseLitboardHref(anchor.getAttribute('href'));
+    var href = anchor.getAttribute('href');
+    if (window.LitAgentOutputs.parse(href)) { openOutputLink(href); return; }
+    var target = parseLitboardHref(href);
     if (target) openPdfAt(target);
   }
 
@@ -8783,6 +8817,10 @@
         if (!id) return null;
         return state.papers.filter(function (p) { return p.id === id; })[0] || null;
       },
+      collectionFolder: function (requested) {
+        var id = collectionFolderId(requested, false);
+        return { id, name: state.folders.find(folder => folder.id === id)?.name || T('未归档') };
+      },
       getCurrentFolder: function () {
         var fid = state.activeFolderId;
         if (!fid || fid === 'all' || fid === 'unfiled' || fid === 'trash' || fid === 'recent') return null;
@@ -8797,6 +8835,12 @@
       openAgentSettings: function () { openSyncSettings('agent'); },
       /* M9 二期：收藏桥 / PDF 收入（供 agent 写类工具共用） */
       collectWorks: collectWorks,
+      flushLocalFiles: waitForLocalSave,
+      adoptFileAttachment: adoptFileAttachment,
+      reviewFileEdit: function (preview, sessionTitle, stopped) {
+        var title = preview.operation === 'create' ? T('审阅新建文件') : T('审阅文件修改');
+        return dialogs.reviewFile(title, [sessionTitle, preview.title, preview.path].filter(Boolean).join('\n'), preview.diff, stopped);
+      },
       importStagedPdfs: importStagedPdfs,
       /* M9 三期：引文网络面板（agent build_graph 工具的展示与快照出口）。
        * 组件按需加载（ensureGraphLibs）：首次调用注入 vis/graphgen/graphview 后再展示；
@@ -8945,6 +8989,13 @@
     return fid && state.folders.some(function (f) { return f.id === fid; }) ? fid : '';
   }
 
+  /** 已审批的收藏目标不随当前界面切换。 */
+  function collectionFolderId(id, fixed) {
+    if (!fixed) return validFolderId(id) || validFolderId(state.activeFolderId) || '';
+    if (id && !validFolderId(id)) throw new Error(T('目标文件夹已不存在'));
+    return id || '';
+  }
+
   /** 调研行 → 正式库草稿（authors 取名字数组；researchIds 由调用方在入库后回写） */
   function workToDraft(w) {
     return {
@@ -8975,7 +9026,7 @@
    * M9-4：网页快照挂载（agent fetch_page 的 paperId 路径）。
    * 主进程已落盘 snapshot 目录 + 写入 pdf_fts；这里补附件记录、走 save 管线并刷新检索缓存。
    */
-  function attachSnapshotFromResearch(paperId, attachment) {
+  async function attachSnapshotFromResearch(paperId, attachment) {
     var paper = getById(paperId);
     if (!paper || paper.deletedAt || !attachment || !attachment.id) return false;
     var attachments = Array.isArray(paper.attachments) ? paper.attachments : [];
@@ -8989,7 +9040,7 @@
     var norm = window.LitModel.normalizePaper(paper, uid);
     norm.id = paper.id;
     state.papers[state.papers.indexOf(paper)] = norm;
-    save();
+    if (!await save()) return false;
     // R07：只刷新渲染层 meta 缓存（主进程已 await 写完索引）——**不能**走
     // pdfSearchInvalidate({paperId})，那会连该文献 PDF 附件的已有索引一起删掉
     if (window.LitPdfSearch) LitPdfSearch.resetCache();
@@ -8998,11 +9049,43 @@
     return true;
   }
 
-  /**
-   * 收藏桥（供 agent 工具 collect_papers 使用）：
-   * 确认 → addPapers（LitDedupe 去重）→ researchIds 回写 → 返回 {added, merged, canceled}。
-   * opts.isCancelled：同 importStagedPdfs——确认框后的取消复核（A-followup #6）。
-   */
+  /** 将主进程已提交的附件并入视图并触发同步。 */
+  async function adoptFileAttachment(paperId, item) {
+    var paper = getById(paperId);
+    if (!paper || paper.deletedAt) return false;
+    var existing = paper.attachments.find(function (att) { return att.id === item.id; });
+    if (existing) { existing.syncSignature = ''; existing.fingerprint = ''; }
+    else paper.attachments = paper.attachments.concat(item);
+    window.LitModel.touch(paper);
+    var saved = await save();
+    renderAll();
+    var current = drawerId === paperId && getById(paperId);
+    if (current && !current.deletedAt) renderAttachments(current);
+    return saved;
+  }
+
+  /** 去重收藏并返回每篇对应的正式库身份。 */
+  async function collectConfirmedWorks(works, target) {
+    var linked = new Map();
+    state.papers.forEach(function (paper) {
+      if (!paper.deletedAt) (paper.researchIds || []).forEach(function (id) { if (!linked.has(id)) linked.set(id, paper.id); });
+    });
+    var r = addPapers(works.map(workToDraft), { folderId: target, knownPaperIds: works.map(w => linked.get(w.id)) });
+    var items = [];
+    var touched = false;
+    works.forEach(function (w, i) {
+      var entry = r.indexMap[i];
+      if (!entry) return;
+      items.push({ workId: w.id, paperId: entry.id });
+      touched = applyResearchIds([entry.id], w.id) || touched;
+    });
+    if (touched) save();
+    if (!await waitForLocalSave()) throw new Error(T('导入结果未能保存到本地'));
+    renderAll();
+    return { added: r.added, merged: r.merged, attached: r.attached, items: items };
+  }
+
+  /** 经既有收藏确认执行并复核取消状态。 */
   function collectWorks(workIds, folderId, opts) {
     if (!desktop || !desktop.researchGetWorks) return Promise.reject(new Error(T('需要桌面版')));
     var ids = (Array.isArray(workIds) ? workIds : []).map(String).filter(Boolean).slice(0, 50);
@@ -9010,30 +9093,19 @@
     return desktop.researchGetWorks(ids).then(function (works) {
       works = (works || []).filter(Boolean);
       if (!works.length) return { added: 0, merged: 0 };
-      var target = validFolderId(folderId) ||
-        (state.activeFolderId && validFolderId(state.activeFolderId)) || '';
+      var target = collectionFolderId(folderId, opts && opts.approvalHandled);
       var folderName = target
         ? ((state.folders.filter(function (f) { return f.id === target; })[0] || {}).name || '')
         : T('未归档');
-      return dlgConfirm(T('收藏到文献库'),
+      var approval = opts && opts.approvalHandled ? Promise.resolve(true) : dlgConfirm(T('收藏到文献库'),
         T('将 ') + works.length + T(' 篇文献收藏到「') + folderName + T('」；已存在的自动去重合并。'),
-        T('收藏')).then(function (yes) {
+        T('收藏'));
+      return approval.then(function (yes) {
         if (!yes) return { canceled: true, added: 0, merged: 0 };
         if (opts && typeof opts.isCancelled === 'function' && opts.isCancelled()) {
           return { canceled: true, stopped: true, added: 0, merged: 0 };
         }
-        var idByWork = {};
-        works.forEach(function (w) { idByWork[w.id] = w; });
-        var r = addPapers(works.map(workToDraft), { folderId: target });
-        var touched = false;
-        works.forEach(function (w, i) {
-          var entry = (r.indexMap || [])[i];
-          if (!entry) return;
-          touched = applyResearchIds([entry.id], w.id) || touched;
-        });
-        if (touched) save();
-        renderAll();
-        return { added: r.added || 0, merged: r.merged || 0, attached: r.attached || 0 };
+        return collectConfirmedWorks(works, target);
       });
     });
   }
@@ -9052,6 +9124,19 @@
       }).catch(function () {}).then(worker);
     }
     return Promise.all([worker(), worker(), worker()]);
+  }
+
+  /** 查回去重后实际保留的 PDF 附件链接。 */
+  function stagedPdfLinks(pairs, indexMap) {
+    var files = [];
+    pairs.forEach(function (pair, index) {
+      var paper = indexMap[index] && getById(indexMap[index].id);
+      var source = pair.draft.attachments[0];
+      var att = paper && paper.attachments.find(a => a.kind === 'pdf' &&
+        (a.id === source.id || a.path === source.path || (source.fingerprint && a.fingerprint === source.fingerprint)));
+      if (att) files.push({ name: att.fileName, link: window.LitAgentOutputs.paperLink(paper.id, att.id) });
+    });
+    return files;
   }
 
   /** PDF 第二步：已暂存进受管目录的 PDF → 建/并条目挂附件（researchIds 同样回写）。
@@ -9075,11 +9160,11 @@
         pairs.push({ draft: draft, work: w });
       });
       if (!pairs.length) return { added: 0, merged: 0 };
-      var target = validFolderId(folderId) ||
-        (state.activeFolderId && validFolderId(state.activeFolderId)) || '';
-      return dlgConfirm(T('收入 PDF 到文献库'),
+      var target = collectionFolderId(folderId, opts && opts.approvalHandled);
+      var approval = opts && opts.approvalHandled ? Promise.resolve(true) : dlgConfirm(T('收入 PDF 到文献库'),
         T('将 ') + pairs.length + T(' 个 PDF 收入文献库（创建或合并条目并挂载附件）。'),
-        T('收入')).then(function (yes) {
+        T('收入'));
+      return approval.then(function (yes) {
         if (!yes) return { canceled: true, added: 0, merged: 0 };
         if (opts && typeof opts.isCancelled === 'function' && opts.isCancelled()) {
           return { canceled: true, stopped: true, added: 0, merged: 0 };
@@ -9099,7 +9184,7 @@
           if (opts && typeof opts.isCancelled === 'function' && opts.isCancelled()) {
             return { canceled: true, stopped: true, added: 0, merged: 0 };
           }
-          var r = addPapers(pairs.map(function (pair) { return pair.draft; }), { folderId: target });
+          var r = addPapers(pairs.map(function (pair) { return pair.draft; }), { folderId: collectionFolderId(target, true) });
           return waitForLocalSave().then(function (saved) {
             if (!saved) throw new Error(T('导入结果未能保存到本地'));
             var touched = false;
@@ -9122,7 +9207,7 @@
               var affected = state.papers.filter(function (p) { return affectedIds[p.id]; });
               if (affected.length) LitPdfSearch.reindex(affected, function () {}).catch(function () {});
             }
-            return { added: r.added || 0, merged: r.merged || 0, attached: r.attached || 0 };
+            return { added: r.added || 0, merged: r.merged || 0, attached: r.attached || 0, files: stagedPdfLinks(pairs, r.indexMap || []) };
           });
         });
       });
@@ -10511,248 +10596,13 @@
         { label: T('导入文件夹…'), icon: 'lb-i-folder-import', fn: function () { chooseFolderImport(''); } }
       ]);
     });
-    // 文件夹拖拽排序（支持多选整组拖）
-    var folderDragId = null;          // 拖拽源行（多选拖时为主行）
-    var folderDragIds = null;         // 被拖集合（可见树序的 id 数组）
-    var folderDragSubtree = null;     // 被拖集合 ∪ 各自子树（防环 + 缺口判定）
-    // 当前预览对应的落点（目标行 + 方式），供「在缺口处松手」时取用
-    var folderDragHover = null;
-    var FOLDER_DRAG_TYPE = 'application/x-litboard-folder';
-    // 悬停折叠节点自动展开
-    var folderAutoExpandTimer = null;
-    var folderAutoExpandId = null;
-    function cancelFolderAutoExpand() {
-      if (folderAutoExpandTimer) { clearTimeout(folderAutoExpandTimer); folderAutoExpandTimer = null; }
-      folderAutoExpandId = null;
-    }
-    function scheduleFolderAutoExpand(folderId) {
-      var folder = state.folders.find(function (f) { return f.id === folderId; });
-      var hasKids = !!folder && state.folders.some(function (f) { return f.parentId === folderId; });
-      if (!hasKids || !state.collapsedFolders[folderId]) { cancelFolderAutoExpand(); return; }
-      if (folderAutoExpandId === folderId) return;
-      cancelFolderAutoExpand();
-      folderAutoExpandId = folderId;
-      folderAutoExpandTimer = setTimeout(function () {
-        folderAutoExpandTimer = null; folderAutoExpandId = null;
-        if (!folderDragId) return;
-        delete state.collapsedFolders[folderId];
-        saveCollapsedFolders();
-        renderFolders();   // 重建后拖拽继续，行标记/落点随 dragover 重绘
-      }, 600);
-    }
-    $('#folder-list').addEventListener('dragstart', function (e) {
-      var row = e.target.closest('.folder-item[data-folder]');
-      if (!row || !e.dataTransfer) return;
-      if (e.target.closest('.folder-toggle')) {
-        e.preventDefault();
-        return;
-      }
-      var dragId = row.dataset.folder;
-      // 多选整组拖：被拖行在多选集合内时拖整个集合（applyMove 再清洗后代/防环）
-      var ids = state.activeFolderIds.indexOf(dragId) !== -1 ? state.activeFolderIds.slice() : [dragId];
-      folderDragId = dragId;
-      folderDragIds = ids;
-      folderDragSubtree = window.LitFolderTree.collectSubtreeIds(state.folders, ids);
-      folderDragHover = null;
-      e.dataTransfer.setData(FOLDER_DRAG_TYPE, JSON.stringify(ids));
-      e.dataTransfer.effectAllowed = 'move';
-      $all('#folder-list .folder-item[data-folder]').forEach(function (item) {
-        if (ids.indexOf(item.dataset.folder) !== -1) item.classList.add('dragging');
-      });
-      if (ids.length > 1) row.setAttribute('data-drag-count', String(ids.length));
-      $('#folder-list').classList.add('folder-reordering');
-    });
-    $('#folder-list').addEventListener('dragend', function () {
-      folderDragId = null;
-      folderDragIds = null;
-      folderDragSubtree = null;
-      folderDragHover = null;
-      cancelFolderAutoExpand();
-      $('#folder-list').classList.remove('folder-root-drop');
-      $('#folder-empty').classList.remove('folder-root-drop');
-      $('#library-nav [data-folder="all"]').classList.remove('folder-root-drop');
-      clearFolderDropMarks();
-      resetFolderOrderPreview();
-      $all('#folder-list .folder-item').forEach(function (row) {
-        row.classList.remove('dragging');
-        row.removeAttribute('data-drag-count');
-      });
-      // 等回位动画播完再摘掉过渡类；期间若已开始新一次拖拽则保留
-      setTimeout(function () {
-        if (!folderDragId) $('#folder-list').classList.remove('folder-reordering');
-      }, 200);
-    });
-    $('#folder-list').addEventListener('dragleave', function (e) {
-      if (!folderDragId) return;
-      // 拖拽期间 relatedTarget 不可靠（常 null），改用坐标判定是否真的离开列表
-      var bounds = $('#folder-list').getBoundingClientRect();
-      if (e.clientX >= bounds.left && e.clientX <= bounds.right &&
-          e.clientY >= bounds.top && e.clientY <= bounds.bottom) return;
-      folderDragHover = null;
-      cancelFolderAutoExpand();
-      $('#folder-list').classList.remove('folder-root-drop');
-      clearFolderDropMarks();
-      resetFolderOrderPreview();
-    });
-    $('#folder-list').addEventListener('dragover', function (e) {
-      if (!folderDragId) return;
-      var list = $('#folder-list');
-      var row = e.target.closest('.folder-item[data-folder]');
-      if (!row) {
-        // 列表空白区 = 移到根级末尾
-        clearFolderDropMarks();
-        resetFolderOrderPreview();
-        cancelFolderAutoExpand();
-        list.classList.add('folder-root-drop');
-        folderDragHover = { targetId: null, mode: 'rootEnd' };
-        e.preventDefault();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-        return;
-      }
-      if (list.classList.contains('folder-root-drop')) list.classList.remove('folder-root-drop');
-      clearFolderDropMarks(row);
-      if (folderDragSubtree && folderDragSubtree[row.dataset.folder]) {
-        // 落在被拖集合（自身行 = 缺口 / 被拖后代 = 防环）上
-        if (row.dataset.folder !== folderDragId) { folderDragHover = null; return; }
-        // 缺口 = 被拖行当前的视觉位置：允许在缺口上松手，落点取已预览的插入位
-        if (folderDragHover) {
-          e.preventDefault();
-          e.dataTransfer.dropEffect = 'move';
-        }
-        return;
-      }
-      scheduleFolderAutoExpand(row.dataset.folder);
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      var rect = row.getBoundingClientRect();
-      var ratio = (e.clientY - rect.top) / rect.height;
-      var mode = window.LitFolderTree.dropModeFromRatio(ratio);
-      if (mode === 'before') {
-        row.classList.add('drag-before');
-        if (folderDragIds.length === 1) previewFolderOrder(row, 'before', folderDragIds[0]);
-        else resetFolderOrderPreview();
-        folderDragHover = { targetId: row.dataset.folder, mode: 'before' };
-      } else if (mode === 'after') {
-        row.classList.add('drag-after');
-        if (folderDragIds.length === 1) previewFolderOrder(row, 'after', folderDragIds[0]);
-        else resetFolderOrderPreview();
-        folderDragHover = { targetId: row.dataset.folder, mode: 'after' };
-      } else {
-        row.classList.add('drag-over');
-        resetFolderOrderPreview();
-        folderDragHover = null;
-      }
-    });
-    /** 文件夹落定的统一收尾：undo 快照（变更前）+ applyMove + 反馈 + 延迟保存。row 为 null 表示根级末尾。 */
-    function handleFolderDrop(e, row) {
-      var targetId, mode;
-      if (!row) {
-        targetId = null; mode = 'rootEnd';
-      } else {
-        targetId = row.dataset.folder;
-        if (folderDragSubtree && folderDragSubtree[targetId]) {
-          // 缺口（被拖行自身）或防环位置松手：采用已预览的插入位
-          if (!folderDragHover) return;
-          targetId = folderDragHover.targetId;
-          mode = folderDragHover.mode;
-        } else {
-          var rect = row.getBoundingClientRect();
-          var ratio = (e.clientY - rect.top) / rect.height;
-          mode = window.LitFolderTree.dropModeFromRatio(ratio);
-        }
-      }
-      var dragIds = folderDragIds || [folderDragId];
-      e.preventDefault();
-      e.stopPropagation();
-      folderDragId = null;
-      folderDragIds = null;
-      folderDragSubtree = null;
-      folderDragHover = null;
-      cancelFolderAutoExpand();
-      $('#folder-list').classList.remove('folder-root-drop');
-      $('#folder-empty').classList.remove('folder-root-drop');
-      $('#library-nav [data-folder="all"]').classList.remove('folder-root-drop');
-      // undo 快照必须在 applyMove 变更之前抓：被拖集合 + 旧父组 + 新父组都会被重排
-      var undoIds = {};
-      dragIds.forEach(function (id) { undoIds[id] = true; });
-      state.folders.forEach(function (f) {
-        if (dragIds.indexOf(f.id) !== -1) return;
-        var sharesParentWithDragged = dragIds.some(function (id) {
-          var df = state.folders.find(function (x) { return x.id === id; });
-          return df && (df.parentId || '') === (f.parentId || '');
-        });
-        if (sharesParentWithDragged) undoIds[f.id] = true;
-      });
-      if (targetId) {
-        undoIds[targetId] = true;
-        var tf = state.folders.find(function (x) { return x.id === targetId; });
-        if (tf) {
-          var newParentId = mode === 'inside' ? targetId : (tf.parentId || '');
-          state.folders.forEach(function (f) { if ((f.parentId || '') === newParentId) undoIds[f.id] = true; });
-        }
-      } else {
-        state.folders.forEach(function (f) { if (!(f.parentId || '')) undoIds[f.id] = true; });
-      }
-      var undoIdList = Object.keys(undoIds);
-      var undoBefore = makeSnapshot({ folders: undoIdList });
-      var result = window.LitFolderTree.applyMove(state.folders, dragIds, targetId, mode);
-      if (!result.changed) return;
-      commitUndo(mode === 'inside' || mode === 'rootEnd' ? T('移动文件夹') : T('调整文件夹顺序'), undoBefore, { folders: undoIdList });
-      clearFolderDropMarks();
-      renderFolders();
-      // 落定反馈：所有被动过的行短暂描边闪光
-      $all('#folder-list .folder-item[data-folder]').forEach(function (landed) {
-        if (result.touchedIds.indexOf(landed.dataset.folder) === -1) return;
-        landed.classList.add('drop-flash');
-        setTimeout(function () { landed.classList.remove('drop-flash'); }, 600);
-      });
-      var firstDragged = state.folders.find(function (f) { return f.id === dragIds[0]; });
-      toast(dragIds.length > 1
-        ? T('✓ 已移动 ') + dragIds.length + T(' 个文件夹')
-        : (mode === 'inside'
-          ? T('✓ 已移入「') + (firstDragged ? firstDragged.name : '') + '」'
-          : (mode === 'rootEnd' ? T('✓ 已移到根级') : T('✓ 已调整顺序'))));
-      // save() 要给全库算两遍内容签名、再把整个工作区序列化过 IPC，
-      // 几千条文献就是上百毫秒的同步阻塞——同步调用会卡住松手后的第一帧，
-      // 表现为「落定瞬间卡顿一下」。让到新顺序绘制完成后再保存；
-      // 窗口被隐藏时 rAF 不触发，用定时器兜底（只执行一次）。
-      var saved = false;
-      var deferredSave = function () {
-        if (saved) return;
-        saved = true;
-        save();
-      };
-      requestAnimationFrame(function () { requestAnimationFrame(deferredSave); });
-      setTimeout(deferredSave, 200);
-    }
-    $('#folder-list').addEventListener('drop', function (e) {
-      if (!folderDragId) return;
-      handleFolderDrop(e, e.target.closest('.folder-item[data-folder]'));
-    });
-    // 空态（无文件夹时的占位行）同样接受文件夹拖放 = 根级末尾
-    [$('#folder-empty'), $('#library-nav [data-folder="all"]')].forEach(function (folderEmptyEl) {
-      if (!folderEmptyEl) return;
-      folderEmptyEl.addEventListener('dragover', function (e) {
-        if (!folderDragId) return;
-        e.preventDefault();
-        e.stopPropagation();
-        e.dataTransfer.dropEffect = 'move';
-        folderDragHover = { targetId: null, mode: 'rootEnd' };
-        folderEmptyEl.classList.add('folder-root-drop');
-      });
-      folderEmptyEl.addEventListener('dragleave', function (e) {
-        if (!folderDragId) return;
-        var bounds = e.currentTarget.getBoundingClientRect();
-        if (e.clientX >= bounds.left && e.clientX <= bounds.right &&
-            e.clientY >= bounds.top && e.clientY <= bounds.bottom) return;
-        folderEmptyEl.classList.remove('folder-root-drop');
-      });
-      folderEmptyEl.addEventListener('drop', function (e) {
-        if (!folderDragId) return;
-        e.preventDefault();
-        e.stopPropagation();
-        handleFolderDrop(e, null);
-      });
+    var folderDrag = window.LitFolderDrag.bind({
+      list: $('#folder-list'),
+      roots: [$('#folder-empty'), $('#library-nav [data-folder="all"]')],
+      selected: () => state.activeFolderIds,
+      folders: () => state.folders,
+      expand: function (id) { if (state.collapsedFolders[id]) toggleFolder(id); },
+      move: moveDraggedFolders
     });
     // 导入
     var pendingImportFolderId = '';
@@ -10880,7 +10730,7 @@
 
     // OS 文件夹拖入左侧栏：悬停文件夹行 = 导入到该文件夹内部；列表空白/空态 = 根级导入
     //（拖入的文件夹本身建为对应位置的 LitBoard 文件夹，目录树走 folders 实体，见 importDroppedFolder）。
-    // 与内部拖动（文件夹排序 folderDragId / 条目归类 dragPayloadIds）互不干扰；stopPropagation
+    // 与内部文件夹排序和条目归类互不干扰；stopPropagation
     // 截停本区域的 OS 文件拖放，防止 document 级落区把同一 drop 再处理一遍。
     var sidebarFileRow = null;
     function clearSidebarFileDrop() {
@@ -10890,7 +10740,7 @@
       $('#library-nav [data-folder="all"]').classList.remove('folder-file-drop');
     }
     function sidebarFileDragOver(e) {
-      if (folderDragId || dragPayloadIds) return;
+      if (folderDrag.active || dragPayloadIds) return;
       if (!dragHasFiles(e)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -11005,7 +10855,7 @@
       return chain;
     }
     function sidebarFileDrop(e) {
-      if (folderDragId || dragPayloadIds || !dragHasFiles(e)) return;
+      if (folderDrag.active || dragPayloadIds || !dragHasFiles(e)) return;
       e.preventDefault();
       e.stopPropagation();
       var row = e.target.closest ? e.target.closest('.folder-item[data-folder]') : null;
@@ -11526,7 +11376,7 @@
     // 阶段三：litboard:// 出处定位（笔记预览/正文内的摘录锚）
     document.addEventListener('click', handleLitboardClick);
     if (desktop && desktop.onOpenTarget) {
-      desktop.onOpenTarget(function (target) { openPdfAt(target); });
+      desktop.onOpenTarget(function (target) { if (target && target.outputUrl) openOutputLink(target.outputUrl); else openPdfAt(target); });
     }
     $('#pdf-external').addEventListener('click', function () {
       if (pdfState.paper && desktop) desktop.openPath(pdfState.paper.pdfPath);

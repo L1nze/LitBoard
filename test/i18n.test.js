@@ -78,6 +78,7 @@ test('pick：trim 后按键查译文；源语言或缺失返回 null', () => {
 
 // electron/ipc/ 下的域模块自动枚举：新增 IPC 域文件无需改这里即进 T() 键覆盖门禁
 const WRAPPED_FILES = [
+  'js/agentfiletools.js', 'js/agentpermissions.js', 'js/app/folder-drag.js',
   'js/app.js', 'js/app/note-panel.js', 'js/app/search-help.js', 'js/app/workspace-store.js', 'js/app/history.js', 'js/app/dialogs.js', 'js/app/theme.js', 'js/app/zotero-wizard.js', 'js/app/remote-plan.js', 'js/app/journal-rank.js', 'js/app/query-builder.js', 'js/app/word-panel.js', 'js/app/note-export.js', 'js/model.js', 'js/sync.js', 'js/query.js', 'js/zotero.js',
   'js/pdfimport.js', 'js/csldoc.js', 'js/cslcite.js', 'js/docx.js',
   'js/translators.js', 'js/noteeditor.js', 'js/epub.js', 'js/translate.js',

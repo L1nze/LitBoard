@@ -479,6 +479,7 @@
            此行只是 bundle 未加载时的兜底位置，移空后隐藏保留（插槽重挂载时控件先停回这里再移入） -->
       <div class="agent-composer-row">
         <button type="button" class="btn btn-ghost btn-icon" id="agent-upload-btn" title="上传参考文件（文本、PDF、Office、图片；单文件最多 20 MiB，图片 8 MiB）" aria-label="上传参考文件">📎</button>
+        <button type="button" class="btn btn-ghost" id="agent-permission-mode" title="助手权限" aria-label="助手权限" aria-haspopup="menu">自动批准</button>
         <button type="button" class="btn btn-ghost btn-icon agent-compact-btn" id="agent-compact-btn" title="压缩上下文：把较旧对话摘要成一条，腾出上下文空间（原文仍在会话存档）" aria-label="压缩上下文"><svg class="ic" aria-hidden="true"><use href="#lb-i-layers"/></svg></button>
         <span class="agent-status" id="agent-status" role="status" aria-live="polite"></span>
         <div class="agent-model-control" id="agent-model-control">
@@ -1355,6 +1356,7 @@
             </div>
             <div class="agent-provider-detail" id="agent-provider-detail"></div>
           </div>
+          <label class="span-2">助手权限<select id="sync-agent-permission-mode"></select></label>
           <label class="sync-check-row span-2">
             <input type="checkbox" id="sync-agent-autocompact">
             <span class="sync-check-content">
@@ -1644,6 +1646,7 @@
   <div class="modal dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
     <div class="modal-head" id="dlg-title">确认</div>
     <p class="dlg-body" id="dlg-body"></p>
+    <pre class="dlg-file-diff" id="dlg-file-diff" tabindex="0" dir="ltr" hidden></pre>
     <input type="text" class="text-input dlg-input" id="dlg-input" hidden>
     <div class="dlg-list" id="dlg-list" hidden></div>
     <div class="modal-actions">
@@ -1688,12 +1691,14 @@
 <script src="js/pdfsearch.js"></script>
 <script src="js/epub.js"></script>
 <script src="vendor/markdown-it/markdown-it.min.js"></script>
+<script src="js/agentoutputs.js"></script>
 <script src="js/markdown.js"></script>
 <script src="js/excerpt.js"></script>
 <script src="js/noteml.js"></script>
 <script src="js/app/note-panel.js"></script>
 <script src="js/app/search-help.js"></script>
 <script src="js/app/workspace-store.js"></script>
+<script src="js/app/folder-drag.js"></script>
 <script src="js/app/history.js"></script>
 <script src="js/app/dialogs.js"></script>
 <script src="js/app/theme.js"></script>
@@ -1721,6 +1726,9 @@
 <script src="js/litsearch.js"></script>
 <script src="js/agentfilecontext.js"></script>
 <script src="js/agentplan.js"></script>
+<script src="js/agentpapersummary.js"></script>
+<script src="js/agentpermissions.js"></script>
+<script src="js/agentfiletools.js"></script>
 <script src="js/agentsnapshot.js"></script>
 <script src="js/agentchatrich.js"></script>
 <script src="js/agentsessions.js"></script>

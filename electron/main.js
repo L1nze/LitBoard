@@ -30,6 +30,7 @@ const T = LitI18n.t.bind(LitI18n);
 const ctx = require('./ipc/context.js');
 const { registerAll } = require('./ipc');
 const { agentSessionsRoot } = require('./ipc/agent.js');
+const agentOutputs = require('../js/agentoutputs.js');
 const { scheduleAutoEmbed } = require('./ipc/research.js');
 const { openAccessPdfDir } = require('./ipc/api.js');
 const { itemAttachmentDir } = require('./item-storage.js');
@@ -95,9 +96,9 @@ let rendererCrashReloads = 0;
 // did-finish-load 后的启动维护链是否已调度（会话级一次；activate 重建窗口不重复跑）
 let postLoadMaintenanceStarted = false;
 
-/* litboard:// 深链：仅允许 open/paper/<id> 形态（+ attachment/annotation/page 查询），
- * 其余形态一律拒绝。返回 { paperId, attachmentId, annotationId, page } 或 null。 */
+/* 深链只接受文献定位或登记文件身份，文件路径由主进程在点击时解析。 */
 function parseLitboardUrl(raw) {
+  if (agentOutputs.parse(raw)) return { outputUrl: raw };
   try {
     const url = new URL(String(raw || ''));
     if (url.protocol !== 'litboard:') return null;
@@ -235,6 +236,24 @@ function createWindow() {
               id: 'lifecyclepaper', title: 'Lifecycle Consistency Paper', entryType: 'article'
             }));
             const stats = await window.litboardDesktop.saveLibrary(workspace);
+            const desk = window.litboardDesktop;
+            const chat = await desk.sessionCreate({ title: 'File output test' });
+            chat.data.turnId = 'smoke_file_turn';
+            await desk.sessionCommit(chat.id, chat.data);
+            const bound = { sessionId: chat.id, turnId: chat.data.turnId };
+            const args = { ...bound, paperId: 'lifecyclepaper', operation: 'create', newText: '# 隔离总结' };
+            await desk.setSetting('agentPermissionMode', 'ask');
+            const rejected = await desk.agentPreviewEdit(args);
+            if (!rejected.requiresApproval) throw new Error('Missing edit review');
+            await desk.agentDecideEdit({ ...bound, token: rejected.token, approved: false });
+            await desk.setSetting('agentPermissionMode', 'auto');
+            const reviewed = await desk.agentPreviewEdit(args);
+            if (reviewed.requiresApproval) throw new Error('Unexpected review for new Markdown');
+            const saved = await desk.agentDecideEdit({ ...bound, token: reviewed.token, automatic: true });
+            const report = await desk.agentPreviewEdit({ ...bound, operation: 'create', useSessionFolder: true, newText: '# Research' });
+            const written = await desk.agentDecideEdit({ ...bound, token: report.token, automatic: true });
+            if (![saved, written].every(r => window.LitAgentOutputs.parse(r.link))) throw new Error('Missing output link');
+            await desk.setSetting('agentPermissionMode', 'full');
             const reloaded = await window.litboardDesktop.loadLibrary();
             return { written: stats.papersWritten, countAfterSave: reloaded.papers.length };
           })()`);
@@ -266,12 +285,20 @@ function createWindow() {
         const result = await mainWindow.webContents.executeJavaScript(`(async function () {
           const workspace = await window.litboardDesktop.loadLibrary();
           const paper = workspace.papers.find(function (p) { return p.id === 'lifecyclepaper'; });
+          const attachment = paper && paper.attachments.find(a => a.kind === 'supp' && a.fileName === '论文总结.md');
+          const desk = window.litboardDesktop;
+          const chat = (await desk.sessionList()).find(s => s.title === 'File output test');
+          const records = chat ? (await desk.sessionRead(chat.id)).fileOutputs : [];
           return {
             paperCount: workspace.papers.filter(function (p) { return !p.deletedAt; }).length,
+            summaryRestored: !!attachment && new TextDecoder().decode(await window.litboardDesktop.readFileBytes(attachment.path)) === '# 隔离总结',
+            linksRestored: records.some(r => r.attachmentId === attachment?.id) && records.some(r => r.sessionFile === '调研报告.md'),
+            modeRestored: await desk.getSetting('agentPermissionMode') === 'full',
             title: paper && paper.title || ''
           };
         })()`);
-        result.consistent = result.paperCount === 1 && result.title === 'Lifecycle Consistency Paper';
+        result.consistent = result.paperCount === 1 && result.title === 'Lifecycle Consistency Paper' &&
+          result.summaryRestored && result.linksRestored && result.modeRestored;
         console.log('LITBOARD_LIFECYCLE_VERIFY ' + JSON.stringify(result));
         await finishSmokeTest(result, result.consistent ? 0 : 1);
       } catch (error) {
@@ -373,8 +400,29 @@ function createWindow() {
               !!document.querySelector('#sync-openalex-email') &&
               !!document.querySelector('#sync-agent-session-root'),
             agentApiPresent: !!window.litboardDesktop.agentChat && !!window.litboardDesktop.agentCancel &&
+              !!window.litboardDesktop.agentOpenOutput && !!window.litboardDesktop.agentReadFile &&
+              !!window.litboardDesktop.agentPreviewEdit && !!window.litboardDesktop.agentDecideEdit &&
               !!window.litboardDesktop.researchQuery && !!window.litboardDesktop.researchSearchOpenalex &&
               !!window.litboardDesktop.sessionList && !!window.litboardDesktop.sessionFork && !!window.litboardDesktop.onAgentEvent,
+            agentFileReview: await (async function () {
+              const desk = window.litboardDesktop, agent = window.LitAgent;
+              const tools = agent.createTools({ desktop: desk, includeWrite: true }).tools.map(t => t.function.name);
+              const dialogs = window.LitDialogs.create({ $: s => document.querySelector(s), T: s => s });
+              const pending = dialogs.reviewFile('Review', 'fixture.md', '+ <strong>literal</strong>');
+              const diff = document.getElementById('dlg-file-diff');
+              const shown = !diff.hidden && diff.textContent.includes('<strong>literal</strong>') && !diff.children.length;
+              dialogs.cancel();
+              const picker = document.getElementById('agent-permission-mode'), select = document.getElementById('sync-agent-permission-mode');
+              picker.click();
+              const choices = Array.from(document.querySelectorAll('#ctx-menu [role="menuitemradio"]'));
+              const checked = choices.length === 3 && choices[1].getAttribute('aria-checked') === 'true';
+              if (choices.length) choices[0].click();
+              for (let i = 0; i < 40 && select.value !== 'ask'; i++) await new Promise(r => setTimeout(r, 15));
+              const persisted = select.value === 'ask' && await desk.getSetting('agentPermissionMode') === 'ask';
+              select.value = 'auto'; select.dispatchEvent(new Event('change'));
+              return shown && (await pending) === false && checked && persisted &&
+                tools.includes('read_file') && tools.includes('edit_file') && agent.isWriteTool('edit_file');
+            })(),
             // M9 二期：向量嵌入区 / Elsevier 凭据 / 回填 / 补登记 / 语义检索与 PDF 两步 IPC 面
             agentPhase2Present: !!document.querySelector('#sync-embed-model') && !!document.querySelector('#sync-embed-build') &&
               !!document.querySelector('#sync-embed-provider') && !!document.querySelector('#sync-embed-base-url') &&
@@ -622,6 +670,11 @@ function createWindow() {
                     metadata: { custom: { turnId: 't1', forkIndex: 2 } }
                   }
                 ];
+                const fileUrl = window.LitAgentOutputs.link('chat', 'o' + 'a'.repeat(32));
+                const fileCall = { name: 'edit_file', callId: 'save', status: 'ok', result: JSON.stringify({ saved: true, name: '调研报告.md', link: fileUrl }) };
+                const savedReply = window.LitAgentSnapshot.convertRun({ id: 'chat', core: { messages: [
+                  { role: 'assistant', turnId: 't', toolCalls: [fileCall] }, { role: 'assistant', turnId: 't', content: '已保存。' }] } });
+                messages[2].content.push(savedReply[1].content.at(-1));
                 const forkedMessages = [];
                 window.LitAgentChat.mount(probe, {
                   getSnapshot: function () { return { messages: messages, isRunning: false }; },
@@ -636,6 +689,7 @@ function createWindow() {
                 });
                 await new Promise(function (resolve) { setTimeout(resolve, 500); });
                 let ok = !!probe.querySelector('.aui-root') && !!probe.querySelector('.aui-composer') &&
+                  !!probe.querySelector('a[data-internal="1"][href="' + fileUrl + '"]') &&
                   !!probe.querySelector('.aui-md') &&            // 正文 part 真的渲染了
                   !!probe.querySelector('.aui-tool-name') &&     // 工具卡渲染了
                   !probe.querySelector('.aui-crash');            // 没有落到错误边界
@@ -963,9 +1017,23 @@ function createWindow() {
               const data = await window.litboardDesktop.loadLibrary();
               return data.folders.some(f => f.id === id && !f.deletedAt && (f.parentId || '') === parent);
             };
+            const pointer = new (${require('./smoke-folder-drag.js').toString()})(ids, row, click);
+            result.folderCrudStep = 'edge-to-center';
+            if (!await pointer.edgeToCenter() || !await waitFor(() => persisted(ids[0], ids[2]))) return false;
+            drag(ids[0], ids[1], 0.05);
+            if (!await waitFor(() => persisted(ids[0], ''))) return false;
+            result.folderCrudStep = 'row-gap';
+            if (!pointer.sortInGap()) return false;
+            drag(ids[0], ids[1], 0.05);
+            result.folderCrudStep = 'group-and-subtree';
+            if (!pointer.multiAndOuterEdge()) return false;
+            drag(ids[1], ids[2], 0.05);
+            drag(ids[0], ids[1], 0.05);
             drag(ids[1], ids[0], 0.5);
             result.folderCrudStep = 'drag-inside';
             if (!await waitFor(() => persisted(ids[1], ids[0]))) return false;
+            result.folderCrudStep = 'spring-expand';
+            if (!await pointer.expandFromCenter()) return false;
             drag(ids[1], null, 0.9);
             result.folderCrudStep = 'drag-root';
             if (!await waitFor(() => persisted(ids[1], ''))) return false;
@@ -2019,7 +2087,7 @@ function createWindow() {
           result.bodyOverflowAtMinWidth && result.bodyOverflowAtMinWidth.docOverflow <= 1 &&
           result.modalStackCoverage && result.modalStackCoverage.unregistered && result.modalStackCoverage.unregistered.length === 0 &&
           result.escClosesTopModal === true &&
-          result.agentDrawerPresent && result.agentApiPresent && result.agentCoreLoaded &&
+          result.agentDrawerPresent && result.agentApiPresent && result.agentFileReview && result.agentCoreLoaded &&
           result.agentProviderEditorWorks === true && result.agentProviderWideLayout === true &&
           result.embeddingZhipuPresetPresent === true && result.inlineStatusCompact === true && result.agentModelMenuWorks === true &&
           result.agentPhase2Present && result.agentGraphPresent && result.graphViewerWorks === true &&

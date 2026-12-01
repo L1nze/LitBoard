@@ -31,7 +31,9 @@
           encodeURIComponent(release.tag_name) + '/' + expectedName;
     });
     if (!asset) return null;
-    return { version: version, url: asset.browser_download_url, tagName: release.tag_name, fileName: asset.name };
+    var digest = /^sha256:([a-f0-9]{64})$/i.exec(String(asset.digest || ''));
+    return { version: version, url: asset.browser_download_url, tagName: release.tag_name, fileName: asset.name,
+      sha256: digest ? digest[1].toLowerCase() : '' };
   }
 
   /* 同 Release 的 SHA256SUMS.txt 直链（发布链 release-checksums 产出），用于下载后校验安装包。 */

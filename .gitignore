@@ -87,6 +87,9 @@ docs/assets/gif/*.mp4
 
 /test/*
 !/test/agent-files.test.js
+!/test/agent-file-access.test.js
+!/test/agent-outputs.test.js
+!/test/agent-permissions.test.js
 !/test/agent-reference.test.js
 !/test/agent-reference-ui.test.js
 !/test/agentfork.test.js

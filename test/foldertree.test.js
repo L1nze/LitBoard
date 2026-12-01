@@ -67,6 +67,17 @@ test('tree helpers: rangeIds endpoints, dropModeFromRatio zones and collectSubtr
   assert.deepEqual(Object.keys(both).sort(), ['A', 'A1', 'A2', 'C']);
 });
 
+test('a small pointer drift retains the shown drop zone; deliberate movement switches it', function () {
+  const slack = 2 / 32;
+  assert.equal(LitFolderTree.dropModeFromRatio(0.28, 'before', slack), 'before');
+  assert.equal(LitFolderTree.dropModeFromRatio(0.22, 'inside', slack), 'inside');
+  assert.equal(LitFolderTree.dropModeFromRatio(0.72, 'after', slack), 'after');
+  assert.equal(LitFolderTree.dropModeFromRatio(0.78, 'inside', slack), 'inside');
+  assert.equal(LitFolderTree.dropModeFromRatio(0.5, 'after', slack), 'inside');
+  assert.equal(LitFolderTree.dropModeFromRatio(0.9, 'inside', slack), 'after');
+  assert.equal(LitFolderTree.dropModeFromRatio(0.1, 'inside', slack), 'before');
+});
+
 test('applyMove inside reparents to target end; before/after reorders within the same parent', function () {
   const folders = makeFolders();
   const result = LitFolderTree.applyMove(folders, ['C'], 'A', 'inside');
