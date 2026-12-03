@@ -63,8 +63,11 @@
       "scripts/mcp-server.js",
       "electron/mcp-core.js",
       "electron/db.js",
+      "electron/data-paths.js",
       "js/bibtex.js",
       "js/model.js",
+      "package.json",
+      "vendor/bibtex-parse.js",
       "vendor/pinyin-pro/**/*"
     ],
     "extraResources": [

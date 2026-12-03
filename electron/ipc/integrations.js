@@ -133,7 +133,7 @@ function register() {
     const base = appPath.replace(/app\.asar$/i, 'app.asar.unpacked');
     return {
       scriptPath: require('node:path').join(base, 'scripts', 'mcp-server.js'),
-      dataDir: ctx.dataPathState ? ctx.dataPathState.configDir : ''
+      dataDir: ctx.dataPathState ? (ctx.dataPathState.libraryDir || ctx.dataPathState.configDir || '') : ''
     };
   });
 }

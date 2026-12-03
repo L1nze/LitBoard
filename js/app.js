@@ -8077,10 +8077,8 @@
     if ($('#sync-mcp-config') && desktop && desktop.getMcpInfo) {
       desktop.getMcpInfo().then(function (info) {
         if (!info || !info.scriptPath) return;
-        var args = [info.scriptPath];
-        if (info.dataDir) args.push('--data-dir', info.dataDir);
         $('#sync-mcp-config').textContent = JSON.stringify({
-          mcpServers: { litboard: { command: 'node', args: args } }
+          mcpServers: { litboard: { command: 'node', args: [info.scriptPath] } }
         }, null, 2);
       }).catch(function () {});
     }
