@@ -57,6 +57,7 @@ contextBridge.exposeInMainWorld('litboardDesktop', {
   },
   abortFetch: function (requestId) { return ipcRenderer.invoke('api:fetch-abort', requestId); },
   getIntegrationConfig: function () { return ipcRenderer.invoke('integrations:get-config'); },
+  getMcpInfo: function () { return ipcRenderer.invoke('integrations:mcp-info'); },
   saveIntegrationConfig: function (value) { return ipcRenderer.invoke('integrations:save-config', value); },
   revealIntegrationSecret: function (value) { return ipcRenderer.invoke('integrations:reveal-secret', value || {}); },
   copyIntegrationSecret: function (value) { return ipcRenderer.invoke('integrations:copy-secret', value || {}); },

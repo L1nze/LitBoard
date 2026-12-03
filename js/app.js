@@ -8074,6 +8074,16 @@
     if (bibPathEditing) { bibPathEditing = false; scheduleBibAutoExport(state.papers); }
     if ($('#sync-rename-template')) $('#sync-rename-template').value = config.renameTemplate || '';
     if ($('#sync-auto-rename-import')) $('#sync-auto-rename-import').checked = config.autoRenameOnImport === true;
+    if ($('#sync-mcp-config') && desktop && desktop.getMcpInfo) {
+      desktop.getMcpInfo().then(function (info) {
+        if (!info || !info.scriptPath) return;
+        var args = [info.scriptPath];
+        if (info.dataDir) args.push('--data-dir', info.dataDir);
+        $('#sync-mcp-config').textContent = JSON.stringify({
+          mcpServers: { litboard: { command: 'node', args: args } }
+        }, null, 2);
+      }).catch(function () {});
+    }
     $('#sync-zotero-webdav-folder').value = config.zoteroWebDavFolder || 'zotero';
     $('#sync-zotero-dir').value = config.zoteroDataDir || '';
     $('#sync-translator-provider').value = config.translatorProvider || 'volc';
@@ -10372,6 +10382,18 @@
     if ($('#sync-bib-export-now')) {
       $('#sync-bib-export-now').addEventListener('click', function () {
         exportBibToConfiguredPath(true);
+      });
+    }
+    if ($('#sync-mcp-copy')) {
+      $('#sync-mcp-copy').addEventListener('click', function () {
+        var text = $('#sync-mcp-config') ? $('#sync-mcp-config').textContent : '';
+        if (!text) return;
+        var done = function () {
+          if ($('#sync-mcp-status')) $('#sync-mcp-status').textContent = T('✓ 已复制到剪贴板');
+          toast(T('✓ 已复制 MCP 配置'));
+        };
+        if (desktop && desktop.copyText) desktop.copyText(text).then(done).catch(function () {});
+        else if (navigator.clipboard) navigator.clipboard.writeText(text).then(done).catch(function () {});
       });
     }
     // 扩展开关已搬到顶栏「扩展」面板：不能走设置自动保存（设置从未打开时表单是空的，

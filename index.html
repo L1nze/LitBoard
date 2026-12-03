@@ -1265,6 +1265,17 @@
           </label>
         </div>
       </section>
+      <section class="sync-section" id="mcp-integration-section" data-sync-group="integrations" hidden>
+        <h3>本地只读 MCP（外部智能体接入）</h3>
+        <div class="sync-form-grid">
+          <p class="span-2 field-hint">将下方 JSON 粘贴到 Claude Desktop、Cursor 或 ZCode 的 MCP 配置中，即可让外部智能体只读检索本机文献库、读取已索引 PDF/EPUB 正文及导出 BibTeX（需本机 Node.js ≥ 22.13）。</p>
+          <pre class="span-2" id="sync-mcp-config" style="margin:0;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg-muted,rgba(0,0,0,.04));font-family:var(--mono,monospace);font-size:12px;overflow:auto;user-select:all;white-space:pre;"></pre>
+          <div class="span-2 sync-inline-actions">
+            <button type="button" class="btn" id="sync-mcp-copy">复制 MCP 配置</button>
+            <span class="sync-inline-status" id="sync-mcp-status" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+      </section>
       <section class="sync-section" id="translation-section" data-sync-group="integrations" hidden>
         <h3>划词翻译</h3>
         <div class="sync-form-grid">

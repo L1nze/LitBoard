@@ -47,6 +47,7 @@
       "js/**/*",
       "vendor/**/*",
       "electron/**/*",
+      "scripts/mcp-server.js",
       "word/**/*",
       "build/icon.ico",
       "build/icon-*.png",
@@ -55,7 +56,17 @@
       "docs/THIRD-PARTY.md",
       "LICENSE"
     ],
-    "asarUnpack": ["word/**/*", "vendor/litgraph/**/*.node", "vendor/ripgrep/rg.exe"],
+    "asarUnpack": [
+      "word/**/*",
+      "vendor/litgraph/**/*.node",
+      "vendor/ripgrep/rg.exe",
+      "scripts/mcp-server.js",
+      "electron/mcp-core.js",
+      "electron/db.js",
+      "js/bibtex.js",
+      "js/model.js",
+      "vendor/pinyin-pro/**/*"
+    ],
     "extraResources": [
       {
         "from": "extension",

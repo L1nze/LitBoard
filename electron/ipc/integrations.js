@@ -128,4 +128,12 @@ function register() {
   ctx.handle('integrations:migrate-zotero-cloud', function (_event, value) {
     return ctx.integrations.migrateZoteroCloudAttachments(value || {});
   });
+  ctx.handle('integrations:mcp-info', function () {
+    const appPath = require('electron').app.getAppPath();
+    const base = appPath.replace(/app\.asar$/i, 'app.asar.unpacked');
+    return {
+      scriptPath: require('node:path').join(base, 'scripts', 'mcp-server.js'),
+      dataDir: ctx.dataPathState ? ctx.dataPathState.configDir : ''
+    };
+  });
 }
