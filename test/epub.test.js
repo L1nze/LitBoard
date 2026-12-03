@@ -160,3 +160,68 @@ test('findAnchorRange：exact 单节点命中 / 跨节点命中 / prefix-suffix 
   assert.strictEqual(LitEpub.findAnchorRange(nodes, {}), null);
   assert.strictEqual(LitEpub.findAnchorRange(null, { exact: '采样' }), null);
 });
+
+test('searchChapters 返回跨章命中与可供 findAnchorRange 定位的上下文', () => {
+  const chapters = [
+    '第一章 介绍图神经网络与引文网络分析。',
+    'Chapter 2 introduces Citation Graph benchmarks and citation metrics.'
+  ];
+  const cnHits = LitEpub.searchChapters(chapters, '引文网络');
+  assert.equal(cnHits.length, 1);
+  assert.equal(cnHits[0].spineIndex, 0);
+  assert.equal(cnHits[0].exact, '引文网络');
+
+  const enHits = LitEpub.searchChapters(chapters, 'citation');
+  assert.equal(enHits.length, 2);
+  assert.equal(enHits[0].spineIndex, 1);
+  assert.equal(enHits[0].exact, 'Citation');
+  assert.equal(enHits[1].exact, 'citation');
+
+  const csHits = LitEpub.searchChapters(chapters, 'Citation', { caseSensitive: true });
+  assert.equal(csHits.length, 1);
+});
+
+test('搜索第 301 章并区分上下文完全相同的重复词', async t => {
+  const text = 'a'.repeat(40) + 'match' + 'a'.repeat(80) + 'match' + 'a'.repeat(40);
+  const sections = Array.from({ length: 301 }, (_, i) => ({
+    createDocument: () => ({ body: { textContent: i === 300 ? text : '' } })
+  }));
+  const view = { addEventListener() {}, async open() {} };
+  const oldWindow = global.window, oldDocument = global.document;
+  global.window = { LitFoliate: { makeBook: async () => ({ sections }) } };
+  global.document = { createElement: () => view };
+  t.after(() => { global.window = oldWindow; global.document = oldDocument; });
+  const api = LitEpub.openEpub(new Uint8Array(), { container: { querySelectorAll: () => [], appendChild() {} } });
+  const hits = await api.search('match');
+  assert.deepEqual(hits.map(h => h.spineIndex), [300, 300]);
+  assert.deepEqual(hits.map(h => LitEpub.findAnchorRange([{ data: text }], h).startOffset), [40, 125]);
+});
+
+test('跨库全文命中等待阅读器完成定位，无结果时清除旧高亮', async () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '../js/app.js'), 'utf8');
+  const vm = require('node:vm'), elements = new Map(), marks = [];
+  const ctx = vm.createContext({ $: id => {
+    if (!elements.has(id)) elements.set(id, { hidden: true, value: '', innerHTML: '' });
+    return elements.get(id);
+  }, T: s => s, epubState: { token: 0 }, pdfOpenRequest: 0, clearTimeout, setTimeout });
+  for (const name of ['pausePdfReadingTimer','epubTtsStop','hideEpubSelPopover','setPdfPageLocked',
+    'keepEpubProgress','recordPaperRead','syncReadingDrawer','refreshAgentChips','renderPdfTabs','epubOnRelocated',
+    'epubOnSelected','applyEpubPrefs','renderEpubToc','attachAllEpubRenditionAnnotations','renderEpubAnnotations',
+    'renderEpubNoteEditor','focusEpubSearch']) ctx[name] = () => {};
+  const api = { display: async () => {}, enableLocations: async () => false, toc: async () => [],
+    clearSearchHighlight() { marks.push('clear'); }, search: async (q, o) => q === 'find' ? [{ spineIndex: o.startIndex }] : [],
+    highlightSearchMatch(m) { marks.push(m.spineIndex); } };
+  let ready;
+  ctx.desktop = { readFileBytes: () => new Promise(r => { ready = r; }) };
+  ctx.window = { LitEpub: { openEpub: () => api } };
+  vm.runInContext(src.slice(src.indexOf('  var epubSearchState ='), src.indexOf('  var epubSearchTimer =')) +
+    '\nvar epubSearchTimer;\n' + src.slice(src.indexOf('  function activateEpubTab('), src.indexOf('  function switchEpubTab(')), ctx);
+  ctx.activateEpubTab({ paper: { id: 'paper' }, attachment: { id: 'book' } }, 7, 'find');
+  assert.deepEqual(marks, []);
+  ready(new Uint8Array());
+  await new Promise(setImmediate);
+  assert.deepEqual(marks, ['clear', 7]);
+  await ctx.performEpubSearch('absent');
+  assert.equal(marks.at(-1), 'clear');
+  assert.equal(ctx.epubSearchState.matches.length, 0);
+});

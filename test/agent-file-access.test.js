@@ -178,7 +178,7 @@ test('模型参数不能授予权限、提交令牌或冒充其他会话', async
 
 test('收藏返回逐篇主库身份，包括无 DOI 的既有条目', async () => {
   const app = await fs.readFile(path.join(__dirname, '../js/app.js'), 'utf8');
-  const names = ['newPaper', 'remapAnnotationAttachments', 'addPapers', 'getById', 'validFolderId', 'collectionFolderId',
+  const names = ['newPaper', 'remapAnnotationAttachments', 'pdfRenameTargets', 'addPapers', 'getById', 'validFolderId', 'collectionFolderId',
     'workToDraft', 'applyResearchIds', 'collectConfirmedWorks', 'collectWorks'];
   const code = names.map(name => app.match(new RegExp('^  (?:async )?function ' + name + '\\([^\\n]*\\) \\{[\\s\\S]*?^  \\}', 'm'))[0]).join('\n');
   const works = [{ id: 'W10', title: 'Same title' }, { id: 'W20', title: 'Same title' }];

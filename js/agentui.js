@@ -950,6 +950,57 @@ window.LitAgentUi = (function () {
         }).filter(Boolean));
       });
     });
+    body.addEventListener('paste', function (event) {
+      if (!desk.sessionImportImageBytes || !event.clipboardData) return;
+      var imageFiles = Array.from(event.clipboardData.items || []).filter(function (item) {
+        return item && item.kind === 'file' && String(item.type || '').indexOf('image/') === 0;
+      }).map(function (item) { return item.getAsFile(); }).filter(Boolean);
+      if (!imageFiles.length) return;
+      event.preventDefault();
+      uploadPastedImages(imageFiles);
+    });
+  }
+
+  function readBlobBase64(blob) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var result = String(reader.result || '');
+        var comma = result.indexOf(',');
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = function () { reject(new Error(T('读取剪贴板图片失败'))); };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function uploadPastedImages(files) {
+    if (!files.length || uploadBusy || compactBusy || S.forkBusy) return Promise.resolve();
+    var selectedRun = S.current ? S.runs.get(S.current) : null;
+    if (files.length + (selectedRun && selectedRun.pendingReferences || []).length > 10) {
+      setStatus(T('最多同时选择 10 个参考文件，请先发送或取消部分文件'));
+      return Promise.resolve();
+    }
+    if (selectedRun && selectedRun.streaming) { setStatus(T('请等待生成结束后再上传参考文件')); return Promise.resolve(); }
+    uploadBusy = true;
+    setStatus(T('正在粘贴图片…'));
+    return Promise.all(files.map(function (file) {
+      if (file.size > 8 * 1024 * 1024) return { name: file.name, mime: file.type, dataBase64: '' };
+      return readBlobBase64(file).then(function (dataBase64) {
+        return { name: file.name || '', mime: file.type || 'image/png', dataBase64: dataBase64 };
+      });
+    })).then(function (items) {
+      return (selectedRun ? Promise.resolve(selectedRun) : S.newSession()).then(function (run) {
+        if (!run) return;
+        return desk.sessionImportImageBytes(run.id, items).then(function (result) {
+          run.doc.attachments = result.attachments || run.doc.attachments;
+          run.pendingReferences = (run.pendingReferences || []).concat(result.imported || []);
+          if (run.id === S.current) { renderAttachments(run); renderPendingReferences(run); }
+          if (result.failed && result.failed.length) toastText(T('图片粘贴失败：') + result.failed.map(function (f) { return f.name + ': ' + f.error; }).join('\n'));
+          setStatus(result.imported && result.imported.length ? T('图片已粘贴，发送后由视觉模型读取') : T('图片未粘贴成功'));
+        });
+      });
+    }).catch(toastError).then(function () { uploadBusy = false; });
   }
 
   function uploadReferences(paths) {

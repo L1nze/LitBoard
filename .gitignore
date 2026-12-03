@@ -75,11 +75,9 @@ Desktop.ini
 /docs/audits/agent-*.md
 /docs/handoff-ocr-epub.md
 /docs/refactor-app-slim-plan.md
-/docs/task-ledger.md
 /docs/audit-baseline.md
 /docs/roadmap.md
 /docs/releasing.md
-/docs/limitations.md
 # 录屏原件不随演示 GIF 一起发布。
 docs/assets/gif/*.mp4
 # ---------- 一次性探针与本地调试脚本 ----------
@@ -131,3 +129,6 @@ docs/assets/gif/*.mp4
 !test/webdav-pacer.test.js
 
 !test/cloud-mirror.test.js
+
+!test/mcp-library.test.js
+!test/auto-export-rename.test.js

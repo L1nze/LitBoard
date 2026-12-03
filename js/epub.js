@@ -221,7 +221,8 @@
       offsets.push(full.length);
       full += text(nodes[i] && nodes[i].data);
     }
-    var at = full.indexOf(exact);
+    var at = Number.isInteger(a.offset) && full.slice(a.offset, a.offset + exact.length) === exact
+      ? a.offset : full.indexOf(exact);
     while (at !== -1) {
       var prefixOk = !a.prefix || full.slice(Math.max(0, at - text(a.prefix).length), at) === text(a.prefix);
       var suffixOk = !a.suffix ||
@@ -271,6 +272,8 @@
     };
     // 批注外观登记：cfi → { type, color }（draw-annotation 回调与 create-overlay 重挂共用）
     var annStyles = new Map();
+    var searchSeq = 0, markSeq = 0, searchCfi = '';
+    var markQueue = Promise.resolve();
     var selTimer = null;
     var openedPromise = null;
 
@@ -316,6 +319,7 @@
       var doc = e.detail && e.detail.doc;
       var index = e.detail && e.detail.index;
       if (!doc || typeof index !== 'number') return;
+      if (o.onFind) doc.addEventListener('keydown', o.onFind);
       doc.addEventListener('selectionchange', function () {
         if (selTimer) clearTimeout(selTimer);
         selTimer = setTimeout(function () {
@@ -335,13 +339,15 @@
     // 批注：draw-annotation 决定外观；create-overlay 时重挂已登记批注（官方 reader.js 模式）
     view.addEventListener('draw-annotation', function (e) {
       var d = e.detail || {};
-      var st = annStyles.get(d.annotation && d.annotation.value) || {};
+      var cfi = d.annotation && d.annotation.value;
+      var st = cfi && cfi === searchCfi ? { color: 'rgba(255, 213, 79, 0.72)' } : annStyles.get(cfi) || {};
       var draw = st.type === 'underline'
         ? window.LitFoliate.Overlayer.underline : window.LitFoliate.Overlayer.highlight;
       d.draw(draw, st.color ? { color: st.color } : undefined);
     });
     view.addEventListener('create-overlay', function () {
       if (state.destroyed) return;
+      if (searchCfi && !annStyles.has(searchCfi)) view.addAnnotation({ value: searchCfi }).catch(function () {});
       annStyles.forEach(function (_, cfi) {
         view.addAnnotation({ value: cfi }).catch(function () {});
       });
@@ -359,7 +365,7 @@
     /** CFI 跳转 + 回退链：view.goTo（内部 resolveCFI，含旧库 ID 断言兼容）→ textAnchor
      *  逐章 createDocument 查找（上限 300 章）→ 书首保底。成功时原样透传 view.goTo 的返回。 */
     function goToWithFallback(cfi, textAnchor) {
-      var target = text(cfi);
+      var target = typeof cfi === 'number' ? cfi : text(cfi);
       return ensureOpen().then(function () {
         return view.goTo(target);
       }).then(function (resolved) {
@@ -399,6 +405,65 @@
         if (outcome && outcome.fallback) return view.renderer.goTo(outcome.fallback); // 回退命中：执行跳转
         return view.goTo(0); // 保底：书首（不崩、不静默挂起）
       });
+    }
+
+    /** 按章查找，允许新查询取消旧查询。 */
+    async function searchBook(query, opts) {
+      var seq = ++searchSeq, hits = [];
+      var q = text(query).trim();
+      if (!q) return hits;
+      await ensureOpen();
+      var sections = api.book.sections || [];
+      var start = Math.max(0, Number(opts && opts.startIndex) || 0);
+      var limit = Math.max(1, Number(opts && opts.limit) || 200);
+      for (var i = 0; i < sections.length && hits.length < limit; i++) {
+        if (state.destroyed || seq !== searchSeq) return [];
+        var idx = (start + i) % sections.length;
+        var section = sections[idx];
+        if (!section || !section.createDocument) continue;
+        try {
+          var doc = await section.createDocument();
+          var matches = searchChapters([doc.body.textContent], q, Object.assign({}, opts, { limit: limit - hits.length }));
+          matches.forEach(function (m) { m.spineIndex = idx; hits.push(m); });
+        } catch (_e) { /* 无法读取的章节不影响其余章节 */ }
+      }
+      return hits;
+    }
+
+    /** 将命中的文本区间换算为 CFI。 */
+    async function matchCfi(match) {
+      var section = api.book.sections[match.spineIndex];
+      if (!section || !section.createDocument) return '';
+      var doc = await section.createDocument();
+      var walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT), nodes = [], node;
+      while ((node = walker.nextNode())) nodes.push(node);
+      var hit = findAnchorRange(nodes, match);
+      if (!hit) return '';
+      var range = doc.createRange();
+      range.setStart(nodes[hit.startNode], hit.startOffset);
+      range.setEnd(nodes[hit.endNode], hit.endOffset);
+      return text(view.getCFI(match.spineIndex, range));
+    }
+
+    /** 串行切换搜索标记，保留同位置的用户批注。 */
+    function markMatch(match) {
+      var seq = ++markSeq;
+      markQueue = markQueue.then(async function () {
+        if (state.destroyed || seq !== markSeq) return;
+        var prev = searchCfi;
+        searchCfi = '';
+        if (prev && annStyles.has(prev)) await view.addAnnotation({ value: prev });
+        else if (prev) await view.deleteAnnotation({ value: prev });
+        if (!match || state.destroyed || seq !== markSeq) return;
+        await ensureOpen();
+        var cfi = await matchCfi(match);
+        if (state.destroyed || seq !== markSeq) return;
+        await view.goTo(cfi || match.spineIndex);
+        if (!cfi || state.destroyed || seq !== markSeq) return;
+        searchCfi = cfi;
+        await view.addAnnotation({ value: cfi });
+      }).catch(function () {});
+      return markQueue.then(function () { return !!searchCfi; });
     }
 
     var api = {
@@ -454,6 +519,9 @@
         var p = Math.max(0, Math.min(100, Number(percent) || 0));
         return ensureOpen().then(function () { return view.goToFraction(p / 100); });
       },
+      search: searchBook,
+      highlightSearchMatch: markMatch,
+      clearSearchHighlight: function () { ++searchSeq; return markMatch(null); },
       destroy: function () {
         if (state.destroyed) return;
         state.destroyed = true;
@@ -496,6 +564,33 @@
     return api;
   }
 
+  /** 在章节纯文本数组中查找所有匹配项，返回可供 findAnchorRange 定位的锚点列表。 */
+  function searchChapters(chapters, query, opts) {
+    var q = text(query).trim();
+    if (!q || !Array.isArray(chapters)) return [];
+    var caseSensitive = !!(opts && opts.caseSensitive);
+    var limit = Math.max(1, Number(opts && opts.limit) || 200);
+    var needle = caseSensitive ? q : q.toLowerCase();
+    var hits = [];
+    for (var i = 0; i < chapters.length && hits.length < limit; i++) {
+      var raw = text(chapters[i]);
+      if (!raw) continue;
+      var hay = caseSensitive ? raw : raw.toLowerCase();
+      var pos = 0;
+      while (hits.length < limit) {
+        var idx = hay.indexOf(needle, pos);
+        if (idx === -1) break;
+        var exact = raw.slice(idx, idx + q.length);
+        var prefix = raw.slice(Math.max(0, idx - 32), idx);
+        var suffix = raw.slice(idx + q.length, idx + q.length + 32);
+        var excerpt = raw.slice(Math.max(0, idx - 24), idx + q.length + 24).replace(/\s+/g, ' ').trim();
+        hits.push({ spineIndex: i, offset: idx, exact: exact, prefix: prefix, suffix: suffix, excerpt: excerpt });
+        pos = idx + Math.max(1, q.length);
+      }
+    }
+    return hits;
+  }
+
   return {
     FONT_SIZES: FONT_SIZES,
     THEMES: THEMES,
@@ -511,6 +606,7 @@
     resolveHref: resolveHref,
     xhtmlToText: xhtmlToText,
     chapterTexts: chapterTexts,
+    searchChapters: searchChapters,
     stepFontSize: stepFontSize,
     stepTheme: stepTheme,
     findAnchorRange: findAnchorRange,

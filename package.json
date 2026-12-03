@@ -1,6 +1,6 @@
 {
   "name": "litboard",
-  "version": "1.0.26",
+  "version": "1.0.27",
   "description": "本地优先的个人文献阅读仪表盘",
   "main": "electron/main.js",
   "author": "LitBoard",
@@ -11,7 +11,7 @@
   },
   "scripts": {
     "start": "powershell -ExecutionPolicy Bypass -File scripts/start.ps1",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
     "lint": "node scripts/lint.js",
     "dist": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1",
     "dist:nobump": "powershell -ExecutionPolicy Bypass -File scripts/build.ps1 -NoBump",
@@ -22,6 +22,7 @@
     "smoke:lifecycle": "node scripts/smoke-lifecycle.js",
     "diag:word": "node scripts/word-diag.js",
     "perf": "node scripts/perf-baseline.js",
+    "mcp": "node scripts/mcp-server.js",
     "vendor-hashes": "node scripts/vendor-hashes.js",
     "gen-icons": "powershell -ExecutionPolicy Bypass -File scripts/gen-icons.ps1",
     "release-checksums": "node scripts/release-checksums.js"

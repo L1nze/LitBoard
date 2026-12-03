@@ -161,6 +161,10 @@ function register() {
     if (!ctx.agentSessions) throw new Error(ctx.T('会话存储未就绪'));
     return references.importFiles(payload && payload.id, payload && payload.paths);
   });
+  ctx.handle('session:import-image-bytes', function (_event, payload) {
+    if (!ctx.agentSessions) throw new Error(ctx.T('会话存储未就绪'));
+    return references.importImageBytes(payload && payload.id, payload && payload.items);
+  });
   ctx.handle('session:list-references', function (_event, id) {
     if (!ctx.agentSessions) throw new Error(ctx.T('会话存储未就绪'));
     return references.listFiles(id);

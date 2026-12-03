@@ -109,3 +109,24 @@ test('PDF 导出拒绝带路径的文件名，不写入所选目录之外', asyn
   assert.equal(fsSync.existsSync(path.join(root, 'escaped.pdf')), false);
   assert.deepEqual(await fs.readdir(dir), []);
 });
+
+test('BibTeX 临时文件写满后保留上次导出，重试原子替换', async t => {
+  const { root } = await fixture(t);
+  const target = path.join(root, 'export.bib');
+  await fs.writeFile(target, 'old entry');
+  let failOnce = true;
+  const handlers = handlersWith({ async writeFile(file, data, options) {
+    if (failOnce) {
+      failOnce = false;
+      await fs.writeFile(file, 'partial', options);
+      throw Object.assign(new Error('ENOSPC fixture'), { code: 'ENOSPC' });
+    }
+    return fs.writeFile(file, data, options);
+  } });
+  const write = () => handlers['files:write-bib'](null, { filePath: target, content: 'new entry' });
+  assert.match((await write()).error, /ENOSPC/);
+  assert.equal(await fs.readFile(target, 'utf8'), 'old entry');
+  assert.deepEqual((await fs.readdir(root)).sort(), ['export.bib', 'paper.pdf']);
+  assert.equal((await write()).ok, true);
+  assert.equal(await fs.readFile(target, 'utf8'), 'new entry');
+});

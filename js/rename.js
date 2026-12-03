@@ -58,5 +58,37 @@
     return sanitize(name, maxLength) || 'paper';
   }
 
-  return { DEFAULT_TEMPLATE: DEFAULT_TEMPLATE, buildName: buildName, sanitize: sanitize };
+  /** 串行改名，同目录重名附件依次分配文件名。 */
+  function createQueue(getPaper, getTemplate, renameFile, onChanged) {
+    var tail = Promise.resolve();
+    function rename(paperId, attachmentId) {
+      var task = tail.then(function () {
+        var paper = getPaper(paperId);
+        var att = paper && paper.attachments.find(function (a) { return a.id === attachmentId; });
+        if (!att || !att.path || paper.deletedAt) return { unchanged: true };
+        var from = att.path;
+        return renameFile({ path: from, baseName: buildName(paper, getTemplate()) }).then(function (result) {
+          if (!result || result.error) throw new Error(result && result.error || 'Rename failed');
+          if (result.unchanged) return result;
+          var current = getPaper(paperId);
+          var live = current && current.attachments.find(function (a) { return a.id === attachmentId; });
+          if (live && live.path === from) {
+            live.path = result.path;
+            live.fileName = result.name;
+            if (current.attachments.find(function (a) { return a.kind === 'pdf'; }) === live) {
+              current.pdfPath = result.path;
+              current.pdfFileName = result.name;
+            }
+            onChanged();
+          }
+          return result;
+        });
+      });
+      tail = task.catch(function () {});
+      return task;
+    }
+    return { rename: rename, idle: function () { return tail; } };
+  }
+
+  return { DEFAULT_TEMPLATE: DEFAULT_TEMPLATE, buildName: buildName, sanitize: sanitize, createQueue: createQueue };
 });

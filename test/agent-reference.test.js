@@ -62,3 +62,27 @@ test('reference imports enforce 10-file and image-byte limits with explicit fail
     assert.equal((await sessions.read(session.id)).attachments.length, 0);
   } finally { await sessions.flushAll(); await fs.rm(root, { recursive: true, force: true }); }
 });
+
+test('importImageBytes saves valid pasted images and rejects unsupported or oversized payloads', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'litboard-paste-img-'));
+  const sessions = createSessions({ rootDir: path.join(root, 'sessions') });
+  const refs = createReferences(() => sessions);
+  try {
+    const session = await sessions.create({ title: 'paste image' });
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const res = await refs.importImageBytes(session.id, [
+      { name: 'clip.bin', mime: 'image/png', dataBase64: pngBytes.toString('base64') },
+      { name: 'bad.svg', mime: 'image/svg+xml', dataBase64: Buffer.from('<svg/>').toString('base64') },
+      { name: 'huge.png', mime: 'image/png', dataBase64: Buffer.alloc(8 * 1024 * 1024 + 1).toString('base64') }
+    ]);
+    assert.equal(res.imported.length, 1);
+    assert.equal(res.imported[0].kind, 'image');
+    assert.match(res.imported[0].file, /^附件\//);
+    assert.equal(res.failed.length, 2);
+    assert.match(res.failed[0].error, /Unsupported/);
+    assert.match(res.failed[1].error, /8 MiB/);
+    assert.match(res.imported[0].file, /\.png$/);
+    const savedPath = await refs.registeredPath(session.id, res.imported[0].file);
+    assert.deepEqual(await fs.readFile(savedPath), pngBytes);
+  } finally { await sessions.flushAll(); await fs.rm(root, { recursive: true, force: true }); }
+});

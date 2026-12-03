@@ -788,10 +788,11 @@
         if (window.LitQuery && window.LitQuery.clearHaystackCache) window.LitQuery.clearHaystackCache();
       },
       scheduleSync: scheduleNutstoreSync,
+      onSaved: scheduleBibAutoExport,
       resolveConflicts: resolveSaveConflicts,
       onLoad: function (ok, error) {
         libraryLoadFailed = !ok;
-        if (ok && desktop) window.litboardSqliteReady = true;
+        if (ok && desktop) { window.litboardSqliteReady = true; scheduleBibAutoExport(state.papers); }
         if (!ok) toast(T('⚠ 本地数据库读取失败：') + (error && error.message || error));
       }
     });
@@ -1061,7 +1062,7 @@
     // 整库一次建索引 O(n)，之后每条导入 O(1) 匹配
     var index = window.LitDedupe.createMatchIndex(state.papers);
     var added = 0, merged = 0, attached = 0, matches = [];
-    var removedAttachmentIndexes = [];
+    var removedAttachmentIndexes = [], importedPdfs = [];
     var addedIds = [];   // M9 二期：新建条目的 id（收藏桥回写 researchIds 用）
     var indexMap = [];   // 与输入 list 逐一对齐：{ kind: 'added'|'merged', id }（收藏桥回写 researchIds 用）
     list.forEach(function (base, position) {
@@ -1076,6 +1077,7 @@
         var mergedAttachments = attachmentMerge.attachments;
         var attachmentsChanged = mergedAttachments.length !== beforeAttachments.length ||
           mergedAttachments.some(function (attachment, index) { return attachment !== beforeAttachments[index]; });
+        importedPdfs.push.apply(importedPdfs, pdfRenameTargets(existing.id, attachmentMerge.added));
         var attachedNow = attachmentMerge.added.length > 0;
         var changed = false;
         matches.push({ id: existing.id, title: existing.title, folderIds: (existing.folderIds || []).slice(), reason: hit.reason, attachedPdf: attachedNow });
@@ -1135,6 +1137,7 @@
         state.papers.push(p);
         window.LitDedupe.indexPaper(index, p);
         addedIds.push(p.id);
+        importedPdfs.push.apply(importedPdfs, pdfRenameTargets(p.id, p.attachments));
         added++;
         indexMap.push({ kind: 'added', id: p.id });
       }
@@ -1147,7 +1150,7 @@
         LitPdfSearch.invalidate(item.paperId, item.attachmentId);
       });
     }
-    return { added: added, merged: merged, attached: attached, matches: matches, addedIds: addedIds, indexMap: indexMap };
+    return { added: added, merged: merged, attached: attached, matches: matches, addedIds: addedIds, indexMap: indexMap, importedPdfs: importedPdfs };
   }
 
   function getById(id) {
@@ -1391,7 +1394,7 @@
     state.ftHits = value;
     ftHitsVersion++;
   }
-  var runFtSearch = debounce(function () { performFullTextSearch(); }, 350);
+  var runFtSearch = debounce(function () { performFullTextSearch(); }, 80);
 
   function toggleFullTextSearch() {
     if (!desktop) { toast(T('PDF 全文检索需要桌面版')); return; }
@@ -1467,8 +1470,8 @@
     if (hit && hit.attachmentId) {
       var hitAtt = (paper.attachments || []).filter(function (a) { return a && a.id === hit.attachmentId; })[0];
       if (hitAtt && hitAtt.kind === 'epub') {
-        // EPUB 命中：页 = spine 章节序号（0 基），epub.js display 直接接受序号定位
-        openEpubViewer(paper, hitAtt.id, (hit.pages && hit.pages[0]) || 0);
+        // EPUB 命中：打开对应章节并在书内搜索高亮
+        openEpubViewer(paper, hitAtt.id, (hit.pages && hit.pages[0]) || 0, query);
         return;
       }
       openPdfAt({ paperId: paper.id, attachmentId: hit.attachmentId, page: (hit.pages && hit.pages[0] || 0) + 1 });
@@ -2449,7 +2452,7 @@
     $('#epub-font-size').textContent = epubState.fontSize + 'px';
   }
 
-  function activateEpubTab(tab, cfiOverride) {
+  function activateEpubTab(tab, cfiOverride, query) {
     ++pdfOpenRequest;
     pausePdfReadingTimer();
     // 收起 PDF overlay（若可见）
@@ -2461,6 +2464,7 @@
     epubTtsStop();
     hideEpubSelPopover();
     var token = ++epubState.token;
+    resetEpubSearch(query);
     setPdfPageLocked(true);
     $('#epub-overlay').hidden = false;
     if (epubState.api) { epubState.api.destroy(); epubState.api = null; }
@@ -2477,13 +2481,14 @@
     recordPaperRead(tab.paper);
     syncReadingDrawer(tab.paper);
     refreshAgentChips(); // R19：切标签 = 换了正在读的文献
-    var target = cfiOverride || tab.cfi || undefined;
+    var target = cfiOverride != null ? cfiOverride : tab.cfi || undefined;
     var readBytes = desktop && (desktop.readFileBytes || desktop.readBytes);
     if (!readBytes) { toast(T('EPUB 阅读需要桌面版')); return; }
     readBytes.call(desktop, tab.attachment.path).then(function (bytes) {
       if (token !== epubState.token) return;
       var api = window.LitEpub.openEpub(bytes, {
         container: $('#epub-view'),
+        onFind: focusEpubSearch,
         onRelocated: epubOnRelocated,
         onSelected: epubOnSelected
       });
@@ -2500,6 +2505,7 @@
       }).then(function (items) {
         if (token !== epubState.token) return;
         renderEpubToc(items);
+        if ($('#epub-search').value) performEpubSearch(null, Number.isInteger(target) ? target : 0);
         attachAllEpubRenditionAnnotations();
         renderEpubAnnotations();
         renderEpubNoteEditor();
@@ -2522,6 +2528,8 @@
   }
 
   function hideEpubOverlay() {
+    ++epubState.token;
+    resetEpubSearch('');
     epubTtsStop();
     hideEpubSelPopover();
     if (epubState.api) { epubState.api.destroy(); epubState.api = null; }
@@ -2555,31 +2563,32 @@
     closeEpubTab(epubState.paper.id + ':' + epubState.attachmentId);
   }
 
-  function openEpubViewer(paper, attachmentId, cfi) {
+  function openEpubViewer(paper, attachmentId, cfi, query) {
     organizePaperAttachments(paper && paper.id);
     if (!window.LitEpub) { toast(T('EPUB 组件未加载')); return; }
     var attachment = epubAttachment(paper, attachmentId);
     if (!desktop || !attachment || !attachment.path) { toast(T('没有可阅读的本地 EPUB 附件')); return; }
     var tabKey = paper.id + ':' + attachment.id;
-    if (!$('#epub-overlay').hidden && epubState.paper && epubState.paper.id + ':' + epubState.attachmentId === tabKey && !cfi) return;
+    if (!$('#epub-overlay').hidden && epubState.paper && epubState.paper.id + ':' + epubState.attachmentId === tabKey && cfi == null && !query) return;
     if (!$('#epub-overlay').hidden) { stashEpubTab(); persistEpubReadPos.flush(); }
     var tab = epubTabs.find(function (t) { return t.key === tabKey; });
-    if (tab) { if (cfi) tab.cfi = cfi; activateEpubTab(tab, cfi); return; }
+    if (tab) { if (cfi != null) tab.cfi = cfi; activateEpubTab(tab, cfi, query); return; }
     if (epubTabs.length >= 8) { toast(T('最多同时打开 8 个阅读标签')); return; }
     tab = { key: tabKey, paper: paper, attachment: attachment, cfi: cfi || '' };
     epubTabs.push(tab);
+    var openToken = ++epubState.token;
     if (desktop.getSetting) {
       desktop.getSetting('readpos:epub:' + paper.id + ':' + attachment.id).then(function (pos) {
         var decoded = window.LitEpub.decodeReadPos(pos);
         if (decoded && epubTabs.indexOf(tab) !== -1) {
-          tab.cfi = cfi || decoded.cfi;
+          tab.cfi = cfi != null ? cfi : decoded.cfi;
           tab.fontSize = decoded.fontSize;
           tab.theme = decoded.theme;
         }
-        if (epubTabs.indexOf(tab) !== -1) activateEpubTab(tab, cfi);
-      }).catch(function () { if (epubTabs.indexOf(tab) !== -1) activateEpubTab(tab, cfi); });
+        if (openToken === epubState.token && epubTabs.includes(tab)) activateEpubTab(tab, cfi, query);
+      }).catch(function () { if (openToken === epubState.token && epubTabs.includes(tab)) activateEpubTab(tab, cfi, query); });
     } else {
-      activateEpubTab(tab, cfi);
+      activateEpubTab(tab, cfi, query);
     }
   }
 
@@ -2936,8 +2945,9 @@
       var norm = window.LitModel.normalizePaper(next, uid);
       norm.id = current.id;
       state.papers[state.papers.indexOf(current)] = norm;
-      return save().then(function (saved) {
+      return save().then(async function (saved) {
         if (!saved) return;
+        await autoRenamePdfs(pdfRenameTargets(paper.id, added));
         renderAll();
         if (!fromDrop) openDrawer(paper.id);
         toast(fromDrop
@@ -2967,52 +2977,59 @@
     return attachFilesToPaper(paper, files, true);
   }
 
+  var renameQueue = null;
+
+  /** 取最新配置和条目，串行提交磁盘改名。 */
+  function renameAttachment(paperId, attId) {
+    if (!renameQueue) renameQueue = window.LitRename.createQueue(getById, function () {
+      return integrationConfig && integrationConfig.renameTemplate;
+    }, desktop.renameFile, save);
+    return renameQueue.rename(paperId, attId);
+  }
+
   function renameAttachmentByTemplate(paper, attId) {
     if (!desktop || !desktop.renameFile || !window.LitRename) { toast(T('重命名需要桌面版')); return; }
-    var att = (paper.attachments || []).find(function (a) { return a.id === attId; });
+    var att = paper.attachments.find(function (a) { return a.id === attId; });
     if (!att || !att.path) { toast(T('该附件没有本地文件')); return; }
-    var template = window.LitRename.DEFAULT_TEMPLATE;
-    var base = window.LitRename.buildName(paper, template);
-    desktop.renameFile({ path: att.path, baseName: base }).then(function (result) {
-      if (!result || result.error) { toast(T('⚠ 重命名失败：') + (result && result.error || T('未知错误'))); return; }
-      if (result.unchanged) { toast(T('文件名已符合模板')); return; }
-      att.path = result.path;
-      att.fileName = result.name;
-      var norm = window.LitModel.normalizePaper(paper, uid);
-      norm.id = paper.id;
-      state.papers[state.papers.indexOf(paper)] = norm;
-      save(); renderAll();
+    return renameAttachment(paper.id, attId).then(function (result) {
+      renderAll();
       if (drawerId === paper.id) openDrawer(paper.id);
-      toast(T('✓ 已重命名为 ') + result.name);
-    }).catch(function (e) { toast(T('⚠ 重命名失败：') + (e && e.message || e)); });
+      toast(result.unchanged ? T('文件名已符合模板') : T('✓ 已重命名为 ') + result.name);
+    }).catch(function (e) { toast(T('⚠ 重命名失败：') + e.message); });
+  }
+
+  /** 按附件身份批量改名，自动任务仅报告失败。 */
+  function renamePdfTargets(targets, manual) {
+    if (!desktop || !desktop.renameFile || !window.LitRename) return Promise.resolve();
+    var renamed = 0, errors = [];
+    return Promise.all(targets.map(function (target) {
+      return renameAttachment(target.paperId, target.attachmentId).then(function (result) {
+        if (!result.unchanged) renamed++;
+      }).catch(function (e) { errors.push(e.message); });
+    })).then(function () {
+      if (renamed) { renderAll(); if (drawerId) openDrawer(drawerId); }
+      if (errors.length) toast(T('⚠ 重命名失败：') + errors[0]);
+      else if (manual) toast(T('✓ 重命名完成：') + renamed + T(' 个已改名') + T('，其余已符合模板'));
+    });
+  }
+
+  /** 收集本次新挂入的本地 PDF。 */
+  function pdfRenameTargets(paperId, attachments) {
+    return attachments.filter(function (a) { return a.kind === 'pdf' && a.path; })
+      .map(function (a) { return { paperId: paperId, attachmentId: a.id }; });
+  }
+
+  function autoRenamePdfs(targets) {
+    return integrationConfig && integrationConfig.autoRenameOnImport && targets.length
+      ? renamePdfTargets(targets, false) : Promise.resolve();
   }
 
   function bulkRenamePdfs(papers) {
     if (!desktop || !desktop.renameFile || !window.LitRename) { toast(T('重命名需要桌面版')); return; }
-    var targets = papers.filter(function (p) { return primaryAttachment(p) && primaryAttachment(p).path; });
+    var targets = papers.flatMap(function (p) { return pdfRenameTargets(p.id, [primaryAttachment(p)].filter(Boolean)); });
     if (!targets.length) { toast(T('选中文献没有本地 PDF 附件')); return; }
-    var template = window.LitRename.DEFAULT_TEMPLATE;
-    var renamed = 0, failed = 0;
     toast(T('正在按模板重命名 ') + targets.length + T(' 个 PDF…'));
-    var chain = Promise.resolve();
-    targets.forEach(function (paper) {
-      chain = chain.then(function () {
-        var att = primaryAttachment(paper);
-        return desktop.renameFile({ path: att.path, baseName: window.LitRename.buildName(paper, template) })
-          .then(function (result) {
-            if (result && !result.error && !result.unchanged) {
-              att.path = result.path;
-              att.fileName = result.name;
-              renamed++;
-            } else if (result && result.error) failed++;
-          }).catch(function () { failed++; });
-      });
-    });
-    chain.then(function () {
-      save(); renderAll();
-      if (drawerId) openDrawer(drawerId);
-      toast(T('✓ 重命名完成：') + renamed + T(' 个已改名') + (failed ? '，' + failed + T(' 个失败') : '') + T('，其余已符合模板'));
-    });
+    return renamePdfTargets(targets, true);
   }
 
   // ---------- 相关文献 ----------
@@ -3161,9 +3178,14 @@
     $all('#bulk-bar [data-trash-only]').forEach(function (b) { b.hidden = !inTrash; });
   }
   function syncCheckAll(list) {
-    list = list || filteredPapers();
     var all = $('#check-all');
     if (!all) return;
+    if (!Object.keys(state.selected).length) {
+      all.checked = false;
+      all.indeterminate = false;
+      return;
+    }
+    list = list || filteredPapers();
     var selCount = list.filter(function (p) { return state.selected[p.id]; }).length;
     all.checked = list.length > 0 && selCount === list.length;
     all.indeterminate = selCount > 0 && selCount < list.length;
@@ -3614,52 +3636,27 @@
     }).join('');
   }
 
-  function decorateTableRows(pageItems) {
-    var papersById = {};
-    pageItems.forEach(function (paper) { papersById[paper.id] = paper; });
-    $all('#table-body tr[data-id], #table-body tr.attachment-subrow').forEach(function (row) {
-      var paper = papersById[row.dataset.id || row.dataset.parentId];
-      if (!paper) return;
-      ['attachment', 'title', 'authors', 'year', 'venue', 'rank', 'rating'].forEach(function (key, index) {
-        row.cells[index].dataset.column = key;
-      });
-      var statusCell = row.insertCell(2);
-      statusCell.dataset.column = 'status';
-      if (row.dataset.id) {
-        statusCell.className = 'cell-status';
-        statusCell.innerHTML = '<span class="status-dot status-' + esc(paper.status || 'unread') + '"></span>' +
-          esc(STATUS_LABEL[paper.status] || paper.status || '—');
-        var title = row.querySelector('.t-title');
-        var reason = row.querySelector('.search-match-reason');
-        if (title) title.title = paper.title + (reason ? '\n' + reason.textContent : '');
-        var sub = row.querySelector('.t-sub');
-        if (sub) {
-          var badge = sub.querySelector('.ft-badge');
-          if (badge) row.querySelector('.t-title-row').appendChild(badge);
-          if (paper.notes) row.querySelector('.t-title-row').insertAdjacentHTML('beforeend',
-            '<span class="row-note-mark" title="' + T('有笔记') + '">' + svgUse('lb-i-note') + '</span>');
-          sub.remove();
-        }
-        if (reason) reason.remove();
-      } else {
-        statusCell.textContent = '—';
-      }
-      function addCell(key, value, tooltip) {
-        var cell = row.insertCell(-1);
-        cell.dataset.column = key;
-        cell.className = 'cell-truncate';
-        cell.textContent = value || '—';
-        if (tooltip) cell.title = tooltip;
-      }
-      if (row.dataset.id) {
-        addCell('tags', (paper.tags || []).join(', '), (paper.tags || []).join(', '));
-        addCell('addedAt', paper.addedAt ? new Date(paper.addedAt).toLocaleDateString() : '');
-        addCell('updatedAt', paper.updatedAt ? new Date(paper.updatedAt).toLocaleDateString() : '');
-        addCell('doi', paper.doi, paper.doi);
-      } else {
-        ['tags', 'addedAt', 'updatedAt', 'doi'].forEach(function (key) { addCell(key, ''); });
-      }
-    });
+  /* 非标题字段命中原因（替代原 .search-match-reason 子行，直接并入标题 tooltip 减少 DOM 节点） */
+  function paperTitleWithReason(p, searchMatch) {
+    if (searchMatch && searchMatch.field && searchMatch.field !== 'title' && searchMatch.snippet) {
+      var fieldLabels = {
+        tags: T('标签'), key: T('引用键'), authors: T('作者'), venue: T('期刊'),
+        abstract: T('摘要'), notes: T('笔记')
+      };
+      return p.title + '\n' + T('命中') + (fieldLabels[searchMatch.field] || searchMatch.field) + '：' + searchMatch.snippet;
+    }
+    return p.title || '';
+  }
+
+  function shortLocalDate(ts) {
+    if (!ts) return '';
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return '';
+    return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+  }
+
+  function colAttr(key) {
+    return ' data-column="' + key + '"' + (tableColumns[key] && !tableColumns[key].visible ? ' hidden' : '');
   }
 
   function renderTable(list) {
@@ -3693,7 +3690,8 @@
     state.tablePage = Math.max(0, Math.min(state.tablePage, pageCount - 1));
     var start = state.tablePage * TABLE_PAGE_SIZE;
     var pageItems = list.slice(start, start + TABLE_PAGE_SIZE);
-    var visibleCount = state.papers.concat(folderImportPreviewPapers).filter(function (p) { return !state.hiddenPurged[p.id]; }).length;
+    var counts = sidebarCounts();
+    var visibleCount = counts.all + counts.trash;
     $('#empty-state').style.display = visibleCount ? 'none' : '';
     // M3：跳过引导后，空库只显示一行简版提示（信息仍在，不再展开四步清单）
     var onboardDismissed = false;
@@ -3735,38 +3733,33 @@
         ? '<button type="button" class="row-expand-btn' + (isExpanded ? ' expanded' : '') + '" data-act="toggle-expand" data-id="' + p.id + '" title="' + (isExpanded ? T('折叠附件') : T('展开附件')) + '" aria-label="' + (isExpanded ? T('折叠附件') : T('展开附件')) + '"><svg class="ic" aria-hidden="true"><use href="#lb-i-chev-r"/></svg></button>'
         : '<span class="row-expand-spacer" aria-hidden="true"></span>';
 
-      var sub = [];
-      if (p.notes) sub.push(svgUse('lb-i-note') + T('有笔记'));
-      if (p.oaUrl || p.pdfFileName) sub.push(svgUse('lb-i-doc') + 'PDF');
       var ftHit = state.ftEnabled && state.ftHits[p.id];
+      var searchMatch = plainSearchMatches[p.id];
+      var titleTooltip = paperTitleWithReason(p, searchMatch);
+      var noteMark = p.notes ? '<span class="row-note-mark" title="' + T('有笔记') + '">' + svgUse('lb-i-note') + '</span>' : '';
+      var ftBadge = '';
       if (ftHit) {
         var shownPages = ftHit.pages.slice(0, 3).map(function (i) { return i + 1; }).join(',');
         var more = ftHit.pages.length > 3 ? '…' : '';
-        sub.push(T('<button type="button" class="ft-badge" data-act="ft-open" title="在 PDF 阅读器中打开到命中页">') + svgUse('lb-i-ft') + T('全文 ×') + ftHit.count +
-          T('（第 ') + shownPages + T(' 页') + more + '）</button>');
+        ftBadge = T('<button type="button" class="ft-badge" data-act="ft-open" title="在 PDF 阅读器中打开到命中页">') + svgUse('lb-i-ft') + T('全文 ×') + ftHit.count +
+          T('（第 ') + shownPages + T(' 页') + more + '）</button>';
       }
-      var searchMatch = plainSearchMatches[p.id];
-      var searchMatchHtml = '';
-      if (searchMatch && searchMatch.field && searchMatch.field !== 'title' && searchMatch.snippet) {
-        var fieldLabels = {
-          tags: T('标签'), key: T('引用键'), authors: T('作者'), venue: T('期刊'),
-          abstract: T('摘要'), notes: T('笔记')
-        };
-        searchMatchHtml = '<div class="search-match-reason"><span>' + T('命中') +
-          esc(fieldLabels[searchMatch.field] || searchMatch.field) + '：</span>' + esc(searchMatch.snippet) + '</div>';
-      }
+      var tagsText = (p.tags || []).join(', ');
       var cls = 'lit-row' + (state.selected[p.id] ? ' selected' : '') + (p.id === state.focusId ? ' focused' : '') +
         (p.id === drawerId ? ' detail-active' : '');
       rows.push('<tr class="' + cls.trim() + '" data-id="' + p.id + T('" draggable="true" title="拖动到左侧文件夹可归类">') +
-        '<td class="col-attachment">' + attachmentHtml(p) + '</td>' +
-        '<td class="col-title"><div class="t-title-row">' + expandHtml + '<div class="t-title">' + esc(p.title) + '</div></div>' +
-          searchMatchHtml +
-          (sub.length ? '<div class="t-sub">' + sub.join(' · ') + '</div>' : '') + '</td>' +
-        '<td class="cell-authors">' + esc(authorsShort(p.authors)) + '</td>' +
-        '<td class="num">' + (p.year != null ? p.year : '—') + '</td>' +
-        '<td class="col-venue"><div class="t-venue" title="' + esc(p.venue || '') + '">' + esc(p.venue || '—') + '</div></td>' +
-        '<td class="cell-rank">' + journalRankCellHtml(p) + '</td>' +
-        '<td>' + (p.rating ? starsHtml(p.rating) : '<span class="stars"><span class="off">—</span></span>') + '</td>' +
+        '<td class="col-attachment"' + colAttr('attachment') + '>' + attachmentHtml(p) + '</td>' +
+        '<td class="col-title"' + colAttr('title') + '><div class="t-title-row">' + expandHtml + '<div class="t-title" title="' + esc(titleTooltip) + '">' + esc(p.title) + '</div>' + ftBadge + noteMark + '</div></td>' +
+        '<td class="cell-status"' + colAttr('status') + '><span class="status-dot status-' + esc(p.status || 'unread') + '"></span>' + esc(STATUS_LABEL[p.status] || p.status || '—') + '</td>' +
+        '<td class="cell-authors"' + colAttr('authors') + '>' + esc(authorsShort(p.authors)) + '</td>' +
+        '<td class="num"' + colAttr('year') + '>' + (p.year != null ? p.year : '—') + '</td>' +
+        '<td class="col-venue"' + colAttr('venue') + '><div class="t-venue" title="' + esc(p.venue || '') + '">' + esc(p.venue || '—') + '</div></td>' +
+        '<td class="cell-rank"' + colAttr('rank') + '>' + journalRankCellHtml(p) + '</td>' +
+        '<td' + colAttr('rating') + '>' + (p.rating ? starsHtml(p.rating) : '<span class="stars"><span class="off">—</span></span>') + '</td>' +
+        '<td class="cell-truncate"' + colAttr('tags') + (tagsText ? ' title="' + esc(tagsText) + '"' : '') + '>' + esc(tagsText || '—') + '</td>' +
+        '<td class="cell-truncate"' + colAttr('addedAt') + '>' + esc(shortLocalDate(p.addedAt) || '—') + '</td>' +
+        '<td class="cell-truncate"' + colAttr('updatedAt') + '>' + esc(shortLocalDate(p.updatedAt) || '—') + '</td>' +
+        '<td class="cell-truncate"' + colAttr('doi') + (p.doi ? ' title="' + esc(p.doi) + '"' : '') + '>' + esc(p.doi || '—') + '</td>' +
         '</tr>');
 
       if (isExpanded && hasAtts) {
@@ -3787,8 +3780,8 @@
           }
 
           rows.push('<tr class="lit-subrow attachment-subrow" data-parent-id="' + p.id + '" data-att-id="' + att.id + T('" title="双击打开附件">') +
-            '<td class="col-attachment"><span class="subrow-tree-glyph" aria-hidden="true">↳</span></td>' +
-            '<td class="col-title">' +
+            '<td class="col-attachment"' + colAttr('attachment') + '><span class="subrow-tree-glyph" aria-hidden="true">↳</span></td>' +
+            '<td class="col-title"' + colAttr('title') + '>' +
               '<div class="attachment-subrow-content">' +
                 '<span class="attachment-subrow-icon" aria-hidden="true">' + svgUse(iconId) + '</span>' +
                 '<span class="attachment-subrow-name" title="' + esc(att.path || att.fileName || '') + '">' + esc(attName) + '</span>' +
@@ -3796,11 +3789,16 @@
                 '<span class="attachment-subrow-actions">' + acts.join('') + '</span>' +
               '</div>' +
             '</td>' +
-            '<td class="cell-authors"><span class="subrow-kind">' + esc(kindLabel) + '</span></td>' +
-            '<td class="num">—</td>' +
-            '<td>—</td>' +
-            '<td class="cell-rank">—</td>' +
-            '<td>—</td>' +
+            '<td' + colAttr('status') + '>—</td>' +
+            '<td class="cell-authors"' + colAttr('authors') + '><span class="subrow-kind">' + esc(kindLabel) + '</span></td>' +
+            '<td class="num"' + colAttr('year') + '>—</td>' +
+            '<td' + colAttr('venue') + '>—</td>' +
+            '<td class="cell-rank"' + colAttr('rank') + '>—</td>' +
+            '<td' + colAttr('rating') + '>—</td>' +
+            '<td class="cell-truncate"' + colAttr('tags') + '>—</td>' +
+            '<td class="cell-truncate"' + colAttr('addedAt') + '>—</td>' +
+            '<td class="cell-truncate"' + colAttr('updatedAt') + '>—</td>' +
+            '<td class="cell-truncate"' + colAttr('doi') + '>—</td>' +
             '</tr>');
         });
       }
@@ -3812,8 +3810,6 @@
         T('<p class="field-hint">当前筛选下没有匹配的条目。</p>') + '</td></tr>');
     }
     tbody.innerHTML = rows.join('');
-    decorateTableRows(pageItems);
-    applyTableColumns();
     syncCheckAll(list);
   }
 
@@ -5049,6 +5045,14 @@
     });
   }
 
+  /** 完成改名后再读取附件、建索引和补元数据。 */
+  async function finishImportedPdfs(result) {
+    await autoRenamePdfs(result.importedPdfs || []);
+    var ids = result.addedIds.concat(result.matches.map(function (m) { return m.id; }));
+    backfillPdfFingerprints(ids).then(function () { renderAll(); queueImportedPdfIndex(result); }).catch(function () {});
+    enrichImportedInBackground(result.addedIds.map(getById));
+  }
+
   function finishPdfImport(papers, folderId) {
     if (!papers.length) return Promise.resolve(null);
     return storeImportedPdfFiles(papers).then(function () {
@@ -5056,14 +5060,7 @@
       renderAll();
       return waitForLocalSave().then(function (saved) {
         if (!saved) throw new Error(T('导入结果未能保存到本地'));
-        // 指纹回填和全文索引可在导入成功后后台进行，不阻塞下一批目录。
-        backfillPdfFingerprints((result.addedIds || []).concat((result.matches || []).map(function (m) { return m.id; }))).then(function () {
-          renderAll();
-          queueImportedPdfIndex(result);
-        }).catch(function () {});
-        // 解析期联网元数据没拿全（无 DOI 且无 venue/年份）的条目后台静默补全（24h 台账防重）
-        enrichImportedInBackground((result.addedIds || []).map(getById));
-        return result;
+        return finishImportedPdfs(result).then(function () { return result; });
       });
     });
   }
@@ -5224,11 +5221,7 @@
         (scan.unreadable && scan.unreadable.length ? T('；无法读取 {n} 项', { n: scan.unreadable.length }) : ''), 9000);
       // 纯 EPUB/文档批次也建全文索引：queueImportedPdfIndex 内部按附件类型分流
       // （extractEpubPages 就绪，other 类附件不产生检索单元），指纹回填对 EPUB 同样适用
-      if (result) {
-        backfillPdfFingerprints((result.addedIds || []).concat((result.matches || []).map(function (m) { return m.id; })))
-          .then(function () { queueImportedPdfIndex(result); }).catch(function () {});
-        enrichImportedInBackground((result.addedIds || []).map(getById));
-      }
+      if (result) await finishImportedPdfs(result);
       if (desktop && desktop.getScigreatRank) refreshFolderJournalRanks(rootId);
       return result;
     } catch (error) {
@@ -5292,11 +5285,7 @@
         added: result ? result.added : 0,
         duplicates: duplicates.length + (result ? result.merged : 0), failed: failures
       }));
-      if (result) {
-        backfillPdfFingerprints((result.addedIds || []).concat((result.matches || []).map(function (m) { return m.id; })))
-          .then(function () { queueImportedPdfIndex(result); }).catch(function () {});
-        enrichImportedInBackground((result.addedIds || []).map(getById));
-      }
+      if (result) await finishImportedPdfs(result);
     } catch (error) { toast('⚠ ' + (error && error.message || error)); }
   }
 
@@ -5461,15 +5450,25 @@
     });
     if (!targets.length) return Promise.resolve();
     var touched = false;
+    var enrichedIds = [];
     return window.LitEnrich.enrichBatch(targets, function (done, total, paper, patch) {
       enrichLedger.mark(paper.id);
-      if (patch) {
-        applyPatch(paper, patch);
+      var current = getById(paper.id);
+      if (patch && current && !current.deletedAt) {
+        applyPatch(current, patch);
         touched = true;
+        enrichedIds.push(paper.id);
         if (done % 5 === 0 || done === total) { save(); renderAll(); }
       }
     }, { paused: false, aborted: false }).then(function () {
-      if (touched) { save(); renderAll(); }
+      if (touched) {
+        save(); renderAll();
+        if (integrationConfig && integrationConfig.autoRenameOnImport && enrichedIds.length) {
+          return autoRenamePdfs(enrichedIds.map(getById).filter(Boolean).flatMap(function (p) {
+            return pdfRenameTargets(p.id, p.attachments);
+          }));
+        }
+      }
     }).catch(function () { /* 静默：导入主流程已成功，后台补全失败不打扰 */ });
   }
 
@@ -6183,6 +6182,8 @@
     savePdfAnnotationComment.flush();
     if (pdfState.handle) { pdfState.handle.cancel(); pdfState.handle = null; }
     if (pdfThumbsObserver) { pdfThumbsObserver.disconnect(); pdfThumbsObserver = null; }
+    $('#pdf-scroll').querySelectorAll('canvas').forEach(function (c) { c.width = 0; c.height = 0; });
+    $('#pdf-thumbs').querySelectorAll('canvas').forEach(function (c) { c.width = 0; c.height = 0; });
     $('#pdf-scroll').innerHTML = '';
     $('#pdf-outline').innerHTML = '';
     $('#pdf-thumbs').innerHTML = '';
@@ -7068,6 +7069,91 @@
     this.setAttribute('aria-pressed', String(!side.hidden));
   });
   $('#epub-prev').addEventListener('click', function () { if (epubState.api) epubState.api.prev(); });
+
+  var epubSearchState = { query: '', matches: [], index: -1, seq: 0 };
+  function updateEpubSearchUi() {
+    var countEl = $('#epub-search-count');
+    var prevEl = $('#epub-search-prev');
+    var nextEl = $('#epub-search-next');
+    var hasQuery = !!epubSearchState.query;
+    var total = epubSearchState.matches.length;
+    if (prevEl) prevEl.hidden = !total;
+    if (nextEl) nextEl.hidden = !total;
+    if (countEl) {
+      countEl.hidden = !hasQuery;
+      countEl.textContent = total ? ((epubSearchState.index + 1) + '/' + total) : T('无结果');
+    }
+  }
+  function goToEpubSearchResult(delta) {
+    if (!epubState.api || !epubSearchState.matches.length) return;
+    var total = epubSearchState.matches.length;
+    epubSearchState.index = (epubSearchState.index + delta + total) % total;
+    updateEpubSearchUi();
+    epubState.api.highlightSearchMatch(epubSearchState.matches[epubSearchState.index]);
+  }
+  /** 关闭或切书时作废上一轮搜索及定时器。 */
+  function resetEpubSearch(query) {
+    clearTimeout(epubSearchTimer);
+    ++epubSearchState.seq;
+    epubSearchState.matches = [];
+    epubSearchState.index = -1;
+    epubSearchState.query = '';
+    $('#epub-search').value = query || '';
+    updateEpubSearchUi();
+  }
+
+  function performEpubSearch(rawQuery, startIndex) {
+    var q = String(rawQuery != null ? rawQuery : ($('#epub-search') && $('#epub-search').value) || '').trim();
+    epubSearchState.query = q;
+    epubSearchState.matches = [];
+    epubSearchState.index = -1;
+    var seq = ++epubSearchState.seq;
+    var api = epubState.api;
+    if (api) api.clearSearchHighlight();
+    if (!q || !api) {
+      updateEpubSearchUi();
+      return;
+    }
+    return api.search(q, { startIndex: startIndex }).then(function (hits) {
+      if (seq !== epubSearchState.seq) return;
+      epubSearchState.matches = hits || [];
+      epubSearchState.index = epubSearchState.matches.length ? 0 : -1;
+      updateEpubSearchUi();
+      if (epubSearchState.index >= 0) return api.highlightSearchMatch(epubSearchState.matches[0]);
+    }).catch(function () {
+      if (seq !== epubSearchState.seq) return;
+      epubSearchState.matches = [];
+      epubSearchState.index = -1;
+      updateEpubSearchUi();
+    });
+  }
+  var epubSearchTimer = null;
+  if ($('#epub-search')) {
+    $('#epub-search').addEventListener('input', function () {
+      clearTimeout(epubSearchTimer);
+      epubSearchTimer = setTimeout(function () { performEpubSearch(); }, 220);
+    });
+    $('#epub-search').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (epubSearchState.matches.length) goToEpubSearchResult(e.shiftKey ? -1 : 1);
+        else performEpubSearch();
+      } else if (e.key === 'Escape') {
+        this.value = '';
+        performEpubSearch('');
+      }
+    });
+  }
+  if ($('#epub-search-prev')) $('#epub-search-prev').addEventListener('click', function () { goToEpubSearchResult(-1); });
+  if ($('#epub-search-next')) $('#epub-search-next').addEventListener('click', function () { goToEpubSearchResult(1); });
+  function focusEpubSearch(e) {
+    if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'f' && !$('#epub-overlay').hidden && $('#epub-search')) {
+      e.preventDefault();
+      $('#epub-search').focus();
+      $('#epub-search').select();
+    }
+  }
+  document.addEventListener('keydown', focusEpubSearch);
   $('#epub-next').addEventListener('click', function () { if (epubState.api) epubState.api.next(); });
   $('#epub-font-minus').addEventListener('click', function () {
     epubState.fontSize = window.LitEpub.stepFontSize(epubState.fontSize, -1);
@@ -7707,6 +7793,66 @@
     return !!mask && !mask.hidden;
   }
 
+  var bibAutoExportTimer = null, bibPendingPapers = null, bibPathEditing = false;
+  var bibWriteChain = Promise.resolve(true);
+
+  /** 串行写入，后发快照最后落盘。 */
+  function writeBibSnapshot(target, papers, explicit) {
+    var content = papers.filter(function (p) { return p && !p.deletedAt; })
+      .map(function (p) { return window.LitBib.paperToBibtex(p); }).join('\n\n') + '\n';
+    bibWriteChain = bibWriteChain.then(function () {
+      return desktop.writeBib({ filePath: target, content: content });
+    }).then(function (res) {
+      if (!res || res.error) throw new Error(res && res.error || T('未知错误'));
+      if (explicit) toast(T('✓ 已导出 .bib 到 ') + target);
+      return true;
+    }).catch(function (e) {
+      toast(T('⚠ .bib 同步失败：') + e.message);
+      return false;
+    });
+    return bibWriteChain;
+  }
+
+  /** 手动导出以当前表单的路径为准。 */
+  function exportBibToConfiguredPath(explicit) {
+    if (!desktop || !desktop.writeBib || !window.litboardSqliteReady || libraryLoadFailed) return Promise.resolve(false);
+    var target = $('#sync-bib-export-path').value.trim();
+    if (!target) { toast(T('请先选择自动同步 .bib 路径')); return Promise.resolve(false); }
+    return writeBibSnapshot(target, state.papers, explicit);
+  }
+
+  /** 冲刷已确认的库快照，并等待写入完成。 */
+  function flushBibAutoExport() {
+    clearTimeout(bibAutoExportTimer);
+    bibAutoExportTimer = null;
+    var target = integrationConfig && integrationConfig.bibExportPath;
+    if (bibPathEditing || !target || libraryLoadFailed) { bibPendingPapers = null; return bibWriteChain.then(function () { return true; }); }
+    if (!bibPendingPapers) return bibWriteChain;
+    var papers = bibPendingPapers;
+    bibPendingPapers = null;
+    return writeBibSnapshot(target, papers, false);
+  }
+
+  /** 数据成功落库后合并连续导出请求。 */
+  function scheduleBibAutoExport(papers) {
+    clearTimeout(bibAutoExportTimer);
+    bibPendingPapers = null;
+    if (!desktop || !desktop.writeBib || libraryLoadFailed || !window.litboardSqliteReady) return;
+    if (bibPathEditing || !integrationConfig || !integrationConfig.bibExportPath) return;
+    bibPendingPapers = papers;
+    bibAutoExportTimer = setTimeout(flushBibAutoExport, 1500);
+  }
+
+  /** 关闭前依次等改名、SQLite 与 BibTeX。 */
+  async function flushBeforeClose() {
+    await flushSyncAutoSave();
+    if (renameQueue) await renameQueue.idle();
+    if (!await waitForLocalSave()) return T('部分修改未成功写入数据库。仍要退出会丢失这些未落库的修改（本机草稿与最近一次完整数据仍在磁盘上）。');
+    if (await flushBibAutoExport()) return '';
+    scheduleBibAutoExport(state.papers);
+    return T('文献库已保存，但 .bib 文件写入失败。仍要退出吗？');
+  }
+
   function scheduleNutstoreSync(force) {
     if (!desktop || !desktop.getIntegrationConfig) return;
     // 库未加载成功（含启动读取失败）：不排队联网同步，空工作区上传会清空云端
@@ -7760,6 +7906,9 @@
       nutstorePassword: $('#sync-nutstore-password').value,
       nutstoreFolder: $('#sync-nutstore-folder').value.trim(),
       nutstorePacing: $('#sync-nutstore-pacing') ? $('#sync-nutstore-pacing').value : '',
+      bibExportPath: $('#sync-bib-export-path') ? $('#sync-bib-export-path').value.trim() : undefined,
+      renameTemplate: $('#sync-rename-template') ? $('#sync-rename-template').value.trim() : undefined,
+      autoRenameOnImport: $('#sync-auto-rename-import') ? !!$('#sync-auto-rename-import').checked : undefined,
       zoteroWebDavFolder: $('#sync-zotero-webdav-folder').value.trim(),
       zoteroDataDir: $('#sync-zotero-dir').value.trim(),
       translatorProvider: $('#sync-translator-provider').value,
@@ -7920,7 +8069,11 @@
     $('#sync-nutstore-user').value = config.nutstoreUser || '';
     $('#sync-nutstore-password').value = '';
     $('#sync-nutstore-folder').value = config.nutstoreFolder || 'LitBoard';
-    if ($('#sync-nutstore-pacing')) $('#sync-nutstore-pacing').value = config.nutstorePacing === 'pro' ? 'pro' : 'free';
+    if ($('#sync-nutstore-pacing')) $('#sync-nutstore-pacing').value = config.nutstorePacing === 'pro' || config.nutstorePacing === 'unlimited' ? config.nutstorePacing : 'free';
+    if ($('#sync-bib-export-path')) $('#sync-bib-export-path').value = config.bibExportPath || '';
+    if (bibPathEditing) { bibPathEditing = false; scheduleBibAutoExport(state.papers); }
+    if ($('#sync-rename-template')) $('#sync-rename-template').value = config.renameTemplate || '';
+    if ($('#sync-auto-rename-import')) $('#sync-auto-rename-import').checked = config.autoRenameOnImport === true;
     $('#sync-zotero-webdav-folder').value = config.zoteroWebDavFolder || 'zotero';
     $('#sync-zotero-dir').value = config.zoteroDataDir || '';
     $('#sync-translator-provider').value = config.translatorProvider || 'volc';
@@ -9156,7 +9309,7 @@
         var w = workOf[s.workId];
         if (!w) return;
         var draft = workToDraft(w);
-        draft.attachments = [{ kind: 'pdf', fileName: s.fileName || (s.path.split(/[\\/]/).pop()), path: s.path }];
+        draft.attachments = [{ id: attachmentUid(), kind: 'pdf', fileName: s.fileName || (s.path.split(/[\\/]/).pop()), path: s.path }];
         pairs.push({ draft: draft, work: w });
       });
       if (!pairs.length) return { added: 0, merged: 0 };
@@ -9196,7 +9349,9 @@
             return touched ? save() : true;
           }).then(function (saved) {
             if (!saved) throw new Error(T('导入结果未能保存到本地'));
-            return backfillPdfFingerprints((r.addedIds || []).concat((r.matches || []).map(function (m) { return m.id; })));
+            return autoRenamePdfs(r.importedPdfs || []).then(function () {
+              return backfillPdfFingerprints((r.addedIds || []).concat((r.matches || []).map(function (m) { return m.id; })));
+            });
           }).then(function () {
             renderAll();
             // 新挂载的 PDF 排队建全文索引（reindex 只处理缺失或指纹变化的附件）。
@@ -9530,11 +9685,15 @@
     });
   }
 
-  function saveSyncSettings(opts) {
+  function saveSyncSettings(opts, value) {
     if (!desktop) return Promise.reject(new Error(T('同步功能仅在桌面版可用')));
     var auto = !!(opts && opts.auto);
-    return desktop.saveIntegrationConfig(syncFormValue()).then(function (config) {
+    return desktop.saveIntegrationConfig(value || syncFormValue()).then(function (config) {
+      var previousBib = integrationConfig && integrationConfig.bibExportPath;
       integrationConfig = config;
+      var pathSaved = bibPathEditing && $('#sync-bib-export-path').value.trim() === config.bibExportPath;
+      if (pathSaved) bibPathEditing = false;
+      if (pathSaved || previousBib !== config.bibExportPath) scheduleBibAutoExport(state.papers);
       if (remotePlan) remotePlan.markRefreshFormAfterSync();
       // 自动保存不回填表单：异步返回时会覆盖用户正在编辑的其他字段
       if (!auto) fillSyncForm(config);
@@ -9580,7 +9739,13 @@
 
   var syncAutoSaveTimer = null;
   var syncAutoSaveDirty = false;
-  function queueSyncAutoSave() {
+  var syncAutoSaveChain = Promise.resolve(null);
+  function queueSyncAutoSave(event) {
+    if (event && event.target && event.target.id === 'sync-bib-export-path') {
+      bibPathEditing = true;
+      clearTimeout(bibAutoExportTimer);
+      bibPendingPapers = null;
+    }
     syncAutoSaveDirty = true;
     if (syncAutoSaveTimer) clearTimeout(syncAutoSaveTimer);
     syncAutoSaveTimer = setTimeout(function () {
@@ -9590,14 +9755,16 @@
   }
   function flushSyncAutoSave() {
     if (syncAutoSaveTimer) { clearTimeout(syncAutoSaveTimer); syncAutoSaveTimer = null; }
-    if (!syncAutoSaveDirty) return Promise.resolve(null);
+    if (!syncAutoSaveDirty) return syncAutoSaveChain;
     syncAutoSaveDirty = false;
     // 返回 promise：调用方（服务商的「测试连接 / 拉取模型」）要等落盘完成才能按 id 取凭据
-    return saveSyncSettings({ auto: true }).catch(function (error) {
+    var config = syncFormValue();
+    syncAutoSaveChain = syncAutoSaveChain.then(function () { return saveSyncSettings({ auto: true }, config); }).catch(function (error) {
       $('#sync-status').classList.add('error');
       $('#sync-status').textContent = T('自动保存失败：') + (error && error.message || String(error));
       toast(T('设置自动保存失败：') + (error && error.message || error));
     });
+    return syncAutoSaveChain;
   }
   function cancelSyncAutoSave() {
     if (syncAutoSaveTimer) { clearTimeout(syncAutoSaveTimer); syncAutoSaveTimer = null; }
@@ -10169,6 +10336,9 @@
     // 设置项改动即自动保存：文本输入在失焦/回车时（change），勾选与下拉即时
     ['sync-nutstore-url', 'sync-nutstore-user', 'sync-nutstore-password', 'sync-nutstore-folder',
       'sync-nutstore-pacing',
+      'sync-bib-export-path',
+      'sync-rename-template',
+      'sync-auto-rename-import',
       'sync-zotero-webdav-folder', 'sync-translator-provider', 'sync-translator-target',
       'sync-translator-model', 'sync-translator-api-key', 'sync-rank-provider',
       'sync-scigreat-api-key', 'sync-easyscholar-api-key', 'sync-auto-sync',
@@ -10182,6 +10352,28 @@
       $('#' + id).addEventListener('change', queueSyncAutoSave);
     });
     $('#sync-rank-provider').addEventListener('change', updateRankProviderFields);
+    if ($('#sync-bib-choose')) {
+      $('#sync-bib-choose').addEventListener('click', function () {
+        if (!desktop || !desktop.chooseBibTarget) return;
+        desktop.chooseBibTarget($('#sync-bib-export-path').value.trim()).then(function (chosen) {
+          if (chosen) {
+            $('#sync-bib-export-path').value = chosen;
+            $('#sync-bib-export-path').dispatchEvent(new Event('change'));
+          }
+        }).catch(function () {});
+      });
+    }
+    if ($('#sync-bib-clear')) {
+      $('#sync-bib-clear').addEventListener('click', function () {
+        $('#sync-bib-export-path').value = '';
+        $('#sync-bib-export-path').dispatchEvent(new Event('change'));
+      });
+    }
+    if ($('#sync-bib-export-now')) {
+      $('#sync-bib-export-now').addEventListener('click', function () {
+        exportBibToConfiguredPath(true);
+      });
+    }
     // 扩展开关已搬到顶栏「扩展」面板：不能走设置自动保存（设置从未打开时表单是空的，
     // 保存会把空配置写回去抹掉凭据），改为立即生效
     $('#sync-bridge-enabled').addEventListener('change', function () {
@@ -11522,7 +11714,7 @@
       state.filters.q = e.target.value.trim();
       searchSortOverride = false;
       state.tablePage = 0;
-      if (state.ftEnabled) { setFtHits({}); runFtSearch(); }
+      if (state.ftEnabled) { setFtHits({}); performFullTextSearch(); }
       renderAll();
       var hint = $('#search-hint');
       if (querySyntaxError && state.filters.q) {
@@ -11531,7 +11723,7 @@
       } else {
         hint.hidden = true;
       }
-    }, 250));
+    }, 60));
     $('#btn-ft').addEventListener('click', toggleFullTextSearch);
 
     // 统计面板整体收起/展开（记住状态）；收起后只剩一行摘要，点摘要展开
@@ -11716,14 +11908,14 @@
       if (state.tablePage <= 0) return;
       state.tablePage--;
       renderTable();
-      refreshFolderJournalRanks(state.activeFolderId);
+      setTimeout(function () { refreshFolderJournalRanks(state.activeFolderId); }, 0);
     });
     $('#table-page-next').addEventListener('click', function () {
       var list = filteredPapers();
       if ((state.tablePage + 1) * TABLE_PAGE_SIZE >= list.length) return;
       state.tablePage++;
       renderTable(list);
-      refreshFolderJournalRanks(state.activeFolderId);
+      setTimeout(function () { refreshFolderJournalRanks(state.activeFolderId); }, 0);
     });
 
     // 表格行：展开折叠 / 状态切换 / 打开抽屉 / 附件交互
@@ -12421,7 +12613,10 @@
       }).catch(function () {});
     }
     if (desktop && desktop.getIntegrationConfig) {
-      desktop.getIntegrationConfig().then(function (config) { integrationConfig = config; }).catch(function () {});
+      desktop.getIntegrationConfig().then(function (config) {
+        integrationConfig = config;
+        scheduleBibAutoExport(state.papers);
+      }).catch(function () {});
       if (desktop.getSetting) {
         desktop.getSetting('autoWriteBack').then(function (value) {
           autoWriteBack = value === true;
@@ -12464,17 +12659,16 @@
             desktop.quitAck();
           };
           setTimeout(ack, 4000);
-          waitForLocalSave().then(ack, ack);
+          flushBeforeClose().then(ack, ack);
         });
       }
       // M1 关闭收尾：主进程拦截窗口 close 后发来请求；等本地保存「已持久化」再放行。
       // 保存失败 → 保留窗口，由用户决定是否放弃未保存修改强制退出。
       if (desktop.onCloseRequest) {
         desktop.onCloseRequest(function () {
-          waitForLocalSave().then(function (ok) {
-            if (ok) { desktop.closeAck({ ok: true }); return; }
-            dlgConfirm(T('本地保存失败'),
-              T('部分修改未成功写入数据库。仍要退出会丢失这些未落库的修改（本机草稿与最近一次完整数据仍在磁盘上）。'),
+          flushBeforeClose().then(function (message) {
+            if (!message) { desktop.closeAck({ ok: true }); return; }
+            dlgConfirm(T('本地保存失败'), message,
               T('仍要退出'), true).then(function (force) {
               desktop.closeAck({ ok: !!force });
             });

@@ -706,3 +706,22 @@ test('停止同步可中止云端检查/计划生成阶段的在途请求（runS
   assert.equal(integrations.cancelNutstoreSync(), true);
   await assert.rejects(creating, /同步已停止|aborted/);
 });
+
+test('通用 WebDAV 一次验证 751 个对象，无需 rows 分页', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'litboard-standard-dav-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const dav = makeDavServer(), requests = [];
+  dav.state.files.set(dav.state.libraryUrl, JSON.stringify({ papers: [], folders: [] }));
+  const listing = Array.from({ length: 751 }, (_, i) => '<response><href>' +
+    dav.state.attachmentsUrl + '/' + i + '.pdf</href><status>HTTP/1.1 200 OK</status></response>').join('');
+  const integrations = createIntegrations({ baseDir: dir, homeDir: dir, safeStorage: makeSafeStorage(),
+    fetch(url, init) {
+      if (init.method !== 'PROPFIND') return dav.fetch(url, init);
+      requests.push(init.headers.Range);
+      return new Response('<multistatus>' + listing + '</multistatus>', { status: 207 });
+    } });
+  await integrations.saveConfig({ nutstoreUser: 'u', nutstorePassword: 'p', nutstorePacing: 'unlimited' });
+  const result = await integrations.inspectNutstoreRemote({ verifyAssets: true });
+  assert.equal(result.audit.actualCount, 751);
+  assert.deepEqual(requests, [undefined]);
+});

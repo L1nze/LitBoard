@@ -198,6 +198,7 @@ function register() {
       }
       let counter = 2;
       while (true) {
+        if (path.relative(oldPath, target) === '') return { path: oldPath, name: path.basename(oldPath), unchanged: true };
         try {
           await fs.access(target);
           target = path.join(dir, base + '-' + counter + ext);
@@ -389,5 +390,31 @@ function register() {
       const rel = 'note-assets/' + noteId + '/' + path.basename(target);
       return { path: target, rel: rel };
     } catch (error) { return { error: String(error && error.message || error) }; }
+  });
+
+  // 原子写入自动同步 .bib：先写同目录临时文件再 rename，避免 LaTeX 编译器读到半截内容
+  ctx.handle('files:write-bib', async function (_event, options) {
+    try {
+      const target = String(options && options.filePath || '').trim();
+      if (!path.isAbsolute(target) || !/\.bib$/i.test(target)) return { error: ctx.T('无效的 .bib 目标路径') };
+      const content = String(options && options.content || '');
+      const dir = path.dirname(target);
+      await fs.mkdir(dir, { recursive: true });
+      const tmp = path.join(dir, '.' + path.basename(target) + '.tmp-' + crypto.randomUUID());
+      try {
+        await fs.writeFile(tmp, content, { encoding: 'utf8', flag: 'wx' });
+        await fs.rename(tmp, target);
+      } finally { await fs.rm(tmp, { force: true }); }
+      return { ok: true, path: target, bytes: Buffer.byteLength(content, 'utf8') };
+    } catch (error) { return { error: String(error && error.message || error) }; }
+  });
+
+  ctx.handle('files:choose-bib-target', async function (_event, defaultPath) {
+    const result = await dialog.showSaveDialog(ctx.mainWindow, {
+      title: ctx.T('选择自动同步 .bib 文件'),
+      defaultPath: defaultPath || 'litboard.bib',
+      filters: [{ name: 'BibTeX', extensions: ['bib'] }]
+    });
+    return result.canceled ? '' : String(result.filePath || '');
   });
 }

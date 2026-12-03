@@ -261,6 +261,7 @@ module.exports = [
   {
     // 第三方 vendor 代码、构建产物、生成的图标不在审查范围
     ignores: [
+      'test/artifacts/**',
       'vendor/**',
       'node_modules/**',
       'dist/**',
@@ -314,7 +315,7 @@ module.exports = [
 
   {
     // 构建脚本与测试：纯 Node
-    files: ['scripts/**/*.js', 'test/**/*.js'],
+    files: ['scripts/**/*.js', 'scripts/qa/**/*.cjs', 'test/**/*.js'],
     languageOptions: {
       ecmaVersion,
       sourceType: 'commonjs',

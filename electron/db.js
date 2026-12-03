@@ -57,7 +57,8 @@ function hashEntity(entity) {
   return crypto.createHash('sha1').update(stableStringify(copy)).digest('hex');
 }
 
-function createLibraryDb(baseDir) {
+function createLibraryDb(baseDir, settings) {
+  const readOnly = settings && settings.readOnly === true;
   const file = path.join(baseDir, 'litboard.sqlite');
   const backupFile = file + '.bak';
   // .bak 的节流时间戳单独存文件，不写进数据库：往库里写记账数据会让「内容没变」的
@@ -333,6 +334,10 @@ function createLibraryDb(baseDir) {
    * 延后只影响「页级损坏」的检出时机——这是该选项拿慢启动换首屏速度的既定取舍。
    */
   async function open(options) {
+    if (readOnly) {
+      db = new DatabaseSync(file, { readOnly: true });
+      return { created: false, restoredFromBackup: false };
+    }
     const deferIntegrityCheck = !!(options && options.deferIntegrityCheck === true);
     await fs.mkdir(baseDir, { recursive: true });
     const mainExists = await pathExists(file);
@@ -1318,6 +1323,7 @@ function createLibraryDb(baseDir) {
     const d = requireDb();
     const needle = String(query || '').trim();
     const attachmentFilter = String(attachmentId || '');
+    const activeOnly = readOnly ? ' AND paper_id IN (SELECT id FROM papers WHERE deleted_at IS NULL)' : '';
     if (!needle) return [];
     const byPaper = {};
     function addHit(paperId, attachId, page, snippetText) {
@@ -1331,9 +1337,8 @@ function createLibraryDb(baseDir) {
     let truncated = false;
     if ([...needle].length >= 3) {
       const phrase = '"' + needle.replace(/"/g, '""') + '"';
-      const statement = attachmentFilter
-        ? d.prepare('SELECT paper_id, attachment_id, page FROM pdf_fts WHERE pdf_fts MATCH ? AND attachment_id = ? LIMIT ' + (QUERY_PAGE_LIMIT + 1))
-        : d.prepare('SELECT paper_id, attachment_id, page FROM pdf_fts WHERE pdf_fts MATCH ? LIMIT ' + (QUERY_PAGE_LIMIT + 1));
+      const statement = d.prepare('SELECT paper_id, attachment_id, page FROM pdf_fts WHERE pdf_fts MATCH ?' +
+        (attachmentFilter ? ' AND attachment_id = ?' : '') + activeOnly + ' LIMIT ' + (QUERY_PAGE_LIMIT + 1));
       const rows = attachmentFilter ? statement.all(phrase, attachmentFilter) : statement.all(phrase);
       truncated = rows.length > QUERY_PAGE_LIMIT;
       rows.slice(0, QUERY_PAGE_LIMIT).forEach(function (row) { addHit(row.paper_id, row.attachment_id || '', row.page, ''); });
@@ -1344,12 +1349,10 @@ function createLibraryDb(baseDir) {
       // has_cjk=0 的行在 SQL 层直接跳过，英文为主的库扫描量由此降到个位数百分比。
       // NULL=未知（v8 之前的存量行）照常扫描，并在解压后惰性回填该行的真实标志。
       const needleHasCjk = CJK_RE.test(needle);
-      const textRows = attachmentFilter
-        ? d.prepare('SELECT paper_id, attachment_id, pages, has_cjk FROM pdf_text WHERE attachment_id = ?'
-          + (needleHasCjk ? ' AND (has_cjk IS NULL OR has_cjk = 1)' : '')).all(attachmentFilter)
-        : d.prepare('SELECT paper_id, attachment_id, pages, has_cjk FROM pdf_text'
-          + (needleHasCjk ? ' WHERE (has_cjk IS NULL OR has_cjk = 1)' : '')).all();
-      const backfill = d.prepare('UPDATE pdf_text SET has_cjk = ? WHERE paper_id = ? AND attachment_id = ?');
+      const scan = d.prepare('SELECT paper_id, attachment_id, pages, has_cjk FROM pdf_text WHERE 1=1' +
+        (attachmentFilter ? ' AND attachment_id = ?' : '') + (needleHasCjk ? ' AND (has_cjk IS NULL OR has_cjk = 1)' : '') + activeOnly);
+      const textRows = attachmentFilter ? scan.all(attachmentFilter) : scan.all();
+      const backfill = readOnly ? null : d.prepare('UPDATE pdf_text SET has_cjk = ? WHERE paper_id = ? AND attachment_id = ?');
       let pendingBackfill = [];
       const flushBackfill = function () {
         if (!pendingBackfill.length) return;
@@ -1366,7 +1369,7 @@ function createLibraryDb(baseDir) {
         scannedBytes += row.pages instanceof Uint8Array ? row.pages.byteLength : 0;
         rowsSinceYield += 1;
         const pages = await unpackPageRow(row.pages);
-        if (row.has_cjk == null) {
+        if (backfill && row.has_cjk == null) {
           pendingBackfill.push({
             paperId: row.paper_id,
             attId: row.attachment_id || '',
@@ -1483,8 +1486,10 @@ function createLibraryDb(baseDir) {
 
   async function close() {
     if (!db) return;
-    try { await backupIfDue(false); } catch (error) {}
-    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (error) {}
+    if (!readOnly) {
+      try { await backupIfDue(false); } catch (error) {}
+      try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch (error) {}
+    }
     try { db.close(); } catch (error) {}
     db = null;
   }

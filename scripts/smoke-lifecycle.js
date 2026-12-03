@@ -28,6 +28,10 @@ if (!fs.existsSync(electronPath)) {
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'litboard-lifecycle-'));
 const userData = path.join(workDir, 'userdata');
 
+const bibPath = path.join(workDir, 'refs.bib');
+fs.mkdirSync(userData);
+fs.writeFileSync(path.join(userData, 'integrations.json'), JSON.stringify({ bibExportPath: bibPath }));
+
 function phase(mode, timeoutMs) {
   const resultFile = path.join(workDir, mode + '.json');
   const env = Object.assign({}, process.env, {
@@ -54,7 +58,10 @@ if (writePhase.status !== 0 || !writePhase.payload || !writePhase.payload.closed
   console.error(writePhase.stdout.slice(-2000), writePhase.stderr.slice(-2000));
   process.exit(1);
 }
-console.log('smoke-lifecycle: 写入 %s 条，关闭收尾 ack=%s',
+if (!fs.existsSync(bibPath) || !fs.readFileSync(bibPath, 'utf8').includes('Last edit before close')) {
+  throw new Error('关闭前最后导入的文献没有同步到 .bib');
+}
+console.log('smoke-lifecycle: 写入 %s 条，关闭收尾 ack=%s，BibTeX 已更新',
   writePhase.payload.countAfterSave, writePhase.payload.closedCleanly);
 
 console.log('smoke-lifecycle: 阶段二 verify（重启后校验）…');

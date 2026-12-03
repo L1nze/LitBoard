@@ -10,7 +10,7 @@
 | 同步协议与排障 | [同步](sync.md) |
 | AI 助手契约 | [调研助手](agent.md)、[计划与参考文件](agent-zcode-upgrade.md) |
 | 能力边界 | [已知限制](limitations.md) |
-| 待办与验收 | [路线图](roadmap.md)、[任务台账](task-ledger.md)、[前端拆分计划](refactor-app-slim-plan.md) |
+| 待办与验收 | [路线图](roadmap.md)、[任务台账](task-ledger.md)、[验收测试方案](acceptance-tests.md)、[前端拆分计划](refactor-app-slim-plan.md) |
 | 变更与证据 | [更新日志](changelog.md)、[审计基线](audit-baseline.md)、[历史审计](audits/README.md)、[阅读内核迁移](handoff-ocr-epub.md) |
 | 依赖与许可 | [第三方清单](THIRD-PARTY.md) |
 

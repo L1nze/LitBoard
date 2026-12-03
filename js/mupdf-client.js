@@ -16,7 +16,8 @@
 (function () {
   'use strict';
 
-  var DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+  var DEFAULT_IDLE_TIMEOUT_MS = 15 * 1000;
+  var RECYCLE_AFTER_CLOSES = 6;
 
   function createClient(options) {
     options = options || {};
@@ -31,6 +32,7 @@
     var inFlightHigh = 0;
     var inFlightLow = 0;
     var openDocuments = 0; // 客户端侧 open/close 计数：>0 时空闲回收禁用
+    var closedSinceReset = 0;
     var idleTimer = 0;
 
     function workerUrl() { return new URL('js/mupdf-worker.js', document.baseURI).href; }
@@ -161,7 +163,13 @@
         if (!worker && openDocuments === 0) return Promise.resolve(true);
         return call('closeDocument', [id]).then(function (value) {
           if (openDocuments > 0) openDocuments--;
-          armIdleRecycle();
+          closedSinceReset++;
+          if (!hasActivity() && closedSinceReset >= RECYCLE_AFTER_CLOSES) {
+            closedSinceReset = 0;
+            api.reset();
+          } else {
+            armIdleRecycle();
+          }
           return value;
         }, function (error) {
           // worker 已死（reset/crash）时文档计数随 rejectAll 一并归零，这里勿再减

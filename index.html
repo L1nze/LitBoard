@@ -764,6 +764,10 @@
       <button class="btn btn-ghost btn-icon" id="epub-prev" title="上一页 / 上一章" aria-label="上一页或上一章"><svg class="ic" aria-hidden="true"><use href="#lb-i-chev-l"/></svg></button>
       <span class="pdf-zoom epub-location" id="epub-location" aria-live="polite"></span>
       <button class="btn btn-ghost btn-icon" id="epub-next" title="下一页 / 下一章" aria-label="下一页"><svg class="ic" aria-hidden="true"><use href="#lb-i-chev-r"/></svg></button>
+      <input type="search" id="epub-search" class="pdf-search-input" placeholder="书内查找 (Ctrl+F)" aria-label="EPUB 书内查找" style="width:140px">
+      <button class="btn btn-ghost btn-icon" id="epub-search-prev" title="上一个匹配" aria-label="上一个匹配" hidden><svg class="ic" aria-hidden="true"><use href="#lb-i-chev-l"/></svg></button>
+      <span class="pdf-zoom" id="epub-search-count" aria-live="polite" hidden></span>
+      <button class="btn btn-ghost btn-icon" id="epub-search-next" title="下一个匹配" aria-label="下一个匹配" hidden><svg class="ic" aria-hidden="true"><use href="#lb-i-chev-r"/></svg></button>
       <button class="btn btn-ghost" id="epub-font-minus" title="减小字号">A-</button>
       <span class="pdf-zoom" id="epub-font-size">16px</span>
       <button class="btn btn-ghost" id="epub-font-plus" title="增大字号">A+</button>
@@ -1200,16 +1204,17 @@
         </div>
       </section>
       <section class="sync-section" data-sync-group="cloud" hidden>
-        <h3>坚果云 WebDAV</h3>
+        <h3>WebDAV 云同步</h3>
         <div class="sync-form-grid">
-          <label class="span-2">WebDAV 地址<input type="url" id="sync-nutstore-url" value="https://dav.jianguoyun.com/dav/"></label>
+          <label class="span-2">WebDAV 地址<input type="url" id="sync-nutstore-url" value="https://dav.jianguoyun.com/dav/" placeholder="坚果云 / Nextcloud / NAS WebDAV HTTPS 地址"></label>
           <label>账号<input type="text" id="sync-nutstore-user" autocomplete="username"></label>
           <label>应用密码<input type="password" id="sync-nutstore-password" autocomplete="new-password" placeholder="留空则保持原密码"></label>
           <label class="span-2">LitBoard 同步目录<input type="text" id="sync-nutstore-folder" value="LitBoard" placeholder="例如 LitBoard 或 Research/LitBoard"></label>
-          <label class="span-2">账号限流档位
+          <label class="span-2">限流档位
             <select id="sync-nutstore-pacing">
-              <option value="free">免费版（每 30 分钟约 600 次请求）</option>
-              <option value="pro">专业版（每 30 分钟约 1500 次请求）</option>
+              <option value="free">坚果云免费版（每 30 分钟约 600 次请求）</option>
+              <option value="pro">坚果云专业版（每 30 分钟约 1500 次请求）</option>
+              <option value="unlimited">通用 WebDAV（Nextcloud / NAS 等，不限速）</option>
             </select>
           </label>
           <div class="span-2 sync-inline-actions">
@@ -1239,6 +1244,25 @@
           <button type="button" class="btn" id="sync-remote-merge">对比本机与云端…</button>
           <button type="button" class="btn" id="sync-remote-mirror">以本机为准整理云端…</button>
           <span class="sync-inline-status" id="sync-remote-status" role="status" aria-live="polite"></span>
+        </div>
+      </section>
+      <section class="sync-section" id="bib-rename-section" data-sync-group="integrations" hidden>
+        <h3>BibTeX 自动同步与附件重命名</h3>
+        <div class="sync-form-grid">
+          <label class="span-2">自动同步 .bib 路径<input type="text" id="sync-bib-export-path" placeholder="留空不自动导出；例如 D:\Paper\refs.bib"></label>
+          <div class="span-2 sync-inline-actions">
+            <button type="button" class="btn" id="sync-bib-choose">选择 .bib 文件…</button>
+            <button type="button" class="btn" id="sync-bib-export-now">立即导出</button>
+            <button type="button" class="btn btn-ghost" id="sync-bib-clear">清除</button>
+          </div>
+          <label class="span-2">PDF 重命名模板<input type="text" id="sync-rename-template" placeholder="{author} - {year} - {title}"></label>
+          <label class="sync-check-row span-2">
+            <input type="checkbox" id="sync-auto-rename-import">
+            <span class="sync-check-content">
+              <span class="sync-check-title">导入或元数据补全后自动按模板重命名 PDF</span>
+              <span class="sync-check-desc">可用占位符：{author} {authors3} {year} {title} {venue} {citekey}。</span>
+            </span>
+          </label>
         </div>
       </section>
       <section class="sync-section" id="translation-section" data-sync-group="integrations" hidden>

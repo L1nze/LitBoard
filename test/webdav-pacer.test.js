@@ -89,3 +89,20 @@ test('pro 档位间隔更短、预算更大', async function () {
   await pacer.acquire();
   assert.equal(clock.now() - before, 1250);
 });
+
+test('unlimited 档位无额外间隔、支持通用 WebDAV 高频同步', async function () {
+  const clock = fakeClock();
+  const saved = [];
+  const pacer = createRequestPacer({ profile: 'unlimited', now: clock.now, sleep: clock.sleep, saveState: s => saved.push(s) });
+  assert.equal(pacer.minIntervalMs, 0);
+  const before = clock.now();
+  for (let i = 0; i < 20; i++) await pacer.acquire();
+  assert.equal(clock.now() - before, 0);
+  assert.equal(pacer.stats().requests, 20);
+  assert.equal(pacer.maxPerWindow, Infinity);
+  assert.equal(saved.length, 0);
+  pacer.noteRateLimited(30);
+  await pacer.flush();
+  await assert.rejects(pacer.acquire(), { code: 'SYNC_RATE_PAUSED' });
+  assert.ok(saved.at(-1).resumeAt > clock.now());
+});

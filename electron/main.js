@@ -258,6 +258,10 @@ function createWindow() {
             const hits = await desk.agentSearchFiles({ ...bound, path: saved.attachment.path, glob: '*.md', pattern: '隔离总结' });
             if (hits.matches[0]?.line !== 1) throw new Error('Packaged file search failed');
             const reloaded = await window.litboardDesktop.loadLibrary();
+            document.querySelector('#btn-paste').click();
+            document.querySelector('#paste-area').value = '@article{lastedit,title={Last edit before close}}';
+            document.querySelector('#paste-ok').click();
+            document.querySelector('#import-folder-ok').click();
             return { written: stats.papersWritten, countAfterSave: reloaded.papers.length };
           })()`);
           result.closedCleanly = await new Promise(function (resolve) {
@@ -300,7 +304,7 @@ function createWindow() {
             title: paper && paper.title || ''
           };
         })()`);
-        result.consistent = result.paperCount === 1 && result.title === 'Lifecycle Consistency Paper' &&
+        result.consistent = result.paperCount === 2 && result.title === 'Lifecycle Consistency Paper' &&
           result.summaryRestored && result.linksRestored && result.modeRestored;
         console.log('LITBOARD_LIFECYCLE_VERIFY ' + JSON.stringify(result));
         await finishSmokeTest(result, result.consistent ? 0 : 1);
@@ -843,7 +847,6 @@ function createWindow() {
             folderImportPresent: !!window.LitFolderImport && !!document.querySelector('#more-import-folder') &&
               !!document.querySelector('#folder-empty'),
             removedSettingsAbsent: !document.querySelector('#sync-pdf-download-dir') &&
-              !document.querySelector('#sync-rename-template') && !document.querySelector('#sync-bib-export-path') &&
               !document.querySelector('#sync-proxy-prefix') && !document.querySelector('#sync-trash-days'),
             simplifiedBackupUiPresent: !!document.querySelector('#sync-backup-dir') &&
               !!document.querySelector('#sync-backup-choose') && !!document.querySelector('#sync-backup-now') &&
@@ -1234,6 +1237,14 @@ function createWindow() {
           document.querySelector('#sync-nav .sync-nav-btn[data-sync-group="integrations"]').click();
           await settle();
           const providerRows = function () { return document.querySelectorAll('#agent-provider-items .agent-provider-row'); };
+          const bibPath = document.querySelector('#sync-bib-export-path');
+          const rename = document.querySelector('#sync-rename-template');
+          const autoRename = document.querySelector('#sync-auto-rename-import');
+          const smokeBib = ${JSON.stringify(path.join(ctx.dataPathState.configDir, 'smoke-refs.bib'))};
+          bibPath.value = smokeBib;
+          rename.value = '{year}-{title}';
+          autoRename.checked = true;
+          autoRename.dispatchEvent(new Event('change', { bubbles: true }));
           const providersBefore = providerRows().length;
           document.querySelector('#agent-provider-add').click();
           await settle();
@@ -1277,6 +1288,7 @@ function createWindow() {
           // 自动保存是 600ms 防抖：等它落盘再核对配置文件（凭据按 id 合并、扁平镜像随选中项）
           await new Promise(function (resolve) { setTimeout(resolve, 900); });
           const savedAgentCfg = await window.litboardDesktop.getIntegrationConfig();
+          const bibSettingsSaved = savedAgentCfg.bibExportPath === smokeBib && savedAgentCfg.renameTemplate === '{year}-{title}' && savedAgentCfg.autoRenameOnImport;
           const savedProviders = savedAgentCfg.agentProviders || [];
           const smokeProvider = savedProviders.filter(function (p) { return p.name === 'Smoke Provider'; })[0];
           result.agentProviderEditorWorks = providerRowAdded && modelRowAdded &&
@@ -1293,8 +1305,10 @@ function createWindow() {
             syncRejections.push(String(e && e.reason && (e.reason.message || e.reason) || 'unknown'));
           };
           window.addEventListener('unhandledrejection', syncRejectionHook);
+          bibPath.value = ''; rename.value = ''; autoRename.checked = false;
           document.querySelector('#btn-sync').click();
-          await settle();
+          for (let i = 0; i < 120 && bibPath.value !== smokeBib; i++) await settle();
+          result.bibSettingsRoundTrip = bibSettingsSaved && bibPath.value === smokeBib && rename.value === '{year}-{title}' && autoRename.checked;
           document.querySelector('#sync-nav .sync-nav-btn[data-sync-group="cloud"]').click();
           await settle();
           document.querySelector('#sync-run').click();
@@ -1457,6 +1471,13 @@ function createWindow() {
               await new Promise(function (resolve) { setTimeout(resolve, 300); });
               const progAfterNext = epubApi.progress();
               const visibleAfterNext = epubApi.visibleText();
+              const lookup = visibleAfterNext.trim().split(/\\s+/)[0].slice(0, 4);
+              let searchWorks = !lookup;
+              if (lookup) {
+                const hits = await epubApi.search(lookup);
+                searchWorks = !!hits.length && await epubApi.highlightSearchMatch(hits[0]);
+                await epubApi.clearSearchHighlight();
+              }
               // 批注高亮：add 后 overlayer 应有 SVG 绘制内容
               if (lastCfi) epubApi.rendition.annotations.add('highlight', lastCfi, { id: 'smoke-epub-ann' }, null, 'lb-epub-ann', { fill: '#ffd400' });
               await new Promise(function (resolve) { setTimeout(resolve, 400); });
@@ -1477,6 +1498,7 @@ function createWindow() {
                 tocItems: tocList.length,
                 progressPercent: progAfterNext ? Math.round(progAfterNext.percent) : null,
                 visibleTextPreview: (visibleAfterNext || '').slice(0, 24),
+                searchWorks: searchWorks,
                 overlayDrawings: overlayDrawings,
                 goToResolved: !!gone
               };
@@ -2077,7 +2099,7 @@ function createWindow() {
         const epubPassed = result.epubEnginePresent === true && (!SMOKE_EPUB || (
           result.epubReader && !result.epubReader.error && result.epubReader.relocations > 0 &&
           result.epubReader.hasCfi && result.epubReader.progressPercent != null &&
-          result.epubReader.overlayDrawings >= 1 && result.epubReader.goToResolved === true));
+          result.epubReader.overlayDrawings >= 1 && result.epubReader.searchWorks && result.epubReader.goToResolved === true));
         // 划词浮层只在传入真实 PDF 的分支里量得到（需要真实文本层造选区）
         const selectionPopoverPassed = !SMOKE_PDF || result.selectionPopoverInsideReading === true;
         const passed = result.desktopBridge && result.modelLoaded && result.tablePresent && result.pdfColumnPresent &&
@@ -2131,7 +2153,7 @@ function createWindow() {
           result.topbarNarrow.overflow <= 1 && result.topbarNarrow.innerWidth <= 1090 &&
           result.responsiveLayout.every(layout => layout.docOverflow <= 1 && layout.barOverflow <= 1 &&
             layout.workspaceOverflow <= 1 && layout.buttonsVisible && layout.topSpread <= 3 && layout.viewportMatches) &&
-          result.removedSettingsAbsent && result.simplifiedBackupUiPresent &&
+          result.bibSettingsRoundTrip && result.removedSettingsAbsent && result.simplifiedBackupUiPresent &&
           result.saveLibraryWorks && result.cslVendorRender && result.quitAckWorks && result.closeRequestAckWorks && pdfPassed && pdfWritePassed && pdfTabDetailPassed && epubPassed &&
           selectionPopoverPassed;
         await finishSmokeTest(result, passed ? 0 : 1);

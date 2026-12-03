@@ -139,7 +139,12 @@ async function storeFileInto(dir, src, extHint) {
   if (path.resolve(src) === path.resolve(target)) {
     return { path: target, name: path.basename(target), unchanged: true };
   }
-  await fs.copyFile(src, target);
+  try {
+    await fs.copyFile(src, target);
+  } catch (error) {
+    try { await fs.rm(target, { force: true }); } catch (_e) {}
+    throw error;
+  }
   return { path: target, name: path.basename(target) };
 }
 
@@ -153,22 +158,26 @@ async function storeDirInto(dir, srcDir, limits) {
     try { await fs.access(target); target = path.join(dir, makeStoreKey()); } catch (error) { break; }
   }
   let files = 0, bytes = 0;
-  await fs.cp(srcDir, target, { recursive: true });
-  // 复制后统计规模（超限即整目录退回，不留半成品）
-  async function measure(current) {
-    const entries = await fs.readdir(current, { withFileTypes: true });
-    for (const entry of entries) {
-      const abs = path.join(current, entry.name);
-      if (entry.isDirectory()) { await measure(abs); continue; }
-      if (!entry.isFile()) continue;
-      files++;
-      bytes += (await fs.stat(abs)).size;
+  try {
+    await fs.cp(srcDir, target, { recursive: true });
+    // 复制后统计规模（超限即整目录退回，不留半成品）
+    async function measure(current) {
+      const entries = await fs.readdir(current, { withFileTypes: true });
+      for (const entry of entries) {
+        const abs = path.join(current, entry.name);
+        if (entry.isDirectory()) { await measure(abs); continue; }
+        if (!entry.isFile()) continue;
+        files++;
+        bytes += (await fs.stat(abs)).size;
+      }
     }
-  }
-  await measure(target);
-  if (files > maxFiles || bytes > maxBytes) {
-    await fs.rm(target, { recursive: true, force: true });
-    throw new Error('快照目录过大（>' + maxFiles + ' 个文件或 >500MB）');
+    await measure(target);
+    if (files > maxFiles || bytes > maxBytes) {
+      throw new Error('快照目录过大（>' + maxFiles + ' 个文件或 >500MB）');
+    }
+  } catch (error) {
+    try { await fs.rm(target, { recursive: true, force: true }); } catch (_e) {}
+    throw error;
   }
   return { path: target, files: files, bytes: bytes };
 }
@@ -355,7 +364,7 @@ function createIntegrations(options) {
   async function spaceReaderListing(remoteOptions) {
     const interval = Number.isFinite(injectedListingIntervalMs) && injectedListingIntervalMs >= 0
       ? injectedListingIntervalMs
-      : Math.min(PACING_PROFILES[remoteOptions && remoteOptions.pacing === 'pro' ? 'pro' : 'free'].minIntervalMs,
+      : Math.min((PACING_PROFILES[remoteOptions && remoteOptions.pacing] || PACING_PROFILES.free).minIntervalMs,
           READER_LISTING_MAX_INTERVAL_MS);
     const waitMs = readerListingLastAt + interval - Date.now();
     if (waitMs > 0) await new Promise(function (resolve) { setTimeout(resolve, waitMs); });
@@ -577,8 +586,8 @@ function createIntegrations(options) {
       nutstoreUser: raw.nutstoreUser || '',
       hasNutstorePassword: !!raw.nutstorePassword,
       nutstoreFolder: normalizeWebDavFolder(raw.nutstoreFolder, 'LitBoard'),
-      // 坚果云限流档位：免费版 600 次/30 分钟（默认，按最差情况），专业版 1500
-      nutstorePacing: raw.nutstorePacing === 'pro' ? 'pro' : 'free',
+      // WebDAV 限流档位：free（坚果云免费 600/30min）、pro（坚果云专业 1500/30min）、unlimited（通用 WebDAV）
+      nutstorePacing: raw.nutstorePacing === 'pro' || raw.nutstorePacing === 'unlimited' ? raw.nutstorePacing : 'free',
       zoteroWebDavFolder: raw.zoteroWebDavFolder || 'zotero',
       zoteroDataDir: raw.zoteroDataDir || '',
       translatorProvider: translators[raw.translatorProvider] ? raw.translatorProvider : DEFAULT_TRANSLATOR,
@@ -594,6 +603,7 @@ function createIntegrations(options) {
       pdfCacheDir: String(raw.pdfCacheDir || '').trim(),
       pdfDownloadDir: String(raw.pdfDownloadDir || '').trim(),
       renameTemplate: String(raw.renameTemplate || ''),
+      autoRenameOnImport: raw.autoRenameOnImport === true,
       proxyPrefix: String(raw.proxyPrefix || ''),
       trashRetentionDays: raw.trashRetentionDays == null ? null : Number(raw.trashRetentionDays),
       autoWriteBack: raw.autoWriteBack == null ? null : raw.autoWriteBack === true,
@@ -635,9 +645,9 @@ function createIntegrations(options) {
       nutstoreUser: String(input.nutstoreUser != null ? input.nutstoreUser : current.nutstoreUser || '').trim(),
       nutstorePassword: input.nutstorePassword ? encrypt(String(input.nutstorePassword)) : current.nutstorePassword || '',
       nutstoreFolder: normalizeWebDavFolder(input.nutstoreFolder != null ? input.nutstoreFolder : current.nutstoreFolder, 'LitBoard'),
-      nutstorePacing: input.nutstorePacing === 'pro' || input.nutstorePacing === 'free'
+      nutstorePacing: input.nutstorePacing === 'pro' || input.nutstorePacing === 'free' || input.nutstorePacing === 'unlimited'
         ? input.nutstorePacing
-        : (current.nutstorePacing === 'pro' ? 'pro' : 'free'),
+        : (current.nutstorePacing === 'pro' || current.nutstorePacing === 'unlimited' ? current.nutstorePacing : 'free'),
       zoteroWebDavFolder: String(input.zoteroWebDavFolder != null ? input.zoteroWebDavFolder : current.zoteroWebDavFolder || 'zotero')
         .trim().replace(/^\/+|\/+$/g, '') || 'zotero',
       zoteroDataDir: String(input.zoteroDataDir != null ? input.zoteroDataDir : current.zoteroDataDir || '').trim(),
@@ -655,6 +665,7 @@ function createIntegrations(options) {
       pdfCacheDir: String(input.pdfCacheDir != null ? input.pdfCacheDir : current.pdfCacheDir || '').trim(),
       pdfDownloadDir: String(input.pdfDownloadDir != null ? input.pdfDownloadDir : current.pdfDownloadDir || '').trim(),
       renameTemplate: String(input.renameTemplate != null ? input.renameTemplate : current.renameTemplate || '').trim(),
+      autoRenameOnImport: input.autoRenameOnImport != null ? input.autoRenameOnImport === true : current.autoRenameOnImport === true,
       proxyPrefix: String(input.proxyPrefix != null ? input.proxyPrefix : current.proxyPrefix || '').trim(),
       trashRetentionDays: input.trashRetentionDays != null ? Math.max(0, Math.min(3650, Number(input.trashRetentionDays) || 0)) : current.trashRetentionDays,
       autoWriteBack: input.autoWriteBack != null ? input.autoWriteBack === true : current.autoWriteBack,
@@ -1645,9 +1656,8 @@ function createIntegrations(options) {
       const response = await request(folderUrl, {
         method: 'PROPFIND',
         headers: Object.assign({
-          Depth: '1', 'Content-Type': 'application/xml; charset=utf-8',
-          Range: 'rows=' + start + '-' + (start + PROPFIND_PAGE_SIZE - 1)
-        }, remoteOptions.headers),
+          Depth: '1', 'Content-Type': 'application/xml; charset=utf-8'
+        }, remoteOptions.pacing === 'unlimited' ? {} : { Range: 'rows=' + start + '-' + (start + PROPFIND_PAGE_SIZE - 1) }, remoteOptions.headers),
         body: PROPFIND_BODY
       });
       throwIfWebDavRateLimited(response);
@@ -1664,7 +1674,8 @@ function createIntegrations(options) {
       if (parsed === null) return null;
       let fresh = 0;
       parsed.files.forEach(function (etag, name) { if (!files.has(name)) { files.set(name, etag); fresh++; } });
-      parsed.folders.forEach(function (name) { folders.add(name); });
+      parsed.folders.forEach(function (name) { if (!folders.has(name)) { folders.add(name); fresh++; } });
+      if (remoteOptions.pacing === 'unlimited') return { files, folders };
       // 不足一页 = 最后一页；fresh=0 = 服务器忽略 Range 一次性给全（或分页停滞）
       const entries = verifyListing ? (pageBody.match(/<(?:[A-Za-z_][\w.-]*:)?response\b/gi) || []).length : parsed.files.size + parsed.folders.length;
       if (entries < PROPFIND_PAGE_SIZE) return { files: files, folders: folders };
@@ -1804,7 +1815,7 @@ function createIntegrations(options) {
       folderUrl: folderUrl,
       fileUrl: joinUrl(folderUrl, 'litboard-library.json'),
       attachmentsUrl: joinUrl(folderUrl, 'attachments'),
-      pacing: (supplied.nutstorePacing != null ? supplied.nutstorePacing : raw.nutstorePacing) === 'pro' ? 'pro' : 'free'
+      pacing: (function (v) { return v === 'pro' || v === 'unlimited' ? v : 'free'; })(supplied.nutstorePacing != null ? supplied.nutstorePacing : raw.nutstorePacing)
     };
   }
 

@@ -19,7 +19,8 @@
 
 const PACING_PROFILES = {
   free: { maxPerWindow: 600, minIntervalMs: 3100 },
-  pro: { maxPerWindow: 1500, minIntervalMs: 1250 }
+  pro: { maxPerWindow: 1500, minIntervalMs: 1250 },
+  unlimited: { maxPerWindow: Infinity, minIntervalMs: 0 }
 };
 const WINDOW_MS = 30 * 60 * 1000;
 /** 尾部保留配额：预算耗尽前停下，给库 JSON 终写 + 写后校验 + 配置同步 +
@@ -36,7 +37,7 @@ function loadPacingValue(value) {
 
 function createRequestPacer(pacerOptions) {
   const opts = pacerOptions || {};
-  const profile = opts.profile === 'pro' ? PACING_PROFILES.pro : PACING_PROFILES.free;
+  const profile = PACING_PROFILES[opts.profile] || PACING_PROFILES.free;
   const maxPerWindow = Number.isFinite(opts.maxPerWindow) && opts.maxPerWindow > 0
     ? Math.floor(opts.maxPerWindow) : profile.maxPerWindow;
   const minIntervalMs = Number.isFinite(opts.minIntervalMs) && opts.minIntervalMs >= 0
@@ -47,6 +48,7 @@ function createRequestPacer(pacerOptions) {
   const saveState = opts.saveState || null;
 
   let state = null;
+  let unpacedRequests = 0;
   let loaded = null;
   let lastPersist = Promise.resolve();
   // acquire 串行链：窗口判定与间隔等待不会交错；前一次暂停不影响后续排队。
@@ -91,6 +93,7 @@ function createRequestPacer(pacerOptions) {
     await ensureState();
     prune();
     if (state.resumeAt > now()) throw pauseError('窗口恢复中', state.resumeAt);
+    if (maxPerWindow === Infinity && !minIntervalMs) { unpacedRequests++; return; }
     if (state.requests.length >= maxPerWindow - TAIL_RESERVE) {
       // 滚动窗口：最老请求滑出窗口的时刻即额度恢复时刻。
       const resumeAt = (state.requests[0] || now()) + WINDOW_MS + 5000;
@@ -133,11 +136,11 @@ function createRequestPacer(pacerOptions) {
     noteRateLimited: noteRateLimited,
     /** 等待最后一次状态落盘完成（暂停返回前调用，保证 resumeAt 已持久化） */
     flush: async function () { await lastPersist; },
-    profile: opts.profile === 'pro' ? 'pro' : 'free',
+    profile: opts.profile === 'unlimited' || opts.profile === 'pro' ? opts.profile : 'free',
     maxPerWindow: maxPerWindow,
     minIntervalMs: minIntervalMs,
     stats: function () {
-      return { requests: state ? state.requests.length : 0, resumeAt: state ? state.resumeAt : 0 };
+      return { requests: unpacedRequests || (state ? state.requests.length : 0), resumeAt: state ? state.resumeAt : 0 };
     }
   };
 }

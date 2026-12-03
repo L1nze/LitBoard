@@ -169,6 +169,7 @@
         }
         persistedSignatures = (result && result.signatures) || nextSignatures;
         refreshBase(workspace, oldBase);
+        if (options.onSaved) options.onSaved(workspace.papers);
         if (!skipSync) options.scheduleSync();
         return true;
       }).catch(function (error) {
@@ -191,6 +192,7 @@
         options.localStorage.setItem(options.storeKey, JSON.stringify(workspace));
         persistedSignatures = model.workspaceSignatures(workspace);
         refreshBase(workspace, oldBase);
+        if (options.onSaved) options.onSaved(workspace.papers);
         if (!skipSync) options.scheduleSync();
       } catch (error) {
         ok = false;
@@ -278,6 +280,7 @@
       if (desktop && desktop.replaceLibrary) {
         return desktop.replaceLibrary(payload()).then(function () {
           confirmCurrent();
+          if (options.onSaved) options.onSaved(options.state.papers);
           return true;
         });
       }

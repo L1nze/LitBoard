@@ -50,7 +50,7 @@ test('nested folder import keeps PDF and other document attachments, reuses fold
       saves++;
       return { added, merged, addedIds: papers.map(p => p.id), matches: [] };
     },
-    save() { saves++; }, waitForLocalSave: async () => true,
+    save() { saves++; }, waitForLocalSave: async () => true, finishImportedPdfs: async () => {},
     renderAll() {}, renderFolders() {}, selectFolder() {}, toast(message) { messages.push(message); },
     setTimeout, clearTimeout,
     backfillPdfFingerprints: async () => {}, queueImportedPdfIndex() {}, refreshFolderJournalRanks() {}
@@ -123,7 +123,7 @@ test('folder and document previews appear before the single final save', async (
     attachmentUid: (() => { let n = 0; return () => 'a' + ++n; })(),
     parsePdfEntries: async () => [], storeImportedPdfFiles: async () => {},
     addPapers(papers) { state.papers.push(...papers); saves++; return { added: papers.length, merged: 0, addedIds: [], matches: [] }; },
-    save() { saves++; }, waitForLocalSave: async () => true,
+    save() { saves++; }, waitForLocalSave: async () => true, finishImportedPdfs: async () => {},
     selectFolder() { views.push(state.folders.map(f => f.name)); },
     renderFolders() { views.push(state.folders.map(f => f.name)); },
     renderAll() {}, toast() {}, backfillPdfFingerprints: async () => {},

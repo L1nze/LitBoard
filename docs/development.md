@@ -12,11 +12,13 @@ Node 下限、应用与工具版本以 [package.json](../package.json) 为准。
 | `npm test` / `npm run lint` | Node 测试 / 静态检查 |
 | `npm run smoke` | 自动创建隔离目录的功能冒烟 |
 | `npm run smoke:lifecycle` | 写入、真实关闭、重启校验 |
-| `npm run perf` | 性能基准 |
+| `npm run perf -- --rounds 5 --size 10000` | 每轮在新建隔离库测启动、读取和保存 |
 | `npm run diag:word` | Word 桥诊断 |
 | `npm run dist:nobump` | 按当前版本打包；发版见[发布流程](releasing.md) |
 | `npm run pack-extension` | 打包浏览器扩展 |
 | `npm run check-translators` | 手动检查 translator 漂移 |
+
+MCP 客户端使用 `node scripts/mcp-server.js` 连接 stdio。CLI 示例为 `node scripts/mcp-server.js --cli search_papers`。默认只读打开当前文献库，可用 `--data-dir` 指定已有库目录。SQLite 在 WAL 模式下可能创建 `-wal`、`-shm` 协调文件。
 
 ## 实现边界
 
