@@ -5,7 +5,12 @@
 $projectDir = Split-Path -Parent $PSScriptRoot
 $packageFile = Join-Path $projectDir 'package.json'
 $lockFile = Join-Path $projectDir 'package-lock.json'
-$lockSha256 = (Get-FileHash -LiteralPath $lockFile -Algorithm SHA256).Hash
+$lockHasher = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $lockSha256 = [BitConverter]::ToString($lockHasher.ComputeHash([IO.File]::ReadAllBytes($lockFile))).Replace('-', '')
+} finally {
+  $lockHasher.Dispose()
+}
 $pkg = Get-Content -LiteralPath $packageFile -Raw | ConvertFrom-Json
 $electronVersion = $pkg.devDependencies.electron
 $builderVersion = $pkg.devDependencies.'electron-builder'
