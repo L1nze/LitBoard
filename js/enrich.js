@@ -31,7 +31,7 @@
 
   /** DOI 清洗：剥掉 https://dx.doi.org/ 一类前缀，留裸 DOI（空串表示没有） */
   function cleanDoi(doi) {
-    return String(doi || '').replace(/^(https?:\/\/)?(dx\.)?doi\.org\//i, '').trim();
+    return String(doi || '').trim().replace(/^(?:doi:\s*|(?:https?:\/\/)?(?:dx\.)?doi\.org\/)/i, '').trim();
   }
 
   /**
@@ -138,7 +138,7 @@
       openalexId: w.id || '',
       enrichedAt: new Date().toISOString()
     };
-    var abs = invertedToText(w.abstract_inverted_index);
+    var abs = invertedToText(w.abstract_inverted_index) || (typeof w.abstract === 'string' && w.abstract.trim());
     if (abs) patch.abstract = abs;
     if (w.publication_year) patch.year = w.publication_year;
     if (w.doi) patch.doi = String(w.doi).replace(/^https?:\/\/doi\.org\//i, '');
@@ -155,7 +155,7 @@
     else if (w.best_oa_location && w.best_oa_location.pdf_url) patch.oaUrl = w.best_oa_location.pdf_url;
     if (Array.isArray(w.authorships) && w.authorships.length) {
       patch.authorsFromApi = w.authorships.map(function (a) {
-        return (a.author && a.author.display_name) || '';
+        return String(a?.author?.display_name || '').trim();
       }).filter(Boolean);
     }
     if (w.title) patch.titleFromApi = w.title;
@@ -237,7 +237,7 @@
     if (w.openAccessPdf && w.openAccessPdf.url) patch.oaUrl = w.openAccessPdf.url;
     if (w.externalIds && w.externalIds.DOI) patch.doi = w.externalIds.DOI;
     if (Array.isArray(w.authors) && w.authors.length) {
-      patch.authorsFromApi = w.authors.map(function (a) { return a.name || ''; }).filter(Boolean);
+      patch.authorsFromApi = w.authors.map(function (a) { return String(a?.name || '').trim(); }).filter(Boolean);
     }
     if (w.title) patch.titleFromApi = w.title;
     return patch;
@@ -283,7 +283,7 @@
     if (Array.isArray(m.ISBN) && m.ISBN[0]) patch.isbn = m.ISBN[0];
     if (Array.isArray(m.author) && m.author.length) {
       patch.authorsFromApi = m.author.map(function (a) {
-        return ((a.given || '') + ' ' + (a.family || '')).trim();
+        return a && (a.name || [a.given, a.family].filter(Boolean).join(' ')).trim();
       }).filter(Boolean);
     }
     if (m.title && m.title[0]) patch.titleFromApi = m.title[0];
@@ -329,7 +329,7 @@
       var prov = PROVIDERS[i++];
       if (isDown(prov.name)) return next();
       return call(prov).then(function (patch) {
-        if (patch) { patch.source = prov.name; return patch; }
+        if (patch) { patch.source = patch.source || prov.name; return patch; }
         hadCleanMiss = true;
         return next();
       }).catch(function (err) {
@@ -341,16 +341,38 @@
     return next();
   }
 
+  /** 判断 DOI 查回的作者、摘要是否已能补齐。 */
+  function needsDoiFields(paper, patch) {
+    if (!paper.authors?.length && !patch.authorsFromApi?.length) return true;
+    return (!String(paper.abstract || '').trim() || !!window.LitModel.abstractPreviewStatus(paper)) &&
+      !window.LitModel.canCompleteAbstract(paper, patch.abstract);
+  }
+
+  /** 保留先到的有效字段并记录被引数的来源。 */
+  function mergeDoiPatch(paper, target, patch, source) {
+    if (!target.source) target.source = source;
+    if (target.citations == null && patch.citations != null) target.citationSource = source;
+    Object.keys(patch).forEach(function (field) {
+      if (field === 'abstract' && !window.LitModel.canCompleteAbstract(paper, patch.abstract)) return;
+      if (field === 'authorsFromApi' && !patch.authorsFromApi?.length) return;
+      if (target[field] == null || target[field] === '') target[field] = patch[field];
+    });
+  }
+
   function byDoi(doi, skipOpenAlex, opts) {
-    var clean = cleanDoi(doi);
-    var signal = opts && opts.signal;
+    var clean = cleanDoi(doi), signal = opts && opts.signal;
     if (!clean) return Promise.resolve(null);
+    var paper = opts && opts.paper, combined = { matchedDoi: clean };
+    if (paper && opts.batchPatch) mergeDoiPatch(paper, combined, opts.batchPatch, 'OpenAlex');
     return tryProviders(function (p) {
-      // skipOpenAlex：批量端点已确认 miss 的 DOI 不再单发 OpenAlex 查询；
-      // 返回 null 走「干净未命中」语义，续查下一数据源（S2 / Crossref 可能仍有）
       if (skipOpenAlex && p.name === 'OpenAlex') return Promise.resolve(null);
-      return p.byDoi(clean, signal);
-    }, signal);
+      return p.byDoi(clean, signal).then(function (patch) {
+        if (!patch || (patch.doi && cleanDoi(patch.doi).toLowerCase() !== clean.toLowerCase())) return null;
+        if (!paper) return patch;
+        mergeDoiPatch(paper, combined, patch, p.name);
+        return needsDoiFields(paper, combined) ? null : combined;
+      });
+    }, signal).then(function (patch) { return patch || (combined.source ? combined : null); });
   }
 
   function byTitle(title, opts) {
@@ -370,6 +392,9 @@
    * opts.signal：端到端取消——abort 后在飞请求经跨进程通道中止，链条立即以
    * aborted 拒绝（enrichBatch 内会收敛为该条未命中，不中断整批）。 */
   function enrichPaper(paper, opts) {
+    if (paper.doi && opts && opts.fillMissing) {
+      return byDoi(paper.doi, opts.skipOaDoi, Object.assign({}, opts, { paper: paper }));
+    }
     var titleReady = byTitle(paper.title, opts);
     titleReady.catch(function () {}); // DOI 命中时标题结果作废——防悬挂拒绝漏成 unhandledRejection
     if (!paper.doi) return titleReady;
@@ -441,11 +466,12 @@
               var paper = chunk[k];
               var key = cleanDoi(paper.doi).toLowerCase();
               var patch = map ? workToPatch(map[key]) : null;
-              if (patch) {
+              if (patch && !(ctl && ctl.fillMissing && needsDoiFields(paper, patch))) {
                 patch.source = 'OpenAlex';
+                patch.matchedDoi = key;
                 settle(paper, patch);
               } else {
-                if (map) state.batchMissed[key] = true; // 仅有效 envelope 下的 miss 才算数
+                if (map) state.batchMissed[key] = patch || true;
                 state.pending.push(paper);
               }
             }
@@ -462,11 +488,13 @@
       return Promise.resolve().then(nextChunk).then(function () { return state; });
     }
 
-    function enrichOne(paper, skipOaDoi) {
-      return enrichPaper(paper, { skipOaDoi: skipOaDoi, signal: runSignal })
+    function enrichOne(paper, batchResult) {
+      var opts = { skipOaDoi: !!batchResult, batchPatch: batchResult === true ? null : batchResult,
+        fillMissing: ctl && ctl.fillMissing, signal: runSignal };
+      return enrichPaper(paper, opts)
         .catch(function (err) {
           if (err && err.message === 'rate-limited') {
-            return delay(3000).then(function () { return enrichPaper(paper, { skipOaDoi: skipOaDoi, signal: runSignal }); })
+            return delay(3000).then(function () { return enrichPaper(paper, opts); })
               .catch(function () { return null; });
           }
           return null;
@@ -477,8 +505,8 @@
       return waitWhilePaused().then(function () {
         if ((ctl && ctl.aborted) || cursor >= queue.length) return undefined;
         var paper = queue[cursor++];
-        var skip = !!batchMissed[cleanDoi(paper.doi).toLowerCase()];
-        return enrichOne(paper, skip).then(function (patch) {
+        var batchResult = batchMissed[cleanDoi(paper.doi).toLowerCase()];
+        return enrichOne(paper, batchResult).then(function (patch) {
           settle(paper, patch);
           return delay(250).then(function () { return worker(queue, batchMissed); });
         });

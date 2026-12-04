@@ -141,6 +141,27 @@
     return out;
   }
 
+  var clippedEnding = /(?:…+|\.{3,})\s*$/;
+
+  /** 区分原文仍匹配的采集预览和旧条目的疑似截断。 */
+  function abstractPreviewStatus(paper) {
+    var current = text(paper && paper.abstract);
+    if (!current.trim()) return '';
+    if (paper.sourceMeta && paper.sourceMeta.abstractPreview === current) return 'known';
+    return clippedEnding.test(current) ? 'suspected' : '';
+  }
+
+  /** 核对完整候选与旧预览原文或截断前缀。 */
+  function canCompleteAbstract(paper, candidate, capturedPreview) {
+    var current = text(paper.abstract), next = typeof candidate === 'string' ? candidate.trim() : '';
+    if (!next || clippedEnding.test(next)) return false;
+    if (!current.trim() || current === capturedPreview || abstractPreviewStatus(paper) === 'known') return true;
+    if (!clippedEnding.test(current)) return false;
+    var prefix = current.replace(clippedEnding, '').trim().replace(/\s+/g, ' ');
+    var full = next.replace(/\s+/g, ' ');
+    return prefix.length >= 8 && full.length > prefix.length && full.startsWith(prefix);
+  }
+
   /* ---- 结构化创作者（v12）：creators 为权威，authors 为兼容投影 ---- */
   // 机构名线索：无逗号多词名命中此类词时整体保留为机构，不按"末词为姓"拆分
   var ORG_NAME_HINTS = /(university|institute|institut|college|academy|hospital|corporation|company|\binc\b|\bltd\b|\bllc\b|association|society|committee|commission|organization|organisation|consortium|department|division|group|center|centre|laborator|council|bureau|agency|foundation|press|大学|学院|研究院|研究所|协会|委员会|学会|公司|集团|中心|医院|出版社|实验室)/i;
@@ -185,6 +206,17 @@
     });
     return out;
   }
+  /** 补入缺失作者并保留既有创作者角色。 */
+  function fillMissingAuthors(paper, names) {
+    var creators = normalizeCreators(paper.creators);
+    if (creators.length ? authorsFromCreators(creators).length : stringList(paper.authors).length) return false;
+    var authors = normalizeCreators(names);
+    if (!authors.length) return false;
+    paper.creators = creators.concat(authors);
+    paper.authors = authorsFromCreators(paper.creators);
+    return true;
+  }
+
   function creatorDisplayName(c) {
     if (c.name) return c.name;
     if (c.family && c.given) return c.family + ', ' + c.given;
@@ -946,6 +978,9 @@
     normalizeAttachment: normalizeAttachment,
     attachmentKindForFile: attachmentKindForFile,
     normalizeSourceMeta: normalizeSourceMeta,
+    abstractPreviewStatus: abstractPreviewStatus,
+    canCompleteAbstract: canCompleteAbstract,
+    fillMissingAuthors: fillMissingAuthors,
     sourceLibraryId: sourceLibraryId,
     normalizeCreators: normalizeCreators,
     parseCreatorName: parseCreatorName,

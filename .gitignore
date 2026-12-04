@@ -131,4 +131,6 @@ docs/assets/gif/*.mp4
 !test/cloud-mirror.test.js
 
 !test/mcp-library.test.js
+!test/mcp-window.test.js
+!test/mcp-reading.test.js
 !test/auto-export-rename.test.js

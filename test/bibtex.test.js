@@ -70,3 +70,22 @@ test('BibTeX import preserves unmapped extras and local PDF file attachments', f
   assert.match(output, /eprint = \{1234\.5678\}/);
   assert.match(output, /keywords = \{dedupe, import\}/);
 });
+
+test('BibTeX export keeps the entry key authoritative and normalizes names and article pages', function () {
+  const paper = LitBib.entryToPaper(LitBib.parse(`@article{li2024,
+    title = {Physics-Informed Neural Operator},
+    author = {Li, Zongyi and Chang, Fu\u2010Kuo},
+    pages = {111799-111799},
+    citationkey = {li2024c},
+    eprint = {1234.5678}
+  }`)[0]);
+  const output = LitBib.paperToBibtex(paper);
+  // citationkey 字段与条目键冲突：只认条目键
+  assert.match(output, /^@article\{li2024,/);
+  assert.doesNotMatch(output, /citationkey/);
+  assert.match(output, /eprint = \{1234\.5678\}/);
+  // 文章号类论文的 N-N 页码收敛为 N
+  assert.match(output, /pages = \{111799\}/);
+  // 人名里的 U+2010 归一为 ASCII 连字符
+  assert.match(output, /author = \{Li, Zongyi and Chang, Fu-Kuo\}/);
+});

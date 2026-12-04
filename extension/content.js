@@ -6,7 +6,8 @@
 
   function meta(names) {
     for (var i = 0; i < names.length; i++) {
-      var el = document.querySelector('meta[name="' + names[i] + '"], meta[property="' + names[i] + '"]');
+      var el = document.querySelector('meta[name="' + names[i] + '"], meta[property="' + names[i] + '"]') ||
+        document.querySelector('meta[name="' + names[i] + '" i], meta[property="' + names[i] + '" i]');
       if (el && el.content) return el.content.trim();
     }
     return '';
@@ -192,17 +193,66 @@
     return meta;
   }
 
+  /** 读取页面中的各个 JSON-LD 脚本。 */
+  function readJsonLd() {
+    var records = [];
+    document.querySelectorAll('script[type="application/ld+json"]').forEach(function (script) {
+      try { records.push(JSON.parse(script.textContent)); } catch (e) { /* 其它脚本仍可用 */ }
+    });
+    return records;
+  }
+
+  /** 读取同名元标签的全部非空值。 */
+  function metas(name) {
+    return Array.from(document.querySelectorAll('meta[name="' + name + '" i], meta[property="' + name + '" i]'))
+      .map(function (el) { return el.content.trim(); }).filter(Boolean);
+  }
+
+  /** 选择文章摘要，并记录社交描述的原文。 */
+  function selectAbstract(result, article) {
+    var clipped = function (s) { return /(?:…|\.{3})\s*$/.test(s); };
+    var social = meta(['og:description', 'description']);
+    var strong = [meta(['citation_abstract']), meta(['dcterms.abstract', 'dc.abstract']),
+      article && article.abstract, meta(['dc.description']), result.abstract, article && article.description].filter(Boolean);
+    var complete = strong.find(function (s) { return !clipped(s); });
+    result.abstract = complete || strong[0] || social;
+    result.abstractFromArticle = !!complete;
+    var preview = !complete && result.abstract === article?.description ? result.abstract : social;
+    if (preview && preview !== complete && preview.length <= 2000) result.sourceMeta = { abstractPreview: preview };
+  }
+
+  /** 只从文章标题区读取唯一显式 DOI。 */
+  function doiFromHeading(heading) {
+    var header = heading?.closest?.('header, [class*="article-header"], .article__header');
+    var labeled = /(?:\bdoi\s*[:：]\s*|https?:\/\/(?:dx\.)?doi\.org\/)(10\.\d{4,9}\/[^\s<>"?#]+)/ig;
+    var text = elText(header) || elText(heading);
+    var links = Array.from(header?.querySelectorAll?.('a[href*="doi.org/10."]') || [], a => a.href);
+    var ids = uniqueStrings(Array.from((text + ' ' + links.join(' ')).matchAll(labeled), m => cleanDoi(m[1])));
+    return ids.length === 1 ? ids[0] : '';
+  }
+
   function extractGeneric() {
+    var nodes = readJsonLd();
+    var translators = window.LitTranslators;
+    var canonical = document.querySelector('link[rel="canonical"]');
+    var pageUrl = canonical && canonical.href || meta(['og:url']) || location.href;
+    var doiMeta = meta(['citation_doi', 'prism.doi', 'bepress_citation_doi', 'dc.identifier.doi', 'dc.identifier']);
+    var heading = document.querySelector('article h1, main h1') || document.querySelector('h1');
+    var headerDoi = doiFromHeading(heading);
+    var doi = translators?.articleDoi ? translators.articleDoi([doiMeta, headerDoi, pageUrl, location.href]) : cleanDoi(doiMeta || headerDoi);
+    var title = meta(['citation_title', 'dc.title']);
+    var article = translators?.articleMetadata && translators.articleMetadata(nodes, { doi: doi, url: location.href, canonical: pageUrl,
+      titles: title ? [title] : [meta(['og:title']), elText(heading), document.title] });
     var result = {
-      doi: cleanDoi(meta(['citation_doi', 'dc.identifier', 'prism.doi', 'bepress_citation_doi'])),
-      title: meta(['citation_title', 'dc.title', 'og:title']) || document.title || '',
+      doi: doi || article && article.doi || '',
+      title: title || article && article.title || meta(['og:title']) || document.title || '',
       pdfUrl: meta(['citation_pdf_url', 'citation_fulltext_pdf_url']),
       url: location.href,
-      authors: Array.prototype.slice.call(document.querySelectorAll('meta[name="citation_author"]'))
-        .map(function (el) { return el.content.trim(); }).filter(Boolean).slice(0, 50)
+      authors: [metas('citation_author'), metas('dc.creator'), article && article.authors]
+        .find(function (names) { return names && names.length; }) || []
     };
-    // 详情页判定：带 citation_* 强 meta 的页面（区别于搜索结果/列表页）
-    result.detailPage = !!meta(['citation_doi', 'citation_title', 'prism.doi', 'bepress_citation_doi']);
+    result.authors = uniqueStrings(result.authors).slice(0, 50);
+    result.detailPage = !!article || !!meta(['citation_doi', 'citation_title', 'prism.doi', 'bepress_citation_doi']);
     // 期刊/会议与卷期页（Highwire + PRISM + DC 都顺手读）
     result.venue = meta(['citation_journal_title', 'citation_conference_title', 'prism.publicationName', 'dc.source']);
     result.volume = meta(['citation_volume', 'prism.volume']);
@@ -215,7 +265,6 @@
     var yearMatch = String(dateRaw).match(/(\d{4})/);
     if (yearMatch) result.year = yearMatch[1];
     result.issn = meta(['citation_issn', 'prism.issn', 'dc.identifier_issn']);
-    result.abstract = meta(['citation_abstract', 'og:description', 'description']);
     // 关键词 → 标签（citation_keywords 可能出现多次，也兼容逗号/分号分隔的单条）
     var keywordEls = document.querySelectorAll('meta[name="citation_keywords"], meta[name="dc.subject"]');
     var keywords = [];
@@ -228,33 +277,27 @@
       var arxiv = location.href.match(/arxiv\.org\/abs\/(\d{4}\.\d{4,5})/i);
       if (arxiv) result.doi = '10.48550/arXiv.' + arxiv[1];
     }
-    // DOI 正则兜底（页面前 2 万字符）
-    if (!result.doi && document.body) {
-      var m = document.body.innerText.slice(0, 20000).match(/\b10\.\d{4,9}\/[^\s"'<>]{4,80}/);
-      if (m) result.doi = cleanDoi(m[0]);
-    }
-    result = applyTranslator(result);
+    result = applyTranslator(result, nodes, article);
+    selectAbstract(result, article);
     if (/(^|\.)cnki\.net$/i.test(location.hostname)) result.venue = cleanCnkiVenue(result.venue);
     return result;
   }
 
   /** 阶段五：专用 translator 优先补字段；命中但解析失败时透传原因（popup 展示），再走通用兜底 */
-  function applyTranslator(result) {
+  function applyTranslator(result, nodes, article) {
     if (!window.LitTranslators) return result;
     try {
       var tResult = window.LitTranslators.runTranslators({
         url: function () { return location.href; },
         meta: function (name) { return meta([name]); },
-        metas: function (name) {
-          return Array.prototype.slice.call(document.querySelectorAll('meta[name="' + name + '"], meta[property="' + name + '"]'))
-            .map(function (el) { return el.content.trim(); }).filter(Boolean);
-        },
+        metas: metas,
         attr: function (selector, attrName) {
           var el = document.querySelector(selector);
           return el ? String(el.getAttribute(attrName) || '') : '';
         },
         text: function (selector) { return elText(document.querySelector(selector)); },
-        jsonld: function () { return []; }
+        article: article || null,
+        jsonld: function () { return nodes; }
       });
       if (!tResult || !tResult.report) return result;
       if (tResult.report.translator) result.sourceType = 'translator:' + tResult.report.translator;

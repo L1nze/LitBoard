@@ -1,6 +1,6 @@
 {
   "name": "litboard",
-  "version": "1.0.27",
+  "version": "1.0.29",
   "description": "本地优先的个人文献阅读仪表盘",
   "main": "electron/main.js",
   "author": "LitBoard",
@@ -32,6 +32,9 @@
     "electron-builder": "26.15.3",
     "eslint": "^10.10.0"
   },
+  "overrides": {
+    "tar": "8.1.2"
+  },
   "build": {
     "appId": "com.litboard.desktop",
     "productName": "LitBoard",
@@ -61,7 +64,8 @@
       "vendor/litgraph/**/*.node",
       "vendor/ripgrep/rg.exe",
       "scripts/mcp-server.js",
-      "electron/mcp-core.js",
+      "electron/mcp-*.js",
+      "electron/fulltext-*.js",
       "electron/db.js",
       "electron/data-paths.js",
       "js/bibtex.js",
@@ -73,7 +77,12 @@
     "extraResources": [
       {
         "from": "extension",
-        "to": "extension"
+        "to": "extension",
+        "filter": ["**/*", "!js/translators.js"]
+      },
+      {
+        "from": "js/translators.js",
+        "to": "extension/js/translators.js"
       }
     ],
     "win": {

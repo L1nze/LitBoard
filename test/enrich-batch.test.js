@@ -8,7 +8,7 @@ const vm = require('node:vm');
 
 const root = path.join(__dirname, '..');
 
-function loadEnrichModule() {
+function loadEnrichModule(respond) {
   const calls = [];
   const context = {
     URL,
@@ -16,9 +16,11 @@ function loadEnrichModule() {
     Promise,
     localStorage: { getItem: function () { return ''; } },
     window: {
+      LitModel: require('../js/model'),
       litboardDesktop: {
         fetchJson: function (url) {
           calls.push(url);
+          if (respond) return respond(url);
           // 一律命中 OpenAlex：每篇一次请求、立即返回最小 work 对象
           if (String(url).indexOf('api.openalex.org') !== -1) {
             return Promise.resolve({ status: 200, ok: true, data: { id: 'W1', cited_by_count: 3 } });
@@ -101,6 +103,88 @@ test('enrichBatch 暂停中也能中断：wake 释放暂停门后按 aborted 退
   ctl.wake();                  // 不唤醒会永远挂起——这条测试同时是挂起回归
   const results = await promise;
   assert.ok(results.length > 0 && results.length < 6);
+});
+
+/** 运行真实手动入口及其异步写回，网络由夹具提供。 */
+function manualView(papers, respond) {
+  const model = require('../js/model');
+  const { enrich, calls } = loadEnrichModule(respond);
+  const state = { papers: papers.map(p => model.normalizePaper(p)) };
+  const source = fs.readFileSync(path.join(root, 'js/app.js'), 'utf8');
+  let finish;
+  const finished = new Promise(resolve => { finish = resolve; });
+  const context = vm.createContext({ state, window: { LitModel: model, LitEnrich: enrich }, uid: () => 'new',
+    localStorage: {}, T: s => s, $: () => null, save() {}, renderAll() {}, openDrawer() {},
+    getById: id => state.papers.find(p => p.id === id), drawerId: '', drawerEnriching: false,
+    toast(s) { if (/完成|已补全|已完整/.test(s)) finish(); } });
+  vm.runInContext(source.slice(source.indexOf('  var enrichLedger'), source.indexOf('  // ---------- 导出 ----------')), context);
+  vm.runInContext(source.slice(source.indexOf('    function enrichDrawerPaper('), source.indexOf("    $('#d-fetch-pdf').addEventListener")), context);
+  return { context, finished, calls, state };
+}
+
+test('手动批量按 DOI 补缺作者和预览，不查询完整条目或错用标题命中', async () => {
+  const base = { title: 'Paper title', citations: 0, venue: 'Journal', abstract: 'Complete local abstract.' };
+  const partial = { ...base, id: 'p1', doi: '10.1234/one', creators: [{ creatorType: 'editor', name: 'Editor' }] };
+  const old = { ...base, id: 'p2', doi: '10.1234/two', authors: ['Local'], abstract: 'A label teaser…',
+    sourceMeta: { abstractPreview: 'A label teaser…', importKey: 57 } };
+  const complete = { ...base, id: 'p3', doi: '10.1234/done', authors: ['Local'] };
+  const api = async url => {
+    if (url.includes('?filter=doi:')) return { ok: true, status: 200, data: { results: [partial, old].map(p => ({
+      doi: p.doi, title: p.title, biblio: { volume: '4' }, cited_by_count: 10 })) } };
+    if (url.includes('crossref')) return { ok: true, status: 200, data: { message: { DOI: decodeURIComponent(url.split('/works/')[1]),
+      author: [{ given: 'First', family: 'Author' }], abstract: '<jats:p>A full registry abstract.</jats:p>' } } };
+    return { ok: false, status: 404 };
+  };
+  const { context, finished, calls, state } = manualView([partial, old, complete], api);
+  context.enrichAll();
+  await finished;
+  assert.deepEqual(state.papers[0].creators.map(c => c.creatorType), ['editor', 'author']);
+  assert.deepEqual(state.papers[0].authors, ['Author, First']);
+  assert.equal(state.papers[0].abstract, base.abstract);
+  assert.equal(state.papers[0].citations, 0);
+  assert.equal(state.papers[0].volume, '4');
+  assert.equal(state.papers[1].abstract, 'A full registry abstract.');
+  assert.deepEqual(state.papers[1].sourceMeta, { importKey: 57 });
+  assert.ok(calls.every(url => !/title\.search|query=|bibliographic|done|\/works\/https:/.test(url)));
+});
+
+test('手动单篇写回尊重在途编辑和旧前缀，完整条目零调用', async () => {
+  const doi = '10.1234/manual', base = { id: 'p', doi, title: 'Paper title', citations: 9, venue: 'Journal', authors: ['Local'] };
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const view = manualView([{ ...base, abstract: 'A clipped introduction…' }], async () => {
+    await gate;
+    return { ok: true, status: 200, data: { doi, abstract: 'A clipped introduction with full results.', biblio: { volume: '8' } } };
+  });
+  view.context.drawerId = 'p';
+  view.context.enrichDrawerPaper();
+  view.state.papers[0] = { ...view.state.papers[0], abstract: 'A clipped…', venue: 'Edited journal' };
+  release();
+  await view.finished;
+  assert.equal(view.state.papers[0].abstract, 'A clipped…');
+  assert.equal(view.state.papers[0].venue, 'Edited journal');
+  assert.equal(view.state.papers[0].volume, '8');
+  assert.equal(view.calls.length, 1);
+  const full = manualView([{ ...base, abstract: 'Finished.' }], async () => { throw new Error('unexpected lookup'); });
+  full.context.drawerId = 'p';
+  full.context.enrichDrawerPaper();
+  await full.finished;
+  assert.deepEqual(full.calls, []);
+});
+
+test('旧摘要需候选实际延续，摘要原文标记只对精确值有效', () => {
+  const model = require('../js/model');
+  const old = { abstract: 'A clipped sentence...', sourceMeta: {} };
+  assert.equal(model.abstractPreviewStatus(old), 'suspected');
+  assert.equal(model.canCompleteAbstract(old, 'A clipped sentence continues here.'), true);
+  assert.equal(model.canCompleteAbstract(old, 'Different and much longer complete text.'), false);
+  assert.equal(model.canCompleteAbstract(old, 'A clipped sentence continues…'), false);
+  old.sourceMeta.abstractPreview = old.abstract;
+  assert.equal(model.abstractPreviewStatus(old), 'known');
+  assert.equal(model.canCompleteAbstract(old, 'Registry wording.'), true);
+  old.abstract = 'Edited.';
+  assert.equal(model.abstractPreviewStatus(old), '');
+  assert.equal(model.canCompleteAbstract(old, 'Registry wording.'), false);
 });
 
 test('createAttemptLedger：TTL 内算查过、过期自动修剪、可清除、写回 store', function () {

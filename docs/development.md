@@ -18,7 +18,21 @@ Node 下限、应用与工具版本以 [package.json](../package.json) 为准。
 | `npm run pack-extension` | 打包浏览器扩展 |
 | `npm run check-translators` | 手动检查 translator 漂移 |
 
-MCP 客户端使用 `node scripts/mcp-server.js` 连接 stdio。CLI 示例为 `node scripts/mcp-server.js --cli search_papers`。默认只读打开当前文献库，可用 `--data-dir` 指定已有库目录。SQLite 在 WAL 模式下可能创建 `-wal`、`-shm` 协调文件。
+## 本地只读 MCP
+
+ZCode 等客户端通过 `node scripts/mcp-server.js` 连接 stdio，CLI 示例为 `node scripts/mcp-server.js --cli search_papers`。开发验证用 `--data-dir` 指向已建好的隔离库。SQLite 在 WAL 模式下可能产生 `-wal`、`-shm` 协调文件。
+
+| 工具 | 使用约定 |
+|---|---|
+| `search_papers` | 保留筛选条件，按 `nextOffset` 翻至 `null`。`summaryTruncated` 表示可按 ID 取完整详情。 |
+| `get_paper` | 支持 ID 和 citekey。`metadataIssues` 标明缺作者、缺摘要或预览。超长字段列在 `deferredFields` 中，传 `field` 并按 `nextFromChar` 续读。`encoding=json` 的字段须拼完再解析。 |
+| `search_fulltext` | `AI` 等一至两个英文字母默认按整词查，可选 `matchMode=word` 或 `substring`。`total` 按附件自身的 SHA-256 合并计数，缺哈希的挂载分别计数。`matchedAttachments` 统计全部命中挂载。按 `nextOffset` 翻页，有 `nextPositionOffset` 时同时传入 `positionOffset`。`locations` 给出各挂载可回读的页码。 |
+| `read_paper_pages` | PDF 页和 EPUB spine 章节均从 1 起。传回 `next` 可连续阅读。`nextFromChar` 非空时，拼接原文须去掉该段末尾的 `…[截断]`。正数 `fromChar` 默认仅读当前页，显式 `toPage` 可接读后页。 |
+| `export_bibtex` | `ids` 可混用 ID 与 citekey，省略时遍历可见文献，空数组导出零条。保持原选择，回传 `nextOffset` 与 `nextFromChar` 至 `complete=true`，顺序拼接 `bibtex`。未找到的标识见 `missing`，超长标识按原输入下标列入 `missingIndices`。 |
+
+全文结果中的 `coverage` 给出索引行数和可索引附件数。顶层 `truncated=true` 表示仍有候选页未经核验，此时 `totalIsExact=false`，零命中也可能漏检。每次对前 24 个命中各取最多 3 个片段，`snippetStatus` 说明片段是否完整。遇到 `group_limit` 可传该命中的 `offset` 重查，其余命中页可按 `locations` 回读。
+
+响应按序列化后的 UTF-8 字节数分段。按同一库状态续取，字符游标使用服务端返回的 UTF-16 偏移。
 
 ## 实现边界
 

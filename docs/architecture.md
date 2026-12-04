@@ -15,7 +15,7 @@
 | 查询 | `js/query.js` 的版本化 AST；智能文件夹以 `savedSearch.ast` 为准；`ann(...)`、`note(...)` 组内条件须由同一对象满足。 |
 | 撤销 | 会话级快照对；永久删除、PDF 写回、远端同步写入不入撤销栈。 |
 
-性能：`pdf_fts` 不对整批命中计算 `snippet()`；短于 3 字符的 LIKE 回退分批让出。调研库内容不变不重建 `works_fts`，重建须带 `fulltext`；`queryWorks` 不全量计数；`inLibraryIndex` 按 `lastLibraryWriteAt` 缓存。护栏见 `test/db.test.js`、`test/research-db.test.js`。
+全文索引保留逐页原文。检索时归一化空白及西文断词，CJK 查询扫描可能含中文的行，FTS 查询按候选页核验。片段按需生成，长扫描分批让出。调研库内容不变不重建 `works_fts`，重建须带 `fulltext`；`queryWorks` 不全量计数；`inLibraryIndex` 按 `lastLibraryWriteAt` 缓存。护栏见 `test/db.test.js`、`test/research-db.test.js`。
 
 ## 导入
 

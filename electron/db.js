@@ -22,6 +22,8 @@ const zlib = require('node:zlib');
 const { promisify } = require('node:util');
 const { DatabaseSync } = require('node:sqlite');
 const LitModel = require('../js/model.js');
+const { hasCjkPages } = require('./fulltext-match.js');
+const { createFulltextSearch, tableLayout, yieldToLoop } = require('./fulltext-search.js');
 
 // zlib 的 promise 化包装（zlib.promises 在 Node 24 已移除；回调式 API 跨版本最稳）
 const gzipAsync = promisify(zlib.gzip);
@@ -29,11 +31,6 @@ const gunzipAsync = promisify(zlib.gunzip);
 
 const DB_VERSION = 8;
 const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-
-// CJK 检测：日文假名 + 汉字各区块（含扩展区）。覆盖故意偏宽——漏标只会多扫几行，
-// 绝不会漏检。has_cjk 的写入与查询词的判断必须共用这一个正则：
-// 行可被跳过 ⟹ 行内必不含 needle 的任何 CJK 字符。
-const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\u{20000}-\u{313ff}]/u;
 
 // node:sqlite 的在线备份 API（Node ≥ 23.8）；不存在时回退为 WAL 归档检查点 + 文件复制
 let sqliteBackup = null;
@@ -904,7 +901,7 @@ function createLibraryDb(baseDir, settings) {
    * 扩展保存文献：DOI 去重，存在则仅补缺字段，不存在则新建；单事务完成。
    * 返回 { paper, duplicated }（paper 为 normalize 后的最新版本）。
    */
-  function bridgeUpsertPaper(input) {
+  function bridgeUpsertPaper(input, options = {}) {
     const d = requireDb();
     const now = Date.now();
     const doi = normalizeDoiValue(input && input.doi);
@@ -920,10 +917,29 @@ function createLibraryDb(baseDir, settings) {
           }
         }
       }
+      if ((options.existingOnly && !existing) || (options.paperId && options.paperId !== existing?.id)) {
+        d.exec('COMMIT');
+        return null;
+      }
+      const preview = input.sourceMeta?.abstractPreview;
       const validFolder = folderExistsLive(d, folderId);
       if (existing) {
         let changed = false;
-        ['abstract', 'doi', 'url', 'venue', 'oaUrl', 'openalexId', 'volume', 'issue', 'pages', 'issn',
+        if (options.expectedAbstract === undefined || existing.abstract === options.expectedAbstract) {
+          const empty = !String(existing.abstract || '').trim();
+          const canMark = empty || LitModel.abstractPreviewStatus(existing) === 'suspected';
+          if (input.abstract && (empty || (input.abstractFromArticle && LitModel.canCompleteAbstract(existing, input.abstract, preview)))) {
+            existing.abstract = input.abstract;
+            if (existing.sourceMeta) delete existing.sourceMeta.abstractPreview;
+            changed = true;
+          }
+          if (canMark && !input.abstractFromArticle && preview && preview.length <= 2000 && preview === existing.abstract &&
+              existing.sourceMeta?.abstractPreview !== preview) {
+            existing.sourceMeta = Object.assign({}, existing.sourceMeta, { abstractPreview: preview });
+            changed = true;
+          }
+        }
+        ['doi', 'url', 'venue', 'oaUrl', 'openalexId', 'volume', 'issue', 'pages', 'issn',
           'date', 'publisher', 'isbn', 'language'].forEach(function (f) {
           if (!existing[f] && input[f]) { existing[f] = input[f]; changed = true; }
         });
@@ -945,10 +961,7 @@ function createLibraryDb(baseDir, settings) {
           existing.citationSource = input.citationSource || '';
           changed = true;
         }
-        if ((!existing.authors || !existing.authors.length) && input.authors && input.authors.length) {
-          existing.authors = input.authors;
-          changed = true;
-        }
+        if (LitModel.fillMissingAuthors(existing, input.authors)) changed = true;
         // 溯源：已有条目补记来源类型（不覆盖已有值）；translatorError 只记空（诊断信息不覆盖）
         if (input.sourceType && !existing.sourceType) { existing.sourceType = input.sourceType; changed = true; }
         if (validFolder && (existing.folderIds || []).indexOf(folderId) === -1) {
@@ -964,7 +977,7 @@ function createLibraryDb(baseDir, settings) {
           existing = paper;
         }
         d.exec('COMMIT');
-        return { paper: LitModel.normalizePaper(existing), duplicated: true };
+        return { paper: LitModel.normalizePaper(existing), duplicated: true, changed: changed };
       }
       const paper = LitModel.normalizePaper(Object.assign({
         title: input.title || '(未命名)',
@@ -990,6 +1003,7 @@ function createLibraryDb(baseDir, settings) {
         tags: input.tags || [],
         folderIds: validFolder ? [folderId] : [],
         sourceType: input.sourceType || '',
+        sourceMeta: !input.abstractFromArticle && preview && preview.length <= 2000 && preview === input.abstract ? { abstractPreview: preview } : undefined,
         bibtexExtra: input.translatorError ? { translatorError: String(input.translatorError).slice(0, 300) } : undefined
       }));
       writePaper(d, paper, now);
@@ -1101,7 +1115,7 @@ function createLibraryDb(baseDir, settings) {
       const value = String(pageText || '');
       return value.length > 200000 ? value.slice(0, 200000) : value;
     });
-    const hasCjk = pages.some(function (pageText) { return CJK_RE.test(String(pageText || '')); }) ? 1 : 0;
+    const hasCjk = hasCjkPages(pages);
     const packed = await gzipAsync(Buffer.from(JSON.stringify(pages), 'utf8'), { level: 1 });
     const upsertRow = childStmt(d, `INSERT INTO pdf_text(paper_id, attachment_id, fingerprint, method, pages, has_cjk, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(paper_id, attachment_id) DO UPDATE SET fingerprint=excluded.fingerprint, method=excluded.method,
@@ -1157,23 +1171,22 @@ function createLibraryDb(baseDir, settings) {
     return run;
   }
 
-  /** pages 列双格式兼容：BLOB 解压、TEXT 原样（防御旧数据），解析失败返回空数组。
-   *  node:sqlite 对 BLOB 返回 Uint8Array（Buffer 的基类），不能用 Buffer.isBuffer 判断 */
-  async function unpackPages(value) {
-    let raw;
+  /** 读取压缩或旧式明文页，小行扫描免线程池往返。 */
+  async function unpackPages(value, scan = false) {
     try {
-      raw = value instanceof Uint8Array
-        ? await gunzipAsync(value)
-        : Buffer.from(value == null ? '' : String(value), 'utf8');
-      return JSON.parse(raw.toString('utf8'));
-    } catch (error) {
-      return [];
-    }
+      const raw = value instanceof Uint8Array
+        ? (scan && value.byteLength < 512 * 1024 ? zlib.gunzipSync(value) : await gunzipAsync(value))
+        : value;
+      const pages = JSON.parse(String(raw));
+      return Array.isArray(pages) ? pages : [];
+    } catch (error) { return []; }
   }
 
+  /** 读取索引元数据，映射旧单附件表的空键。 */
   function pdfTextMeta() {
-    const out = {};
-    requireDb().prepare('SELECT paper_id, attachment_id, fingerprint, method, updated_at FROM pdf_text').all()
+    const d = requireDb(), out = {};
+    const column = tableLayout(d, 'pdf_text').attachment;
+    d.prepare('SELECT paper_id, ' + column + ' AS attachment_id, fingerprint, method, updated_at FROM pdf_text').all()
       .forEach(function (row) {
         const item = { paperId: row.paper_id, attachmentId: row.attachment_id || '', fingerprint: row.fingerprint || '',
           method: row.method || '', updatedAt: row.updated_at || 0 };
@@ -1196,8 +1209,9 @@ function createLibraryDb(baseDir, settings) {
     const id = String(paperId);
     const att = String(attachmentId || '');
     const legacyOk = !!(options && options.legacyFallback === true);
-    const row = d.prepare('SELECT attachment_id, fingerprint, method, pages FROM pdf_text WHERE paper_id = ? AND attachment_id = ?').get(id, att) ||
-      (att && legacyOk ? d.prepare('SELECT attachment_id, fingerprint, method, pages FROM pdf_text WHERE paper_id = ? AND attachment_id = \'\'').get(id) : null);
+    const column = tableLayout(d, 'pdf_text').attachment;
+    const read = d.prepare('SELECT ' + column + ' AS attachment_id, fingerprint, method, pages FROM pdf_text WHERE paper_id = ? AND ' + column + ' = ?');
+    const row = read.get(id, att) || (att && legacyOk ? read.get(id, '') : null);
     if (!row) return null;
     return { paperId: id, attachmentId: row.attachment_id || '', fingerprint: row.fingerprint || '', method: row.method || '', pages: await unpackPages(row.pages) };
   }
@@ -1266,165 +1280,17 @@ function createLibraryDb(baseDir, settings) {
     return { entries: row.entries || 0, chars: row.chars || 0 };
   }
 
-  /**
-   * 子串全文检索（与原渲染层 indexOf 语义一致）：
-   * - 查询 ≥3 字符走 trigram FTS（等价子串语义，含中文）；
-   * - 2 字符以内回退全表扫描（trigram 下限，中文短词如「量子」「算法」只能走这条）。
-   * 返回 [{ paperId, pages:[页索引], count, snippets:[{page, text}] }]。
-   *
-   * 性能（主进程即窗口的消息泵，任何一段长同步工作都会让整个应用「未响应」）：
-   * - FTS 路径不再取 snippet(...)——它要为最多 2000 行分词并构建片段，实测占该查询约 85% 耗时，
-   *   而调用方（界面只显示页码；agent 工具每篇最多 2 条）用不到那么多片段：片段改为只对
-   *   排在前面的若干篇按需现算；
-   * - 短词路径的全表解压按批 await 让出事件循环（zlib.gunzip 异步 + 每 16 行一次让出），
-   *   结果与逐行同步解压完全一致。
-   */
-  const QUERY_PAGE_LIMIT = 2000;
-  const SNIPPET_PAPER_LIMIT = 24;
-  const SNIPPET_PER_HIT = 3;
-  // 短词回退全表扫描时的让出节奏：按「行数」或「已扫描字节」谁先到就让出一次。
-  // 单看行数不够——有的行是一本书（数十 MB 解压后），十几行就能堵上几百毫秒
-  const SCAN_YIELD_ROWS = 16;
-  const SCAN_YIELD_BYTES = 8 * 1024 * 1024;
-  // 解压的小行/大行分界：异步 gunzip 每次都要往返线程池，整库小行扫一遍时调度开销
-  // 反超解压本身（实测 3000 行把 888ms 的解压+扫描放大到 ~2s 墙钟）。小行同步解压；
-  // 大行（可能是一本书）保持异步——同步解压几十 MB 会直接堵住事件循环，打穿 maxGap 护栏。
-  const SYNC_GZIP_BYTES = 512 * 1024;
-
-  function yieldToLoop() {
-    return new Promise(function (resolve) { setImmediate(resolve); });
-  }
-
-  /** 解压 + 解析一行的 pages（BLOB 走 gunzip，历史 TEXT 行直接 JSON.parse）；失败返回 null */
-  async function unpackPageRow(value) {
-    try {
-      const buffer = value instanceof Uint8Array
-        ? (value.byteLength < SYNC_GZIP_BYTES
-          ? zlib.gunzipSync(Buffer.from(value))
-          : await gunzipAsync(Buffer.from(value)))
-        : Buffer.from(value == null ? '' : String(value), 'utf8');
-      const pages = JSON.parse(buffer.toString('utf8'));
-      return Array.isArray(pages) ? pages : null;
-    } catch (error) { return null; }
-  }
-
-  /** 命中片段：命中词两侧各 40 字，命中处用 ⟪⟫ 标出（与旧 FTS snippet 的可读性对齐） */
-  function snippetAround(text, at, length) {
-    const start = Math.max(0, at - 40);
-    const end = Math.min(text.length, at + length + 40);
-    return (start > 0 ? '…' : '') +
-      text.slice(start, at).replace(/\s+/g, ' ') + '⟪' +
-      text.slice(at, at + length).replace(/\s+/g, ' ') + '⟫' +
-      text.slice(at + length, end).replace(/\s+/g, ' ') +
-      (end < text.length ? '…' : '');
-  }
-
-  async function pdfTextQuery(query, attachmentId) {
+  /** 索引覆盖率：已建索引的正文行数与可索引的 PDF/EPUB 附件数（只计未删除文献） */
+  function pdfTextCoverage() {
     const d = requireDb();
-    const needle = String(query || '').trim();
-    const attachmentFilter = String(attachmentId || '');
-    const activeOnly = readOnly ? ' AND paper_id IN (SELECT id FROM papers WHERE deleted_at IS NULL)' : '';
-    if (!needle) return [];
-    const byPaper = {};
-    function addHit(paperId, attachId, page, snippetText) {
-      const key = paperId + ':' + attachId;
-      if (!byPaper[key]) byPaper[key] = { paperId: paperId, attachmentId: attachId, pageSet: {}, snippets: [] };
-      byPaper[key].pageSet[page] = true;
-      if (snippetText && byPaper[key].snippets.length < SNIPPET_PER_HIT) {
-        byPaper[key].snippets.push({ page: page, text: snippetText });
-      }
-    }
-    let truncated = false;
-    if ([...needle].length >= 3) {
-      const phrase = '"' + needle.replace(/"/g, '""') + '"';
-      const statement = d.prepare('SELECT paper_id, attachment_id, page FROM pdf_fts WHERE pdf_fts MATCH ?' +
-        (attachmentFilter ? ' AND attachment_id = ?' : '') + activeOnly + ' LIMIT ' + (QUERY_PAGE_LIMIT + 1));
-      const rows = attachmentFilter ? statement.all(phrase, attachmentFilter) : statement.all(phrase);
-      truncated = rows.length > QUERY_PAGE_LIMIT;
-      rows.slice(0, QUERY_PAGE_LIMIT).forEach(function (row) { addHit(row.paper_id, row.attachment_id || '', row.page, ''); });
-      await attachSnippets(d, byPaper, needle);
-    } else {
-      const lower = needle.toLowerCase();
-      // 含 CJK 的短查询词只可能命中含 CJK 的行（匹配语义是子串全等，无音译/转写）：
-      // has_cjk=0 的行在 SQL 层直接跳过，英文为主的库扫描量由此降到个位数百分比。
-      // NULL=未知（v8 之前的存量行）照常扫描，并在解压后惰性回填该行的真实标志。
-      const needleHasCjk = CJK_RE.test(needle);
-      const scan = d.prepare('SELECT paper_id, attachment_id, pages, has_cjk FROM pdf_text WHERE 1=1' +
-        (attachmentFilter ? ' AND attachment_id = ?' : '') + (needleHasCjk ? ' AND (has_cjk IS NULL OR has_cjk = 1)' : '') + activeOnly);
-      const textRows = attachmentFilter ? scan.all(attachmentFilter) : scan.all();
-      const backfill = readOnly ? null : d.prepare('UPDATE pdf_text SET has_cjk = ? WHERE paper_id = ? AND attachment_id = ?');
-      let pendingBackfill = [];
-      const flushBackfill = function () {
-        if (!pendingBackfill.length) return;
-        try {
-          d.exec('BEGIN');
-          pendingBackfill.forEach(function (item) { backfill.run(item.flag, item.paperId, item.attId); });
-          d.exec('COMMIT');
-        } catch (error) { /* 回填失败不影响本次查询结果，下次扫描再试 */ }
-        pendingBackfill = [];
-      };
-      let scannedBytes = 0;
-      let rowsSinceYield = 0;
-      for (const row of textRows) {
-        scannedBytes += row.pages instanceof Uint8Array ? row.pages.byteLength : 0;
-        rowsSinceYield += 1;
-        const pages = await unpackPageRow(row.pages);
-        if (backfill && row.has_cjk == null) {
-          pendingBackfill.push({
-            paperId: row.paper_id,
-            attId: row.attachment_id || '',
-            flag: (pages || []).some(function (pageText) { return CJK_RE.test(String(pageText || '')); }) ? 1 : 0
-          });
-        }
-        if (pages) {
-          pages.forEach(function (pageText, index) {
-            const textValue = String(pageText || '');
-            const at = textValue.toLowerCase().indexOf(lower);
-            if (at === -1) return;
-            addHit(row.paper_id, row.attachment_id || '', index, snippetAround(textValue, at, needle.length));
-          });
-        }
-        if (rowsSinceYield >= SCAN_YIELD_ROWS || scannedBytes >= SCAN_YIELD_BYTES) {
-          flushBackfill();
-          scannedBytes = 0;
-          rowsSinceYield = 0;
-          await yieldToLoop();
-        }
-      }
-      flushBackfill();
-    }
-    return Object.keys(byPaper).map(function (key) {
-      const hit = byPaper[key];
-      const pages = Object.keys(hit.pageSet).map(Number).sort(function (a, b) { return a - b; });
-      return { paperId: hit.paperId, attachmentId: hit.attachmentId, pages: pages, count: pages.length,
-        snippets: hit.snippets, truncated: !!truncated };
-    });
+    const live = ' JOIN papers p ON p.id = t.paper_id WHERE p.deleted_at IS NULL';
+    const indexed = d.prepare("SELECT COUNT(*) AS c FROM pdf_text t" + live + " AND IFNULL(t.method, '') <> 'snapshot'").get().c;
+    const attachments = d.prepare("SELECT COUNT(*) AS c FROM attachments t" + live +
+      " AND t.kind IN ('pdf', 'epub') AND IFNULL(t.path, '') <> ''").get().c;
+    return { indexed: indexed || 0, attachments: attachments || 0 };
   }
 
-  /** 为前若干篇命中补片段：命中页正文单独取回（每篇一次解压），不做全库扫描 */
-  async function attachSnippets(d, byPaper, needle) {
-    const lower = needle.toLowerCase();
-    let budget = SNIPPET_PAPER_LIMIT;
-    const keys = Object.keys(byPaper);
-    const readPages = d.prepare('SELECT pages FROM pdf_text WHERE paper_id = ? AND attachment_id = ?');
-    for (let i = 0; i < keys.length && budget > 0; i++) {
-      const hit = byPaper[keys[i]];
-      if (hit.snippets.length) continue;
-      budget -= 1;
-      const row = readPages.get(hit.paperId, hit.attachmentId);
-      if (!row) continue;
-      const pages = await unpackPageRow(row.pages);
-      if (!pages) continue;
-      const wanted = Object.keys(hit.pageSet).map(Number).sort(function (a, b) { return a - b; });
-      for (const page of wanted) {
-        if (hit.snippets.length >= SNIPPET_PER_HIT) break;
-        const textValue = String(pages[page] == null ? '' : pages[page]);
-        const at = textValue.toLowerCase().indexOf(lower);
-        if (at === -1) continue;
-        hit.snippets.push({ page: page, text: snippetAround(textValue, at, needle.length) });
-      }
-    }
-  }
+  const { pdfTextSearch, pdfTextSnippets, pdfTextQuery } = createFulltextSearch(requireDb, readOnly, unpackPages);
 
   // ---------- 备份 ----------
 
@@ -1515,6 +1381,9 @@ function createLibraryDb(baseDir, settings) {
     pdfTextInvalidate: pdfTextInvalidate,
     pdfTextClear: pdfTextClear,
     pdfTextStats: pdfTextStats,
+    pdfTextCoverage: pdfTextCoverage,
+    pdfTextSearch: pdfTextSearch,
+    pdfTextSnippets: pdfTextSnippets,
     pdfTextQuery: pdfTextQuery,
     backupIfDue: backupIfDue,
     migrateLegacy: migrateLegacy,

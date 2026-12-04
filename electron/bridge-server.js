@@ -28,6 +28,7 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const { downloadPdfToFile, availablePdfPath } = require('./pdfdownload.js');
 const { createSafePublicHttpsFetch } = require('./safe-fetch.js');
+const LitModel = require('../js/model.js');
 
 const DEFAULT_PORT = 24117;
 const MAX_PORT_ATTEMPTS = 8;
@@ -151,23 +152,15 @@ function createBridgeServer(options) {
     return new Promise(function (resolve) { backgroundIdleWaiters.push(resolve); });
   }
 
-  // 本次会话内已联网补全成功的 DOI（跳过重复富化；失败不记，网络恢复后的下次保存仍会重试）。
-  // 会话级缓存不落库：重启后对无 abstract 的条目会再补一次，属可接受的保守行为。
-  const enrichedDois = new Map();
-  const ENRICHED_DOI_CAP = 2000;
-
-  function markEnriched(doi) {
-    const key = String(doi || '').toLowerCase();
-    if (!key) return;
-    if (enrichedDois.has(key)) enrichedDois.delete(key);
-    enrichedDois.set(key, Date.now());
-    if (enrichedDois.size > ENRICHED_DOI_CAP) {
-      enrichedDois.delete(enrichedDois.keys().next().value);
-    }
+  /** 规范 DOI 查询与响应标识。 */
+  function cleanDoi(doi) {
+    return String(doi || '').trim().replace(/^(?:doi:\s*|(?:https?:\/\/)?(?:dx\.)?doi\.org\/)/i, '').trim();
   }
 
-  function enrichedRecently(doi) {
-    return enrichedDois.has(String(doi || '').toLowerCase());
+  /** 仅缺作者、缺摘要或已知预览触发自动查询。 */
+  function needsMetadata(paper) {
+    return !paper.authors?.length || !String(paper.abstract || '').trim() ||
+      (!paper.abstractFromArticle && LitModel.abstractPreviewStatus(paper) === 'known');
   }
 
   /** 条目是否已带 PDF 附件（pdfPath 是 attachments 的兼容投影，双保险都查） */
@@ -184,24 +177,35 @@ function createBridgeServer(options) {
     }());
   }
 
-  /** 富化字段并入输入（页面提取优先，仅补缺）；返回是否真的并入了任何字段 */
+  /** 将同 DOI 的结果按字段补到请求快照。 */
   function mergeEnriched(target, enriched) {
-    if (!enriched) return false;
-    let merged = false;
-    ['abstract', 'venue', 'oaUrl', 'openalexId', 'volume', 'issue', 'pages', 'issn'].forEach(function (f) {
-      if (!target[f] && enriched[f]) { target[f] = enriched[f]; merged = true; }
+    ['title', 'venue', 'oaUrl', 'openalexId', 'volume', 'issue', 'pages', 'issn'].forEach(function (f) {
+      if (!target[f] && enriched[f]) target[f] = enriched[f];
     });
-    if (!target.title && enriched.title) { target.title = enriched.title; merged = true; }
-    if (target.year == null && enriched.year != null) { target.year = enriched.year; merged = true; }
-    if (!(target.authors && target.authors.length) && enriched.authors && enriched.authors.length) {
-      target.authors = enriched.authors; merged = true;
+    if (!target.abstractFromArticle && LitModel.canCompleteAbstract(target, enriched.abstract)) {
+      target.abstract = enriched.abstract;
+      target.abstractFromArticle = true;
     }
+    if (target.year == null && enriched.year != null) target.year = enriched.year;
+    if (!target.authors?.length && enriched.authors?.length) target.authors = enriched.authors;
     if (target.citations == null && enriched.citations != null) {
       target.citations = enriched.citations;
       target.citationSource = enriched.citationSource || '';
-      merged = true;
     }
-    return merged;
+  }
+
+  /** 仅返回本次实际取得的字段，缺项继续查下一源。 */
+  async function fetchMissingMetadata(paper) {
+    const target = Object.assign({}, paper);
+    for (const lookup of [fetchOpenAlexByDoi, fetchCrossrefByDoi]) {
+      const found = await lookup(paper.doi);
+      if (!found || (found.doi && cleanDoi(found.doi).toLowerCase() !== paper.doi.toLowerCase())) continue;
+      mergeEnriched(target, found);
+      if (target.title && !needsMetadata(target)) break;
+    }
+    const patch = Object.fromEntries(Object.entries(target).filter(([key, value]) => paper[key] !== value));
+    if (patch.abstractFromArticle) patch.abstract = target.abstract;
+    return patch;
   }
 
 
@@ -221,7 +225,7 @@ function createBridgeServer(options) {
       const paper = {};
       if (w.title) paper.title = w.title;
       if (Array.isArray(w.authorships)) {
-        paper.authors = w.authorships.map(function (a) { return a && a.author && a.author.display_name || ''; }).filter(Boolean);
+        paper.authors = w.authorships.map(function (a) { return String(a?.author?.display_name || '').trim(); }).filter(Boolean);
       }
       if (w.publication_year) paper.year = w.publication_year;
       if (w.primary_location && w.primary_location.source && w.primary_location.source.display_name) {
@@ -273,7 +277,7 @@ function createBridgeServer(options) {
       if (Array.isArray(m.title) && m.title[0]) paper.title = String(m.title[0]);
       if (Array.isArray(m.author)) {
         paper.authors = m.author.map(function (a) {
-          return [a && a.given, a && a.family].filter(Boolean).join(' ').trim();
+          return a && (a.name || [a.given, a.family].filter(Boolean).join(' ')).trim();
         }).filter(Boolean);
       }
       const parts = m.issued && Array.isArray(m.issued['date-parts']) && m.issued['date-parts'][0];
@@ -296,15 +300,17 @@ function createBridgeServer(options) {
   }
 
   /** 入库（仅活跃 DOI 去重）——由 db 层原子事务完成，folderId 为可选目标文件夹。返回 { paper, duplicated } */
-  function upsertPaper(input) {
+  function upsertPaper(input, options) {
     return libraryDb.bridgeUpsertPaper({
-      doi: String(input.doi || '').replace(/^(https?:\/\/)?(dx\.)?doi\.org\//i, '').trim(),
+      doi: input.doi,
       title: input.title || '',
       url: input.url || '',
       authors: input.authors || [],
       year: input.year != null ? input.year : null,
       venue: input.venue || '',
       abstract: input.abstract || '',
+      abstractFromArticle: input.abstractFromArticle,
+      sourceMeta: input.sourceMeta,
       issn: input.issn || '',
       citations: input.citations != null ? input.citations : null,
       citationSource: input.citationSource || '',
@@ -322,7 +328,7 @@ function createBridgeServer(options) {
       publisher: input.publisher || '',
       isbn: input.isbn || '',
       language: input.language || ''
-    });
+    }, options);
   }
 
   async function attachPdf(paperId, pdfUrl) {
@@ -371,25 +377,25 @@ function createBridgeServer(options) {
    * 后台收尾：联网富化（OpenAlex → Crossref 兼底）+ PDF 候选下载。
    * 响应早已返回，这里静默完成；有实际变更时再发一次 onSaved 让渲染层刷新。
    */
-  async function finishSaveInBackground(paperId, input, needsEnrich, requestDuplicated) {
-    const enrichedInput = Object.assign({}, input);
+  async function finishSaveInBackground(snapshot, input, needsEnrich, requestDuplicated) {
+    const paperId = snapshot.id;
     let changed = false;
     if (needsEnrich) {
-      const enriched = await fetchOpenAlexByDoi(input.doi) || await fetchCrossrefByDoi(input.doi);
-      if (enriched) markEnriched(input.doi); // 失败不记：下次保存仍会重试
-      if (mergeEnriched(enrichedInput, enriched)) {
-        try { await upsertPaper(enrichedInput); changed = true; } catch (e) { return; }
+      const patch = await fetchMissingMetadata(snapshot);
+      if (Object.keys(patch).length) {
+        const result = upsertPaper({ ...patch, doi: snapshot.doi, abstractFromArticle: true },
+          { paperId, expectedAbstract: snapshot.abstract });
+        changed = !!result?.changed;
       }
     }
-    let paper;
-    try { paper = libraryDb.getPaper(paperId); } catch (e) { paper = null; }
-    if (!paper) return; // 保存后被并发硬删除：放弃补全
+    const paper = libraryDb.getPaper(paperId);
+    if (!paper || paper.deletedAt || paper.doi.toLowerCase() !== snapshot.doi.toLowerCase()) return;
     let pdfAttached = false;
     if (!hasPdfAttachment(paper)) {
       // PDF 下载候选：页面直链优先（知网会话链除外），其次开放获取 oaUrl
       const pdfCandidates = [];
       if (input.pdfUrl && !isCnkiSessionUrl(input.pdfUrl)) pdfCandidates.push(input.pdfUrl);
-      const oaUrl = enrichedInput.oaUrl || paper.oaUrl;
+      const oaUrl = paper.oaUrl;
       if (oaUrl) pdfCandidates.push(oaUrl);
       for (let i = 0; i < pdfCandidates.length && !pdfAttached; i++) {
         pdfAttached = await attachPdf(paperId, pdfCandidates[i]);
@@ -419,13 +425,16 @@ function createBridgeServer(options) {
       return;
     }
     const input = {
-      doi: String(body.doi || ''),
+      doi: cleanDoi(body.doi),
       title: String(body.title || ''),
       url: String(body.url || ''),
       pdfUrl: String(body.pdfUrl || ''),
-      authors: Array.isArray(body.authors) ? body.authors.map(String) : [],
+      authors: Array.isArray(body.authors) ? body.authors.filter(a => typeof a === 'string').map(a => a.trim()).filter(Boolean) : [],
       venue: String(body.venue || ''),
       abstract: String(body.abstract || ''),
+      abstractFromArticle: body.abstractFromArticle === true,
+      sourceMeta: typeof body.sourceMeta?.abstractPreview === 'string' && body.sourceMeta.abstractPreview.length <= 2000
+        ? { abstractPreview: body.sourceMeta.abstractPreview } : undefined,
       issn: String(body.issn || ''),
       year: body.year != null ? Number(body.year) : null,
       volume: String(body.volume || ''),
@@ -451,21 +460,18 @@ function createBridgeServer(options) {
       send(res, 422, { ok: false, error: '缺少标题或 DOI' });
       return;
     }
-    // 无标题但带 DOI 的罕见路径：条目标题只能来自联网补全（bridgeUpsertPaper 不回填
-    // 已有条目的标题，先入库会卡死在「(未命名)」），保留旧的「先补全再入库」——响应慢
-    // 但正确；本会话已补全过的 DOI 直接跳过。
-    if (!input.title && input.doi && !enrichedRecently(input.doi)) {
-      const enriched = await fetchOpenAlexByDoi(input.doi) || await fetchCrossrefByDoi(input.doi);
-      if (enriched) markEnriched(input.doi);
-      mergeEnriched(input, enriched);
+    // 仅全新且缺标题的条目须先取标题。重存时按库内实际字段判断。
+    const titleLookup = !input.title && input.doi;
+    const existing = titleLookup && upsertPaper(input, { existingOnly: true });
+    if (titleLookup && !existing) {
+      const patch = await fetchMissingMetadata(input);
+      Object.assign(input, patch);
+      if (patch.abstract) input.abstractFromArticle = true;
     }
-    // —— 同步段：只做本地查重 + 入库（指纹/DOI 去重在 db 层事务里），零联网 ——
-    const result = await upsertPaper(input);
+    const result = existing || upsertPaper(input);
     const paper = result.paper;
     const alreadyHasPdf = hasPdfAttachment(paper);
-    const fieldsComplete = !!(paper.abstract && String(paper.abstract).trim()) || enrichedRecently(input.doi);
-    // 后台任务判定：重复命中且字段齐全（有 abstract 或近期已补全）时完全跳过联网。
-    const needsEnrich = !!input.doi && !fieldsComplete;
+    const needsEnrich = !!input.doi && !(titleLookup && !existing) && needsMetadata(paper);
     const mayGainPdf = !alreadyHasPdf && (
       (input.pdfUrl && !isCnkiSessionUrl(input.pdfUrl)) ||
       input.oaUrl || paper.oaUrl ||
@@ -474,7 +480,7 @@ function createBridgeServer(options) {
     const wantsExtras = !alreadyHasPdf && input.attachments.length > 0;
     const pending = needsEnrich || mayGainPdf || wantsExtras;
     if (pending) {
-      scheduleBackground(function () { return finishSaveInBackground(paper.id, input, needsEnrich, result.duplicated); });
+      scheduleBackground(function () { return finishSaveInBackground(paper, input, needsEnrich, result.duplicated); });
     }
     onSaved({ paperId: paper.id, paper: paper, duplicated: result.duplicated, pdfAttached: alreadyHasPdf });
     send(res, 200, {

@@ -1,14 +1,4 @@
-/* LitBoard 网站 translators（阶段五切片）：专用站点解析 → 新数据模型（浏览器 / Node 共用）
- *
- * 设计：
- * - ctx 为「最小 DOM 抽象」，浏览器端由 content.js 用真实 DOM 装配，Node 测试用夹具对象；
- *   meta(name)/metas(name) 读 citation_* / dc / prism；jsonld() 返回解析后的 JSON-LD 数组；
- *   url()/text(sel) 辅助。
- * - 每个 translator：{ id, label, match(url), run(ctx) } → { item, attachments, snapshot, report }；
- *   item 为 addPapers/bridgeUpsertPaper 兼容的原始 paper 对象（多附件、sourceType 标识来源）。
- * - runTranslators(ctx)：专用命中优先；全部未命中返回 null（调用方走通用元数据兜底）。
- * - MV3 合规：全部为随版本发布的静态代码，不在线下载执行脚本。
- */
+/* """静态网站采集器共用于扩展和 Node。content.js 提供页面元标签、JSON-LD 和 DOM 读取接口，按站点输出条目、附件和解析结果。""" */
 (function (root, factory) {
   var api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -47,8 +37,7 @@
     }
     return { venue: venue, year: year, volume: volume, issue: issue, pages: pages };
   }
-  /** citation_* meta → item 基础（通用投影，专用 translator 在此基础上补特例）
-   *  支持多值 meta（ctx.metas）：citation_author 逐作者、citation_keywords 逐关键词 */
+  /** 将多值元标签和当前文章投影为采集条目。 */
   function itemFromMeta(ctx) {
     var m = function (name) { return ctx.meta(name); };
     var ms = function (name) {
@@ -56,20 +45,23 @@
       var single = ctx.meta(name);
       return single ? [single] : [];
     };
-    var authorList = ms('citation_author').length ? ms('citation_author')
-      : ms('dc.Creator').length ? ms('dc.Creator') : parseAuthors(m('citation_author') || m('dc.Creator'));
+    var article = (ctx.article !== undefined ? ctx.article : ctx.jsonld && articleMetadata(ctx.jsonld(), {
+      doi: articleDoi([m('citation_doi'), ctx.url()]), url: ctx.url(), titles: [m('citation_title'), m('dc.Title'), m('og:title')]
+    })) || {};
+    var authorList = [ms('citation_author'), ms('dc.Creator'), parseAuthors(m('citation_author') || m('dc.Creator')), article.authors]
+      .find(names => names && names.length) || [];
     var item = {
-      title: firstNonEmpty([m('citation_title'), m('dc.Title'), m('og:title')]),
+      title: firstNonEmpty([m('citation_title'), m('dc.Title'), article.title, m('og:title')]),
       authors: authorList.map(function (s) { return String(s).trim(); }).filter(Boolean).slice(0, 100),
       venue: firstNonEmpty([m('citation_journal_title'), m('citation_conference_title'), m('prism.publicationName')]),
       volume: m('citation_volume'), issue: m('citation_issue'),
       pages: firstNonEmpty([m('citation_firstpage') + (m('citation_lastpage') ? '-' + m('citation_lastpage') : ''), m('citation_pages')]),
       publisher: m('citation_publisher'),
       issn: m('citation_issn'), isbn: m('citation_isbn'),
-      doi: (m('citation_doi') || '').replace(/^https?:\/\/(dx\.)?doi\.org\//i, ''),
+      doi: articleDoi(m('citation_doi')) || article.doi || '',
       date: m('citation_date') || m('citation_publication_date') || m('prism.publicationDate') || '',
       language: m('citation_language') || '',
-      abstract: m('citation_abstract') || m('dc.Description') || '',
+      abstract: m('citation_abstract') || article.abstract || m('dc.Description') || article.description || '',
       url: ctx.url(),
       entryType: 'article',
       attachments: [],
@@ -85,6 +77,81 @@
     if (!keywords.length && m('citation_keywords')) keywords = m('citation_keywords').split(/[,，;；]/);
     item.tags = keywords.map(function (s) { return String(s).trim(); }).filter(Boolean).slice(0, 30);
     return item;
+  }
+  /** 从文章标识或定位地址读取 DOI。 */
+  function articleDoi(value) {
+    for (var entry of [].concat(value || [])) {
+      var id = typeof entry === 'string' ? entry.trim() : entry && (entry.value || entry['@id']);
+      if (/^https?:\/\//i.test(id)) {
+        try {
+          var url = new URL(id);
+          id = [decodeURIComponent(url.pathname), url.searchParams.get('doi'), url.searchParams.get('id')].filter(Boolean).join(' ');
+        } catch (e) { continue; }
+      }
+      var match = /(?:^|doi:\s*|[\s/])(10\.\d{4,9}\/[^\s<>"?#]+)/i.exec(id || '');
+      if (match) return match[1].replace(/[.,;]+$/, '');
+    }
+    return '';
+  }
+  /** 将文章地址和页面规范地址作精确对照。 */
+  function articleUrl(value, base) {
+    var url = typeof value === 'string' ? value : value && (value['@id'] || value.url);
+    if (!url || url[0] === '#') return '';
+    try { return new URL(url, base).href.split('#')[0].replace(/\/$/, ''); } catch (e) { return ''; }
+  }
+  /** 按文章作者顺序解析图中的人员和机构引用。 */
+  function articleAuthors(author, nodes) {
+    var byId = new Map(nodes.filter(function (n) { return n['@id'] && (n.name || n.familyName || n.givenName); })
+      .map(function (n) { return [n['@id'], n]; }));
+    return [].concat(author || []).map(function (person) {
+      var id = typeof person === 'string' ? person : person && person['@id'];
+      person = byId.get(id) || person;
+      if (typeof person === 'string') return /^(?:#|https?:\/\/)/i.test(person) ? '' : person;
+      return person && (person.name || [person.givenName, person.familyName].filter(Boolean).join(' '));
+    }).filter(function (name) { return typeof name === 'string' && name.trim(); });
+  }
+  /** 展开图和主实体，忽略嵌套的引用列表。 */
+  function graphNodes(records) {
+    var nodes = [], pending = [records];
+    while (pending.length) {
+      var value = pending.pop();
+      if (Array.isArray(value)) { value.forEach(v => pending.push(v)); continue; }
+      if (!value || typeof value !== 'object') continue;
+      nodes.push(value);
+      pending.push(value['@graph'], value.mainEntity);
+    }
+    return nodes;
+  }
+  /** 提取唯一身份匹配的文章与有序作者。 */
+  function articleMetadata(records, page) {
+    var nodes = graphNodes(records);
+    var urls = [page.url, page.canonical].map(function (u) { return articleUrl(u, page.url); }).filter(Boolean);
+    var titleKey = function (v) { return typeof v === 'string' ? v.trim().toLowerCase().replace(/\s+/g, ' ') : ''; };
+    var titles = page.titles.map(titleKey).filter(Boolean);
+    var main = nodes.filter(function (n) { return n.mainEntity && [].concat(n['@type']).some(t => /(?:^|[:/])WebPage$/i.test(t)) &&
+      [n.url, n['@id']].some(v => urls.includes(articleUrl(v, page.url))); }).flatMap(n => [].concat(n.mainEntity));
+    var best = 0, article = null;
+    nodes.forEach(function (node) {
+      if (![].concat(node['@type']).some(function (type) { return /^(?:.*[:/])?(?:Scholarly|MedicalScholarly|News|Tech)?Article$/i.test(type); })) return;
+      var doi = articleDoi([].concat(node.doi || [], node.identifier || [], node['@id'] || [], node.url || [], node.sameAs || []));
+      if (page.doi && doi && page.doi.toLowerCase() !== doi.toLowerCase()) return;
+      var titleMatches = titles.includes(titleKey(node.headline || node.name));
+      var id = node['@id'];
+      var links = [node.url, node.mainEntityOfPage, titleMatches || !String(id).includes('#') ? id : '']
+        .map(function (v) { return articleUrl(v, page.url); }).filter(Boolean);
+      var isMain = main.some(v => v === node || (id && (v === id || v?.['@id'] === id)));
+      var score = page.doi && doi ? 3 : isMain || links.some(v => urls.includes(v)) ? 2 :
+        titleMatches && links.every(v => /^https?:\/\/(?:dx\.)?doi\.org\//i.test(v)) ? 1 : 0;
+      if (!score || score < best) return;
+      article = score === best ? null : { node: node, doi: doi };
+      best = score;
+    });
+    if (!article) return null;
+    var node = article.node;
+    return { title: typeof (node.headline || node.name) === 'string' ? node.headline || node.name : '', doi: article.doi,
+      authors: articleAuthors(node.author, nodes),
+      abstract: typeof node.abstract === 'string' ? node.abstract.trim() : '',
+      description: typeof node.description === 'string' ? node.description.trim() : '' };
   }
   function arxivIdFromUrl(url) {
     var m = /arxiv\.org\/(?:abs|pdf)\/([^/?#]+)/i.exec(text(url));
@@ -229,5 +296,5 @@
   }
 
   return { translators: translators, runTranslators: runTranslators, itemFromMeta: itemFromMeta,
-    parseCnkiPublicationInfo: parseCnkiPublicationInfo };
+    articleDoi: articleDoi, articleMetadata: articleMetadata, parseCnkiPublicationInfo: parseCnkiPublicationInfo };
 });

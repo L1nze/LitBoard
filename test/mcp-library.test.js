@@ -79,6 +79,9 @@ test('stdio 管道关闭前返回全部工具结果，CLI 与之读取同一库'
   assert.equal(values[0].total, 1);
   assert.equal(values[1].paper.id, 'live');
   assert.equal(values[2].hits[0].paperId, 'live');
+  assert.deepEqual(values[2].hits[0].pages, [1]); // 页码 1 基
+  assert.equal(values[3].indexed, true);
+  assert.equal(values[3].total, 1);
   assert.equal(values[3].pages[0].text, '共同词 term');
   assert.equal(values[4].count, 1);
   const cli = run(process.execPath, [entry, '--data-dir', dir, '--cli', 'export_bibtex'], { encoding: 'utf8' });

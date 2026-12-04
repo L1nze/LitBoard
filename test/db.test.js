@@ -276,6 +276,204 @@ test('db text replacement updates the index', async function (t) {
   assert.equal((await db.pdfTextMeta()).p1.fingerprint, 'b');
 });
 
+test('db full-text query ignores line breaks and spaces next to CJK', async function (t) {
+  const db = await tempDb(t);
+  await db.pdfTextPut({
+    paperId: 'p1', attachmentId: 'a1',
+    pages: [
+      '针对传统方法缺乏物理可解释性\n\n的局限，提出 PENN。它继承了深 度神经网络 的数据驱动能力，以正向\n计算过程直接识别。',
+      'Ultrasonic guided wave dispersion in \npouch batteries. Other work studies dispersion of pouch batteries separately.',
+      '图 9.7 给出 PINN 动载荷\n识别流程与 2024 年\n的结果'
+    ]
+  });
+  await db.pdfTextPut({ paperId: 'p2', attachmentId: 'a2', pages: [' batteries dispersion in other words.'] });
+  const pagesOf = async function (query, attachmentId) {
+    return (await db.pdfTextQuery(query, attachmentId)).map(function (hit) { return [hit.paperId, hit.pages]; });
+  };
+  // 中文词组跨行、字间多出空格
+  assert.deepEqual(await pagesOf('物理可解释性的局限'), [['p1', [0]]]);
+  assert.deepEqual(await pagesOf('深度神经网络'), [['p1', [0]]]);
+  assert.deepEqual(await pagesOf('正向计算'), [['p1', [0]]]);
+  // 英文多词跨行命中；各词都在但不相邻的页（p2、同页后半句）不算命中
+  assert.deepEqual(await pagesOf('dispersion in pouch batteries'), [['p1', [1]]]);
+  assert.deepEqual(await pagesOf('dispersion pouch batteries'), []);
+  // 短词与附件过滤在新路径上照常生效
+  assert.deepEqual(await pagesOf('神经'), [['p1', [0]]]);
+  assert.deepEqual(await pagesOf('神经网络', 'a2'), []);
+  // 中英混排：CJK 旁的空格、换行在查询词与正文两侧同样忽略
+  assert.deepEqual(await pagesOf('动载荷识别'), [['p1', [2]]]);
+  assert.deepEqual(await pagesOf('PINN动载荷'), [['p1', [2]]]);
+  assert.deepEqual(await pagesOf('图 9.7'), [['p1', [2]]]);
+  assert.deepEqual(await pagesOf('2024 年'), [['p1', [2]]]);
+  // 片段取自折叠后的文本
+  const hit = (await db.pdfTextQuery('dispersion in pouch batteries'))[0];
+  assert.ok(hit.snippets[0].text.includes('⟪dispersion in pouch batteries⟫'));
+});
+
+test('全文折叠处理纯换行、多处西文断词并保留复合词及原页', async t => {
+  const db = await tempDb(t);
+  const pages = ['alpha\nbeta', 'beta alpha', 'F-\r\n  inite e\u00adle-\nment', 'well-\nknown ana-\nlysis',
+    'well-known analysis', 'a\u00adbc m\u00ad\r\n odel ré-\n sumé', '中-\n文'];
+  await db.pdfTextPut({ paperId: 'pdf', attachmentId: 'main', pages });
+  const expected = [['alpha beta', [0], 'alpha beta'], ['finite element', [2], 'Finite element'],
+    ['well-known analysis', [3, 4], 'well-known analysis'], ['wellknown', [3], 'wellknown'],
+    ['abc', [5], 'abc'], ['model', [5], 'model'], ['résumé', [5], 'résumé']];
+  for (const [query, indexes, marked] of expected) {
+    const [hit] = await db.pdfTextQuery(query, 'main');
+    assert.deepEqual(hit?.pages, indexes, query);
+    assert.ok(hit.snippets.every(item => item.text.includes('⟪' + marked + '⟫')), query);
+  }
+  assert.deepEqual(await db.pdfTextQuery('中文'), []);
+  assert.deepEqual((await db.pdfTextGet('pdf', 'main')).pages, pages);
+  const range = await db.pdfTextGetRange('pdf', 'main', 3, 4);
+  assert.deepEqual(range.pages.map(row => row.text), pages.slice(2, 4));
+});
+
+test('印刷行尾连字符可接词并保留原拼写，行内和不换行连字符仍区分', async t => {
+  const db = await tempDb(t);
+  await db.pdfTextPut({ paperId: 'print', pages: ['ca\u2010\nnonical', 'p\u2010\r\nso', 'well\u2010\nknown',
+    'well\u2010known', 'well\u2011known', 'well\u2011\nknown', 'well-known'] });
+  for (const [query, wanted] of [['canonical', [0]], ['pso', [1]], ['wellknown', [2]],
+    ['well-known', [2, 6]], ['well\u2010known', [2, 3]], ['well\u2011known', [4]]]) {
+    const [hit] = (await db.pdfTextSearch(query, { matchMode: 'word' })).hits;
+    assert.deepEqual(hit?.pages, wanted, query);
+    assert.ok(hit.snippets.every(item => item.text.includes('⟪' + query + '⟫')), query);
+  }
+  assert.equal((await db.pdfTextGetRange('print', '', 1, 1)).pages[0].text, 'ca\u2010\nnonical');
+});
+
+test('整词命中检验词界，片段选择同页第一个完整词', async t => {
+  const db = await tempDb(t);
+  await db.pdfTextPut({ paperId: 'p', pages: ['psos myPSO_ PSO2 xPSO (PsO).', 'xPSO_PSOs ÉPSO PSO1', '中PSO文', 'p-\nso'] });
+  const word = await db.pdfTextSearch('PSO', { matchMode: 'word' });
+  assert.deepEqual(word.hits[0].pages, [0, 2, 3]);
+  assert.equal(word.truncated, false);
+  assert.ok(word.hits[0].snippets[0].text.includes('(⟪PsO⟫)'));
+  assert.ok(word.hits[0].snippets[2].text.includes('⟪pso⟫'));
+  assert.deepEqual((await db.pdfTextSearch('PSO', { matchMode: 'substring' })).hits[0].pages, [0, 1, 2, 3]);
+  assert.deepEqual(await db.pdfTextQuery('PSO'), (await db.pdfTextSearch('PSO', { matchMode: 'substring' })).hits);
+  assert.deepEqual(await db.pdfTextSearch(' \r\n '), { hits: [], truncated: false });
+});
+
+test('EPUB 章节进入 SQLite 后能按折叠词组召回并按原文回读', async t => {
+  const db = await tempDb(t);
+  const epub = require('../js/epub.js');
+  const paths = ['c1.xhtml', 'missing.xhtml', 'c3.xhtml'];
+  const pages = epub.chapterTexts(paths, { 'c1.xhtml': '<p>opening</p>',
+    'c3.xhtml': '<p>Alpha<br/>beta</p><p>micro&#173;scope and light-<br/>weight hy&shy;phen</p>' });
+  await db.pdfTextPut({ paperId: 'book', attachmentId: 'epub', method: 'epub', pages });
+  for (const query of ['alpha beta', 'microscope', 'lightweight', 'light-weight', 'hyphen']) {
+    const { hits } = await db.pdfTextSearch(query, { matchMode: 'word', deferSnippets: true });
+    assert.deepEqual(hits.map(hit => hit.pages), [[2]], query);
+    await db.pdfTextSnippets(query, hits, { matchMode: 'word' });
+    assert.ok(hits[0].snippets[0].text.toLowerCase().includes('⟪' + query + '⟫'));
+  }
+  const [chapter] = (await db.pdfTextGetRange('book', 'epub', 3, 3)).pages;
+  assert.equal(chapter.page, 3);
+  assert.equal(chapter.text, 'Alpha\nbeta\nmicro\u00adscope and light-\nweight hy\u00adphen');
+});
+
+test('2000 个候选恰好用尽与多出一页时，零核验命中仍有各自截断状态', async t => {
+  const db = await tempDb(t);
+  const text = 'prePSO_suffix beta before alpha identicalPrefixAlpha';
+  const options = { matchMode: 'word', deferSnippets: true };
+  for (let i = 0; i < 5; i++) await db.pdfTextPut({ paperId: 'p' + i, pages: Array(400).fill(text) });
+  const exact = await db.pdfTextSearch('beta', options);
+  assert.equal(exact.hits.reduce((n, hit) => n + hit.count, 0), 2000);
+  assert.equal(exact.truncated, false);
+  for (const query of ['PSO', 'alpha beta']) {
+    assert.deepEqual(await db.pdfTextSearch(query, options), { hits: [], truncated: false });
+  }
+  await db.pdfTextPut({ paperId: 'last', pages: ['PSO alpha beta identicalPrefixOm-\nega'] });
+  const distinct = await db.pdfTextSearch('identicalPrefixOmega', options);
+  assert.deepEqual(distinct.hits.map(hit => hit.paperId), ['last']);
+  assert.equal(distinct.truncated, false);
+  for (const query of ['PSO', 'alpha beta']) {
+    assert.deepEqual(await db.pdfTextSearch(query, options), { hits: [], truncated: true });
+  }
+  assert.ok((await db.pdfTextSearch('beta', options)).hits.every(hit => hit.truncated));
+});
+
+test('延迟片段只解压所选附件，原地回填且重试不会追加重复片段', async t => {
+  const db = await tempDb(t);
+  for (let i = 0; i < 30; i++) {
+    await db.pdfTextPut({ paperId: 'paper', attachmentId: 'a' + i, pages: Array(4).fill('xFEM and F-\nEM ' + i) });
+  }
+  const gunzip = t.mock.method(zlib, 'gunzipSync');
+  const options = { matchMode: 'word', deferSnippets: true };
+  const { hits } = await db.pdfTextSearch('FEM', options);
+  assert.equal(hits.length, 30);
+  assert.ok(hits.every(hit => !hit.snippets.length));
+  assert.equal(gunzip.mock.callCount(), 0);
+  const chosen = [hits[29], hits[25]];
+  assert.equal(await db.pdfTextSnippets('FEM', chosen, options), chosen);
+  assert.equal(gunzip.mock.callCount(), chosen.length);
+  assert.deepEqual(hits.filter(hit => hit.snippets.length), [hits[25], hits[29]]);
+  assert.deepEqual(chosen[0].snippets.map(item => item.page), [0, 1, 2]);
+  assert.equal(chosen[0].snippets[0].text, 'xFEM and ⟪FEM⟫ 29');
+  await db.pdfTextSnippets('FEM', chosen, options);
+  assert.equal(chosen[0].snippets.length, 3);
+});
+
+test('旧行回填失败仍返回结果，并且后续查询可以重试', async t => {
+  const db = await tempDb(t);
+  await db.pdfTextPut({ paperId: 'old', pages: ['量子理论'] });
+  const raw = new DatabaseSync(db.paths.file);
+  try {
+    raw.exec(`UPDATE pdf_text SET has_cjk=NULL;
+      CREATE TRIGGER reject_flag BEFORE UPDATE OF has_cjk ON pdf_text BEGIN SELECT RAISE(ABORT,'retry'); END`);
+    assert.equal((await db.pdfTextQuery('量子'))[0].paperId, 'old');
+    assert.equal(raw.prepare('SELECT has_cjk FROM pdf_text').get().has_cjk, null);
+    raw.exec('DROP TRIGGER reject_flag');
+    assert.equal((await db.pdfTextQuery('量子'))[0].paperId, 'old');
+    assert.equal(raw.prepare('SELECT has_cjk FROM pdf_text').get().has_cjk, 1);
+  } finally { raw.close(); }
+});
+
+/** 建立从原文直接写入 trigram 的隔离旧库。 */
+async function legacyFulltextDb(t, version) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'litboard-raw-fts-'));
+  const db = createLibraryDb(dir, { readOnly: true });
+  t.after(async () => { await db.close(); await fs.rm(dir, { recursive: true, force: true }); });
+  const raw = new DatabaseSync(db.paths.file);
+  const flag = version >= 8 ? ', has_cjk INTEGER' : '';
+  const att = version >= 5 ? 'attachment_id,' : '', value = version >= 5 ? "'a'," : '';
+  raw.exec(`CREATE TABLE papers(id TEXT PRIMARY KEY, deleted_at INTEGER);
+    CREATE TABLE pdf_text(paper_id TEXT, ${att} fingerprint TEXT, method TEXT, pages BLOB, updated_at INTEGER${flag});
+    CREATE VIRTUAL TABLE pdf_fts USING fts5(paper_id UNINDEXED, ${att.replace(',', ' UNINDEXED,')} page UNINDEXED, text, tokenize='trigram');
+    INSERT INTO papers VALUES ('live',NULL),('deleted',1); PRAGMA user_version=${version};`);
+  const pages = ['alpha\nbeta', 'p-\r\n so and re\u00adsearch. 机 器\n学习', 'well-\nknown ca\u2010\nnonical.'];
+  for (const id of ['live', 'deleted']) {
+    raw.prepare(`INSERT INTO pdf_text(paper_id,${att}fingerprint,method,pages) VALUES(?,${value}'fp','pdfjs',?)`)
+      .run(id, version < 6 ? JSON.stringify(pages) : zlib.gzipSync(JSON.stringify(pages)));
+    const insert = raw.prepare(`INSERT INTO pdf_fts VALUES(?, ${value} ?, ?)`);
+    pages.forEach((text, page) => insert.run(id, page, text));
+  }
+  raw.close();
+  await db.open();
+  return db;
+}
+
+for (const version of [4, 7, 8]) test('只读 v' + version + ' 原文 trigram 命中断词、短中文并保留主库字节', async t => {
+  const db = await legacyFulltextDb(t, version), attachmentId = version < 5 ? '' : 'a';
+  const before = await fs.readFile(db.paths.file);
+  assert.equal(db.pdfTextMeta()['live:' + attachmentId].fingerprint, 'fp');
+  const gunzip = t.mock.method(zlib, 'gunzipSync');
+  for (const [query, page] of [['PSO', 1], ['research', 1], ['机器', 1], ['机器学习', 1], ['alpha beta', 0],
+    ['well-known', 2], ['canonical', 2]]) {
+    const previous = gunzip.mock.callCount();
+    const { hits } = await db.pdfTextSearch(query, { matchMode: 'word', deferSnippets: true });
+    if (version === 7) assert.equal(gunzip.mock.callCount(), previous, '旧 FTS 直接读原页');
+    assert.deepEqual(hits.map(hit => [hit.paperId, hit.attachmentId, hit.pages]), [['live', attachmentId, [page]]], query);
+    await db.pdfTextSnippets(query, hits, { matchMode: 'word' });
+    assert.ok(hits[0].snippets[0].text.toLowerCase().includes('⟪' + query.toLowerCase() + '⟫'));
+  }
+  assert.equal((await db.pdfTextGetRange('live', attachmentId, 1, 1)).pages[0].text, 'alpha\nbeta');
+  assert.equal(await db.pdfTextGet('live', 'another'), null);
+  await db.close();
+  assert.deepEqual(await fs.readFile(db.paths.file), before);
+});
+
 test('db reports corruption without deleting anything and never opens an empty db', async function (t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'litboard-db-corrupt-'));
   const dbs = [];

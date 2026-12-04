@@ -115,7 +115,7 @@ test('search_library multi-term AND/Chinese/no-hit, get_research_work abstract t
     const out = JSON.parse(await t.execute('fulltext_search', { query: 'battery' }));
     assert.equal(out.count, 1);
     assert.equal(out.hits[0].title, 'Battery health estimation');
-    assert.deepEqual(out.hits[0].pages, [3, 7]);
+    assert.deepEqual(out.hits[0].pages, [4, 8]); // 页码转 1 基，与 read_pdf_pages 一致
   }
   {
     const t = LitAgent.createTools(makeDeps());

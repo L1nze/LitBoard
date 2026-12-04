@@ -38,6 +38,7 @@ test('bridge server serves ping, saves papers with token auth, dedupes by DOI', 
       publication_year: 2017,
       doi: 'https://doi.org/10.48550/arXiv.1706.03762',
       authorships: [{ author: { display_name: 'Ashish Vaswani' } }],
+      abstract: 'An attention-based architecture.',
       primary_location: { source: { display_name: 'NeurIPS' } },
       cited_by_count: 90000
     }), { status: 200 });
@@ -590,7 +591,7 @@ test('duplicate save with complete fields skips all network work', async functio
   // 预置一个字段齐全（带 abstract）的已有条目
   db.bridgeUpsertPaper({
     doi: '10.1000/complete', title: 'Complete Paper',
-    abstract: 'Already has a rich abstract.', venue: 'Some Journal', year: 2020
+    authors: ['Ada Lovelace'], abstract: 'Already has a rich abstract.', venue: 'Some Journal', year: 2020
   });
   const status = await bridge.start();
   const save = await fetch('http://127.0.0.1:' + status.port + '/save', {
@@ -605,6 +606,114 @@ test('duplicate save with complete fields skips all network work', async functio
   assert.equal(fetchCalls, 0);
   assert.equal(saved.length, 1); // 仅早期事件
   assert.equal((await db.loadState()).papers.length, 1);
+});
+
+/** 调用临时库桥接服务的真实保存入口。 */
+async function saveMetadata(bridge, body) {
+  const { port, token } = await bridge.start();
+  return fetch('http://127.0.0.1:' + port + '/save', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-LitBoard-Token': token }, body: JSON.stringify(body) }).then(r => r.json());
+}
+
+test('先取精确 DOI 的作者，再取缺失的完整摘要；保留编辑者及人工字段', async t => {
+  const doi = '10.1234/partial', preview = 'Publisher teaser…', calls = [];
+  const { bridge, db } = await makeBridge(t, async url => {
+    calls.push(new URL(url).hostname);
+    if (url.includes('openalex')) return Response.json({ doi, authorships: [{ author: { display_name: 'First Author' } }], cited_by_count: 19 });
+    return Response.json({ message: { DOI: doi, author: [{ family: 'Other' }], abstract: '<jats:p>Full text from the registry.</jats:p>' } });
+  });
+  await db.saveState({ papers: [{ id: 'p', doi, title: 'Paper', citations: 0, sourceMeta: { importId: 3 },
+    creators: [{ creatorType: 'editor', name: 'Editor' }, { creatorType: 'translator', name: 'Translator' }] }] });
+  const input = { doi: 'https://doi.org/' + doi, title: 'Page title', abstract: preview, sourceMeta: { abstractPreview: preview } };
+  assert.equal((await saveMetadata(bridge, input)).enrichPending, true);
+  await bridge.whenIdle();
+  const paper = db.getPaper('p');
+  assert.deepEqual(paper.authors, ['Author, First']);
+  assert.deepEqual(paper.creators.map(c => c.creatorType), ['editor', 'translator', 'author']);
+  assert.equal(paper.abstract, 'Full text from the registry.');
+  assert.deepEqual(paper.sourceMeta, { importId: 3 });
+  assert.equal(paper.title, 'Paper');
+  assert.equal(paper.citations, 0);
+  assert.equal((await saveMetadata(bridge, { doi })).enrichPending, false);
+  assert.deepEqual(calls, ['api.openalex.org', 'api.crossref.org']);
+});
+
+test('无省略号的 OG 预览失败后保留原文，精确来源确认同文后重存零请求', async t => {
+  const doi = '10.1234/social', abstract = 'Social description without clipping punctuation.';
+  const input = { doi, abstract, sourceMeta: { abstractPreview: abstract }, title: 'Paper', authors: ['Author'] };
+  let available = false, calls = 0;
+  const { bridge, db } = await makeBridge(t, async () => {
+    calls++;
+    return available ? Response.json({ doi, abstract }) : new Response(null, { status: 503 });
+  });
+  const { id } = await saveMetadata(bridge, input);
+  await bridge.whenIdle();
+  assert.equal(db.getPaper(id).sourceMeta.abstractPreview, abstract);
+  assert.equal(db.getPaper(id).abstract, abstract);
+  assert.equal(calls, 2);
+  available = true;
+  assert.equal((await saveMetadata(bridge, input)).enrichPending, true);
+  await bridge.whenIdle();
+  assert.equal(db.getPaper(id).sourceMeta.abstractPreview, undefined);
+  assert.equal((await saveMetadata(bridge, input)).enrichPending, false);
+  assert.equal(calls, 3);
+});
+
+test('后台请求在途修改摘要或作者，写回只落仍缺的字段', async t => {
+  const doi = '10.1234/edit', preview = 'A publisher preview…';
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { bridge, db } = await makeBridge(t, async () => {
+    await gate;
+    return Response.json({ doi, abstract: 'A publisher preview now complete.', authorships: [{ author: { display_name: 'Remote' } }],
+      biblio: { volume: '4' } });
+  });
+  const saved = await saveMetadata(bridge, { doi, title: 'Page', abstract: preview, sourceMeta: { abstractPreview: preview } });
+  const state = db.loadState();
+  assert.equal(state.papers[0].sourceMeta.abstractPreview, preview);
+  state.papers[0].abstract = 'A publisher…';
+  state.papers[0].creators = [{ creatorType: 'author', name: 'Manual' }];
+  await db.saveState(state);
+  release();
+  await bridge.whenIdle();
+  const current = db.getPaper(saved.id);
+  assert.equal(current.abstract, 'A publisher…');
+  assert.deepEqual(current.authors, ['Manual']);
+  assert.equal(current.volume, '4');
+});
+
+test('缺作者会查询，错误 DOI 和服务失败保留原文，下一次仍可补作者', async t => {
+  const doi = '10.1234/retry', calls = [];
+  let retry = false;
+  const { bridge, db } = await makeBridge(t, async url => {
+    calls.push(new URL(url).hostname);
+    if (url.includes('openalex')) return Response.json({ doi: '10.1234/other', abstract: 'Wrong abstract.',
+      authorships: [{ author: { display_name: 'Wrong' } }] });
+    if (!retry) throw new Error('offline');
+    return Response.json({ message: { DOI: doi, author: [{ name: 'Research Group' }], abstract: 'A different abstract.' } });
+  });
+  const input = { doi, title: 'Page', abstract: 'Hand-edited abstract.' };
+  const first = await saveMetadata(bridge, input);
+  await bridge.whenIdle();
+  assert.deepEqual(db.getPaper(first.id).authors, []);
+  retry = true;
+  assert.equal((await saveMetadata(bridge, input)).enrichPending, true);
+  await bridge.whenIdle();
+  assert.deepEqual(db.getPaper(first.id).authors, ['Research Group']);
+  assert.equal(db.getPaper(first.id).abstract, input.abstract);
+  assert.equal(calls.length, 4);
+});
+
+test('旧记录仅有省略号不触发后台查询，重采只能按原文或明确延续修复', async t => {
+  const { bridge, db } = await makeBridge(t, async () => { throw new Error('unexpected lookup'); });
+  const doi = '10.1234/legacy', abstract = 'Personal description…';
+  const original = await saveMetadata(bridge, { doi, title: 'Paper', authors: ['Author'], abstract });
+  assert.equal(original.enrichPending, false);
+  const input = { doi, title: 'Paper', abstract: 'Unrelated complete abstract.', abstractFromArticle: true };
+  assert.equal((await saveMetadata(bridge, input)).enrichPending, false);
+  assert.equal(db.getPaper(original.id).abstract, abstract);
+  await saveMetadata(bridge, { ...input, abstract: 'Personal description continued with full results.' });
+  assert.equal(db.getPaper(original.id).abstract, 'Personal description continued with full results.');
 });
 
 test('attach-pdf accepts raw PDF bytes (application/pdf + query params)', async function (t) {

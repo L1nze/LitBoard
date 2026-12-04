@@ -115,6 +115,111 @@ test('CNKI journal tooltip never becomes part of the captured journal name: EndN
   }
 });
 
+/** 在注入脚本的消息入口读取本地页面夹具。 */
+async function extractPage(metadata, scripts, headerText = '') {
+  const title = 'Current paper';
+  const extension = path.join(__dirname, '../extension');
+  const resources = require('../package.json').build.extraResources;
+  const mapped = resources.find(entry => entry.to === 'extension/js/translators.js');
+  assert.equal(mapped?.from, 'js/translators.js');
+  const translator = fs.readFileSync(path.join(__dirname, '..', mapped.from), 'utf8');
+  let listener;
+  const document = { title, body: { innerText: 'References include 10.1234/other-paper' },
+    querySelectorAll(selector) {
+      if (selector.startsWith('script[')) return scripts.map(textContent => ({ textContent }));
+      const name = /meta\[name="([^"]+)"/.exec(selector)?.[1];
+      const key = selector.includes('" i]') ? Object.keys(metadata).find(k => k.toLowerCase() === name?.toLowerCase()) : name;
+      return [].concat(metadata[key] || []).map(content => ({ content }));
+    },
+    querySelector(selector) {
+      if (selector === 'article h1, main h1') return { textContent: title, closest: () => ({ textContent: headerText }) };
+      return this.querySelectorAll(selector)[0] || null;
+    } };
+  const context = vm.createContext({ document, window: {}, URL, location: new URL('https://www.nature.com/articles/current'),
+    chrome: { runtime: { onMessage: { addListener(fn) { listener = fn; } } } } });
+  vm.runInContext(translator, context);
+  vm.runInContext(fs.readFileSync(path.join(extension, 'content.js'), 'utf8'), context);
+  return JSON.parse(JSON.stringify(await new Promise(resolve => listener({ type: 'litboard-extract' }, {}, resolve))));
+}
+
+test('注入脚本从同 DOI 的文章图取摘要与作者，跳过参考文献和损坏的脚本', async () => {
+  const authors = [{ '@id': '#ada' }, { '@type': 'Person', givenName: 'Grace', familyName: 'Hopper' }];
+  const article = { '@type': ['CreativeWork', 'ScholarlyArticle'], identifier: { propertyID: 'DOI', value: '10.1234/THIS' },
+    headline: 'Current paper', author: authors, abstract: 'The full structured abstract.' };
+  const graph = { '@graph': [{ ...article, identifier: '10.1234/wrong', author: 'Wrong', abstract: 'Wrong.' },
+    { '@type': 'Person', '@id': '#ada', name: 'Ada Lovelace' }, article] };
+  const captured = await extractPage({ citation_doi: '10.1234/this', 'og:description': 'A preview…' }, ['[broken', JSON.stringify(graph)]);
+  assert.equal(captured.abstract, article.abstract);
+  assert.deepEqual(captured.authors, ['Ada Lovelace', 'Grace Hopper']);
+  assert.equal(captured.detailPage, true);
+  assert.equal(captured.abstractFromArticle, true);
+  assert.equal(captured.doi, '10.1234/this');
+});
+
+test('DC 完整摘要优先，OG 回退保存原文，列表和正文引文不成为当前论文', async () => {
+  const input = { 'og:description': 'Social snippet...', 'DC.Description': 'Complete abstract from DC.',
+    'DC.Creator': ['One Author', 'Second Author'] };
+  const unrelated = JSON.stringify([{ '@type': 'Article', headline: 'Another work', author: 'Wrong', abstract: 'Wrong.' },
+    { '@type': 'ItemList', itemListElement: [{ '@type': 'Article', headline: 'Current paper', author: 'Wrong' }] }]);
+  const captured = await extractPage(input, [unrelated]);
+  assert.equal(captured.abstract, input['DC.Description']);
+  assert.deepEqual(captured.authors, input['DC.Creator']);
+  const fallback = await extractPage({ 'og:description': input['og:description'] }, [unrelated]);
+  assert.equal(fallback.abstract, input['og:description']);
+  assert.deepEqual(fallback.sourceMeta, { abstractPreview: fallback.abstract });
+  assert.equal(fallback.abstractFromArticle, false);
+  assert.deepEqual(fallback.authors, []);
+  assert.equal(fallback.doi, '');
+  assert.equal(fallback.detailPage, false);
+  const long = await extractPage({ 'og:description': 'A'.repeat(2000) + '…' }, []);
+  assert.equal(long.sourceMeta, undefined);
+});
+
+test('标题区唯一 DOI 可回退，同标题异址文章被排除，多份强摘要取完整值', async () => {
+  const unrelated = JSON.stringify({ '@type': 'ScholarlyArticle', headline: 'Current paper', url: '/articles/other',
+    author: 'Wrong', abstract: 'Wrong.' });
+  const fields = { citation_abstract: 'Page abstract…', 'DC.Description': 'Complete metadata abstract.' };
+  const page = await extractPage(fields, [unrelated], 'Citation details · DOI: 10.1234/header');
+  assert.equal(page.doi, '10.1234/header');
+  assert.deepEqual(page.authors, []);
+  assert.equal(page.abstract, fields['DC.Description']);
+  const several = await extractPage({}, [unrelated], 'DOI: 10.1234/one DOI: 10.1234/two');
+  assert.equal(several.doi, '');
+  const social = await extractPage({ 'og:description': 'Social summary without punctuation' }, []);
+  assert.equal(social.sourceMeta.abstractPreview, social.abstract);
+  const equal = await extractPage({ 'og:description': social.abstract, citation_abstract: social.abstract }, []);
+  assert.equal(equal.abstractFromArticle, true);
+  assert.equal(equal.sourceMeta, undefined);
+});
+
+test('JSON-LD 主实体与 OG 原文经注入消息、桥接和 SQLite 往返', async t => {
+  const doi = '10.1234/graph', url = 'https://www.nature.com/articles/current';
+  const graph = [{ '@type': 'WebPage', '@id': url, mainEntity: { '@id': '#study' } },
+    { '@type': 'ScholarlyArticle', '@id': '#study', identifier: doi, headline: 'Named in graph', author: 'Research Group' }];
+  const captured = await extractPage({ 'og:description': 'A short social summary' }, [JSON.stringify(graph)]);
+  assert.equal(captured.doi, doi);
+  assert.equal(captured.title, 'Named in graph');
+  assert.equal(captured.translatorError, undefined);
+  const dir = await fs.promises.mkdtemp(path.join(require('node:os').tmpdir(), 'litboard-capture-'));
+  const db = require('../electron/db').createLibraryDb(dir);
+  await db.open();
+  const calls = [];
+  const bridge = require('../electron/bridge-server').createBridgeServer({ libraryDb: db, downloadsDir: dir,
+    fetch: async address => { calls.push(address); return Response.json({ doi, abstract: 'Registry abstract.' }); } });
+  t.after(async () => { await bridge.stop(); await db.close(); await fs.promises.rm(dir, { recursive: true, force: true }); });
+  const { port, token } = await bridge.start();
+  const response = await fetch('http://127.0.0.1:' + port + '/save', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-LitBoard-Token': token }, body: JSON.stringify(captured) });
+  const saved = await response.json();
+  assert.equal(saved.enrichPending, true);
+  await bridge.whenIdle();
+  const paper = db.getPaper(saved.id);
+  assert.deepEqual(paper.authors, ['Research Group']);
+  assert.equal(paper.abstract, 'Registry abstract.');
+  assert.equal(paper.sourceMeta.abstractPreview, undefined);
+  assert.equal(calls.length, 1);
+});
+
 function ctx(url, metaMap, texts, opts) {
   // metaMap 值可为 string（单值）或 string[]（真多值，模拟重复 meta 标签）
   const o = opts || {};

@@ -5372,11 +5372,19 @@
     if (stop) stop.hidden = false;
   }
 
+  /** 筛选手动可补全的条目。 */
+  function needsManualMetadata(paper) {
+    return !paper.deletedAt && (paper.citations == null || !paper.venue || !paper.authors?.length ||
+      !String(paper.abstract || '').trim() || !!(paper.doi && window.LitModel.abstractPreviewStatus(paper)));
+  }
+
   function startEnrichRun(targets, startToastPrefix) {
+    targets = targets.filter(needsManualMetadata).map(function (p) { return Object.assign({}, p); });
+    if (!targets.length) { toast(T('所有文献信息已完整 ✓')); return; }
     // ctl.signal 进 enrichBatch 链：✕ 中断时在飞 HTTP 请求也经跨进程通道一并中止，
     // 不再留它们跑满 15s 主进程超时兜底（白白占用 API 限流配额）
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
-    enrichRun = { ctl: { paused: false, aborted: false, signal: controller && controller.signal }, targets: targets, done: 0, ok: 0 };
+    enrichRun = { ctl: { paused: false, aborted: false, fillMissing: true, signal: controller && controller.signal }, targets: targets, done: 0, ok: 0 };
     enrichRun.abortHttp = controller ? function () { controller.abort(); } : function () {};
     setEnrichUi();
     if (startToastPrefix) toast(startToastPrefix + targets.length + T(' 篇…（顶栏按钮可暂停，✕ 中断）'));
@@ -5385,7 +5393,7 @@
       enrichLedger.mark(paper.id);
       if (enrichRun !== run) return; // 已被新一轮取代（理论到不了：新一轮前必先置空）
       run.done = done;
-      if (patch) { applyPatch(paper, patch); run.ok++; }
+      if (patch && applyPatch(paper, patch)) run.ok++;
       setEnrichUi();
       if (done % 5 === 0 || done === total) { save(); renderAll(); }
     }, run.ctl).then(function () {
@@ -5414,9 +5422,7 @@
         : T('继续补全：') + run.done + '/' + run.targets.length);
       return;
     }
-    var incomplete = state.papers.filter(function (p) {
-      return !p.deletedAt && (p.citations == null || !p.abstract || !p.venue);
-    });
+    var incomplete = state.papers.filter(needsManualMetadata);
     if (!incomplete.length) { toast(T('所有文献信息已完整 ✓')); return; }
     var targets = incomplete.filter(function (p) { return !enrichLedger.isRecent(p.id); });
     if (!targets.length) {
@@ -5447,15 +5453,13 @@
     if (!window.LitEnrich || !window.LitEnrich.enrichBatch || enrichRun) return;
     var targets = (papers || []).filter(function (p) {
       return p && !p.deletedAt && !p.doi && !p.venue && p.year == null && !enrichLedger.isRecent(p.id);
-    });
+    }).map(function (p) { return Object.assign({}, p); });
     if (!targets.length) return Promise.resolve();
     var touched = false;
     var enrichedIds = [];
     return window.LitEnrich.enrichBatch(targets, function (done, total, paper, patch) {
       enrichLedger.mark(paper.id);
-      var current = getById(paper.id);
-      if (patch && current && !current.deletedAt) {
-        applyPatch(current, patch);
+      if (patch && applyPatch(paper, patch)) {
         touched = true;
         enrichedIds.push(paper.id);
         if (done % 5 === 0 || done === total) { save(); renderAll(); }
@@ -5472,39 +5476,32 @@
     }).catch(function () { /* 静默：导入主流程已成功，后台补全失败不打扰 */ });
   }
 
-  /* 补全结果只能写投影字段（year / authors），权威的 date / creators 靠整体重规范化补齐：
-   * saveState 入库前会 normalizeWorkspace，只写投影会让「库内签名」与渲染层按内存算的签名不等，
-   * 写入后校验必失败（同 F03）。故照 addPapers：补完 touch + normalizePaper，再放回集合。
-   * 返回重规范化后的实体（调用方持有的旧引用已脱离 state，勿继续使用）。 */
-  function applyPatch(paper, patch) {
-    var changed = false;
-    if (patch.citations != null) {
+  /** 在当前条目逐字段写回，核对摘要的请求快照。 */
+  function applyPatch(snapshot, patch) {
+    var paper = getById(snapshot.id);
+    if (!paper || paper.deletedAt || paper.doi !== snapshot.doi) return null;
+    var changed = window.LitModel.fillMissingAuthors(paper, patch.authorsFromApi);
+    if (paper.citations == null && patch.citations != null) {
       paper.citations = patch.citations;
-      paper.citationSource = patch.source || '';
+      paper.citationSource = patch.citationSource || patch.source || '';
       paper.citationUpdatedAt = patch.enrichedAt || new Date().toISOString();
       changed = true;
     }
-    if (patch.abstract && !paper.abstract) { paper.abstract = patch.abstract; changed = true; }
-    if (patch.venue && !paper.venue) { paper.venue = patch.venue; changed = true; }
-    if (patch.year != null && paper.year == null) { paper.year = patch.year; changed = true; }
-    if (patch.doi && !paper.doi) { paper.doi = patch.doi; changed = true; }
-    if (patch.volume && !paper.volume) { paper.volume = patch.volume; changed = true; }
-    if (patch.issue && !paper.issue) { paper.issue = patch.issue; changed = true; }
-    if (patch.pages && !paper.pages) { paper.pages = patch.pages; changed = true; }
-    if (patch.publisher && !paper.publisher) { paper.publisher = patch.publisher; changed = true; }
-    if (patch.issn && !paper.issn) { paper.issn = patch.issn; changed = true; }
-    if (patch.isbn && !paper.isbn) { paper.isbn = patch.isbn; changed = true; }
-    if (patch.oaUrl) { paper.oaUrl = patch.oaUrl; changed = true; }
-    if (patch.openalexId) { paper.openalexId = patch.openalexId; changed = true; }
-    if (patch.authorsFromApi && (!paper.authors || !paper.authors.length)) {
-      paper.authors = patch.authorsFromApi; changed = true;
+    var exact = patch.matchedDoi && patch.matchedDoi.toLowerCase() === String(paper.doi).toLowerCase();
+    if (paper.abstract === snapshot.abstract && patch.abstract && (!String(paper.abstract || '').trim() ||
+        (exact && window.LitModel.canCompleteAbstract(paper, patch.abstract)))) {
+      paper.abstract = patch.abstract;
+      if (paper.sourceMeta) delete paper.sourceMeta.abstractPreview;
+      changed = true;
     }
+    if (patch.year != null && paper.year == null) { paper.year = patch.year; changed = true; }
+    ['venue', 'doi', 'volume', 'issue', 'pages', 'publisher', 'issn', 'isbn', 'oaUrl', 'openalexId'].forEach(function (key) {
+      if (!paper[key] && patch[key]) { paper[key] = patch[key]; changed = true; }
+    });
     if (!changed) return paper;
     window.LitModel.touch(paper);
     var norm = window.LitModel.normalizePaper(paper, uid);
-    norm.id = paper.id;
-    var index = state.papers.indexOf(paper);
-    if (index !== -1) state.papers[index] = norm;
+    state.papers[state.papers.indexOf(paper)] = norm;
     return norm;
   }
 
@@ -11824,13 +11821,19 @@
       renderAll();
     });
 
+    // 行单元格的列显隐在构建行时已内联（colAttr）；表头与列宽只在这里和启动时同步，
+    // 不在 renderTable 的热路径上逐行扫描。
+    function refreshTableColumns() {
+      renderTable();
+      applyTableColumns();
+    }
     function showTableColumnsMenu(x, y, anchor) {
       var items = [{ header: T('显示列') }];
       TABLE_COLUMNS.filter(function (column) { return !column.fixed; }).forEach(function (column) {
         items.push({ label: (tableColumns[column.key].visible ? '✓  ' : '    ') + T(column.label), fn: function () {
           tableColumns[column.key].visible = !tableColumns[column.key].visible;
           saveTableColumns();
-          renderTable();
+          refreshTableColumns();
         } });
       });
       items.push('sep');
@@ -11839,7 +11842,7 @@
           tableColumns[column.key] = { visible: !column.optional, width: column.width };
         });
         saveTableColumns();
-        renderTable();
+        refreshTableColumns();
       } });
       showCtxMenu(x, y, items, anchor ? { anchor: anchor } : null);
     }
@@ -11848,6 +11851,7 @@
       var rect = event.currentTarget.getBoundingClientRect();
       showTableColumnsMenu(rect.left, rect.top, rect);
     });
+    applyTableColumns(); // 启动时按已保存的列偏好同步表头；列宽随后由 table-wrap 的尺寸观察者校正
     $('#lit-table thead').addEventListener('contextmenu', function (event) {
       if (!event.target.closest('th[data-column]')) return;
       event.preventDefault();
@@ -12402,6 +12406,7 @@
     function enrichDrawerPaper(force) {
       var p = getById(drawerId); if (!p) return;
       if (drawerEnriching) return;
+      if (!needsManualMetadata(p)) { toast(T('所有文献信息已完整 ✓')); return; }
       // 接 24h 台账：命中近期「查过未命中」记录时先确认再强制重查，单条补全不再无限重复全链路
       if (!force && enrichLedger.isRecent(p.id)) {
         dlgConfirm(T('补全元数据'),
@@ -12413,11 +12418,14 @@
       }
       drawerEnriching = true;
       toast(T('查询中…'));
-      window.LitEnrich.enrichPaper(p).then(function (patch) {
+      var snapshot = Object.assign({}, p);
+      window.LitEnrich.enrichPaper(snapshot, { fillMissing: true }).then(function (patch) {
         enrichLedger.mark(p.id); // 查过即入账（含未命中）：与批量补全同口径
         if (patch) {
-          var updated = applyPatch(p, patch);
-          save(); renderAll(); openDrawer(updated.id);
+          var updated = applyPatch(snapshot, patch);
+          if (!updated) return;
+          save(); renderAll();
+          if (drawerId === updated.id) openDrawer(updated.id);
           toast(T('✓ 已补全（来源：') + (patch.source || 'API') + '）');
         } else {
           toast(T('三个数据源均未找到该文献（可检查 DOI 或标题）'));

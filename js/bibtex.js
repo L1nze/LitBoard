@@ -245,6 +245,12 @@
 
   function bibEscape(s) { return String(s || '').replace(/[{}]/g, ''); }
 
+  /** 人名里的排版连字符与减号归一为 ASCII 连字符 */
+  function plainHyphen(s) { return String(s || '').replace(/[\u2010\u2011\u2212]/g, '-'); }
+
+  /** 文章号类论文的页码 N-N 收敛为 N */
+  function plainPages(s) { return String(s || '').replace(/^(\d+)-\1$/, '$1'); }
+
   /** 文献对象 → BibTeX 文本 */
   function paperToBibtex(p, options) {
     var key = p.key || 'anonnodate';
@@ -258,15 +264,15 @@
     function creatorText(list, fallback) {
       return list.length ? list.map(function (c) { return c.name || (c.family + (c.given ? ', ' + c.given : '')); }).join(' and ') : fallback;
     }
-    add('author', creatorText(authorCreators, (p.authors || []).join(' and ')));
-    if (editorCreators.length) add('editor', creatorText(editorCreators, ''));
+    add('author', plainHyphen(creatorText(authorCreators, (p.authors || []).join(' and '))));
+    if (editorCreators.length) add('editor', plainHyphen(creatorText(editorCreators, '')));
     if (p.date && p.date !== String(p.year || '')) add('date', p.date);
     else add('year', p.year);
     if (entryType === 'inproceedings' || entryType === 'incollection') add('booktitle', p.venue);
     else if (entryType !== 'book') add(flavor === 'biblatex' ? 'journaltitle' : 'journal', p.venue);
     add('volume', p.volume);
     add('number', p.issue);
-    add('pages', p.pages);
+    add('pages', plainPages(p.pages));
     add('publisher', p.publisher);
     add(flavor === 'biblatex' ? 'location' : 'address', p.place);
     add('series', p.series);
@@ -278,8 +284,10 @@
     add('url', p.url);
     add('abstract', p.abstract);
     add(flavor === 'biblatex' ? 'urldate' : 'urldate', p.accessDate);
+    // bibtexExtra 里可能残留一份 citationkey 字段（如 Zotero 同步带入）：条目键才是唯一的键，
+    // 原样带回会与它冲突，导出时剔除
     Object.keys(p.bibtexExtra || {}).sort().forEach(function (name) {
-      if (/^[a-z0-9_.:-]{1,80}$/i.test(name)) add(name, p.bibtexExtra[name]);
+      if (name !== 'citationkey' && name !== 'citekey' && /^[a-z0-9_.:-]{1,80}$/i.test(name)) add(name, p.bibtexExtra[name]);
     });
     var out = lines.join('\n');
     return out.replace(/,\n?$/, '') + '\n}';

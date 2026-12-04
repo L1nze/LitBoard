@@ -604,7 +604,7 @@
       name: 'fulltext_search',
       parallel: true, // 可与其它本地只读工具并发执行
       def: function () {
-        return schema('fulltext_search', '在正式库已建全文索引的 PDF / EPUB / 网页快照正文里检索，返回命中的文献与片段（含 attachmentId——继续读取时带上它可保持在同一份附件；EPUB 命中的 page 是章节序号）。适合「哪篇论文的正文里提到过…」。', {
+        return schema('fulltext_search', '在正式库已建全文索引的 PDF / EPUB / 网页快照正文里检索，返回命中的文献与片段（含 attachmentId——继续读取时带上它可保持在同一份附件）。page 页码 1 起，与 read_pdf_pages 一致（EPUB 的 page 是章节序号，第 1 章是第 1 页）。适合「哪篇论文的正文里提到过…」。', {
                 query: qProp, limit: limitProp
               }, ['query']);
       },
@@ -620,8 +620,9 @@
             // R10：命中保留 attachmentId——从检索跳到按页读取保持在同一份附件
             attachmentId: hit.attachmentId || '',
             title: p ? (p.title || '') : '',
-            pages: (hit.pages || []).slice(0, 8),
-            snippets: (hit.snippets || []).slice(0, 2)
+            // 页码转 1 基，与 read_pdf_pages 的口径一致（库内 pdfTextQuery 返回 0 基下标）
+            pages: (hit.pages || []).slice(0, 8).map(function (page) { return page + 1; }),
+            snippets: (hit.snippets || []).slice(0, 2).map(function (snippet) { return { page: snippet.page + 1, text: snippet.text }; })
           };
         });
         return JSON.stringify({ source: '全文索引（PDF / EPUB / 网页快照）', query: String(a.query || ''),
