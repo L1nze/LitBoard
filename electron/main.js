@@ -410,6 +410,13 @@ function createWindow() {
               !!window.litboardDesktop.agentOpenOutput && !!window.litboardDesktop.agentReadFile && !!window.litboardDesktop.agentSearchFiles &&
               !!window.litboardDesktop.agentPreviewEdit && !!window.litboardDesktop.agentDecideEdit &&
               !!window.litboardDesktop.researchQuery && !!window.litboardDesktop.researchSearchOpenalex &&
+              !!window.litboardDesktop.researchSearchPapers && !!window.LitAgentDiscovery &&
+              window.LitAgent.createTools({ desktop: window.litboardDesktop }).tools.some(function (t) {
+                if (t.function.name !== 'search_papers') return false;
+                const fields = t.function.parameters.properties;
+                return ['cnki', 'wanfang', 'cqvip', 'pubscholar', 'openalex', 'pubmed'].every(id => fields.sources.items.enum.includes(id)) &&
+                  ['master', 'doctoral'].every(type => fields.documentType.enum.includes(type));
+              }) &&
               !!window.litboardDesktop.sessionList && !!window.litboardDesktop.sessionFork && !!window.litboardDesktop.onAgentEvent,
             agentFileReview: await (async function () {
               const desk = window.litboardDesktop, agent = window.LitAgent;
@@ -2547,7 +2554,9 @@ if (hasSingleInstanceLock) app.whenReady().then(async function () {
   // 初始化失败不阻断启动（handlers 带 null 守卫，设置页可见错误）。
   try {
     ctx.researchDb = createResearchDb({ dir: path.join(configDir, 'research') });
+    const { createChineseBrowserSearch } = require('./chinese-search-browser.js');
     ctx.researchNet = createResearchNet({
+      browserSearch: createChineseBrowserSearch({ BrowserWindow, getParent: () => mainWindow }),
       fetch: function (url, init) { return net.fetch(url, init); },
       getConfig: function () { return ctx.integrations.getResearchRuntimeConfig(); }
     });

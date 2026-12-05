@@ -15,7 +15,7 @@
 
 ## 数据与配置
 
-- 调研身份为稳定代理键；解析顺序：既有 id → DOI → S2 → URL → 规范化标题 → 新建 local:。外部 ID 单独索引。
+- 调研条目使用稳定的 `workId`。DOI、OpenAlex、S2、PMID、arXiv、Europe PMC 预印本编号、落地页及国内来源原生编号均可认领已有条目。`get_research_work` 返回已存的知网 `cnkiId`、万方 `wanfangId`、维普 `cqvipId` 和 PubScholar `pubscholarId` 供核对。按标题认领时须排除标识冲突。
 - 修改 title/abstract 必使旧向量失效；检索按当前 model+recipe 判断覆盖并过滤，缺索引明确降级关键词。
 - 正式库收藏状态与调研库已有状态分开返回；收藏经既有去重入口。
 - [论文精读提示词](../js/agentpapersummary.js)约束方法、证据和阅读路线。普通总结先展示 Markdown 并单独询问是否保存。用户要求落文件或回答同意后，指定路径优先，否则挂到对应条目，默认名为 `论文总结.md`，重名自动编号。
@@ -26,7 +26,7 @@
 
 ## 执行与持久化
 
-- 工具由 REGISTRY 统一登记 schema、when、write、parallel、stepBudget 与 run。
+- 工具由 REGISTRY 统一登记 schema、when、write、parallel、stepBudget 与 run。计划完成校验只证明执行依据存在。
 - 文件、正式库写入和联网工具遵循全局审批档位。执行前、确认后及提交前复核取消状态。
 - `search_files` 递归匹配文件名或相对路径（`glob`），也可查 1 MiB 以内的 UTF-8 正文（`pattern`），返回行号、片段和续读偏移。遵循忽略规则，默认跳过隐藏项和 `node_modules`。敏感位置可单独指定并按档位审批。结果截断时缩小目录或模式。
 - 流式增量留内存；轮开始、执行工具前、每条工具结果、轮收尾均等待 checkpoint 提交。保存失败停轮；退出等待 flush。
@@ -44,7 +44,10 @@
 - 网页抓取受开关、告知和学术域限制；解析 HTTP 200 中的 errors，落点越域丢弃正文。
 - OA 下载走 safe-fetch；外部检索按主机节流。已收到文本、推理或工具片段的模型请求不自动重发。
 - 网络重试限明确的 HTTP 429/502/503/504、DNS/连接拒绝，最多退避两次；Retry-After 超过 10 秒交由用户稍后续接。输出上限被明确拒绝时另有一次按报错上限降额重试。
-- 证据须保留来源与原句；词面相关不能判定支持结论。计划完成校验只证明执行依据存在。
+- `search_papers` 默认查 OpenAlex、Crossref、arXiv、PubMed、Europe PMC 预印本。检索词含汉字时加查知网（`cnki`）和万方（`wanfang`）。维普（`cqvip`）和 PubScholar 公益学术平台（`pubscholar`）可显式选择。传 `sources` 时只查询所选渠道，补全也遵守该范围。例如 `sources=["cnki","wanfang"]` 配合 `documentType=master` 检索硕士论文，`journal` 和 `doctoral` 分别表示期刊论文和博士论文。
+- 国内渠道在 `routes[].coverage` 给出已扫页数 `pagesScanned`、记录数 `recordsScanned`、上游总量 `upstreamTotal` 和结果页是否扫尽 `exhausted`。`null` 表示未知。`status=scan_limit` 表示已扫范围内无合格记录，`empty` 且 `exhausted=true` 表示该查询扫尽仍无合格记录。默认检索遇到 `verification_required` 时，可指定该来源重试，由用户在弹出的来源窗口完成验证。`closed`、`timeout`、`upstream_error` 分别表示窗口关闭、超时和上游错误。`unavailable` 表示工具调用未收到该渠道的报告。
+- `foundIn` 为本次命中渠道。列表中的 `snippet.text` 取自来源片段，`get_research_work.abstract` 读取已存摘要。详情有片段时单列 `snippet`，`snippet.source` 为 `snippet`。`snippet.provider` 读取 `field_provenance` 中与保留原文对应的渠道。旧片段缺少这条来源记录时返回 `null`。工具按完整 JSON 的 11500 字符预算展示，并报告省略量。
+- `find_literature` 在同一远端论点预算内为含汉字的论点加查知网和万方。`claims[].coverage` 只列出该论点实际查询的国内渠道，逐源保留状态与扫描范围。引用前核对证据原文，`evidence.source` 区分摘要、片段和标题，`evidence.provider` 标明提供该句的渠道。
 
 ## 回归入口
 

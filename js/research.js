@@ -29,12 +29,58 @@
     return s;
   }
 
-  /** 'https://doi.org/10.1234/abc' → '10.1234/abc'（小写、去前缀） */
+  /** 归一 DOI 标签、解析器 URL 和大小写。 */
   function normalizeDoi(value) {
-    var s = String(value == null ? '' : value).trim();
-    if (!s) return '';
-    s = s.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').replace(/^doi:/i, '');
-    return s.toLowerCase();
+    var text = String(value || '').trim().replace(/^doi\s*:\s*/i, '');
+    var resolver = /^(?:https?:\/\/)?(?:dx\.)?doi\.org\//i;
+    if (resolver.test(text)) {
+      text = text.replace(resolver, '').split(/[?#]/)[0];
+      try { text = decodeURIComponent(text); } catch (error) { /* 保留字面百分号 */ }
+    }
+    text = text.trim().toLowerCase();
+    return /^10\.\d+\/\S+$/.test(text) ? text : '';
+  }
+
+  /** 仅认可 OpenAlex 作品号及其官方链接。 */
+  function openAlexWorkId(value) {
+    var match = /^(?:https?:\/\/openalex\.org\/)?(W\d+)\/?$/i.exec(String(value || '').trim());
+    return match ? match[1].toUpperCase() : '';
+  }
+
+  /** 提取新旧式 arXiv 基号，省去版本和 PDF 扩展名。 */
+  function normalizeArxivId(value) {
+    var text = String(value || '').trim().replace(/^arxiv\s*:\s*/i, '')
+      .replace(/^https?:\/\/(?:(?:www|export)\.)?arxiv\.org\/(?:abs|pdf|html)\//i, '')
+      .replace(/^10\.48550\/arxiv\./i, '');
+    var match = /^(\d{4}\.\d{4,5}|[a-z][a-z\d.-]*\/\d{7})(?:v\d+)?(?:\.pdf)?\/?(?:[?#].*)?$/i.exec(text);
+    return match ? match[1].toLowerCase() : '';
+  }
+
+  /** 提取 PMID，接受 PubMed 和 Europe PMC 记录链接。 */
+  function normalizePmid(value) {
+    var text = String(value || '').trim().replace(/^pmid\s*:\s*/i, '')
+      .replace(/^https?:\/\/(?:pubmed\.ncbi\.nlm\.nih\.gov\/|(?:www\.)?ncbi\.nlm\.nih\.gov\/pubmed\/|(?:www\.)?europepmc\.org\/article\/med\/)/i, '');
+    var match = /^([1-9]\d*)\/?(?:[?#].*)?$/.exec(text);
+    return match ? match[1] : '';
+  }
+
+  /** 提取 Europe PMC 的 PPR 编号。 */
+  function normalizePprId(value) {
+    var text = String(value || '').trim().replace(/^https?:\/\/(?:www\.)?europepmc\.org\/article\/ppr\//i, '');
+    var match = /^(?:ppr:\s*)?ppr(\d+)\/?(?:[?#].*)?$/i.exec(text);
+    return match ? 'PPR' + match[1] : '';
+  }
+
+  /** 由来源登记字段与可信落地页补齐原生别名。 */
+  function nativeAliases(row, links) {
+    var id = String(row.id || '');
+    var doi = normalizeDoi(row.doi);
+    var urls = (links || []).filter(function (url) { return /^https?:\/\//i.test(url); });
+    return {
+      arxivId: [row.arxivId, id, doi].concat(urls).map(normalizeArxivId).find(Boolean) || '',
+      pmid: [row.pmid, /^(?:pmid:|https?:)/i.test(id) ? id : ''].concat(urls).map(normalizePmid).find(Boolean) || '',
+      pprId: [row.pprId, id].concat(urls).map(normalizePprId).find(Boolean) || ''
+    };
   }
 
   /** OpenAlex 摘要倒排索引 → 正文（按位置重组；位置空洞留空位再压缩空白） */
@@ -77,48 +123,161 @@
     return out;
   }
 
-  /** OpenAlex work 对象 → 调研行（works 表的内容形态；幂等：同一输入恒同一行） */
+  /** 提取 OpenAlex 概念和关键词的显示名。 */
+  function openAlexLabels(list, fallback) {
+    return (Array.isArray(list) ? list : []).slice(0, 10).map(function (item) {
+      return String((item && (item.display_name || item[fallback])) || '');
+    }).filter(Boolean);
+  }
+
+  /** 从 OpenAlex 标识及各馆藏的官方链接取别名。 */
+  function openAlexAliases(work) {
+    var ids = work.ids || {};
+    var locations = [work.primary_location, work.best_oa_location].concat(work.locations || []).filter(Boolean);
+    var links = locations.flatMap(function (location) { return [location.landing_page_url, location.pdf_url]; });
+    links.push((work.open_access || {}).oa_url);
+    return nativeAliases({ arxivId: ids.arxiv, pmid: ids.pmid, pprId: ids.ppr, doi: work.doi || ids.doi }, links);
+  }
+
+  /** 将 OpenAlex 作品及其可信别名映射为调研行。 */
   function normalizeOpenAlexWork(work) {
-    var w = work && typeof work === 'object' ? work : {};
-    var source = (w.primary_location && w.primary_location.source) || null;
+    var w = work || {};
+    var location = w.primary_location || {};
+    var source = location.source || {};
     var oa = w.open_access || {};
-    var row = {
-      id: shortWorkId(w.id),
-      doi: normalizeDoi(w.doi),
+    return Object.assign(openAlexAliases(w), {
+      id: openAlexWorkId(w.id), doi: normalizeDoi(w.doi || (w.ids || {}).doi),
       title: String(w.title || w.display_name || '').trim(),
       year: Number(w.publication_year) || null,
       pubdate: String(w.publication_date || '').slice(0, 10),
       type: String(w.type || ''),
-      sourceId: source ? shortWorkId(source.id) : '',
-      sourceName: source && source.display_name ? String(source.display_name) : '',
+      sourceId: shortWorkId(source.id), sourceName: String(source.display_name || ''),
       abstract: abstractFromInvertedIndex(w.abstract_inverted_index),
-      lang: String(w.language || ''),
-      citedBy: Number(w.cited_by_count) || 0,
+      lang: String(w.language || ''), citedBy: Number(w.cited_by_count) || 0,
       isOa: oa.is_oa === true,
-      oaUrl: String(oa.oa_url || ''),
+      oaUrl: String((w.best_oa_location || {}).pdf_url || location.pdf_url || oa.oa_url || ''),
+      pageUrl: String(location.landing_page_url || (w.best_oa_location || {}).landing_page_url || ''),
       authors: pickAuthors(w.authorships),
       refs: (Array.isArray(w.referenced_works) ? w.referenced_works : []).map(shortWorkId).filter(Boolean),
-      concepts: (Array.isArray(w.concepts) ? w.concepts : []).slice(0, 10).map(function (c) {
-        return String((c && c.display_name) || '');
-      }).filter(Boolean),
-      keywords: (Array.isArray(w.keywords) ? w.keywords : []).slice(0, 10).map(function (k) {
-        return String((k && (k.display_name || k.keyword)) || '');
-      }).filter(Boolean)
-    };
-    if (!row.id) row.id = '';
-    return row;
+      concepts: openAlexLabels(w.concepts), keywords: openAlexLabels(w.keywords, 'keyword')
+    });
   }
 
-  /** 调研行 → 外部标识索引项（身份与 DOI 各一条；本地身份只有自己） */
-  function extIdsForRow(row) {
-    var out = [];
-    if (row && row.id && row.id.indexOf('local:') !== 0) {
-      out.push({ kind: 'openalex', value: row.id });
+  var chineseIdFields = { cnki: 'cnkiId', wanfang: 'wanfangId', cqvip: 'cqvipId', pubscholar: 'pubscholarId' };
+  var cnkiCode = /^(?:CJF[QDNT]|CMFD|CDFD|CDMD|CAPJ|CCJD|CPFD|IPFD|CIPD|CCND|CJTL|ZHYX|SCPD|SCSF|SNAD)$/i;
+  var wanfangType = /^(?:periodical|thesis|conference|patent|standard|nstr|cstad|claw|nstlqk|nstlhy)$/i;
+  var chineseHosts = { cnki: /^(?:kns(?:8s?)?|oversea)\.cnki\.net$|^(?:www\.)?cnki\.com\.cn$/,
+    wanfang: /^(?:[ds](?:\.g)?|www)\.wanfangdata\.com\.cn$/, cqvip: /^(?:qikan|lib|cstj|www)\.cqvip\.com$/,
+    pubscholar: /^(?:www\.)?pubscholar\.cn$/ };
+
+  /** 归一知网分库与题录文件名。 */
+  function cnkiRecord(code, filename) {
+    var db = /^([A-Z]{4})(?:\d+|LAST\d+|TOTAL|AUTO)?$/i.exec(code);
+    if (!db || !cnkiCode.test(db[1])) return '';
+    var name = String(filename || '').toUpperCase();
+    if (/^(CMFD|CDFD|CDMD)$/i.test(db[1])) name = name.replace(/\.NH$/, '');
+    return /^[A-Z0-9][A-Z0-9_-]{0,127}$/.test(name) ? db[1].toUpperCase().replace(/^CJFD$/, 'CJFQ') + '.' + name : '';
+  }
+
+  /** 归一不透明路径段的转义，保留大小写和分段边界。 */
+  function opaqueRecord(text) {
+    if (!text || text.length > 500 || text.includes('/')) return '';
+    var token;
+    try { token = decodeURIComponent(text); } catch { return ''; }
+    if (!/^[A-Za-z0-9._~+/=-]+$/.test(token) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(token)) return '';
+    return token.replace(/\//g, '%2F');
+  }
+
+  /** 保留万方资源种类及大小写敏感的编号。 */
+  function wanfangRecord(type, id) {
+    var token = wanfangType.test(type) && opaqueRecord(id);
+    return token && /^[A-Za-z0-9]/.test(token) ? type.toLowerCase() + '_' + token : '';
+  }
+
+  /** 接受一个明确的详情参数，兼容旧站大小写。 */
+  function recordParam(url, name) {
+    var values = Array.from(url.searchParams).filter(function (pair) { return pair[0].toLowerCase() === name; });
+    if (!values.length) return undefined;
+    return values.length === 1 ? values[0][1] : '';
+  }
+
+  /** 从正式题录路径读取原生编号。 */
+  function chinesePageId(kind, url) {
+    var path = url.pathname, match;
+    if (kind === 'cnki') {
+      match = /^\/Article\/([A-Z]{4})Total-([\w-]+)\.htm$/i.exec(path);
+      if (match) return cnkiRecord(match[1], match[2]);
+      if (!/^\/kcms2?\/(?:detail\/detail\.aspx|article\/abstract)\/?$/i.test(path)) return '';
+      return cnkiRecord(recordParam(url, 'dbcode') ?? recordParam(url, 'dbname'), recordParam(url, 'filename'));
     }
-    if (row && row.doi) out.push({ kind: 'doi', value: row.doi });
-    if (row && row.s2Id) out.push({ kind: 's2', value: String(row.s2Id) });
-    if (row && row.pageUrl) out.push({ kind: 'url', value: String(row.pageUrl) });
-    return out;
+    if (kind === 'wanfang') {
+      match = /^\/([a-z]+)\/([^/]+)\/?$/i.exec(path) || /^\/([a-z]+)_(.+)\.aspx$/i.exec(path);
+      if (match && wanfangType.test(match[1])) return wanfangRecord(match[1], match[2]);
+      return '';
+    }
+    if (kind === 'cqvip') {
+      return /^\/qikan\/article\/detail\/?$/i.test(path) ? chineseBareId(kind, recordParam(url, 'id')) : '';
+    }
+    match = /^\/articles\/(?:v2\/)?([^/]+)\/?$/.exec(path);
+    return match ? chineseBareId(kind, match[1]) : '';
+  }
+
+  /** 识别官方落地页，检索目录不能用作作品别名。 */
+  function chinesePage(value) {
+    if (!/^https?:\/\//i.test(value) || !/(?:cnki|wanfangdata|cqvip|pubscholar)\./i.test(value)) return null;
+    var url;
+    try { url = new URL(value); } catch { return null; }
+    var kind = Object.keys(chineseHosts).find(function (key) { return chineseHosts[key].test(url.hostname); });
+    if (!kind) return null;
+    var valid = !url.username && !url.password && !url.port;
+    var id = valid ? chinesePageId(kind, url) : '';
+    var tokenPage = valid && kind === 'cnki' && /^\/kcms2\/article\/abstract\/?$/i.test(url.pathname) && recordParam(url, 'v');
+    return { kind: kind, value: id, detail: !!(id || tokenPage) };
+  }
+
+  /** 校验有来源字段约束的原生编号。 */
+  function chineseBareId(kind, text) {
+    var split;
+    if (kind === 'cnki') {
+      split = text.indexOf('.');
+      return split < 0 ? '' : cnkiRecord(text.slice(0, split), text.slice(split + 1));
+    }
+    if (kind === 'wanfang') {
+      split = text.indexOf('_');
+      return split < 0 ? '' : wanfangRecord(text.slice(0, split), text.slice(split + 1));
+    }
+    if (kind === 'cqvip') return text && /^[A-Za-z0-9][\w-]{0,199}$/.test(text) && !/^\d{4}-\d{2}-\d{2}$/.test(text) ? text : '';
+    return kind === 'pubscholar' ? opaqueRecord(text) : '';
+  }
+
+  /** 归一带命名空间的原生编号或官方记录链接。 */
+  function normalizeChineseId(kind, value) {
+    if (!Object.hasOwn(chineseIdFields, kind) || !(typeof value === 'string' || Number.isSafeInteger(value))) return '';
+    var text = String(value).trim();
+    if (/^https?:\/\//i.test(text)) {
+      var page = chinesePage(text);
+      return page && page.kind === kind ? page.value : '';
+    }
+    if (text.slice(0, kind.length + 1).toLowerCase() === kind + ':') text = text.slice(kind.length + 1).trim();
+    return chineseBareId(kind, text);
+  }
+
+  /** 登记可信中外别名，剔除与明示编号矛盾的链接。 */
+  function extIdsForRow(row) {
+    var r = row || {};
+    var native = nativeAliases(r, [r.pageUrl, r.oaUrl]);
+    var fields = { openalex: openAlexWorkId(r.id), doi: normalizeDoi(r.doi), s2: String(r.s2Id || '').trim(),
+      arxiv: native.arxivId, pmid: native.pmid, ppr: native.pprId };
+    var page = chinesePage(r.pageUrl), oa = chinesePage(r.oaUrl), id = String(r.id || '');
+    Object.keys(chineseIdFields).forEach(function (kind) {
+      var scoped = id.toLowerCase().startsWith(kind + ':') ? id : '';
+      fields[kind] = normalizeChineseId(kind, r[chineseIdFields[kind]]) || normalizeChineseId(kind, scoped) ||
+        (page && page.kind === kind && page.value) || (oa && oa.kind === kind && oa.value) || '';
+    });
+    if (!page || (page.detail && (!page.value || page.value === fields[page.kind]))) fields.url = String(r.pageUrl || '').trim();
+    return Object.keys(fields).filter(function (kind) { return fields[kind]; }).map(function (kind) {
+      return { kind: kind, value: fields[kind] };
+    });
   }
 
   /**
@@ -131,43 +290,40 @@
    *   放进 snippet（非摘要检索片段）以保证「缺摘要时仍有可检索文本」且不冒充 abstract。
    */
   function normalizeSemanticScholarPaper(paper) {
-    var p = paper && typeof paper === 'object' ? paper : {};
-    var ext = p.externalIds && typeof p.externalIds === 'object' ? p.externalIds : {};
-    var oa = p.openAccessPdf && typeof p.openAccessPdf === 'object' ? p.openAccessPdf : {};
-    var types = Array.isArray(p.publicationTypes) ? p.publicationTypes.map(function (t) {
-      return String(t || '').toLowerCase();
-    }) : [];
-    var type = '';
-    if (types.some(function (t) { return t.indexOf('journalarticle') !== -1 || t.indexOf('review') !== -1 || t.indexOf('conference') !== -1; })) type = 'article';
-    else if (types.some(function (t) { return t.indexOf('book') !== -1; })) type = 'book';
-    else if (types.some(function (t) { return t.indexOf('dataset') !== -1; })) type = 'dataset';
-    var tldr = p.tldr && typeof p.tldr === 'object' && typeof p.tldr.text === 'string' ? p.tldr.text.trim() : '';
-    var oaUrl = String(oa.url || '');
+    var p = paper || {};
+    var ext = p.externalIds || {};
+    var oaUrl = String((p.openAccessPdf || {}).url || '');
     var pageUrl = String(p.url || '');
-    return {
-      id: '',
-      s2Id: String(p.paperId || ''),
-      doi: normalizeDoi(ext.DOI || ''),
-      title: String(p.title || '').trim(),
-      year: Number(p.year) || null,
+    var snippet = String((p.tldr || {}).text || '').trim();
+    var aliases = nativeAliases({ arxivId: ext.ArXiv, pmid: ext.PubMed, pprId: ext.PPR, doi: ext.DOI }, [pageUrl, oaUrl]);
+    return Object.assign(aliases, {
+      id: '', s2Id: String(p.paperId || ''), doi: normalizeDoi(ext.DOI),
+      title: String(p.title || '').trim(), year: Number(p.year) || null,
       pubdate: String(p.publicationDate || '').slice(0, 10),
-      type: type,
-      sourceId: '',
-      sourceName: String(p.venue || ''),
-      abstract: String(p.abstract || ''),
-      snippet: tldr,
+      type: semanticScholarType(p.publicationTypes),
+      sourceId: '', sourceName: String((p.journal || {}).name || p.venue || ''),
+      abstract: String(p.abstract || ''), snippet,
+      ...(snippet ? { evidenceProviders: { snippet: 'semanticscholar' } } : {}),
       pageUrl: /^https?:\/\//i.test(pageUrl) ? pageUrl : '',
-      lang: '',
-      citedBy: Number(p.citationCount) || 0,
-      isOa: /^https?:\/\//i.test(oaUrl),
+      lang: '', citedBy: Number(p.citationCount) || 0, isOa: /^https?:\/\//i.test(oaUrl),
       oaUrl: /^https?:\/\//i.test(oaUrl) ? oaUrl : '',
       authors: (Array.isArray(p.authors) ? p.authors : []).map(function (a) {
         return { name: String((a && a.name) || '') };
       }).filter(function (a) { return a.name; }).slice(0, 50),
-      refs: [],
-      concepts: [],
-      keywords: []
-    };
+      refs: [], concepts: [], keywords: []
+    });
+  }
+
+  /** 映射 S2 明示的文献类型。 */
+  function semanticScholarType(publicationTypes) {
+    var types = Array.isArray(publicationTypes) ? publicationTypes.join(' ').toLowerCase() : '';
+    if (/review/.test(types)) return 'review';
+    if (/conference/.test(types)) return 'proceedings-article';
+    if (/journalarticle/.test(types)) return 'article';
+    if (/book/.test(types)) return 'book';
+    if (/dataset/.test(types)) return 'dataset';
+    if (/preprint|postedcontent/.test(types)) return 'preprint';
+    return '';
   }
 
   /* ---------------- Crossref 归一化（检索渠道：最新上线的文献） ---------------- */
@@ -482,6 +638,12 @@
     EMBED_RECIPE: EMBED_RECIPE,
     shortWorkId: shortWorkId,
     normalizeDoi: normalizeDoi,
+    openAlexWorkId: openAlexWorkId,
+    normalizeArxivId: normalizeArxivId,
+    normalizePmid: normalizePmid,
+    normalizePprId: normalizePprId,
+    chineseIdFields: chineseIdFields,
+    normalizeChineseId: normalizeChineseId,
     abstractFromInvertedIndex: abstractFromInvertedIndex,
     normalizeOpenAlexWork: normalizeOpenAlexWork,
     normalizeSemanticScholarPaper: normalizeSemanticScholarPaper,

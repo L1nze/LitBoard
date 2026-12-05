@@ -1061,12 +1061,19 @@
     var initialCount = state.papers.length;
     // 整库一次建索引 O(n)，之后每条导入 O(1) 匹配
     var index = window.LitDedupe.createMatchIndex(state.papers);
+    var researchWorks = options && options.researchWorks;
+    var linked = new Map();
+    if (researchWorks) state.papers.forEach(function (paper) {
+      if (!paper.deletedAt) (paper.researchIds || []).forEach(function (id) { if (!linked.has(id)) linked.set(id, paper.id); });
+    });
     var added = 0, merged = 0, attached = 0, matches = [];
     var removedAttachmentIndexes = [], importedPdfs = [];
     var addedIds = [];   // M9 二期：新建条目的 id（收藏桥回写 researchIds 用）
     var indexMap = [];   // 与输入 list 逐一对齐：{ kind: 'added'|'merged', id }（收藏桥回写 researchIds 用）
     list.forEach(function (base, position) {
+      var work = researchWorks && researchWorks[position];
       var knownId = options && options.knownPaperIds && options.knownPaperIds[position];
+      if (work) knownId = [work.id].concat(work.previousIds || []).map(id => linked.get(id)).find(Boolean) || knownId;
       var known = knownId && getById(knownId);
       var hit = known && !known.deletedAt ? { paper: known, reason: 'metadata' } : window.LitDedupe.findMatch(index, base);
       var existing = hit ? hit.paper : null;
@@ -1141,6 +1148,7 @@
         added++;
         indexMap.push({ kind: 'added', id: p.id });
       }
+      if (work) linked.set(work.id, indexMap[position].id);
     });
     added = Math.max(0, state.papers.length - initialCount);
     merged = Math.max(0, list.length - added);
@@ -9156,26 +9164,43 @@
 
   /** 调研行 → 正式库草稿（authors 取名字数组；researchIds 由调用方在入库后回写） */
   function workToDraft(w) {
+    var types = { article: 'article', 'journal-article': 'article', review: 'article', preprint: 'preprint',
+      'posted-content': 'preprint', book: 'book', 'book-chapter': 'incollection', 'proceedings-article': 'inproceedings',
+      report: 'report', dataset: 'misc', 'master-thesis': 'mastersthesis', 'doctoral-thesis': 'phdthesis', dissertation: 'misc' };
+    var sourceMeta = {};
+    ['cnkiId', 'wanfangId', 'cqvipId', 'pubscholarId'].forEach(function (key) { if (w[key]) sourceMeta[key] = w[key]; });
+    var fallback = Object.keys(sourceMeta).length ? 'misc' : 'article';
     return {
-      title: w.title || '', year: w.year || null, doi: w.doi || '',
+      title: w.title || '', date: w.pubdate || '', year: w.year || null, doi: w.doi || '',
       venue: w.sourceName || '', abstract: w.abstract || '',
-      oaUrl: w.oaUrl || '', entryType: 'article', key: '',
+      url: w.pageUrl || '', oaUrl: w.oaUrl || '', language: w.lang || '', sourceMeta: sourceMeta,
+      entryType: Object.hasOwn(types, w.type) ? types[w.type] : fallback, originalType: w.type || '', key: '',
       authors: (w.authors || []).map(function (a) { return a && a.name ? a.name : String(a || ''); }).filter(Boolean)
     };
   }
 
-  /** 入库后回写 researchIds（addPapers 的合并路径不复制该字段） */
-  function applyResearchIds(idList, researchId) {
+  /** 回写调研身份，补存新来源编号和已核实的学位。 */
+  function applyResearchIds(idList, researchId, draft) {
     var touched = false;
     idList.forEach(function (pid) {
       var paper = getById(pid);
       if (!paper) return;
       var ids = Array.isArray(paper.researchIds) ? paper.researchIds : [];
-      if (ids.indexOf(researchId) === -1) {
-        paper.researchIds = ids.concat([researchId]);
-        window.LitModel.touch(paper);
-        touched = true;
+      var changed = ids.indexOf(researchId) === -1;
+      if (changed) paper.researchIds = ids.concat([researchId]);
+      Object.entries(draft && draft.sourceMeta || {}).forEach(function (pair) {
+        if (!paper.sourceMeta) paper.sourceMeta = {};
+        if (!paper.sourceMeta[pair[0]]) { paper.sourceMeta[pair[0]] = pair[1]; changed = true; }
+      });
+      if (draft && /^(master-thesis|doctoral-thesis|dissertation)$/.test(draft.originalType) &&
+          ['misc', 'article', draft.entryType].includes(paper.entryType) &&
+          ['', 'article', 'dissertation', draft.originalType].includes(paper.originalType || '') &&
+          (paper.originalType !== draft.originalType || paper.entryType !== draft.entryType)) {
+        paper.originalType = draft.originalType;
+        paper.entryType = draft.entryType;
+        changed = true;
       }
+      if (changed) { window.LitModel.touch(paper); touched = true; }
     });
     return touched;
   }
@@ -9224,18 +9249,15 @@
 
   /** 去重收藏并返回每篇对应的正式库身份。 */
   async function collectConfirmedWorks(works, target) {
-    var linked = new Map();
-    state.papers.forEach(function (paper) {
-      if (!paper.deletedAt) (paper.researchIds || []).forEach(function (id) { if (!linked.has(id)) linked.set(id, paper.id); });
-    });
-    var r = addPapers(works.map(workToDraft), { folderId: target, knownPaperIds: works.map(w => linked.get(w.id)) });
+    var drafts = works.map(workToDraft);
+    var r = addPapers(drafts, { folderId: target, researchWorks: works });
     var items = [];
     var touched = false;
     works.forEach(function (w, i) {
       var entry = r.indexMap[i];
       if (!entry) return;
       items.push({ workId: w.id, paperId: entry.id });
-      touched = applyResearchIds([entry.id], w.id) || touched;
+      touched = applyResearchIds([entry.id], w.id, drafts[i]) || touched;
     });
     if (touched) save();
     if (!await waitForLocalSave()) throw new Error(T('导入结果未能保存到本地'));
@@ -9306,7 +9328,7 @@
     var workIds = stored.map(function (s) { return s.workId; }).filter(Boolean);
     return desktop.researchGetWorks(workIds).then(function (works) {
       var workOf = {};
-      (works || []).forEach(function (w) { workOf[w.id] = w; });
+      (works || []).forEach(function (w) { [w.id].concat(w.previousIds || []).forEach(function (id) { workOf[id] = w; }); });
       // R06：draft 与 workId 的对应关系在构建时固定——收入后按输入序回写 researchIds，
       // 不按标题反查（同标题不同 workId 的研究会错误串联）
       var pairs = [];
@@ -9342,14 +9364,14 @@
           if (opts && typeof opts.isCancelled === 'function' && opts.isCancelled()) {
             return { canceled: true, stopped: true, added: 0, merged: 0 };
           }
-          var r = addPapers(pairs.map(function (pair) { return pair.draft; }), { folderId: collectionFolderId(target, true) });
+          var r = addPapers(pairs.map(pair => pair.draft), { folderId: collectionFolderId(target, true), researchWorks: pairs.map(pair => pair.work) });
           return waitForLocalSave().then(function (saved) {
             if (!saved) throw new Error(T('导入结果未能保存到本地'));
             var touched = false;
             pairs.forEach(function (pair, i) {
               var entry = (r.indexMap || [])[i];
               if (!entry) return;
-              touched = applyResearchIds([entry.id], pair.work.id) || touched;
+              touched = applyResearchIds([entry.id], pair.work.id, pair.draft) || touched;
             });
             return touched ? save() : true;
           }).then(function (saved) {

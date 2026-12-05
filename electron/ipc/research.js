@@ -10,7 +10,8 @@ const { storeFileInto } = require('../integrations.js');
 const { itemAttachmentDir } = require('../item-storage.js');
 const LitResearch = require('../../js/research.js');
 const LitGraphGen = require('../../js/graphgen.js');
-const LitLitSearch = require('../../js/litsearch.js');
+const { searchPapers } = require('../research-discovery.js');
+const { findLiterature } = require('../research-find.js');
 const LitWebFetch = require('../../js/webfetch.js');
 const LitMarkdown = require('../../js/markdown.js');
 const litgraph = require('../litgraph.js');
@@ -48,9 +49,14 @@ function scheduleAutoBackfill(rows) {
     .slice(0, 25)
     .map(function (r) { return { id: r.id, doi: r.doi }; });
   if (!list.length) return;
+  const db = ctx.researchDb;
   ctx.researchNet.backfillAbstracts(list, {}).then(function (result) {
+    if (db !== ctx.researchDb) return;
+    const requested = new Map(list.map(row => [row.id, LitResearch.normalizeDoi(row.doi)]));
+    const pending = new Set(db.getWorks([...requested.keys()]).filter(row =>
+      !String(row.abstract || '').trim() && LitResearch.normalizeDoi(row.doi) === requested.get(row.id)).map(row => row.id));
     (result.results || []).forEach(function (row) {
-      if (row.abstract) ctx.researchDb.updateWorkText(row.id, { abstract: row.abstract }, row.source);
+      if (row.abstract && pending.delete(row.id)) db.updateWorkText(row.id, { abstract: row.abstract }, row.source);
     });
     ctx.startupLog('auto-backfill: ' + (result.updated || 0) + '/' + list.length +
       (result.stopped ? ' (rate-limited, will resume next round)' : ''));
@@ -112,188 +118,22 @@ async function inLibraryIndex() {
   return out;
 }
 
-const FIND_MAX_CLAIMS = 12;
-const FIND_REMOTE_CLAIM_BUDGET = 4;
-const FIND_PER_CLAIM = 5;
-
 /**
  * 把一批候选（我们的调研行形态）归位入库，并返回**顺序一一对应**的合并层输入。
  * 身份解析顺序：既有 id（OpenAlex 的 W…）→ DOI → S2 paperId → 规范化标题 → 新建 local:。
  * 检索即入库：幂等 UPSERT，重复检索只刷新记录，不产生重复行（literature-mcp 同策略）。
  */
 function ingestCandidates(rows) {
-  const out = [];
-  (Array.isArray(rows) ? rows : []).forEach(function (row) {
-    if (!row || !row.title) { out.push(null); return; }
-    let workId = String(row.id || '');
-    if (!workId && row.doi) workId = ctx.researchDb.findByExtId('doi', row.doi) || '';
-    if (!workId && row.s2Id) workId = ctx.researchDb.findByExtId('s2', row.s2Id) || '';
-    // A-followup #5：稳定标识优先——同一网页再次检索时先按已登记的 URL 找回身份，
-    // 不能只靠标题（标题变了/规范键不匹配就会另造一个 local: 身份，造成身份分裂）
-    if (!workId && row.pageUrl) workId = ctx.researchDb.findByExtId('url', row.pageUrl) || '';
-    if (!workId) workId = ctx.researchDb.findIdByNormalizedTitle(row.title) || '';
-    if (!workId) workId = 'local:' + require('node:crypto').randomBytes(8).toString('hex');
-    const freshLocal = workId.indexOf('local:') === 0;
-    const draft = Object.assign({}, row, { id: workId });
-    delete draft.s2Id;
-    // 身份纪律（同 research:register）：新建 local: 行不把 DOI 绑进 ext_ids——
-    // doi→local: 会挡住日后的真实身份解析（ext_ids 主键 kind,value 被 INSERT OR
-    // IGNORE 永久占坑）。DOI 只留 works.doi 列，等 upsertWorks 的归属汇聚认领。
-    const result = ctx.researchDb.upsertWorks([draft], freshLocal ? { suppressDoiExt: true } : undefined);
-    const finalId = (result && result.redirects && result.redirects[workId]) || workId;
-    const exts = LitResearch.extIdsForRow({
-      id: finalId,
-      doi: finalId === workId && freshLocal ? '' : draft.doi,
-      s2Id: row.s2Id, pageUrl: draft.pageUrl
-    });
-    if (exts.length) ctx.researchDb.addExtIds(finalId, exts);
-    out.push({
-      workId: finalId, id: finalId, doi: draft.doi || '', title: draft.title,
-      year: draft.year == null ? null : draft.year,
-      sourceName: draft.sourceName || '', venue: draft.sourceName || '',
-      abstract: draft.abstract || '', snippet: draft.snippet || '',
-      pageUrl: draft.pageUrl || '', oaUrl: draft.oaUrl || '',
-      citedBy: Number(draft.citedBy) || 0, type: draft.type || ''
-    });
-  });
-  return out;
+  return require('../research-ingest.js').ingestCandidates(ctx.researchDb, rows);
 }
 
-/**
- * 单条论点的多路召回。claim 可以是字符串或 { text, variants }——variants 是同一论点的
- * 多语言版本，各版本都查一遍（中文论点查中文库、英文论点查英文库）。
- * 返回 { candidates, routes }——routes 逐路记成败，供工具层如实呈现「哪些线路查过、哪些没查/失败」。
- */
-async function recallForClaim(claim, recallCtx) {
-  const routes = [];
-  const groups = [];
-  const queries = (claim && Array.isArray(claim.variants) && claim.variants.length)
-    ? claim.variants.slice(0, 2)
-    : [String(claim && claim.text != null ? claim.text : claim || '')];
-  // S2：年份约束贯穿每条召回路线（工具接收了就必须生效，不能只存在参数里）
-  const yearFrom = isFinite(recallCtx.yearFrom) && recallCtx.yearFrom > 1000 ? Math.floor(recallCtx.yearFrom) : null;
-  const yearTo = isFinite(recallCtx.yearTo) && recallCtx.yearTo > 1000 ? Math.floor(recallCtx.yearTo) : null;
-  const inYear = (w) => {
-    if (w && w.year != null && Number.isFinite(Number(w.year))) {
-      const y = Number(w.year);
-      if (yearFrom != null && y < yearFrom) return false;
-      if (yearTo != null && y > yearTo) return false;
-    }
-    return true; // 年份未知不剔除（在 notes 里说明），只剔除明确越界的
-  };
-
-  // ① 本地调研库关键词（FTS/LIKE）：无任何外部依赖，永远可用
-  queries.forEach(function (q) {
-    try {
-      const local = ctx.researchDb.queryWorks({ q: q, limit: 12, yearFrom: yearFrom, yearTo: yearTo });
-      const rows = ctx.researchDb.getWorks((local.works || []).map(function (w) { return w.id; }));
-      groups.push({ provider: 'library', works: rows });
-      routes.push({ id: 'library', ok: true, count: rows.length, query: q });
-    } catch (error) {
-      routes.push({ id: 'library', ok: false, count: 0, query: q, error: String(error && error.message || error) });
-    }
-  });
-
-  // ② 本地调研库向量（需已配置嵌入模型且有向量）——cosineSearch 无年份参数，取回后过滤
-  if (recallCtx.vectorReady) {
-    for (const q of queries) {
-      try {
-        const embedded = await ctx.embedService.embedTexts({ texts: [q] });
-        const vec = new Float32Array(embedded.vectors[0]);
-        const hits = ctx.researchDb.cosineSearch(Buffer.from(vec.buffer), {
-          limit: 24, model: embedded.model, recipe: LitResearch.EMBED_RECIPE
-        });
-        const rows = ctx.researchDb.getWorks(hits.map(function (h) { return h.workId; })).filter(inYear);
-        groups.push({ provider: 'library-vector', works: rows });
-        routes.push({ id: 'library-vector', ok: true, count: rows.length, query: q });
-      } catch (error) {
-        routes.push({ id: 'library-vector', ok: false, count: 0, query: q, error: String(error && error.message || error) });
-      }
-    }
-  }
-
-  // ③ 远端召回（受预算控制；超出预算的论点只走本地，如实标记）
-  if (!recallCtx.remote) {
-    routes.push({ id: 'remote', ok: true, count: 0, skipped: 'over_budget' });
-    return { candidates: LitLitSearch.mergeCandidates(groups), routes: routes };
-  }
-  const remoteRoutes = [
-    {
-      id: 'openalex-semantic', enabled: recallCtx.providers.openalexSemantic,
-      run: async function (q) {
-        const r = await ctx.researchNet.searchOpenAlex({ query: q, mode: 'semantic', limit: 15, yearFrom: yearFrom, yearTo: yearTo });
-        return { rows: r.results || [], total: r.count };
-      }
-    },
-    {
-      id: 'openalex-keyword', enabled: recallCtx.providers.openalexKeyword,
-      run: async function (q) {
-        const r = await ctx.researchNet.searchOpenAlex({ query: q, mode: 'keyword', limit: 15, yearFrom: yearFrom, yearTo: yearTo });
-        return { rows: r.results || [], total: r.count };
-      }
-    },
-    {
-      id: 'semanticscholar', enabled: recallCtx.providers.semanticscholar,
-      run: async function (q) {
-        const r = await ctx.researchNet.searchSemanticScholar({ query: q, limit: 15, yearFrom: yearFrom, yearTo: yearTo });
-        return { rows: r.results || [], total: r.total };
-      }
-    },
-    {
-      // Crossref：出版商一登记就收录，最新上线（OpenAlex/S2 还没索引）的证据多从这里召回
-      id: 'crossref', enabled: recallCtx.providers.crossref,
-      run: async function (q) {
-        const r = await ctx.researchNet.searchCrossref({ query: q, limit: 15, yearFrom: yearFrom, yearTo: yearTo });
-        return { rows: r.results || [], total: r.count };
-      }
-    },
-    {
-      id: 'web', enabled: recallCtx.providers.web,
-      run: async function (q) {
-        const r = await ctx.webFetchNet.webSearch({ query: q, mode: 'paper', limit: 10, yearFrom: yearFrom, yearTo: yearTo });
-        if (!r.shapeOk) throw new Error('网页检索响应形状异常');
-        return { rows: (r.results || []).map(LitWebFetch.workFromSearchResult), total: r.total };
-      }
-    }
-  ];
-  // 远端各路线并行发起（allSettled：一路失败不拖垮其余）。限流纪律不受影响：
-  // 同主机的请求仍被 research-net 的每主机队列串行化（OpenAlex 3 并发/≥200ms、
-  // S2 单并发/≥1.2s），语义端点另有 1 req/s 闸门——真正并行的是跨主机路线
-  // （S2 / 网页与 OpenAlex 互不等待）。每路线内部多个语言版本仍串行；
-  // routes/groups 按路线定义顺序收口，跨路线合并结果保持确定性。
-  const enabledRoutes = remoteRoutes.filter(function (route) { return route.enabled; });
-  const outcomes = await Promise.allSettled(enabledRoutes.map(async function (route) {
-    let ok = true;
-    let count = 0;
-    let total = 0;
-    let error = '';
-    const batches = [];
-    for (const q of queries) {
-      try {
-        const r = await route.run(q);
-        const candidates = ingestCandidates(r.rows);
-        const works = candidates.filter(Boolean);
-        batches.push({ provider: route.id, works: works });
-        count += works.length;
-        total = Math.max(total, Number(r.total) || 0);
-      } catch (err) {
-        ok = false;
-        error = String(err && err.message || err);
-      }
-    }
-    return { id: route.id, ok: ok, count: count, total: total, error: error, batches: batches };
-  }));
-  outcomes.forEach(function (outcome, index) {
-    const info = outcome.status === 'fulfilled' ? outcome.value : {
-      id: enabledRoutes[index].id, ok: false, count: 0, total: 0,
-      error: String(outcome.reason && outcome.reason.message || outcome.reason), batches: []
-    };
-    info.batches.forEach(function (batch) { groups.push(batch); });
-    routes.push(info.ok
-      ? { id: info.id, ok: true, count: info.count, total: info.total }
-      : { id: info.id, ok: false, count: info.count, total: info.total, error: info.error });
-  });
-  return { candidates: LitLitSearch.mergeCandidates(groups), routes: routes };
+/** 从助手的当前轮次执行聚合检索。 */
+function discoverPapers(_event, input) {
+  if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
+  return operations.run(input, signal => searchPapers(input || {}, ctx, inLibraryIndex, (rows, backfill) => {
+    if (backfill) scheduleAutoBackfill(rows);
+    scheduleAutoEmbed();
+  }, signal));
 }
 
 function register() {
@@ -309,22 +149,23 @@ function register() {
   ctx.handle('research:stats', function () {
     return ctx.researchDb ? ctx.researchDb.stats() : { error: ctx.T('调研库未就绪') };
   });
+  ctx.handle('research:search-papers', discoverPapers);
   ctx.handle('research:search-openalex', async function (_event, input) {
     if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
     const req = input || {};
     // mode='semantic' 走 OpenAlex 的 search.semantic（整段自然语言，1 req/s）
     const result = await ctx.researchNet.searchOpenAlex(req);
-    const upserted = ctx.researchDb.upsertWorks(result.results);
+    const stored = ingestCandidates(result.results).filter(Boolean);
     ctx.researchDb.recordSearch({ q: req.query, filters: { yearFrom: req.yearFrom, yearTo: req.yearTo, mode: result.mode }, count: result.count });
-    scheduleAutoBackfill(result.results); // 本批缺摘要的新条目自动回填（后台，不阻塞返回）
+    scheduleAutoBackfill(stored); // 本批缺摘要的新条目自动回填（后台，不阻塞返回）
     // 检索结果自动嵌入（向量模型就绪 + 构建器空闲）：走 maybeAutoBuild——
     // 失败批次有持久 failed 标记时不再自动发起（R14 计费红线），手动构建才会清除标记
     scheduleAutoEmbed();
     return {
       mode: result.mode,
       count: result.count,
-      stored: upserted.count,
-      works: result.results.slice(0, 50).map(function (row) {
+      stored: stored.length,
+      works: stored.slice(0, 50).map(function (row) {
         return {
           id: row.id, doi: row.doi, title: row.title, year: row.year,
           sourceName: row.sourceName, citedBy: row.citedBy, isOa: row.isOa,
@@ -876,136 +717,9 @@ function register() {
    * - **召回范围如实回报**：远端召回有预算（默认前 4 条论点），被跳过的论点明确列出，
    *   不允许把「只查了前几条」说成「整段都查过了」；
    * - **每条线路独立成败**：某一路（S2 限流 / 网络 / 未配置）失败不影响其余，失败原因逐路回报。 */
-  ctx.handle('research:find-literature', async function (_event, input) {
+  ctx.handle('research:find-literature', function (_event, input) {
     if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
-    const req = input || {};
-    const text = String(req.text || '').trim();
-    const provided = Array.isArray(req.claims)
-      ? req.claims.map(function (c) { return String(c == null ? '' : c).trim(); }).filter(Boolean)
-      : [];
-    if (!text && !provided.length) throw new Error(ctx.T('没有可检索的内容'));
-    const providedEn = Array.isArray(req.claimsEn)
-      ? req.claimsEn.map(function (c) { return String(c == null ? '' : c).trim(); })
-      : [];
-    const primary = (provided.length
-      ? provided
-      : LitLitSearch.splitClaims(text).map(function (c) { return c.text; })
-    ).slice(0, FIND_MAX_CLAIMS);
-    if (!primary.length) throw new Error(ctx.T('没有可检索的论点'));
-    // 跨语言：模型可给同一批论点的英文版（一一对应）。召回与证据判定都用两版，
-    // 否则中文论点在英文摘要上必然落空（词面匹配的硬边界）。
-    const claims = primary.map(function (cn, index) {
-      const en = providedEn[index];
-      const variants = en && en !== cn ? [cn, en] : [cn];
-      return { text: cn, variants: variants };
-    });
-    // 预算：远端召回只覆盖前 N 条论点（OpenAlex 语义 1 req/s，条数一多会拖很久）
-    const budget = Math.max(1, Math.min(FIND_MAX_CLAIMS, Number(req.remoteClaimBudget) || FIND_REMOTE_CLAIM_BUDGET));
-    const webOk = await webSearchGateOk();
-    // 召回源：OpenAlex（关键词 + 语义）、Semantic Scholar 与 Crossref 常开（Crossref 收录
-    // 最新登记文献最及时；语义检索只作为 agent 工具存在，没有用户侧供应商开关）；
-    // 学术网页仍受开关 + 出境告知双重门控
-    const providers = {
-      openalexKeyword: true,
-      openalexSemantic: true,
-      semanticscholar: true,
-      crossref: true,
-      web: webOk
-    };
-    const findEmbedTarget = await ctx.embedService.resolveTarget();
-    // A-followup #4：本地向量召回的就绪判定同样按当前模型 + 配方的覆盖（见 vecCoverage）
-    const findCoverage = findEmbedTarget.ok
-      ? ctx.researchDb.vecCoverage({ model: findEmbedTarget.model, recipe: LitResearch.EMBED_RECIPE })
-      : { total: 0, matched: 0 };
-    const findReadiness = LitResearch.vectorReadiness(findEmbedTarget, findCoverage);
-    const vectorReady = findReadiness.ready;
-
-    const perClaim = [];
-    for (let i = 0; i < claims.length; i++) {
-      perClaim.push(await recallForClaim(claims[i], {
-        providers: providers, vectorReady: vectorReady, remote: i < budget,
-        yearFrom: Number(req.yearFrom) || null, yearTo: Number(req.yearTo) || null
-      }));
-    }
-    // 跨论点统一合并（同一条被多条论点召回只留一行），证据归因在纯函数层完成；
-    // S2 收口：即使某条路线漏了年份（上游忽略参数），最终候选再按年份统一过滤一次
-    const findYearFrom = Number(req.yearFrom) || null;
-    const findYearTo = Number(req.yearTo) || null;
-    let yearDropped = 0;
-    let yearUnknown = 0;
-    const yearOk = (w) => {
-      const y = Number(w && w.year);
-      if (w && w.year != null && Number.isFinite(y) && y > 1000) {
-        if (findYearFrom != null && y < findYearFrom) return false;
-        if (findYearTo != null && y > findYearTo) return false;
-        return true;
-      }
-      yearUnknown++;
-      return true;
-    };
-    const mergedAll = LitLitSearch.mergeCandidates([{
-      provider: 'all',
-      works: perClaim.reduce(function (acc, item) { return acc.concat(item.candidates); }, [])
-    }]);
-    const hasYearFilter = (findYearFrom != null && findYearFrom > 1000) || (findYearTo != null && findYearTo > 1000);
-    const merged = hasYearFilter
-      ? mergedAll.filter(function (w) { const ok = yearOk(w); if (!ok) yearDropped++; return ok; })
-      : mergedAll;
-    const findings = LitLitSearch.buildFindings(claims, merged, {
-      perClaim: Math.max(1, Math.min(10, Number(req.perClaim) || FIND_PER_CLAIM))
-    });
-    const inLibrary = await inLibraryIndex();
-    const routeFailures = [];
-    findings.forEach(function (finding, index) {
-      const routes = perClaim[index] ? perClaim[index].routes : [];
-      finding.routes = routes;
-      finding.candidates.forEach(function (c) {
-        c.inLibrary = inLibrary.has(c.workId) || !!(c.doi && inLibrary.has('doi:' + c.doi));
-        c.inResearch = true;
-      });
-      routes.forEach(function (route) {
-        if (!route.ok && routeFailures.length < 6) {
-          routeFailures.push({ claim: finding.claim.slice(0, 60), route: route.id, error: route.error });
-        }
-      });
-    });
-    ctx.researchDb.recordSearch({
-      q: text.slice(0, 500),
-      filters: { source: 'find-literature', claims: claims.length },
-      count: merged.length
-    });
-    const notes = [];
-    if (!vectorReady) {
-      // 如实区分「没配/索引为空」与「索引属于别的模型」——后者不是没配，是当前向量空间未建
-      notes.push(findReadiness.reason === 'stale-model'
-        ? ctx.T('本地向量索引不属于当前嵌入模型（库内 {n} 条向量来自其它模型）：本地召回走关键词。重建当前模型的向量可提升同义改写召回。', { n: findCoverage.total })
-        : ctx.T('本地向量检索未启用或索引为空：本地召回走关键词。配置嵌入模型并构建索引可提升同义改写召回。'));
-    }
-    if (!webOk) notes.push(ctx.T('科研网页检索未开启，未参与召回。'));
-    if (claims.length > budget) {
-      notes.push(ctx.T('远端召回只覆盖前 ') + budget + ctx.T(' 条论点（其余仅查本地库）；需要更多时把 text 拆小分次调用。'));
-    }
-    // S2：年份约束如实回报——剔了多少、多少未知年份未过滤
-    if (hasYearFilter) {
-      let yearNote = ctx.T('年份约束 ') + (findYearFrom || '') + '–' + (findYearTo || '') + ctx.T(' 已应用于全部召回路线与最终候选（越界已剔除 ') + yearDropped + ctx.T(' 条）');
-      if (yearUnknown > 0) yearNote += '；' + yearUnknown + ctx.T(' 条候选年份未知，保留未过滤');
-      notes.push(yearNote + '。');
-    }
-    return {
-      claims: findings,
-      providerStats: {
-        localVector: vectorReady,
-        openalex: providers.openalexKeyword,
-        semanticscholar: providers.semanticscholar,
-        crossref: providers.crossref,
-        web: webOk
-      },
-      remoteClaimsCovered: Math.min(budget, claims.length),
-      remoteClaimsSkipped: Math.max(0, claims.length - budget),
-      candidateTotal: merged.length,
-      routeFailures: routeFailures,
-      notes: notes
-    };
+    return operations.run(input, signal => findLiterature(input || {}, ctx, inLibraryIndex, webSearchGateOk, signal));
   });
   ctx.handle('research:graph', async function (_event, input) {
     if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));

@@ -106,6 +106,21 @@ test('mergeCandidates: DOI/标题去重（无 DOI 时按规范化标题），字
   assert.deepEqual(merged2[0].sources, ['a', 'b']);
 });
 
+test('跨论点合并保留原句提供方，已有预览可由同前缀完整摘要补足', function () {
+  const claim = 'Longer sleep duration improves daytime alertness';
+  const text = 'We measured the length of sleep. ' + claim + ' in this cohort.';
+  const rows = S.mergeCandidates([
+    { provider: 'library', works: [{ id: 'W91', title: 'Sleep study', abstract: 'We measured the length of sleep…' }] },
+    { provider: 'pubmed', works: [{ id: 'W91', title: 'Sleep study', abstract: text }] },
+    { provider: 'crossref', works: [{ id: 'W91', title: 'Sleep study' }] }
+  ], { canonicalIds: true });
+  const merged = S.mergeCandidates([{ works: rows }], { canonicalIds: true });
+  const hit = S.buildFindings([claim], merged)[0].candidates[0];
+  assert.deepEqual(hit.sources, ['library', 'pubmed', 'crossref']);
+  assert.equal(hit.evidence.provider, 'pubmed');
+  assert.equal(hit.evidence.text, claim + ' in this cohort.');
+});
+
 test('buildFindings: 按 verdict 排序、summary 状态如实（supported/partial/not_found）；证据来源如实标注（snippet 不当摘要）', function () {
   const claims = ['温度显著影响锂离子电池健康状态估计精度'];
   const candidates = [

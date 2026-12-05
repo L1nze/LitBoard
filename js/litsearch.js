@@ -13,16 +13,16 @@
  *    不把反向证据当作支持证据（矛盾证据是重要发现，不是噪音）。
  */
 (function (root, factory) {
-  var api = factory();
+  var resultTools = typeof module === 'object' && module.exports ? require('./litsearch-results.js') : root.LitSearchResults;
+  var api = factory(resultTools);
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.LitLitSearch = api;
-})(typeof window !== 'undefined' ? window : null, function () {
+})(typeof window !== 'undefined' ? window : null, function (resultTools) {
   'use strict';
 
   var MAX_CLAIMS = 12;
   var MAX_EVIDENCE_PER_CLAIM = 3;
   var EVIDENCE_MIN_SCORE = 0.34;   // 证据句命中的论点词占比下限
-  var CANDIDATE_LIMIT_PER_CLAIM = 8;
 
   // 否定标记：中英各一遍（判定极性用，不做完整语义分析——只防「反向证据被当支持」）
   var NEGATION_RE = /(?:不|无|未|没有|非|否|缺|禁止|抑制|避免|难以|无法|\bnot\b|\bno\b|\bnever\b|\bwithout\b|\black(?:s|ing)?\b|\bfail(?:s|ed|ure)?\b|\bcannot\b|\bcan't\b|\bdoes not\b|\bis not\b|\bunable\b|\binsignificant\b|\bno significant\b)/i;
@@ -265,170 +265,7 @@
     return best;
   }
 
-  function identityKeys(work) {
-    var w = work || {};
-    var keys = [];
-    var doi = String(w.doi || '').trim().toLowerCase();
-    if (doi) keys.push('doi:' + doi);
-    var id = String(w.id || w.workId || '').trim();
-    if (id) keys.push('id:' + id);
-    var title = String(w.title || '').trim().toLowerCase().replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim();
-    if (title.length >= 8) keys.push('t:' + title);
-    return keys;
-  }
-
-  /**
-   * 跨源合并（同一篇被多个 provider 召回只留一条）：
-   * 匹配键优先级 DOI → workId → 规范化标题；合并时**取各字段的最优值**
-   * （摘要谁有就用谁的、被引取最大、OA 直链谁有就用谁的），并把 sources 记全。
-   */
-  function mergeCandidates(groups) {
-    var byKey = {};
-    var order = [];
-    (Array.isArray(groups) ? groups : []).forEach(function (group) {
-      var provider = String((group && group.provider) || '');
-      var list = (group && Array.isArray(group.works)) ? group.works : [];
-      list.forEach(function (work) {
-        if (!work) return;
-        var keys = identityKeys(work);
-        var existingKey = null;
-        for (var i = 0; i < keys.length; i++) {
-          if (byKey[keys[i]]) { existingKey = keys[i]; break; }
-        }
-        var target = existingKey ? byKey[existingKey] : null;
-        if (!target) {
-          target = {
-            workId: String(work.id || work.workId || ''),
-            doi: String(work.doi || ''),
-            title: String(work.title || ''),
-            year: work.year == null ? null : Number(work.year),
-            venue: String(work.sourceName || work.venue || ''),
-            sourceName: String(work.sourceName || work.venue || ''),
-            abstract: String(work.abstract || ''),
-            snippet: String(work.snippet || ''),
-            pageUrl: String(work.pageUrl || ''),
-            oaUrl: String(work.oaUrl || ''),
-            citedBy: Number(work.citedBy) || 0,
-            type: String(work.type || ''),
-            sources: [],
-            _terms: termsOf(String(work.title || '') + ' ' + String(work.abstract || ''))
-          };
-          order.push(target);
-        } else {
-          // 字段级择优：有值胜过空值，被引取最大
-          if (!target.doi && work.doi) target.doi = String(work.doi);
-          if (!target.abstract && work.abstract) target.abstract = String(work.abstract);
-          if (!target.snippet && work.snippet) target.snippet = String(work.snippet);
-          if (!target.pageUrl && work.pageUrl) target.pageUrl = String(work.pageUrl);
-          if (!target.oaUrl && work.oaUrl) target.oaUrl = String(work.oaUrl);
-          if (!target.venue && (work.sourceName || work.venue)) target.venue = String(work.sourceName || work.venue);
-          if (!target.year && work.year) target.year = Number(work.year);
-          if (!target.workId && (work.id || work.workId)) target.workId = String(work.id || work.workId);
-          if (Number(work.citedBy) > target.citedBy) target.citedBy = Number(work.citedBy);
-          if (!target._terms.length) {
-            target._terms = termsOf(String(work.title || '') + ' ' + String(work.abstract || ''));
-          }
-        }
-        if (provider && target.sources.indexOf(provider) === -1) target.sources.push(provider);
-        keys.forEach(function (key) {
-          if (!byKey[key]) byKey[key] = target;
-          // 别名也要指向同一条，避免后续同篇从另一个键重复建条目
-          else if (byKey[key] !== target) byKey[key] = target;
-        });
-      });
-    });
-    return order.map(function (item) {
-      delete item._terms;
-      return item;
-    });
-  }
-
-  /** 综合排序：论点词覆盖 + 有摘要 + 被引先验 + 多源命中（被多个 provider 召回说明更相关） */
-  function rankForClaim(claimTerms, work) {
-    var terms = claimTerms || [];
-    var hay = termsOf(String((work && work.title) || '') + ' ' + String((work && work.abstract) || '') +
-      ' ' + String((work && work.snippet) || ''));
-    var setH = {};
-    hay.forEach(function (t) { setH[t] = 1; });
-    var hit = 0;
-    terms.forEach(function (t) { if (setH[t]) hit++; });
-    var coverage = terms.length ? hit / terms.length : 0;
-    var cited = Math.log10(Math.max(1, Number(work && work.citedBy) || 0) + 1) / 4;
-    var diversity = Math.min(0.1, 0.05 * ((work && work.sources ? work.sources.length : 1) - 1));
-    var hasAbstract = (work && work.abstract) ? 0.05 : 0;
-    return Math.round((coverage * 0.8 + cited * 0.1 + diversity + hasAbstract) * 1000) / 1000;
-  }
-
-  /**
-   * 生成逐论点的发现（主进程返回给工具层的最终结构）：
-   * candidates 是按打分排序的候选文献，每条带 evidence（verdict/证据句/来源）。
-   * 排序把「有支撑证据」的排在前面，但**不隐藏** none 的候选——模型需要看到
-   * 「召回到但不支撑」与「根本没召回」的区别。
-   *
-   * claims 项可以是字符串，也可以是 { text, variants: [其他语言的同一论点] }。
-   */
-  function buildFindings(claims, candidates, options) {
-    var opts = options || {};
-    var limit = Math.max(1, Number(opts.perClaim) || CANDIDATE_LIMIT_PER_CLAIM);
-    var list = Array.isArray(candidates) ? candidates : [];
-    return (Array.isArray(claims) ? claims : []).map(function (claim) {
-      var claimText = typeof claim === 'string' ? claim : String((claim && claim.text) || '');
-      var variants = (typeof claim === 'object' && claim && Array.isArray(claim.variants))
-        ? claim.variants.filter(Boolean)
-        : [];
-      if (!variants.length) variants = [claimText];
-      if (variants.indexOf(claimText) === -1) variants = [claimText].concat(variants);
-      var claimTerms = termsOf(variants.join(' '));
-      var scored = list.map(function (work) {
-        var ev = assessVariants(variants, work);
-        return {
-          workId: work.workId || '',
-          doi: work.doi || '',
-          title: work.title || '',
-          year: work.year == null ? null : work.year,
-          venue: work.venue || work.sourceName || '',
-          citedBy: Number(work.citedBy) || 0,
-          pageUrl: work.pageUrl || '',
-          oaUrl: work.oaUrl || '',
-          sources: (work.sources || []).slice(),
-          hasAbstract: !!work.abstract,
-          score: rankForClaim(claimTerms, work),
-          evidence: {
-            verdict: ev.verdict,
-            polarityMismatch: ev.polarityMismatch,
-            source: ev.best ? ev.best.source : '',
-            text: ev.best ? ev.best.text : '',
-            score: ev.best ? ev.best.score : 0,
-            matchedVariant: ev.matchedVariant || '',
-            otherMatches: ev.matches.slice(1).map(function (m) {
-              return { source: m.source, text: m.text, score: m.score };
-            }),
-            note: ev.note || ''
-          }
-        };
-      });
-      var verdictRank = { supports: 0, partial: 1, none: 2 };
-      scored.sort(function (a, b) {
-        if (verdictRank[a.evidence.verdict] !== verdictRank[b.evidence.verdict]) {
-          return verdictRank[a.evidence.verdict] - verdictRank[b.evidence.verdict];
-        }
-        return b.score - a.score;
-      });
-      var top = scored.slice(0, limit);
-      var supported = top.filter(function (c) { return c.evidence.verdict === 'supports'; });
-      var partial = top.filter(function (c) { return c.evidence.verdict === 'partial'; });
-      return {
-        claim: claimText,
-        terms: claimTerms.slice(0, 12),
-        candidates: top,
-        summary: supported.length
-          ? { status: 'supported', supportedCount: supported.length, partialCount: partial.length }
-          : (partial.length
-            ? { status: 'partial', supportedCount: 0, partialCount: partial.length }
-            : { status: 'not_found', supportedCount: 0, partialCount: 0, note: '未找到支撑该论点的可引用证据（不要用主题相近的文献充当依据）' })
-      };
-    });
-  }
+  var results = resultTools.create(termsOf, assessVariants);
 
   return {
     MAX_CLAIMS: MAX_CLAIMS,
@@ -440,9 +277,9 @@
     hasNegation: hasNegation,
     assessEvidence: assessEvidence,
     assessVariants: assessVariants,
-    identityKeys: identityKeys,
-    mergeCandidates: mergeCandidates,
-    rankForClaim: rankForClaim,
-    buildFindings: buildFindings
+    identityKeys: results.identityKeys,
+    mergeCandidates: results.mergeCandidates,
+    rankForClaim: results.rankForClaim,
+    buildFindings: results.buildFindings
   };
 });

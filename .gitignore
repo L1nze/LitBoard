@@ -108,6 +108,17 @@ docs/assets/gif/*.mp4
 !/test/paper-folder-drag.test.js
 !/test/research-fetch-page.test.js
 !/test/research-semantic-search.test.js
+!/test/research-discovery-net.test.js
+!/test/research-discovery-identity.test.js
+!/test/research-discovery-ipc.test.js
+!/test/agent-discovery-results.test.js
+!/test/chinese-search-browser.test.js
+!/test/chinese-page-cnki-wanfang.test.js
+!/test/chinese-page-vip-pubscholar.test.js
+!/test/chinese-discovery-identity.test.js
+!/test/fixtures/
+/test/fixtures/*
+!/test/fixtures/chinese-page-dom.cjs
 !/test/update.test.js
 !/test/update-check.test.js
 !/test/files-ipc.test.js

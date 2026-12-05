@@ -108,6 +108,7 @@ contextBridge.exposeInMainWorld('litboardDesktop', {
   pdfSearchStats: function () { return ipcRenderer.invoke('pdfsearch:stats'); },
   /* 调研助手（一期）：调研库 / OpenAlex 检索 / LLM 流式 / 会话 */
   researchQuery: function (input) { return ipcRenderer.invoke('research:query', input); },
+  researchSearchPapers: function (input) { return ipcRenderer.invoke('research:search-papers', input); },
   researchSearchOpenalex: function (input) { return ipcRenderer.invoke('research:search-openalex', input); },
   researchSearchScopus: function (input) { return ipcRenderer.invoke('research:search-scopus', input); },
   researchGetWorks: function (ids) { return ipcRenderer.invoke('research:get-works', ids); },

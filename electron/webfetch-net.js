@@ -53,7 +53,7 @@ function createWebFetchNet(options) {
     if (isFinite(yearTo) && yearTo > 1000) params.set('pub_year_max', String(Math.floor(yearTo)));
     if (req.purpose) params.set('purpose', String(req.purpose).slice(0, 2000));
     const data = await queue.requestJson(SEARCH_URL + '?' + params.toString(), {
-      headers: { Accept: 'application/json', 'X-API-Key': key }
+      headers: { Accept: 'application/json', 'X-API-Key': key }, signal: req.signal
     });
     // 账号权限/鉴权错误不得被当成「没有结果」：解析层报形状不符时这里补一句诊断提示
     const normalized = LitWebFetch.normalizeSearchResponse(data, req.query);

@@ -125,7 +125,7 @@ test('R15: workFromSearchResult 的字段归属（oaUrl 只放 PDF 直链、page
   assert.equal(withPdf.pageUrl, 'https://arxiv.org/abs/1');
   assert.equal(withPdf.sourceName, 'Nature Energy', 'venue 优先于 siteName');
   assert.equal(withPdf.abstract, '', '没有真摘要就为空');
-  assert.equal(withPdf.snippet, '片段');
+  assert.deepEqual([withPdf.snippet, withPdf.evidenceProviders.snippet], ['片段', 'web']);
   assert.equal(withPdf.isOa, true);
   assert.equal(withPdf.type, 'article');
   // 没有 PDF 直链时 oaUrl 必须为空（否则会被当成下载地址去下 /abs/ 页面）

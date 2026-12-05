@@ -98,7 +98,7 @@ function createEmbedService(options) {
     for (const batch of batches) {
       const response = await fetchImpl(url, {
         method: 'POST',
-        headers: headers,
+        headers: headers, signal: req.signal,
         body: JSON.stringify({ model: model, input: batch })
       });
       const raw = await Promise.resolve(response.text()).catch(function () { return ''; });

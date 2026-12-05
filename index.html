@@ -1200,7 +1200,7 @@
             <button type="button" class="btn" id="sync-research-register">文献库关联调研库</button>
             <span class="sync-inline-status" id="sync-research-status" role="status" aria-live="polite"></span>
           </div>
-          <p class="span-2 field-hint">检索完成后会在后台为本批最多 25 篇文献补全摘要；点击「补全摘要」可为已有文献再补一批（每次最多 100 篇）。摘要来源：Crossref → Elsevier（遇到限流会暂停）。「文献库关联调研库」为文献库中的文献建立调研身份。</p>
+          <p class="span-2 field-hint">默认检索后，后台为本批最多 25 篇文献补全摘要。指定检索来源时只向所选渠道获取摘要。点击「补全摘要」可为已有文献从 Crossref、Elsevier 依次补全，每批最多 100 篇，遇到限流时暂停。「文献库关联调研库」为文献库中的文献建立调研身份。</p>
         </div>
       </section>
       <section class="sync-section" data-sync-group="cloud" hidden>
@@ -1450,7 +1450,8 @@
               </a>
             </div>
           </div>
-          <p class="span-2 field-hint">联网检索默认启用 OpenAlex、Semantic Scholar 与 Crossref（均无需 Key；Crossref 收录出版商刚登记的最新文献最及时）；配置 Elsevier Key 后可加开 Scopus 检索（返回 Scopus 引用数，不含摘要）。所有对外检索都有频率限制，速度偏慢属正常。</p>
+          <p class="span-2 field-hint">助手默认检索 OpenAlex、Crossref、arXiv、PubMed 和 Europe PMC 预印本。检索词含汉字时加查知网和万方。可在对话中指定来源，例如「只查知网的硕士论文」，也可选维普或 PubScholar 公益学术平台。</p>
+          <p class="span-2 field-hint">默认检索遇到人工验证时，可指定该来源重试，在弹出的来源窗口完成验证。Semantic Scholar 可单独检索，检索 Scopus 需配置 Elsevier Key。</p>
           <div class="span-2 sync-inline-actions">
             <button type="button" class="btn" id="sync-test-sources">测试全部服务</button>
             <span class="sync-inline-status" id="sync-sources-test-status" role="status" aria-live="polite"></span>
@@ -1759,6 +1760,7 @@
 <script src="js/agentdispatch.js"></script>
 <script src="js/agentloop.js"></script>
 <script src="js/webfetch.js"></script>
+<script src="js/litsearch-results.js"></script>
 <script src="js/litsearch.js"></script>
 <script src="js/agentfilecontext.js"></script>
 <script src="js/agentplan.js"></script>
@@ -1768,6 +1770,8 @@
 <script src="js/agentsnapshot.js"></script>
 <script src="js/agentchatrich.js"></script>
 <script src="js/agentsessions.js"></script>
+<script src="js/agentdiscovery.js"></script>
+<script src="js/agentevidence.js"></script>
 <script src="js/agenttools.js"></script>
 <!-- 引文网络组件（vendor/vis-network + js/graphgen.js + js/graphview.js）按需加载：
      app.js 的 ensureGraphLibs 在首次构建引文网络时按依赖序注入，不占启动首屏 -->

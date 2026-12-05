@@ -492,15 +492,18 @@ test('R19: v2 → v3 迁移：旧库数据保留、works_fulltext 建表、FTS �
     authors_json TEXT DEFAULT '[]', refs_json TEXT DEFAULT '[]', concepts_json TEXT DEFAULT '[]',
     keywords_json TEXT DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
   raw.exec(`CREATE VIRTUAL TABLE works_fts USING fts5(work_id UNINDEXED, title, abstract, snippet, tokenize='trigram')`);
-  // v1 起就有的身份表（getWorks 的 merge_log 重定向依赖它；真实 v2 库由 v0 迁移而来必含）
+  // 真实 v2 库继承 v1 的身份、重定向和字段来源表。
   raw.exec(`CREATE TABLE ext_ids(work_id TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(kind, value))`);
   raw.exec(`CREATE TABLE merge_log(old_id TEXT PRIMARY KEY, new_id TEXT NOT NULL, at INTEGER NOT NULL)`);
-  raw.prepare(`INSERT INTO works(id, title, abstract, created_at, updated_at) VALUES('W300', 'legacy work', 'legacy abstract', 1, 1)`).run();
-  raw.prepare(`INSERT INTO works_fts(work_id, title, abstract, snippet) VALUES('W300', 'legacy work', 'legacy abstract', '')`).run();
+  raw.exec(`CREATE TABLE field_provenance(work_id TEXT NOT NULL, field TEXT NOT NULL, source TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL, PRIMARY KEY(work_id, field))`);
+  raw.prepare(`INSERT INTO works(id, title, abstract, snippet, created_at, updated_at) VALUES('W300', 'legacy work', 'legacy abstract', 'legacy excerpt', 1, 1)`).run();
+  raw.prepare(`INSERT INTO works_fts(work_id, title, abstract, snippet) VALUES('W300', 'legacy work', 'legacy abstract', 'legacy excerpt')`).run();
   raw.close();
   const db = createResearchDb({ dir: dir });
   await db.open(); // open 内迁移 v2 → v3
-  assert.equal(db.getWorks(['W300'])[0].title, 'legacy work', '旧数据保留');
+  const [legacy] = db.getWorks(['W300']);
+  assert.deepEqual([legacy.title, legacy.snippet, legacy.evidenceProviders?.snippet ?? null], ['legacy work', 'legacy excerpt', null]);
   assert.equal(db.queryWorks({ q: 'legacy' }).works.length, 1, '迁移后 FTS 仍命中');
   assert.equal(db.getFulltextWindow('W300', 0, 100), null, '旧库无全文');
   db.upsertFulltext('W300', '迁移后新增的全文内容 unique-token-after-migration');

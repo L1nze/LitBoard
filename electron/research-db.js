@@ -16,8 +16,11 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const LitResearch = require('../js/research.js');
+const { prepareIdentityLookup, resolveWorkIdentity, preferredMetadata } = require('./research-ingest.js');
 
-const RESEARCH_DB_VERSION = 5;
+const RESEARCH_DB_VERSION = 6;
+const clearSnippetSourceSql = "DELETE FROM field_provenance WHERE work_id = ? AND field = 'snippet'";
+const nativeNames = { arxiv: 'arxivId', pmid: 'pmid', ppr: 'pprId', ...LitResearch.chineseIdFields };
 
 function createResearchDb(options) {
   const dir = options.dir;
@@ -79,13 +82,7 @@ function createResearchDb(options) {
    *   一次性回填。旧实现按「被引数前 400 篇」扫标题去重，低被引的既有条目永远匹配不到，
    *   反复检索会为同一篇论文造出重复身份（身份分裂）。
    */
-  function migrateWorks(db) {
-    const version = userVersionOf(db);
-    if (version >= RESEARCH_DB_VERSION) return;
-    db.exec('BEGIN');
-    try {
-      if (version < 1) {
-        db.exec(`
+  const baseSchemaSql = `
           CREATE TABLE IF NOT EXISTS works(
             id TEXT PRIMARY KEY,
             doi TEXT DEFAULT '',
@@ -137,52 +134,125 @@ function createResearchDb(options) {
           );
           CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
             work_id UNINDEXED, title, abstract, tokenize='trigram'
-          );
-        `);
-      }
-      if (version < 2) {
-        addColumnIfMissing(db, 'works', 'snippet', "TEXT DEFAULT ''");
-        addColumnIfMissing(db, 'works', 'page_url', "TEXT DEFAULT ''");
-      }
-      if (version < 2 || version < 3) {
-        // v2 起四列；v3 起五列（含 fulltext）。重建幂等：FTS 内容全部可从 works + 侧表回填
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS works_fulltext(
-            work_id TEXT PRIMARY KEY,
-            content TEXT NOT NULL DEFAULT '',
-            chars INTEGER NOT NULL DEFAULT 0,
-            fetched_at INTEGER NOT NULL DEFAULT 0
-          );
-        `);
-        db.exec('DROP TABLE IF EXISTS works_fts');
-        db.exec("CREATE VIRTUAL TABLE works_fts USING fts5(work_id UNINDEXED, title, abstract, snippet, fulltext, tokenize='trigram')");
-        db.exec(`
-          INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
-          SELECT w.id, w.title, w.abstract, w.snippet, COALESCE(f.content, '')
-          FROM works w LEFT JOIN works_fulltext f ON f.work_id = w.id
-        `);
-      }
-      if (version < 4) {
-        addColumnIfMissing(db, 'works', 'title_norm', "TEXT DEFAULT ''");
-        db.exec('CREATE INDEX IF NOT EXISTS idx_works_title_norm ON works(title_norm)');
-        // 规范化在 JS 侧算（Unicode 属性类 SQL 表达不了）：迁移时一次性回填，之后随写入维护
-        const backfill = db.prepare("SELECT id, title FROM works WHERE title != ''").all();
-        const setNorm = db.prepare('UPDATE works SET title_norm = ? WHERE id = ?');
-        backfill.forEach(function (row) {
-          const norm = LitResearch.normalizeTitleKey(row.title);
-          if (norm) setNorm.run(norm, row.id);
-        });
-      }
-      if (version < 5) {
-        // v5：存量身份分裂一次性清理（同 DOI 双行合流，详见 dedupeWorksByIdentity）
-        dedupeWorksByIdentity(db);
-      }
+          );`;
+
+  /** 迁移片段、全文侧表并恢复全文索引。 */
+  function migrateTextSchema(db, version) {
+    if (version < 1) db.exec(baseSchemaSql);
+    if (version < 2) {
+      addColumnIfMissing(db, 'works', 'snippet', "TEXT DEFAULT ''");
+      addColumnIfMissing(db, 'works', 'page_url', "TEXT DEFAULT ''");
+    }
+    if (version >= 3) return;
+    db.exec(`CREATE TABLE IF NOT EXISTS works_fulltext(work_id TEXT PRIMARY KEY,
+      content TEXT NOT NULL DEFAULT '', chars INTEGER NOT NULL DEFAULT 0, fetched_at INTEGER NOT NULL DEFAULT 0)`);
+    db.exec('DROP TABLE IF EXISTS works_fts');
+    db.exec("CREATE VIRTUAL TABLE works_fts USING fts5(work_id UNINDEXED, title, abstract, snippet, fulltext, tokenize='trigram')");
+    db.exec(`INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
+      SELECT w.id, w.title, w.abstract, w.snippet, COALESCE(f.content, '')
+      FROM works w LEFT JOIN works_fulltext f ON f.work_id = w.id`);
+  }
+
+  /** 创建并回填规范化标题索引。 */
+  function migrateTitleKeys(db) {
+    addColumnIfMissing(db, 'works', 'title_norm', "TEXT DEFAULT ''");
+    db.exec('CREATE INDEX IF NOT EXISTS idx_works_title_norm ON works(title_norm)');
+    const update = db.prepare('UPDATE works SET title_norm = ? WHERE id = ?');
+    for (const row of db.prepare("SELECT id, title FROM works WHERE title != ''").all()) {
+      const key = LitResearch.normalizeTitleKey(row.title);
+      if (key) update.run(key, row.id);
+    }
+  }
+
+  /** 在事务内升级旧调研库并同步其索引。 */
+  function migrateWorks(db) {
+    const version = userVersionOf(db);
+    if (version === RESEARCH_DB_VERSION) backfillChineseUrls(db);
+    if (version >= RESEARCH_DB_VERSION) return;
+    const mergedIds = new Set();
+    let vecBackup = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      migrateTextSchema(db, version);
+      if (version < 4) migrateTitleKeys(db);
+      const changed = normalizeStoredDois(db);
+      backfillNativeAliases(db);
+      if (version < 5 || changed) dedupeWorksByIdentity(db, mergedIds);
+      vecBackup = dropStaleVectors(staleMergedVectors(db, mergedIds));
       db.exec('PRAGMA user_version = ' + RESEARCH_DB_VERSION);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
+      restoreVecRows(vecBackup);
       throw error;
     }
+  }
+
+  /** 统一旧库 DOI 写法，并保留未绑定的本地 DOI。 */
+  function normalizeStoredDois(db) {
+    const update = db.prepare('UPDATE works SET doi = ? WHERE id = ?');
+    let changed = false;
+    for (const row of db.prepare("SELECT id, doi FROM works WHERE doi != ''").all()) {
+      const doi = LitResearch.normalizeDoi(row.doi);
+      if (!doi || doi === row.doi) continue;
+      update.run(doi, row.id);
+      changed = true;
+    }
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ext_ids'").get()) return changed;
+    const insert = db.prepare("INSERT OR IGNORE INTO ext_ids(work_id, kind, value) VALUES(?, 'doi', ?)");
+    const remove = db.prepare("DELETE FROM ext_ids WHERE kind = 'doi' AND value = ?");
+    for (const ext of db.prepare("SELECT work_id, value FROM ext_ids WHERE kind = 'doi'").all()) {
+      const doi = LitResearch.normalizeDoi(ext.value);
+      if (!doi || doi === ext.value) continue;
+      insert.run(ext.work_id, doi);
+      remove.run(ext.value);
+      changed = true;
+    }
+    return changed;
+  }
+
+  /** 从旧行的官方落地页及开放链接补登记原生号。 */
+  function backfillNativeAliases(db) {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ext_ids'").get()) return;
+    const insert = db.prepare('INSERT OR IGNORE INTO ext_ids(work_id, kind, value) VALUES(?, ?, ?)');
+    const links = db.prepare(`SELECT id, page_url AS pageUrl, oa_url AS oaUrl FROM works
+      WHERE page_url != '' OR oa_url != '' ORDER BY created_at, id`);
+    for (const row of links.iterate()) {
+      const aliases = LitResearch.extIdsForRow({ pageUrl: row.pageUrl, oaUrl: row.oaUrl });
+      for (const ext of aliases) if (ext.kind !== 'url') insert.run(row.id, ext.kind, ext.value);
+    }
+  }
+
+  /** 为 v6 已登记的中文详情链接补齐缺失的原生号。 */
+  function backfillChineseUrls(db) {
+    const links = db.prepare(`SELECT work_id, value, CASE
+      WHEN value LIKE 'http%://%cnki.%/%' THEN 'cnki' WHEN value LIKE 'http%://%wanfangdata.%/%' THEN 'wanfang'
+      WHEN value LIKE 'http%://%cqvip.%/%' THEN 'cqvip' WHEN value LIKE 'http%://%pubscholar.%/%' THEN 'pubscholar'
+      END AS provider FROM ext_ids AS link WHERE kind = 'url' AND provider IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM ext_ids n WHERE n.work_id = link.work_id AND n.kind = provider) ORDER BY rowid`).all();
+    if (!links.length) return;
+    const insert = db.prepare('INSERT OR IGNORE INTO ext_ids(work_id, kind, value) VALUES(?, ?, ?)');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const link of links) {
+        const id = LitResearch.normalizeChineseId(link.provider, link.value);
+        if (id) insert.run(link.work_id, link.provider, id);
+      }
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+
+  /** 找出旧身份合流后失配或失去作品行的向量。 */
+  function staleMergedVectors(db, mergedIds) {
+    if (!mergedIds.size) return [];
+    const read = db.prepare('SELECT title, abstract, concepts_json, keywords_json FROM works WHERE id = ?');
+    const hash = vec.prepare('SELECT content_hash FROM vecs WHERE work_id = ?');
+    return Array.from(mergedIds).filter(id => {
+      const vector = hash.get(id);
+      if (!vector) return false;
+      const row = read.get(id);
+      return !row || vector.content_hash !== LitResearch.embeddingHash(rowToWork(row));
+    });
   }
 
   /** v5 迁移：清理历史身份分裂——同一 DOI（大小写不敏感）在 works 落了两行
@@ -190,23 +260,25 @@ function createResearchDb(options) {
    *  存活者选择：ext_ids 里该 DOI 的归属行优先（身份可解析），其次非 local: 行，
    *  最后按 id 排序取首个。被并行按「非空字段优先」并入存活者，ext_ids / 全文 /
    *  溯源随行搬家，FTS 重建，旧 id → 新 id 写入 merge_log（getWorks 查询按它
-   *  重定向，旧引用不断链）。吸收可能改变存活者文本 → 向量 hash 自然失配，走
-   *  既有后台重嵌；被并行在 vec.db 的孤儿向量查不到 works 行，惰性无害。 */
-  function dedupeWorksByIdentity(db) {
+   *  重定向，旧引用不断链）。迁移事务会清理被删除行的向量及存活行的失配向量。 */
+  function dedupeWorksByIdentity(db, mergedIds, confirmed) {
     // 手搓的旧版本夹具库可能只建了部分表：身份相关表缺任一张就无从合流，跳过
     const tableExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
     const required = ['works', 'ext_ids', 'works_fulltext', 'field_provenance', 'works_fts', 'merge_log'];
     if (required.some(function (name) { return !tableExists.get(name); })) return;
     const groups = new Map();
-    db.prepare("SELECT id, doi FROM works WHERE doi != ''").all().forEach(function (row) {
-      const key = String(row.doi).toLowerCase();
-      if (!groups.has(key)) groups.set(key, new Set());
-      groups.get(key).add(row.id);
-    });
-    db.prepare("SELECT work_id, value FROM ext_ids WHERE kind = 'doi'").all().forEach(function (ext) {
-      const key = String(ext.value).toLowerCase();
-      if (groups.has(key)) groups.get(key).add(ext.work_id);
-    });
+    if (confirmed) groups.set(confirmed.doi, new Set([confirmed.id, ...confirmed.others]));
+    else {
+      db.prepare("SELECT id, doi FROM works WHERE doi != ''").all().forEach(function (row) {
+        const key = String(row.doi).toLowerCase();
+        if (!groups.has(key)) groups.set(key, new Set());
+        groups.get(key).add(row.id);
+      });
+      db.prepare("SELECT work_id, value FROM ext_ids WHERE kind = 'doi'").all().forEach(function (ext) {
+        const key = String(ext.value).toLowerCase();
+        if (groups.has(key)) groups.get(key).add(ext.work_id);
+      });
+    }
     const extOwnerOf = db.prepare("SELECT work_id FROM ext_ids WHERE kind = 'doi' AND lower(value) = ? LIMIT 1");
     const absorb = db.prepare(`
       UPDATE works AS s SET
@@ -215,11 +287,13 @@ function createResearchDb(options) {
         title_norm = CASE WHEN s.title_norm = '' AND d.title_norm != '' THEN d.title_norm ELSE s.title_norm END,
         year = CASE WHEN s.year IS NULL THEN d.year ELSE s.year END,
         pubdate = CASE WHEN s.pubdate = '' AND d.pubdate != '' THEN d.pubdate ELSE s.pubdate END,
-        type = CASE WHEN s.type = '' AND d.type != '' THEN d.type ELSE s.type END,
+        type = CASE WHEN s.type = '' OR (s.type IN ('article','journal-article','dissertation')
+          AND d.type IN ('master-thesis','doctoral-thesis')) THEN d.type ELSE s.type END,
         source_id = CASE WHEN s.source_id = '' AND d.source_id != '' THEN d.source_id ELSE s.source_id END,
         source_name = CASE WHEN s.source_name = '' AND d.source_name != '' THEN d.source_name ELSE s.source_name END,
-        abstract = CASE WHEN s.abstract = '' AND d.abstract != '' THEN d.abstract ELSE s.abstract END,
-        snippet = CASE WHEN s.snippet = '' AND d.snippet != '' THEN d.snippet ELSE s.snippet END,
+        abstract = CASE WHEN length(trim(d.abstract)) > length(trim(COALESCE(s.abstract, '')))
+          THEN d.abstract ELSE s.abstract END,
+        snippet = CASE WHEN COALESCE(s.snippet, '') = '' AND d.snippet != '' THEN d.snippet ELSE s.snippet END,
         page_url = CASE WHEN s.page_url = '' AND d.page_url != '' THEN d.page_url ELSE s.page_url END,
         lang = CASE WHEN s.lang = '' AND d.lang != '' THEN d.lang ELSE s.lang END,
         cited_by = MAX(s.cited_by, d.cited_by),
@@ -236,37 +310,40 @@ function createResearchDb(options) {
     const moveFulltext = db.prepare(`INSERT OR IGNORE INTO works_fulltext(work_id, content, chars, fetched_at)
       SELECT ?, content, chars, fetched_at FROM works_fulltext WHERE work_id = ?`);
     const moveProvenance = db.prepare(`INSERT OR REPLACE INTO field_provenance(work_id, field, source, fetched_at)
-      SELECT ?, field, source, fetched_at FROM field_provenance WHERE work_id = ?`);
+      SELECT @survivor, field, source, fetched_at FROM field_provenance WHERE work_id = @dup AND
+        (field != 'snippet' OR EXISTS (SELECT 1 FROM works WHERE id = @survivor AND COALESCE(snippet, '') = ''))`);
+    const clearSnippetSource = db.prepare(clearSnippetSourceSql);
     const dropFts = db.prepare('DELETE FROM works_fts WHERE work_id = ?');
     const rebuildFts = db.prepare(`INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
       SELECT w.id, w.title, w.abstract, w.snippet, COALESCE(f.content, '') FROM works w
       LEFT JOIN works_fulltext f ON f.work_id = w.id WHERE w.id = ?`);
     const dropWork = db.prepare('DELETE FROM works WHERE id = ?');
+    const repoint = db.prepare('UPDATE merge_log SET new_id = ? WHERE new_id = ?');
     const logMerge = db.prepare('INSERT OR REPLACE INTO merge_log(old_id, new_id, at) VALUES(?, ?, ?)');
     const now = Date.now();
     groups.forEach(function (members, key) {
       if (members.size < 2) return;
       const list = Array.from(members);
       const extOwner = (extOwnerOf.get(key) || {}).work_id;
-      const survivor = (extOwner && list.indexOf(extOwner) >= 0 ? extOwner : '') ||
+      const survivor = confirmed?.id || (extOwner && list.indexOf(extOwner) >= 0 ? extOwner : '') ||
         list.find(function (id) { return id.indexOf('local:') !== 0; }) ||
         list.slice().sort()[0];
-      const touchedFts = new Set([survivor]);
       list.forEach(function (dup) {
         if (dup === survivor) return;
+        moveProvenance.run({ survivor, dup });
+        clearSnippetSource.run(dup);
         absorb.run(survivor, dup);
         moveExts.run(survivor, dup);
         moveFulltext.run(survivor, dup);
-        moveProvenance.run(survivor, dup);
         dropFts.run(dup);
         dropWork.run(dup);
+        repoint.run(survivor, dup);
         logMerge.run(dup, survivor, now);
-        touchedFts.add(survivor);
+        mergedIds.add(dup);
+        mergedIds.add(survivor);
       });
-      touchedFts.forEach(function (id) {
-        dropFts.run(id);
-        rebuildFts.run(id);
-      });
+      dropFts.run(survivor);
+      rebuildFts.run(survivor);
     });
   }
 
@@ -288,12 +365,17 @@ function createResearchDb(options) {
     await fs.mkdir(dir, { recursive: true });
     vecCache = null;
     yearCache = null;
-    works = new DatabaseSync(path.join(dir, 'research.db'));
-    applyPragmas(works);
-    migrateWorks(works);
-    vec = new DatabaseSync(path.join(dir, 'vec.db'));
-    applyPragmas(vec);
-    migrateVec(vec);
+    try {
+      works = new DatabaseSync(path.join(dir, 'research.db'));
+      applyPragmas(works);
+      vec = new DatabaseSync(path.join(dir, 'vec.db'));
+      applyPragmas(vec);
+      migrateVec(vec);
+      migrateWorks(works);
+    } catch (error) {
+      close();
+      throw error;
+    }
   }
 
   function ensureOpen() {
@@ -313,6 +395,7 @@ function createResearchDb(options) {
       sourceName: row.source_name || '',
       abstract: row.abstract || '',
       snippet: row.snippet || '',
+      ...(row.snippet && row.snippet_provider ? { evidenceProviders: { snippet: row.snippet_provider } } : {}),
       pageUrl: row.page_url || '',
       lang: row.lang || '',
       citedBy: Number(row.cited_by) || 0,
@@ -371,6 +454,22 @@ function createResearchDb(options) {
     return ids.map(function (id) { return stmt.get(id); }).filter(Boolean);
   }
 
+  /** 成批删除过期向量并返回事务恢复所需的快照。 */
+  function dropStaleVectors(ids) {
+    const backup = snapshotVecRows(Array.from(ids));
+    if (!backup.length) return backup;
+    const remove = vec.prepare('DELETE FROM vecs WHERE work_id = ?');
+    vec.exec('BEGIN');
+    try {
+      backup.forEach(row => remove.run(row.work_id));
+      vec.exec('COMMIT');
+    } catch (error) {
+      vec.exec('ROLLBACK');
+      throw error;
+    }
+    return backup;
+  }
+
   function restoreVecRows(rows) {
     if (!vec || !rows || !rows.length) return;
     const stmt = vec.prepare(`INSERT INTO vecs(work_id, model, dim, recipe, content_hash, vec, updated_at)
@@ -386,24 +485,7 @@ function createResearchDb(options) {
     }
   }
 
-  /** 身份纪律（代理键永不变更）的入库汇聚侧：行带 DOI 时先解析归属——
-   *  ext_ids 已绑定的 owner 或 works.doi 列先到者。归属存在且不是自己 → 该行
-   *  并入 owner（以 owner 为 id 更新字段、DOI 与原 W-id 注册为 owner 的 ext_ids），
-   *  不另开新行。效果：新纪律下「DOI 只进列不进 ext_ids」的 local 行，与存量
-   *  已分裂的库（doi 已绑 local:）在下次 OpenAlex/S2 入库时都合流到单行。
-   *  opts.suppressDoiExt：创建侧专用——新建 local: 行不把 DOI 绑进 ext_ids
-   *  （绑了会挡住日后的真实身份解析），DOI 只留在 works.doi 列等待汇聚。
-   *  返回 { count, redirects }：redirects[原id] = 归并后的 id，创建侧据此回传真实身份。 */
-  function upsertWorks(rows, opts) {
-    ensureOpen();
-    const options = opts && typeof opts === 'object' ? opts : {};
-    const list = (Array.isArray(rows) ? rows : []).filter(function (row) { return row && row.id; });
-    if (!list.length) return { count: 0, redirects: {} };
-    const redirects = {}; // try 块外声明：return 在 catch 之后仍可见
-    let vecBackup = null; // vec 删除前的整行快照，works 回滚时回填
-    works.exec('BEGIN');
-    try {
-      const upsert = works.prepare(`
+  const upsertWorkSql = `
         INSERT INTO works(id, doi, title, title_norm, year, pubdate, type, source_id, source_name,
           abstract, snippet, page_url, lang, cited_by, is_oa, oa_url, authors_json, refs_json,
           concepts_json, keywords_json, created_at, updated_at)
@@ -417,7 +499,8 @@ function createResearchDb(options) {
           year = COALESCE(excluded.year, works.year),
           pubdate = CASE WHEN excluded.pubdate != '' THEN excluded.pubdate ELSE works.pubdate END,
           type = CASE WHEN excluded.type != '' THEN excluded.type ELSE works.type END,
-          source_id = CASE WHEN excluded.source_id != '' THEN excluded.source_id ELSE works.source_id END,
+          source_id = CASE WHEN excluded.source_id != '' OR (excluded.source_name != '' AND excluded.source_name != works.source_name)
+            THEN excluded.source_id ELSE works.source_id END,
           source_name = CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE works.source_name END,
           abstract = CASE WHEN excluded.abstract != '' THEN excluded.abstract ELSE works.abstract END,
           snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE works.snippet END,
@@ -430,95 +513,137 @@ function createResearchDb(options) {
           refs_json = CASE WHEN excluded.refs_json != '[]' THEN excluded.refs_json ELSE works.refs_json END,
           concepts_json = CASE WHEN excluded.concepts_json != '[]' THEN excluded.concepts_json ELSE works.concepts_json END,
           keywords_json = CASE WHEN excluded.keywords_json != '[]' THEN excluded.keywords_json ELSE works.keywords_json END,
-          updated_at = excluded.updated_at
-      `);
-      const ftsDelete = works.prepare('DELETE FROM works_fts WHERE work_id = ?');
-      // v3：FTS 行的 fulltext 列来自 works_fulltext 侧表（元数据刷新不重写大文本，FTS 仍可见）
-      const ftsInsert = works.prepare(`INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
-        VALUES(?, ?, ?, ?, COALESCE((SELECT content FROM works_fulltext WHERE work_id = ?), ''))`);
-      const readMerged = works.prepare('SELECT title, abstract, snippet, concepts_json, keywords_json FROM works WHERE id = ?');
-      // 变前镜像：FTS 只是 works 的镜像，内容没变就不重建——重建要删行 + 对 title/abstract/snippet
-      // 重新分词，且 fulltext 列还要回读侧表（最多 40 万字符）。检索类工具一次调用会 upsert
-      // 上百行（find_literature 的每条召回都过这里），这笔开销是「Agent 一调工具就卡」的主要来源之一
-      const readPrevious = works.prepare('SELECT title, abstract, snippet FROM works WHERE id = ?');
-      const vecHashRead = vec ? vec.prepare('SELECT content_hash FROM vecs WHERE work_id = ?') : null;
-      const extInsert = works.prepare('INSERT OR IGNORE INTO ext_ids(work_id, kind, value) VALUES(?, ?, ?)');
-      const doiOwnerByExt = works.prepare("SELECT work_id AS wid FROM ext_ids WHERE kind = 'doi' AND lower(value) = lower(?) LIMIT 1");
-      const doiOwnerByColumn = works.prepare("SELECT id AS wid FROM works WHERE doi != '' AND lower(doi) = lower(?) AND id != ? LIMIT 1");
-      const staleVecIds = [];
-      list.forEach(function (row) {
-        // DOI 归属重定向（见函数头注释）：同一论文绝不落两行。
-        // ext_ids / works.doi 存的都是调用方给的原始串——裸 DOI 与 URL 形式
-        // （https://doi.org/…）、大小写差异都会让 lower() 直比落空，两种形态各试一次
-        let target = row;
-        const doi = String(row.doi || '').trim();
-        if (doi) {
-          const normDoi = LitResearch.normalizeDoi(doi);
-          const variants = normDoi && normDoi !== doi.toLowerCase() ? [doi, normDoi] : [doi];
-          let owner = '';
-          for (const candidate of variants) {
-            owner = (doiOwnerByExt.get(candidate) || {}).wid ||
-              (doiOwnerByColumn.get(candidate, row.id) || {}).wid || '';
-            if (owner) break;
-          }
-          if (owner && owner !== row.id) {
-            target = Object.assign({}, row, { id: owner });
-            redirects[row.id] = owner;
-          }
-        }
-        const c = workToColumns(target);
-        const previous = readPrevious.get(c.id) || null;
-        upsert.run(c);
-        // R09：FTS 用「UPSERT 后数据库实际保留的合并行」重建——UPSERT 是非空补齐语义，
-        // 直接拿输入值写 FTS 会把「空摘要不覆盖」变成「空摘要清掉检索命中」
-        const merged = readMerged.get(c.id) || { title: '', abstract: '', snippet: '' };
-        const ftsUnchanged = !!previous &&
-          String(previous.title || '') === String(merged.title || '') &&
-          String(previous.abstract || '') === String(merged.abstract || '') &&
-          String(previous.snippet || '') === String(merged.snippet || '');
-        if (!ftsUnchanged) {
-          ftsDelete.run(c.id);
-          ftsInsert.run(c.id, merged.title || '', merged.abstract || '', merged.snippet || '', c.id);
-        }
-        // R13：嵌入相关文本（title/abstract/concepts/keywords）的 hash 变了 → 旧向量立即失效
-        const hash = LitResearch.embeddingHash({
-          title: merged.title || '', abstract: merged.abstract || '',
-          concepts: parseJsonArray(merged.concepts_json), keywords: parseJsonArray(merged.keywords_json)
-        });
-        const before = vecHashRead ? vecHashRead.get(c.id) : null;
-        if (before && before.content_hash !== hash) staleVecIds.push(c.id);
-        // ext_ids：重定向发生时说明 owner 实际存在，DOI 如实绑定（不受 suppress 影响），
-        // 原身份（OpenAlex W-id）也登记到 owner 供日后按 W-id 反查；suppressDoiExt
-        // 只对「没有 owner 的新建 local 行」生效——DOI 留在列上等未来汇聚认领
-        const bindDoi = c.doi && (!options.suppressDoiExt || redirects[row.id]);
-        const exts = LitResearch.extIdsForRow({ id: c.id, doi: bindDoi ? c.doi : '' });
-        if (redirects[row.id] && String(row.id).indexOf('local:') !== 0) {
-          exts.push({ kind: 'openalex', value: String(row.id) });
-        }
-        exts.forEach(function (ext) {
-          extInsert.run(c.id, ext.kind, ext.value);
-        });
-      });
-      if (vec && staleVecIds.length) {
-        // vec 与 works 是两个独立 SQLite 连接：vec 删除无法随 works 事务回滚。
-        // 删前快照整行，works ROLLBACK 时原样回填——否则 COMMIT 失败会把
-        // 「内容没变」的向量也丢掉，下次构建白付一次嵌入计费
-        vecBackup = snapshotVecRows(staleVecIds);
-        const vecDeleteStmt = vec.prepare('DELETE FROM vecs WHERE work_id = ?');
-        staleVecIds.forEach(function (id) { vecDeleteStmt.run(id); });
-      }
+          updated_at = excluded.updated_at`;
+
+  /** 准备本批公用的写入与索引语句。 */
+  function prepareWorkBatch() {
+    return {
+      lookup: prepareIdentityLookup(works), upsert: works.prepare(upsertWorkSql),
+      putSnippetSource: works.prepare(`INSERT OR REPLACE INTO field_provenance(work_id, field, source, fetched_at)
+        VALUES(?, 'snippet', ?, ?)`),
+      clearSnippetSource: works.prepare(clearSnippetSourceSql),
+      ftsDelete: works.prepare('DELETE FROM works_fts WHERE work_id = ?'),
+      ftsInsert: works.prepare(`INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
+        VALUES(?, ?, ?, ?, COALESCE((SELECT content FROM works_fulltext WHERE work_id = ?), ''))`),
+      merged: works.prepare('SELECT title, abstract, snippet, concepts_json, keywords_json FROM works WHERE id = ?'),
+      vecHash: vec?.prepare('SELECT content_hash FROM vecs WHERE work_id = ?'),
+      addAlias: works.prepare('INSERT OR IGNORE INTO ext_ids(work_id, kind, value) VALUES(?, ?, ?)'),
+      logRedirect: works.prepare('INSERT OR IGNORE INTO merge_log(old_id, new_id, at) VALUES(?, ?, ?)'),
+      stale: new Set(), created: new Set(), identities: [], redirects: {}
+    };
+  }
+
+  /** 按实际保留的内容刷新 FTS 并标记过期向量。 */
+  function syncWorkIndexes(batch, id, previous) {
+    const merged = batch.merged.get(id);
+    if (!previous || ['title', 'abstract', 'snippet'].some(field => merged[field] !== previous[field])) {
+      batch.ftsDelete.run(id);
+      batch.ftsInsert.run(id, merged.title || '', merged.abstract || '', merged.snippet || '', id);
+    }
+    const vector = batch.vecHash?.get(id);
+    if (!vector) return;
+    const hash = LitResearch.embeddingHash({ title: merged.title, abstract: merged.abstract,
+      concepts: parseJsonArray(merged.concepts_json), keywords: parseJsonArray(merged.keywords_json) });
+    if (hash !== vector.content_hash) batch.stale.add(id);
+  }
+
+  /** 保存可信别名，仅在 W 身份确认后绑定本地 DOI。 */
+  function saveWorkAliases(batch, key, options) {
+    let suppress = options.suppressDoiExt && key.id === key.requested;
+    if (options.discovery && key.row.doi && key.id.startsWith('local:')) {
+      suppress = !key.openAlex && !batch.lookup.aliases.all(key.id).some(ext => ext.kind === 'openalex');
+    }
+    for (const ext of key.ids) {
+      if (ext.kind !== 'doi' || !suppress) batch.addAlias.run(key.id, ext.kind, ext.value);
+    }
+    if (key.openAlex && key.openAlex !== key.id && !batch.lookup.work.get(key.openAlex)) {
+      batch.logRedirect.run(key.openAlex, key.id, Date.now());
+    }
+  }
+
+  /** 从外部索引还原来源自己的编号。 */
+  function nativeFields(exts) {
+    const fields = Object.fromEntries(Object.values(nativeNames).map(name => [name, '']));
+    for (const ext of exts) if (Object.hasOwn(nativeNames, ext.kind)) fields[nativeNames[ext.kind]] = ext.value;
+    return fields;
+  }
+
+  /** 后补同一 DOI 时只归并已有原生别名明确指向的行。 */
+  function reconcileChineseDoi(batch, key) {
+    if (!key.row.doi || key.previous?.doi !== key.row.doi) return;
+    const others = new Set();
+    for (const ext of key.ids) {
+      if (!Object.hasOwn(LitResearch.chineseIdFields, ext.kind)) continue;
+      const id = batch.lookup.byExt.get(ext.kind, ext.value)?.work_id;
+      if (!id || id === key.id) continue;
+      const owner = batch.lookup.work.get(id);
+      if (owner && (!owner.doi || owner.doi === key.row.doi) &&
+          !batch.lookup.aliases.all(id).some(alias => alias.kind === 'doi' && alias.value !== key.row.doi)) others.add(id);
+    }
+    if (!others.size) return;
+    const prior = batch.created.has(key.id) && [...others].find(id => !batch.created.has(id));
+    if (prior) { others.delete(prior); others.add(key.id); key.id = prior; }
+    const merged = new Set();
+    dedupeWorksByIdentity(works, merged, { id: key.id, doi: key.row.doi, others });
+    for (const id of staleMergedVectors(works, merged)) batch.stale.add(id);
+    for (const hit of batch.identities) if (merged.has(hit.id)) {
+      hit.id = key.id;
+      hit.existed = !batch.created.has(key.id);
+    }
+    for (const [alias, id] of Object.entries(batch.redirects)) if (others.has(id)) batch.redirects[alias] = key.id;
+    for (const id of others) batch.redirects[id] = key.id;
+    key.previous = batch.lookup.work.get(key.id);
+  }
+
+  /** 按实际写入的片段保留或清除字段来源。 */
+  function saveSnippetSource(batch, columns, previous, provider) {
+    if (!columns.snippet) return;
+    if (typeof provider === 'string' && provider.trim()) {
+      batch.putSnippetSource.run(columns.id, provider.trim(), columns.now);
+    } else if (columns.snippet !== previous?.snippet) {
+      batch.clearSnippetSource.run(columns.id);
+    }
+  }
+
+  /** 在同一事务内解析、写入并记录批前身份。 */
+  function saveWorkRow(batch, input, options) {
+    const key = resolveWorkIdentity(batch.lookup, input, options.discovery);
+    reconcileChineseDoi(batch, key);
+    const redirected = key.requested && key.requested !== key.id;
+    const draft = preferredMetadata(key.row, key.previous, !!(options.discovery || redirected));
+    const columns = workToColumns({ ...draft, id: key.id });
+    batch.upsert.run(columns);
+    saveSnippetSource(batch, columns, key.previous, draft.evidenceProviders?.snippet);
+    syncWorkIndexes(batch, key.id, key.previous);
+    saveWorkAliases(batch, key, options);
+    if (redirected) batch.redirects[key.requested] = key.id;
+    if (!key.previous) batch.created.add(key.id);
+    if (options.discovery) {
+      batch.identities.push({ id: key.id, existed: !batch.created.has(key.id), native: nativeFields(key.ids) });
+    }
+  }
+
+  /** 批量归并调研记录，出错时同步还原向量。 */
+  function upsertWorks(rows, options = {}) {
+    ensureOpen();
+    const list = (Array.isArray(rows) ? rows : []).filter(row => row && (row.id || (options.discovery && row.title)));
+    if (!list.length) return { count: 0, redirects: {} };
+    const batch = prepareWorkBatch();
+    let backup = [];
+    works.exec('BEGIN IMMEDIATE');
+    try {
+      list.forEach(row => saveWorkRow(batch, row, options));
+      backup = dropStaleVectors(batch.stale);
       works.exec('COMMIT');
-      // 新增 id / 年份变化 / stale 向量删除都发生在这里：向量与年份缓存一起失效
       invalidateVecCache(true);
     } catch (error) {
       works.exec('ROLLBACK');
-      if (vecBackup && vecBackup.length) {
-        try { restoreVecRows(vecBackup); invalidateVecCache(true); }
-        catch (restoreError) { /* 回填失败保持旧语义：下次构建重新嵌入 */ }
-      }
+      try { restoreVecRows(backup); invalidateVecCache(true); } catch { /* 下次重嵌 */ }
       throw error;
     }
-    return { count: list.length, redirects: redirects };
+    const result = { count: list.length, redirects: batch.redirects };
+    if (options.discovery) result.identities = batch.identities;
+    return result;
   }
 
   function workSummary(row) {
@@ -624,28 +749,48 @@ function createResearchDb(options) {
     };
   }
 
+  /** 将旧引用和已认领的 W 别名定位到存活行。 */
+  function resolveWorkIds(ids) {
+    const redirect = works.prepare(`SELECT new_id FROM merge_log WHERE old_id = @id UNION ALL
+      SELECT work_id FROM ext_ids WHERE kind = 'openalex' AND value = @id AND work_id != @id LIMIT 1`);
+    return ids.map(id => {
+      for (let hops = 0; hops < 8; hops++) {
+        const next = redirect.get({ id });
+        if (!next) break;
+        id = next.new_id;
+      }
+      return id;
+    });
+  }
+
+  /** 批量读取实际作品行和可复查的原生编号。 */
   function getWorks(ids) {
     ensureOpen();
-    // 上限 500：引文网络按「请求的文献集合」建图（诱导子图）时要一次装整批种子；
-    // 卡在 50 会让「>120 篇按被引/PageRank 择优截取」这条可读性路径永远无法触发
     const list = (Array.isArray(ids) ? ids : []).map(String).filter(Boolean).slice(0, 500);
     if (!list.length) return [];
-    // 旧 id 先经 merge_log 重定向（v5 身份合流后，会话/历史里存的旧 id 仍可用）
-    const redirect = works.prepare('SELECT new_id FROM merge_log WHERE old_id = ?');
-    const resolve = function (id) {
-      let current = id;
-      for (let hops = 0; hops < 8; hops++) {
-        const row = redirect.get(current);
-        if (!row) break;
-        current = row.new_id;
-      }
-      return current;
-    };
-    const resolved = list.map(resolve);
+    const resolved = resolveWorkIds(list);
     const placeholders = resolved.map(function () { return '?'; }).join(',');
-    const stmt = works.prepare(`SELECT works.*, (SELECT chars FROM works_fulltext f WHERE f.work_id = works.id) AS fulltext_chars FROM works WHERE works.id IN (${placeholders})`);
+    const stmt = works.prepare(`SELECT works.*, p.source AS snippet_provider,
+      (SELECT chars FROM works_fulltext f WHERE f.work_id = works.id) AS fulltext_chars FROM works
+      LEFT JOIN field_provenance p ON p.work_id = works.id AND p.field = 'snippet' WHERE works.id IN (${placeholders})`);
     const rows = stmt.all(...resolved);
-    return rows.map(rowToWork);
+    const byWork = new Map();
+    const kinds = Object.keys(nativeNames);
+    const native = works.prepare(`SELECT work_id, kind, value FROM ext_ids WHERE work_id IN (${placeholders})
+      AND kind IN (${kinds.map(() => '?').join(',')}) ORDER BY kind, value`).all(...resolved, ...kinds);
+    for (const ext of native) {
+      if (!byWork.has(ext.work_id)) byWork.set(ext.work_id, []);
+      byWork.get(ext.work_id).push(ext);
+    }
+    const prior = new Map();
+    if (native.some(ext => Object.hasOwn(LitResearch.chineseIdFields, ext.kind))) {
+      for (const link of works.prepare(`SELECT old_id, new_id FROM merge_log WHERE new_id IN (${placeholders}) ORDER BY old_id`).all(...resolved)) {
+        if (!prior.has(link.new_id)) prior.set(link.new_id, []);
+        prior.get(link.new_id).push(link.old_id);
+      }
+    }
+    return rows.map(row => Object.assign(rowToWork(row), nativeFields(byWork.get(row.id) || []),
+      prior.has(row.id) ? { previousIds: prior.get(row.id) } : {}));
   }
 
   /**
@@ -691,10 +836,20 @@ function createResearchDb(options) {
     return capped.length;
   }
 
+  /** 按编号种类归一索引键。 */
+  function externalValue(kind, value) {
+    if (Object.hasOwn(LitResearch.chineseIdFields, kind)) return LitResearch.normalizeChineseId(kind, value);
+    const normalize = { doi: LitResearch.normalizeDoi, arxiv: LitResearch.normalizeArxivId,
+      pmid: LitResearch.normalizePmid, ppr: LitResearch.normalizePprId, openalex: LitResearch.openAlexWorkId };
+    return Object.hasOwn(normalize, kind) ? normalize[kind](value) : String(value || '').trim();
+  }
+
+  /** 查找规范化后的外部编号。 */
   function findByExtId(kind, value) {
     ensureOpen();
-    const row = works.prepare('SELECT work_id FROM ext_ids WHERE kind = ? AND value = ?')
-      .get(String(kind || ''), String(value || ''));
+    const key = externalValue(kind, value);
+    if (!key) return null;
+    const row = works.prepare('SELECT work_id FROM ext_ids WHERE kind = ? AND value = ?').get(String(kind || ''), key);
     return row ? row.work_id : null;
   }
 
@@ -721,10 +876,8 @@ function createResearchDb(options) {
     works.exec('BEGIN');
     try {
       (Array.isArray(items) ? items : []).forEach(function (item) {
-        if (item && item.kind && item.value) {
-          const r = stmt.run(id, String(item.kind), String(item.value));
-          count += Number(r.changes) || 0;
-        }
+        const value = item && item.kind && externalValue(item.kind, item.value);
+        if (value) count += Number(stmt.run(id, String(item.kind), value).changes) || 0;
       });
       works.exec('COMMIT');
     } catch (error) {
@@ -741,8 +894,8 @@ function createResearchDb(options) {
     ensureOpen();
     const norm = LitResearch.normalizeTitleKey(title);
     if (norm.length < 8) return null;
-    const row = works.prepare('SELECT id FROM works WHERE title_norm = ? LIMIT 1').get(norm);
-    return row ? row.id : null;
+    const rows = works.prepare('SELECT id FROM works WHERE title_norm = ? LIMIT 2').all(norm);
+    return rows.length === 1 ? rows[0].id : null;
   }
 
   function recordSearch(input) {

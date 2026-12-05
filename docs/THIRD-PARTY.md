@@ -15,6 +15,7 @@
 | JSZip | 3.10.1 | https://github.com/Stuk/jszip | MIT 或 GPLv3（本项目以 MIT 使用） | `vendor/jszip/jszip.min.js` 8d2c73c115c5b5c8（docx 与网页快照 ZIP） |
 | citeproc-js | 1.4.61 | https://github.com/Juris-M/citeproc-js | CPAL-1.0 / AGPL-3.0 双许可（本项目以 CPAL 使用，完整文本见 `vendor/citeproc/LICENSE.CPAL`，署名 © Frank Bennett） | `citeproc.js` 55abba1a8b8b48c1 |
 | CSL 样式 / 语言环境 | 随仓库快照 | https://github.com/citation-style-language/styles 、 /locales | CC BY-SA 3.0（完整文本见 `vendor/citeproc/LICENSE.CC-BY-SA-3.0`） | `vendor/citeproc/styles/*.csl`、`locales/*.xml` |
+| sax（学术检索 XML 解析） | 1.6.1 | [npm 官方发行包](https://registry.npmjs.org/sax/-/sax-1.6.1.tgz) | BlueOak-1.0.0，见 `vendor/sax/LICENSE` | `vendor/sax/sax.js` 1cdc1270d987cb0f |
 | bibtex-parse | 上游版（未在文件头标注） | https://github.com/noahfalk/ （PEG.js 生成解析器，MIT） | MIT | `bibtex-parse.js` 041dc7977d34e890 |
 | assistant-ui 对话层 bundle（react 18.3.1 + react-dom 18.3.1 + @assistant-ui/react 0.11.58，esbuild 0.25.12 构建） | 0.11.58 | 源码 scripts/agent-ui-bundle/（含消息分叉与运行中补充要求队列，复现构建见其 README）；上游 https://github.com/assistant-ui/assistant-ui 、 https://github.com/facebook/react | react / react-dom：MIT；@assistant-ui/react：MIT（内嵌许可声明已随 legalComments:inline 保留在产物内） | `agent-chat.js`（完整值见 SHA256SUMS） |
 | vis-network | 9.1.9（standalone UMD） | https://github.com/visjs/vis-network （官方 standalone 产物） | MIT（完整文本见 `vendor/vis-network/LICENSE`；上游亦提供 Apache-2.0） | `vis-network.min.js` f53f833ddb9bf97e |
@@ -31,6 +32,8 @@
 ## 文献调研模块的设计来源（不随应用分发）
 
 LitBoard 文献Agent调研模块的核心工作流以 [PAPER-SQL](https://github.com/galois-yan/PAPER-SQL) 为设计基础，包括检索结果写入本地调研库、缺失摘要回填、语义检索和引文关系分析。感谢该项目作者，我的导师严寅中老师（Yinzhong Yan，西北工业大学）。PAPER-SQL 的[许可证为 MIT](https://github.com/galois-yan/PAPER-SQL/blob/master/LICENSE)，版权声明为 © 2026 严寅中。
+
+arXiv、PubMed 与 Europe PMC 预印本的检索流程参考 litMCP（`literature-mcp`，MIT，© 2026 L1nze，部分来源适配器 © 2025 OPENAGS）。LitBoard 在 Electron 主进程中实现这三条路线。
 
 此处仅登记设计来源，Python 包不随应用分发；若引入源代码，保留其版权与许可并登记文件。
 

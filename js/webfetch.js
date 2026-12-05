@@ -218,6 +218,7 @@
    */
   function workFromSearchResult(result) {
     var r = result || {};
+    var snippet = String(r.snippet || '');
     return {
       id: '',
       doi: r.doi || '',
@@ -228,7 +229,8 @@
       sourceId: '',
       sourceName: String(r.venue || r.siteName || ''),
       abstract: String(r.abstract || ''),
-      snippet: String(r.snippet || ''),
+      snippet,
+      ...(snippet ? { evidenceProviders: { snippet: 'web' } } : {}),
       pageUrl: String(r.url || ''),
       oaUrl: String(r.pdfUrl || ''),
       lang: '',

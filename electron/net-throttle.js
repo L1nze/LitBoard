@@ -1,199 +1,198 @@
+/* """按主机控制请求间隔和并发，支持可取消排队、重试、文本和 JSON 正文读取。""" */
 'use strict';
 
-/**
- * LitBoard 主进程网络工具库：每主机节流队列 + 请求超时兜底 + 连接测试错误分类。
- *
- * 从 research-net.js 原样搬移（导出同名 API，行为零变化）：节流是「防触发」优先于
- * 「触发后退避」——每主机限并发 + 最小发起间隔，429/5xx 才走指数退避重试（尊重
- * Retry-After），其余错误直接上抛。计时（sleep/now）可注入，node:test 用假时钟
- * 覆盖队列行为。消费方：research-net（OpenAlex / Semantic Scholar / Scopus / 回填链）
- * 与 webfetch-net（TinyFish 检索/抓取）。
- */
+const { setTimeout: delay } = require('node:timers/promises');
+const defaultPolicy = { concurrency: 2, minIntervalMs: 400 };
+const maxAttempts = 3;
+const quotaRetrySeconds = 120;
+const quotaBlockMs = 30 * 60 * 1000;
+const requestTimeoutMs = 20000;
 
-const DEFAULT_POLICY = { concurrency: 2, minIntervalMs: 400 };
-const MAX_ATTEMPTS = 3;
-/** 配额级 429 的判定线（秒）：Retry-After 超过它说明不是瞬时抖动，而是每日/长期配额
- *  耗尽（OpenAlex 匿名池实测 Retry-After 7 万秒级）——重试毫无意义，立即失败并把
- *  主机加入短期熔断。熔断上限 QUOTA_BLOCK_CAP_MS（30 分钟）远小于 Retry-After：
- *  一是让「刚配好 API Key」的用户最多半小时自动恢复，不至于被冷却锁到次日；
- *  二是冷却到期后的一次探针只花一个请求，代价可忽略。 */
-const QUOTA_RETRY_AFTER_LINE_S = 120;
-const QUOTA_BLOCK_CAP_MS = 30 * 60 * 1000;
-/** 单请求超时上限：JSON 检索请求一律 20s 封顶（与 agent-net 的空闲超时同一量级）。
- *  本库只有 JSON 请求——流式 SSE 在 agent-net，有自己的超时/中止体系，不受影响。
- *  没有这层兜底时，上游挂起会让 find_literature / 检索工具的调用无限等待。
- *  信号在**拿到主机队列槽位之后**才创建（排队等待不计入超时），且每次重试都是
- *  新的一份；调用方自带 signal 时不覆盖。 */
-const REQUEST_TIMEOUT_MS = 20000;
-
-function defaultSleep(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
-
-function makeDeferred() {
-  let resolveFn = null;
-  const promise = new Promise(function (resolve) { resolveFn = resolve; });
-  return { promise: promise, resolve: resolveFn };
+/** 等待指定时间，取消时释放定时器。 */
+function defaultSleep(ms, signal) {
+  return delay(ms, undefined, { signal });
 }
 
-function createThrottleQueue(doFetch, options) {
-  const opts = options || {};
-  const sleep = opts.sleep || defaultSleep;
-  const now = opts.now || function () { return Date.now(); };
-  // 可注入（测试用假时钟加速）；缺省用生产 20s 兜底
-  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : REQUEST_TIMEOUT_MS;
-  const hosts = new Map(); // host → { running, lastDispatch, waiters, slot, pumping, quotaBlockedUntil }
+/** 让已有异步操作及时响应调用方的中止原因。 */
+async function withSignal(signal, run) {
+  if (!signal) return run();
+  signal.throwIfAborted();
+  const stopped = Promise.withResolvers();
+  const stop = () => stopped.reject(signal.reason);
+  signal.addEventListener('abort', stop, { once: true });
+  try { return await Promise.race([stopped.promise, run()]); }
+  finally { signal.removeEventListener('abort', stop); }
+}
 
-  function hostState(host) {
-    if (!hosts.has(host)) {
-      hosts.set(host, { running: 0, lastDispatch: -Infinity, waiters: [], slot: makeDeferred(), pumping: false, quotaBlockedUntil: 0 });
+/** 计算 Retry-After 的秒数或 HTTP 日期间隔。 */
+function retrySeconds(response, now) {
+  const raw = response.headers?.get?.('retry-after');
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds);
+  return Math.max(0, Math.ceil((Date.parse(raw) - now) / 1000)) || 0;
+}
+
+/** 长周期 429 保留配额重置时间。 */
+function quotaError(host, seconds) {
+  const hours = Math.max(1, Math.round(seconds / 3600));
+  return Object.assign(new Error(`上游限流（HTTP 429）：${host} 免费配额已耗尽，约 ${hours} 小时后重置`), {
+    status: 429, retryAfterSeconds: seconds
+  });
+}
+
+/** 标注可重试的传输错误。 */
+function networkError(host, cause) {
+  return Object.assign(new Error(`网络请求失败（${host}）：${cause?.message || cause}`, { cause }), { retryable: true });
+}
+
+class HostQueue {
+  /** 初始化独立主机状态和可注入时钟。 */
+  constructor(host, fetch, opts) {
+    this.host = host;
+    this.fetch = fetch;
+    this.now = opts.now || Date.now;
+    this.sleep = opts.sleep || defaultSleep;
+    this.onDispatch = opts.onDispatch;
+    this.timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : requestTimeoutMs;
+    this.policy = defaultPolicy;
+    this.waiters = new Set();
+    this.running = 0;
+    this.pumping = false;
+    this.lastDispatch = -Infinity;
+    this.blockedUntil = 0;
+  }
+
+  /** 登记 FIFO 等待项，取消时立即撤出队列。 */
+  acquire(signal) {
+    signal?.throwIfAborted();
+    const ticket = { ...Promise.withResolvers(), signal };
+    ticket.cancel = () => { this.waiters.delete(ticket); ticket.reject(signal.reason); };
+    signal?.addEventListener('abort', ticket.cancel, { once: true });
+    this.waiters.add(ticket);
+    this.pump();
+    return ticket.promise;
+  }
+
+  /** 按最小间隔将等待者送入空闲槽位。 */
+  async pump() {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      while (this.waiters.size && this.running < this.policy.concurrency) {
+        const ticket = this.waiters.values().next().value;
+        const wait = this.lastDispatch + this.policy.minIntervalMs - this.now();
+        try {
+          if (wait > 0) await withSignal(ticket.signal, () => this.sleep(wait, ticket.signal));
+          ticket.signal?.throwIfAborted();
+          this.checkQuota();
+          this.running++;
+          this.lastDispatch = this.now();
+          ticket.resolve(() => { this.running--; this.pump(); });
+          try { this.onDispatch?.(this.host, this.lastDispatch); } catch { /* 观测钩子不影响调度 */ }
+        } catch (error) { ticket.reject(error); }
+        finally {
+          this.waiters.delete(ticket);
+          ticket.signal?.removeEventListener('abort', ticket.cancel);
+        }
+      }
+    } finally { this.pumping = false; }
+  }
+
+  /** 在同主机配额冷却期间快速失败。 */
+  checkQuota() {
+    if (this.now() < this.blockedUntil) throw quotaError(this.host, this.quotaSeconds);
+  }
+
+  /** 按 HTTP 状态声明重试和冷却策略。 */
+  responseError(response) {
+    const status = response.status;
+    const seconds = retrySeconds(response, this.now());
+    if (status === 429 && seconds > quotaRetrySeconds) {
+      this.quotaSeconds = seconds;
+      this.blockedUntil = this.now() + Math.min(seconds * 1000, quotaBlockMs);
+      return quotaError(this.host, seconds);
     }
+    const retryable = status === 429 || status >= 500;
+    const message = retryable ? `上游限流或服务异常（HTTP ${status}）：${this.host}` : `HTTP ${status}（${this.host}）`;
+    return Object.assign(new Error(message), { status, retryable, retryAfterSeconds: seconds });
+  }
+
+  /** 先收响应头，再在同一信号下读取完整正文。 */
+  async read(url, init, format) {
+    let response;
+    try { response = await this.fetch(url, init); }
+    catch (error) { throw networkError(this.host, error); }
+    init.signal.throwIfAborted();
+    if (!format) return response;
+    if (!response.ok) {
+      response.body?.cancel?.()?.catch?.(() => {});
+      throw this.responseError(response);
+    }
+    return response[format]();
+  }
+
+  /** 槽位持有到正文完成，沿用无外部信号的逐次兜底。 */
+  async attempt(url, init, format) {
+    this.checkQuota();
+    const release = await this.acquire(init.signal);
+    try {
+      const signal = init.signal || AbortSignal.timeout(this.timeoutMs);
+      try { return await withSignal(signal, () => this.read(url, { ...init, signal }, format)); }
+      catch (error) {
+        init.signal?.throwIfAborted();
+        if (signal.aborted) throw networkError(this.host, signal.reason);
+        throw error;
+      }
+    } finally { release(); }
+  }
+
+  /** 临时限流或传输故障最多尝试三次。 */
+  async request(url, init, format) {
+    for (let attempt = 1; ; attempt++) {
+      init.signal?.throwIfAborted();
+      try { return await this.attempt(url, init, format); }
+      catch (error) {
+        init.signal?.throwIfAborted();
+        if (!error.retryable || attempt >= maxAttempts) throw error;
+        const seconds = error.retryAfterSeconds;
+        const ms = seconds > 0 && seconds <= quotaRetrySeconds ? seconds * 1000 : 2 ** attempt * 500 + Math.floor(Math.random() * 250);
+        await withSignal(init.signal, () => this.sleep(ms, init.signal));
+      }
+    }
+  }
+}
+
+/** 为请求客户端按主机共享队列与冷却状态。 */
+function createThrottleQueue(fetch, options) {
+  const hosts = new Map();
+  /** 查找或创建主机队列。 */
+  function hostState(host) {
+    if (!hosts.has(host)) hosts.set(host, new HostQueue(host, fetch, options || {}));
     return hosts.get(host);
   }
-
-  function setPolicy(host, policy) {
-    const st = hostState(host);
-    st.policy = {
-      concurrency: Math.max(1, Number(policy && policy.concurrency) || 1),
-      minIntervalMs: Math.max(0, Number(policy && policy.minIntervalMs) || 0)
-    };
-  }
-  function policyOf(st) { return st.policy || DEFAULT_POLICY; }
-
-  function pump(host) {
-    const st = hostState(host);
-    if (st.pumping) return;
-    st.pumping = true;
-    (async function () {
-      try {
-        while (st.waiters.length) {
-          const policy = policyOf(st);
-          while (st.running >= policy.concurrency && st.waiters.length) {
-            await st.slot.promise;
-          }
-          if (!st.waiters.length) break;
-          const wait = st.lastDispatch + policy.minIntervalMs - now();
-          if (wait > 0) await sleep(wait);
-          if (!st.waiters.length) break;
-          const resolveAcquired = st.waiters.shift();
-          st.running++;
-          st.lastDispatch = now();
-          if (typeof opts.onDispatch === 'function') {
-            try { opts.onDispatch(host, st.lastDispatch); } catch (error) { /* 观测钩子不反噬调度 */ }
-          }
-          resolveAcquired(function release() {
-            st.running--;
-            const prevSlot = st.slot;
-            st.slot = makeDeferred();
-            prevSlot.resolve();
-            pump(host);
-          });
-        }
-      } finally {
-        st.pumping = false;
-      }
-    })();
-  }
-
-  function acquire(host) {
-    const st = hostState(host);
-    return new Promise(function (resolve) {
-      st.waiters.push(resolve);
-      pump(host);
-    });
-  }
-
-  async function fetchThrottled(url, init) {
-    const host = new URL(url).host;
-    const release = await acquire(host);
-    try {
-      // 超时兜底：槽位到手才起表（排队不计入）；不覆盖调用方自带的 signal
-      const request = Object.assign({}, init || {});
-      if (!request.signal) request.signal = AbortSignal.timeout(timeoutMs);
-      return await doFetch(url, request);
-    } finally {
-      release();
-    }
-  }
-
-  function backoffMs(attempt) {
-    return (1 << Math.min(attempt, 5)) * 500 + Math.floor(Math.random() * 250);
-  }
-
-  /** 配额级 429 的统一错误（带重置时间；status/retryAfterSeconds 供调用方做指引与分类） */
-  function quotaError(host, retryAfterSeconds) {
-    const hours = Math.max(1, Math.round((retryAfterSeconds || 0) / 3600));
-    const err = new Error('上游限流（HTTP 429）：' + host + ' 免费配额已耗尽，约 ' + hours + ' 小时后重置');
-    err.status = 429;
-    err.retryAfterSeconds = retryAfterSeconds || 0;
-    return err;
-  }
-
-  /** 带重试的 JSON GET/POST：仅 429/5xx/传输错误重试，其余状态码立即上抛 */
-  async function requestJson(url, init) {
-    const host = new URL(url).host;
-    let attempt = 0;
-    while (true) {
-      attempt++;
-      // 配额熔断期内快速失败：不排队、不发请求——同一配额再发只会再收 429，
-      // 白白让检索工具多等几轮重试（双源检索里另一源照常出结果）
-      const st = hostState(host);
-      if (now() < st.quotaBlockedUntil) throw quotaError(host, st.quotaRetryAfterSeconds);
-      let response = null;
-      try {
-        response = await fetchThrottled(url, init || {});
-      } catch (error) {
-        if (attempt >= MAX_ATTEMPTS) {
-          throw new Error('网络请求失败（' + host + '）：' + String(error && error.message || error));
-        }
-        await sleep(backoffMs(attempt));
-        continue;
-      }
-      if (response.status === 429 || response.status >= 500) {
-        const retryAfter = Number(response.headers && response.headers.get && response.headers.get('retry-after'));
-        if (response.status === 429 && isFinite(retryAfter) && retryAfter > QUOTA_RETRY_AFTER_LINE_S) {
-          // 配额级限流（每日额度耗尽一类，OpenAlex 匿名池实测 Retry-After 7 万秒级）：
-          // 重试无意义，立即失败并熔断该主机一段时间（上限见 QUOTA_BLOCK_CAP_MS 注释）
-          st.quotaBlockedUntil = now() + Math.min(retryAfter * 1000, QUOTA_BLOCK_CAP_MS);
-          st.quotaRetryAfterSeconds = retryAfter;
-          throw quotaError(host, retryAfter);
-        }
-        if (attempt >= MAX_ATTEMPTS) {
-          const err = new Error('上游限流或服务异常（HTTP ' + response.status + '）：' + host);
-          err.status = response.status;
-          if (response.status === 429 && isFinite(retryAfter) && retryAfter > 0) err.retryAfterSeconds = retryAfter;
-          throw err;
-        }
-        await sleep(isFinite(retryAfter) && retryAfter > 0 && retryAfter <= QUOTA_RETRY_AFTER_LINE_S
-          ? retryAfter * 1000
-          : backoffMs(attempt));
-        continue;
-      }
-      if (!response.ok) {
-        const err = new Error('HTTP ' + response.status + '（' + host + '）');
-        err.status = response.status;
-        throw err;
-      }
-      return await response.json();
-    }
-  }
-
-  return { setPolicy: setPolicy, requestJson: requestJson, fetchThrottled: fetchThrottled };
+  return {
+    setPolicy(host, policy) {
+      hostState(host).policy = {
+        concurrency: Math.max(1, Number(policy?.concurrency) || 1),
+        minIntervalMs: Math.max(0, Number(policy?.minIntervalMs) || 0)
+      };
+    },
+    requestJson: (url, init) => hostState(new URL(url).host).request(url, init || {}, 'json'),
+    requestText: (url, init) => hostState(new URL(url).host).request(url, init || {}, 'text'),
+    fetchThrottled: (url, init) => hostState(new URL(url).host).attempt(url, init || {})
+  };
 }
 
-/** 连接测试的错误分类（research-net 与 webfetch-net 共用同一份判定）。
- *  code 语义固定，渲染层按 code 出文案：missing_key / unauthorized / rate_limited /
- *  not_found / network / error。 */
+/** 将连接测试错误归入设置页的固定状态码。 */
 function classifyTestError(error) {
-  const status = Number(error && error.status) || 0;
+  const status = Number(error?.status) || 0;
   if (status === 401 || status === 403) return 'unauthorized';
   if (status === 429) return 'rate_limited';
   if (status === 404) return 'not_found';
-  if (error && error.code === 'NO_KEY') return 'missing_key';
-  if (/网络请求失败/.test(String(error && error.message || ''))) return 'network';
+  if (error?.code === 'NO_KEY') return 'missing_key';
+  if (/网络请求失败/.test(String(error?.message || ''))) return 'network';
   return 'error';
 }
 
-module.exports = {
-  createThrottleQueue: createThrottleQueue,
-  classifyTestError: classifyTestError,
-  defaultSleep: defaultSleep
-};
+module.exports = { createThrottleQueue, classifyTestError, defaultSleep, withSignal };

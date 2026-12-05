@@ -3,6 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const LitAgent = require('../js/agenttools.js');
+const { selectSources } = require('../js/agentdiscovery.js');
+
+/** 构造桌面聚合检索的逐源回包。 */
+function discoveryReply(input, routes = {}) {
+  const sources = selectSources(input.sources, input.query);
+  return { mode: input.mode, routes: sources.map(source => ({ source, ok: true, count: 0, stored: 0, works: [], ...routes[source] })) };
+}
 
 function makeDeps(overrides) {
   const papers = [
@@ -14,7 +21,7 @@ function makeDeps(overrides) {
   return Object.assign({
     desktop: {
       researchQuery: async () => ({ total: 1, works: [{ id: 'W1', title: 'r', year: 2024, doi: '', sourceName: 'S', citedBy: 1 }] }),
-      researchSearchOpenalex: async () => ({ count: 2, stored: 2, works: [{ id: 'W2', title: 'x' }, { id: 'W3', title: 'y' }] }),
+      researchSearchPapers: async input => discoveryReply(input, { openalex: { count: 2, stored: 2, works: [{ id: 'W2', title: 'x' }, { id: 'W3', title: 'y' }] } }),
       researchGetWorks: async (ids) => [{ id: ids[0], title: 'Full', abstract: 'A'.repeat(5000), authors: [{ name: 'Au' }], keywords: ['k'] }],
       pdfSearchQuery: async () => [{ paperId: 'p1', pages: [3, 7], snippets: [{ page: 3, text: '…battery…' }] }]
     },
@@ -520,118 +527,111 @@ test('R11+性能回归: render_pdf_pages 仅视觉能力下注册，渲染→存
   }
 });
 
-test('R16: search_papers 透传 mode（keyword/semantic）并在 source 如实标明；search_semanticscholar 仅注入能力时注册并如实声明它不是向量语义检索', async function () {
-  {
-    const deps = makeDeps();
-    let seen = null;
-    deps.desktop.researchSearchOpenalex = async (input) => {
-      seen = input;
-      return { count: 1, stored: 1, mode: input.mode, works: [{ id: 'W1', title: 't' }] };
-    };
-    const t = LitAgent.createTools(deps);
-    const sem = JSON.parse(await t.execute('search_papers', { query: '一段话', mode: 'semantic' }, {}));
-    assert.equal(seen.mode, 'semantic');
-    assert.ok(sem.source.indexOf('语义检索') !== -1);
-    const kw = JSON.parse(await t.execute('search_papers', { query: 'x' }, {}));
-    assert.equal(seen.mode, 'keyword', '未指定时默认关键词');
-    assert.ok(kw.source.indexOf('关键词检索') !== -1);
-  }
-  {
-    const base = makeDeps();
-    assert.ok(!LitAgent.createTools(base).tools.map((x) => x.function.name).includes('search_semanticscholar'));
-    const deps = makeDeps({
-      includeSemanticscholar: true,
-      desktop: {
-        researchSearchSemanticscholar: async (input) => {
-          assert.equal(input.openAccessOnly, true);
-          return {
-            count: 5, stored: 2, hasMore: true,
-            works: [{ id: 'W7', title: 'T', year: 2024, doi: '10.1/a', sourceName: 'J', citedBy: 3, hasAbstract: true, oaUrl: 'https://x/y.pdf', existed: true }]
-          };
-        }
-      }
-    });
-    const t = LitAgent.createTools(deps);
-    assert.ok(t.tools.map((x) => x.function.name).includes('search_semanticscholar'));
-    const out = JSON.parse(await t.execute('search_semanticscholar', { query: 'q', openAccessOnly: true }, {}));
-    assert.equal(out.total, 5);
-    assert.equal(out.works[0].oaPdf, 'https://x/y.pdf');
-    assert.equal(out.works[0].alreadyInResearch, true);
-    assert.ok(out.note.indexOf('没有文本→向量') !== -1 || out.note.indexOf('无文本→向量') !== -1,
-      '必须如实说明 S2 没有向量语义检索端点');
+test('R16: search_papers 透传关键词和语义模式并在 source 标明', async () => {
+  const deps = makeDeps();
+  let seen;
+  deps.desktop.researchSearchPapers = async input => {
+    seen = input;
+    return discoveryReply(input, { openalex: { count: 1, stored: 1, works: [{ id: 'W1', title: 't' }] } });
+  };
+  const t = LitAgent.createTools(deps);
+  const sem = JSON.parse(await t.execute('search_papers', { query: '一段话', mode: 'semantic' }));
+  assert.equal(seen.mode, 'semantic');
+  assert.match(sem.source, /语义检索/);
+  assert.deepEqual(sem.routes.map(row => row.source), ['openalex', 'crossref', 'arxiv', 'pubmed', 'preprints', 'cnki', 'wanfang']);
+  const kw = JSON.parse(await t.execute('search_papers', { query: 'x' }));
+  assert.equal(seen.mode, 'keyword');
+  assert.match(kw.source, /关键词检索/);
+  for (const documentType of ['journal', 'master', 'doctoral']) {
+    const result = JSON.parse(await t.execute('search_papers', { query: '电池', mode: 'semantic', sources: ['cnki'], documentType }));
+    assert.equal(seen.documentType, documentType);
+    assert.deepEqual(seen.sources, ['cnki']);
+    assert.deepEqual([result.requestedMode, result.mode], ['semantic', 'keyword']);
+    assert.deepEqual(result.routes.map(row => row.source), ['cnki']);
   }
 });
 
-test('双源纪律：search_papers 必须并行查 Crossref 并按 DOI 去重合并；任一路失败降级不拖垮另一路', async function () {
-  {
-    const deps = makeDeps();
-    let oaSeen = null, crSeen = null;
-    deps.desktop.researchSearchOpenalex = async (input) => {
-      oaSeen = input;
-      return {
-        count: 11, stored: 2, mode: input.mode,
-        works: [
-          { id: 'W1', doi: '10.1/shared', title: 'Shared Paper', year: 2024, sourceName: 'J', citedBy: 5, hasAbstract: false },
-          { id: 'W2', doi: '10.1/oa-only', title: 'OA Only', year: 2023 }
-        ]
-      };
-    };
-    deps.desktop.researchSearchCrossref = async (input) => {
-      crSeen = input;
-      return {
-        count: 22, stored: 1, hasMore: true,
-        works: [
-          { id: 'local:a', doi: '10.1/shared', title: 'Shared Paper (CR variant)', year: 2024, sourceName: 'J CR', citedBy: 9,
-            hasAbstract: true, existed: true, inLibrary: false },
-          { id: 'local:b', doi: '10.1/cr-only', title: 'Fresh CR Paper', year: 2026, sourceName: 'Nature', citedBy: 0,
-            hasAbstract: true, existed: false, inLibrary: true }
-        ]
-      };
-    };
-    const t = LitAgent.createTools(deps);
-    const out = JSON.parse(await t.execute('search_papers', { query: 'zinc' }, {}));
-    // 两路拿到同一查询与同一年份参数（mode 只属于 OpenAlex 路）
-    assert.equal(oaSeen.query, 'zinc');
-    assert.equal(crSeen.query, 'zinc');
-    assert.equal(crSeen.yearFrom, 2022, '不传 yearFrom 时 Crossref 路同样走联网默认下限');
-    assert.equal(crSeen.mode, undefined);
-    // 合并：DOI 去重（两源都有以 OpenAlex 元数据为准、Crossref 补摘要与收藏态），crossref-only 追加在后
-    assert.equal(out.works.length, 3);
-    assert.equal(out.works[0].foundIn, 'openalex+crossref');
-    assert.equal(out.works[0].workId, 'W1', '两源都有时身份用 OpenAlex 的 W-id');
-    assert.equal(out.works[0].hasAbstract, true, 'Crossref 的摘要状态补进合并项');
-    assert.equal(out.works[0].citedBy, 5, '两源都有时引用数以 OpenAlex 为准');
-    assert.equal(out.works[1].foundIn, 'openalex');
-    assert.equal(out.works[2].foundIn, 'crossref');
-    assert.equal(out.works[2].alreadyInLibrary, true);
-    assert.equal(out.crossrefOnly, 1);
-    assert.equal(out.openalexTotal, 11);
-    assert.equal(out.crossrefTotal, 22);
-    assert.ok(out.source.indexOf('Crossref 并行') !== -1);
-    assert.ok(out.note.indexOf('仅 Crossref 收录') !== -1, '要说明 crossref-only 通常是最新上线文献');
-  }
-  {
-    // Crossref 失败：OpenAlex 结果照常返回，note 如实说明
-    const deps = makeDeps();
-    deps.desktop.researchSearchOpenalex = async () => ({ count: 1, stored: 1, works: [{ id: 'W1', doi: '10.1/a', title: 'T' }] });
-    deps.desktop.researchSearchCrossref = async () => { throw new Error('HTTP 429'); };
-    const t = LitAgent.createTools(deps);
-    const out = JSON.parse(await t.execute('search_papers', { query: 'q' }, {}));
-    assert.equal(out.works.length, 1);
-    assert.equal(out.works[0].foundIn, 'openalex');
-    assert.ok(out.note.indexOf('Crossref 线路失败') !== -1);
-    assert.ok(out.note.indexOf('HTTP 429') !== -1);
-  }
-  {
-    // OpenAlex 失败：Crossref 结果照常返回，不整单报错
-    const deps = makeDeps();
-    deps.desktop.researchSearchOpenalex = async () => { throw new Error('HTTP 429'); };
-    deps.desktop.researchSearchCrossref = async () => ({ count: 1, stored: 1, works: [{ id: 'local:x', doi: '10.1/b', title: 'CR' }] });
-    const t = LitAgent.createTools(deps);
-    const out = JSON.parse(await t.execute('search_papers', { query: 'q' }, {}));
-    assert.equal(out.works.length, 1);
-    assert.equal(out.works[0].foundIn, 'crossref');
-    assert.ok(out.note.indexOf('OpenAlex 线路失败') !== -1);
+test('国内渠道分别报告扫描上限、空结果、人工验证和已扫页中的命中', async () => {
+  const sampled = { pagesScanned: 2, recordsScanned: 40, upstreamTotal: 160, exhausted: false };
+  const empty = { pagesScanned: 1, recordsScanned: 0, upstreamTotal: 0, exhausted: true };
+  const blocked = { pagesScanned: 0, recordsScanned: 0, upstreamTotal: null, exhausted: false };
+  const work = { id: 'local:article', type: 'journal-article', snippet: '检索列表原文', hasAbstract: false };
+  const routes = {
+    cnki: { count: null, status: 'scan_limit', coverage: sampled },
+    wanfang: { status: 'empty', coverage: empty },
+    cqvip: { ok: false, status: 'verification_required', coverage: blocked, error: '请在来源窗口验证' },
+    pubscholar: { count: null, stored: 1, status: 'ok', coverage: sampled, works: [work] }
+  };
+  const t = LitAgent.createTools({ desktop: { researchSearchPapers: async input => discoveryReply(input, routes) } });
+  const out = JSON.parse(await t.execute('search_papers', { query: '电池', sources: Object.keys(routes) }));
+  assert.deepEqual(out.routes.map(row => row.coverage), [sampled, empty, blocked, sampled]);
+  assert.deepEqual(out.routes.map(row => row.status), ['scan_limit', 'empty', 'verification_required', 'ok']);
+  assert.deepEqual(out.routes.map(row => row.returned), [0, 0, null, 1]);
+  assert.deepEqual(out.routes.map(row => row.truncated), [true, false, null, true]);
+  assert.equal(out.routes[0].count, null);
+  assert.equal(out.partial, true);
+  assert.equal(out.works[0].hasAbstract, false);
+  assert.deepEqual(out.works[0].snippet, { source: 'snippet', provider: 'pubscholar', text: work.snippet });
+});
+
+test('R16: search_semanticscholar 在注入能力时注册并报告实际检索方式', async () => {
+  const base = makeDeps();
+  assert.ok(!LitAgent.createTools(base).tools.map((x) => x.function.name).includes('search_semanticscholar'));
+  const deps = makeDeps({
+    includeSemanticscholar: true,
+    desktop: {
+      researchSearchSemanticscholar: async (input) => {
+        assert.equal(input.openAccessOnly, true);
+        return {
+          count: 5, stored: 2, hasMore: true,
+          works: [{ id: 'W7', title: 'T', year: 2024, doi: '10.1/a', sourceName: 'J', citedBy: 3, hasAbstract: true, oaUrl: 'https://x/y.pdf', existed: true }]
+        };
+      }
+    }
+  });
+  const t = LitAgent.createTools(deps);
+  assert.ok(t.tools.map((x) => x.function.name).includes('search_semanticscholar'));
+  const out = JSON.parse(await t.execute('search_semanticscholar', { query: 'q', openAccessOnly: true }, {}));
+  assert.equal(out.total, 5);
+  assert.equal(out.works[0].oaPdf, 'https://x/y.pdf');
+  assert.equal(out.works[0].alreadyInResearch, true);
+  assert.ok(out.note.indexOf('没有文本→向量') !== -1 || out.note.indexOf('无文本→向量') !== -1,
+    '必须如实说明 S2 没有向量语义检索端点');
+});
+
+test('search_papers 合并同 DOI 的最终身份并保留双源兼容字段', async () => {
+  const shared = { id: 'W1', doi: '10.1/shared', year: 2024 };
+  const openalex = { count: 11, stored: 2, works: [{ ...shared, title: 'Shared Paper', citedBy: 5 },
+    { id: 'W2', doi: '10.1/oa-only', title: 'OA Only' }] };
+  const crossref = { count: 22, stored: 1, works: [{ ...shared, title: 'CR variant', citedBy: 9, hasAbstract: true, existed: true },
+    { id: 'local:b', doi: '10.1/cr-only', title: 'Fresh Paper', inLibrary: true }] };
+  const desktop = { researchSearchPapers: async input => discoveryReply(input, { openalex, crossref }) };
+  const tools = LitAgent.createTools(makeDeps({ desktop }));
+  const out = JSON.parse(await tools.execute('search_papers', { query: 'zinc' }));
+  assert.deepEqual(out.works.map(row => row.foundIn), ['openalex+crossref', 'openalex', 'crossref']);
+  assert.equal(out.works[0].workId, 'W1');
+  assert.equal(out.works[0].hasAbstract, true);
+  assert.equal(out.works[0].alreadyInResearch, true);
+  assert.equal(out.works[0].citedBy, 5);
+  assert.equal(out.works[2].alreadyInLibrary, true);
+  assert.equal(out.crossrefOnly, 1);
+  assert.equal(out.openalexTotal, 11);
+  assert.equal(out.crossrefTotal, 22);
+  assert.equal(out.stored, 3);
+  assert.match(out.note, /本次/);
+});
+
+test('search_papers 单源故障独立返回并保留另一源的命中', async () => {
+  for (const [ready, failed] of [['openalex', 'crossref'], ['crossref', 'openalex']]) {
+    const routes = { [ready]: { count: 1, stored: 1, works: [{ id: 'local:x', title: 'T' }] },
+      [failed]: { ok: false, count: null, error: 'HTTP 429' } };
+    const desktop = { researchSearchPapers: async input => discoveryReply(input, routes) };
+    const tools = LitAgent.createTools(makeDeps({ desktop }));
+    const out = JSON.parse(await tools.execute('search_papers', { query: 'q', sources: [ready, failed] }));
+    assert.deepEqual(out.works.map(row => row.foundIn), [ready]);
+    assert.equal(out.routes[1].ok, false);
+    assert.equal(out.routes[1].error, 'HTTP 429');
+    assert.equal(out[failed + 'Total'], null);
   }
 });
 
@@ -689,17 +689,17 @@ test('R16: find_literature 结构化返回 verdict/证据/来源，并如实报�
         assert.deepEqual(input.claimsEn, ['claim one']);
         assert.equal(input.remoteClaimBudget, 2);
         return {
-          providerStats: { localVector: false, openalex: true, semanticscholar: true, web: false },
+          providerStats: { localVector: false, openalex: true, cnki: true, wanfang: true, semanticscholar: true, web: false },
           remoteClaimsCovered: 2, remoteClaimsSkipped: 0, candidateTotal: 3,
-          routeFailures: [{ claim: '论点一', route: 'semanticscholar', error: 'HTTP 429' }],
+          routeFailures: [{ claim: '论点一', route: 'wanfang', error: '来源要求人工验证' }],
           notes: ['本地向量检索未启用或索引为空：本地召回走关键词。'],
           claims: [
             {
               claim: '论点一', summary: { status: 'supported' },
               candidates: [{
                 workId: 'W1', doi: '10.1/a', title: 'P', year: 2024, venue: 'J', citedBy: 5, inLibrary: true,
-                sources: ['openalex-semantic', 'library'], oaUrl: '', pageUrl: 'https://x/p',
-                evidence: { verdict: 'supports', source: 'abstract', text: '证据原句', polarityMismatch: false, note: '' }
+                sources: ['openalex-semantic', 'cnki', 'library'], oaUrl: '', pageUrl: 'https://x/p',
+                evidence: { verdict: 'supports', source: 'abstract', provider: 'cnki', text: '证据原句', polarityMismatch: false, note: '' }
               }]
             },
             { claim: '论点二', summary: { status: 'not_found', note: '未找到支撑该论点的可引用证据' }, candidates: [] }
@@ -718,9 +718,10 @@ test('R16: find_literature 结构化返回 verdict/证据/来源，并如实报�
   assert.equal(out.claims[0].candidates[0].evidence.text, '证据原句');
   assert.equal(out.claims[0].candidates[0].evidence.source, 'abstract');
   assert.equal(out.claims[0].candidates[0].inLibrary, true);
-  assert.deepEqual(out.claims[0].candidates[0].foundIn, ['openalex-semantic', 'library']);
+  assert.deepEqual(out.claims[0].candidates[0].foundIn, ['openalex-semantic', 'cnki', 'library']);
+  assert.equal(out.claims[0].candidates[0].evidence.provider, 'cnki');
   assert.equal(out.claims[1].status, 'not_found');
-  assert.equal(out.routeFailures[0].route, 'semanticscholar');
+  assert.equal(out.routeFailures[0].route, 'wanfang');
   assert.ok(out.notes.length);
   assert.ok(JSON.stringify(out.claimKey).indexOf('supports') !== -1, '必须带 verdict 语义说明给模型');
   // 既没 text 又没 claims → 明确报错
@@ -728,21 +729,34 @@ test('R16: find_literature 结构化返回 verdict/证据/来源，并如实报�
   assert.ok(String(empty).indexOf('至少要有一个') !== -1);
 });
 
-test('联网检索默认偏新文献：不传 yearFrom 时补 2022，传 0 表示不限年份（对齐上游 >2021）', async function () {
-  const deps = makeDeps({
-    includeSemanticscholar: true,
-    desktop: {
-      researchSearchOpenalex: async (input) => ({ count: 0, stored: 0, mode: input.mode, works: [] }),
-      researchSearchSemanticscholar: async (input) => ({ count: 0, stored: 0, hasMore: false, works: [] })
-    }
-  });
-  const t = LitAgent.createTools(deps);
-  const calls = [];
-  const origOa = deps.desktop.researchSearchOpenalex;
-  const origS2 = deps.desktop.researchSearchSemanticscholar;
-  deps.desktop.researchSearchOpenalex = async (input) => { calls.push(input); return origOa(input); };
-  deps.desktop.researchSearchSemanticscholar = async (input) => { calls.push(input); return origS2(input); };
+test('find_literature 在 11500 字符内逐论点保留实际扫描和验证状态', async () => {
+  const scanned = { pagesScanned: 3, recordsScanned: 60, upstreamTotal: 4200, exhausted: false };
+  const routes = [{ id: 'library', ok: true }, { id: 'cnki', ok: true, status: 'scan_limit', coverage: scanned },
+    { id: 'wanfang', ok: false, status: 'verification_required' }];
+  const text = '来源原句\n'.repeat(1200);
+  const claims = Array.from({ length: 12 }, (_, i) => ({ claim: '论点' + i + text,
+    routes: i < 11 ? routes : [{ id: 'remote', skipped: 'over_budget' }], summary: { status: 'partial' },
+    candidates: [{ workId: 'local:' + i, sources: ['library'], evidence: { verdict: 'partial', source: 'abstract', provider: 'library', text } }] }));
+  const tools = LitAgent.createTools({ desktop: { researchFindLiterature: async () => ({ claims, remoteClaimsCovered: 11, remoteClaimsSkipped: 1 }) } });
+  const raw = await tools.execute('find_literature', { claims: claims.map(row => row.claim), remoteClaimBudget: 11 });
+  assert.ok(raw.length <= 11500);
+  const out = JSON.parse(raw);
+  assert.equal(out.claims.length, 12);
+  assert.ok(out.claims.every(row => row.candidates[0]?.evidence.text.length > 0));
+  for (const row of out.claims.slice(0, 11)) assert.deepEqual(row.coverage, [
+    { source: 'cnki', status: 'scan_limit', ...scanned },
+    { source: 'wanfang', status: 'verification_required', pagesScanned: null, recordsScanned: null, upstreamTotal: null, exhausted: null }
+  ]);
+  assert.equal(out.claims[11].coverage, undefined);
+});
 
+test('联网检索默认偏新文献：不传 yearFrom 时补 2022，传 0 表示不限年份（对齐上游 >2021）', async function () {
+  const calls = [];
+  const deps = makeDeps({ includeSemanticscholar: true, desktop: {
+    researchSearchPapers: async input => { calls.push(input); return discoveryReply(input); },
+    researchSearchSemanticscholar: async input => { calls.push(input); return { count: 0, stored: 0, hasMore: false, works: [] }; }
+  } });
+  const t = LitAgent.createTools(deps);
   const dflt = JSON.parse(await t.execute('search_papers', { query: 'x' }, {}));
   assert.equal(calls[0].yearFrom, 2022, '默认只看 2022 年以后');
   assert.ok(dflt.note.indexOf('2022') !== -1, '默认生效时如实回报（免得模型说「没有早期文献」）');
