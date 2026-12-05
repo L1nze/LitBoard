@@ -69,7 +69,7 @@ npm.cmd start
 npm.cmd run dist:nobump
 ```
 
-`npm run dist` 会递增 patch。开发步骤见[开发约定](docs/development.md)、[发布流程](docs/releasing.md)和[文档索引](docs/README.md)。
+`npm run dist` 会递增 patch。相关步骤见[开发约定](docs/development.md)、[Windows 构建与发布检查](.github/workflows/ci.yml)和[文档索引](docs/README.md)。
 
 ## 许可证与第三方组件
 

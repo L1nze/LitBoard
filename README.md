@@ -69,7 +69,7 @@ npm.cmd start
 npm.cmd run dist:nobump
 ```
 
-`npm run dist` increments the patch version. See [development](docs/development.md), [release workflow](docs/releasing.md), and the [documentation index](docs/README.md).
+`npm run dist` increments the patch version. See the [development guide](docs/development.md), [Windows build and release checks](.github/workflows/ci.yml), and [documentation index](docs/README.md).
 
 ## License and third-party components
 

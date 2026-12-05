@@ -14,7 +14,7 @@ Node 下限、应用与工具版本以 [package.json](../package.json) 为准。
 | `npm run smoke:lifecycle` | 写入、真实关闭、重启校验 |
 | `npm run perf -- --rounds 5 --size 10000` | 每轮在新建隔离库测启动、读取和保存 |
 | `npm run diag:word` | Word 桥诊断 |
-| `npm run dist:nobump` | 按当前版本打包；发版见[发布流程](releasing.md) |
+| `npm run dist:nobump` | 按当前版本打包，安装与升级验收见[发布工作流](../.github/workflows/ci.yml) |
 | `npm run pack-extension` | 打包浏览器扩展 |
 | `npm run check-translators` | 手动检查 translator 漂移 |
 
