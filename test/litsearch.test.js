@@ -4,6 +4,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const S = require('../js/litsearch.js');
 
+test('同一句证据匹配两个版本时标明实际支持的版本', () => {
+  const variants = ['Urban green spaces increase summer surface temperature', 'Urban green spaces reduce summer surface temperature'];
+  const result = S.assessVariants(variants, { abstract: variants[1] + '.' });
+  assert.equal(result.verdict, 'supports');
+  assert.equal(result.matchedVariant, variants[1]);
+});
+
 const work = (o) => Object.assign({
   workId: 'W1', doi: '', title: '', year: 2024, sourceName: '', abstract: '',
   snippet: '', pageUrl: '', oaUrl: '', citedBy: 0, sources: ['library']

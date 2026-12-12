@@ -24,6 +24,7 @@
   var outputLinks = typeof module === 'object' && module.exports ? require('./agentoutputs.js') : window.LitAgentOutputs;
   var discovery = typeof module === 'object' && module.exports ? require('./agentdiscovery.js') : window.LitAgentDiscovery;
   var evidence = typeof module === 'object' && module.exports ? require('./agentevidence.js') : window.LitAgentEvidence;
+  var literature = typeof module === 'object' && module.exports ? require('./litsearch.js') : window.LitLitSearch;
 
   var MAX_ITEMS = 20;
   var MAX_ABSTRACT = 2000;
@@ -812,8 +813,7 @@
       run: async function (a, context, env) {
         var desktop = env.desktop;
         if (!desktop?.researchFindLiterature) return JSON.stringify({ error: '当前环境不支持段落找文献' });
-        var claims = (Array.isArray(a.claims) ? a.claims : []).map(String).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 12);
-        var claimsEn = (Array.isArray(a.claimsEn) ? a.claimsEn : []).map(String).map(function (s) { return s.trim(); }).slice(0, 12);
+        const { claims, claimsEn } = literature.claimInputs(a);
         if (!claims.length && !String(a.text || '').trim()) return JSON.stringify({ error: 'text 与 claims 至少要有一个' });
         var result;
         try {

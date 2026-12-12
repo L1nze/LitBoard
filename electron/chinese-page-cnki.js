@@ -101,6 +101,7 @@ function resultRow(row) {
   const pubdate = pubDate(text(row.querySelector('.date')));
   const keywords = [...row.querySelectorAll('.keywords a')].map(node => text(node).replace(/[;；]$/, '')).filter(Boolean);
   return { title, pageUrl: item.url, cnkiId: item.id, authors: authors(row), pubdate, year: Number(pubdate.slice(0, 4)) || null,
+    ...(stamped && linked && !linked.id ? { detailUrl: linked.url } : {}),
     sourceName: text(row.querySelector('.source,.baseinfo a[href*="knavi/detail"]')),
     type: paperType(text(row.querySelector('.data,.baseinfo > span:first-child')), item.code),
     abstract: '', snippet: text(row.querySelector('.abstract')).replace(/^摘要\s*[:：]\s*/, ''), keywords };
@@ -167,12 +168,19 @@ function detail(params = {}) {
   const link = recordLink(location.href);
   if (!link) return {};
   const field = id => document.querySelector(id)?.value;
-  const stamp = record(field('#paramdbcode') || field('#paramdbname'), field('#paramfilename') || field('#param-filename'));
-  const item = stamp || link;
+  const code = field('#paramdbcode') || field('#paramdbname');
+  const filename = field('#paramfilename') || field('#param-filename');
+  const stamp = record(code, filename);
   const row = params.row || params;
-  if (!item.id || (link.id && stamp && link.id !== stamp.id) || (row.cnkiId && row.cnkiId !== item.id)) return {};
-  const title = text(document.querySelector('.wx-tit h1')) || document.querySelector('meta[name="citation_title" i]')?.content;
-  if (!title || (!row.cnkiId && row.title && title.replace(/\s/g, '') !== row.title.replace(/\s/g, ''))) return {};
+  const fromList = !stamp && !link.id && row.cnkiId && params.detailUrl === location.href;
+  const item = fromList ? recordLink(row.pageUrl) : stamp || link;
+  if (!item?.id || (link.id && stamp && link.id !== stamp.id) || (row.cnkiId && row.cnkiId !== item.id)) return {};
+  if (fromList && filename && record(code || item.code, filename)?.id !== item.id) return {};
+  const titles = [text(document.querySelector('.wx-tit h1')), document.querySelector('meta[name="citation_title" i]')?.content,
+    document.title?.match(/^(.+?)\s*-\s*中国知网$/)?.[1]].filter(Boolean);
+  if (!titles.length) return {};
+  const expected = row.title?.replace(/\s/g, '');
+  if ((fromList || !row.cnkiId) && !titles.some(title => title.replace(/\s/g, '') === expected)) return {};
   const patch = detailFields();
   const type = paperType('', item.code);
   if (type && type !== row.type) patch.type = type;

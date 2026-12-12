@@ -162,6 +162,10 @@ test('最多扫描三页，核对类型和未知年份，重复行及暂留旧�
   assert.equal(out.results[0].type, 'journal-article'); assert.equal(out.results[0].abstract, '');
   assert.equal(out.results[0].snippet, '列表片段…'); assert.equal(out.count, null);
   assert.deepEqual(out.coverage, { pagesScanned: 3, recordsScanned: 5, upstreamTotal: 200, exhausted: false });
+  index = 0;
+  f.io.next = () => { throw Error('翻页失败'); };
+  const partial = await f.run({ documentType: 'journal', yearTo: 2025 });
+  assert.deepEqual([partial.results[0].title, partial.interrupted, partial.coverage.exhausted], ['甲', 'upstream_error', false]);
 });
 
 test('单篇详情失败保留列表，后续同站详情可补硕士类型、年份、DOI 和摘要', async () => {

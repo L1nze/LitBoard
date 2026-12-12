@@ -20,7 +20,7 @@
       snippet: '', pageUrl: '', oaUrl: '', citedBy: 0, type: '', sources: [], evidenceProviders: {} };
   }
 
-  /** 在两轮归并中保留提供证据原文的渠道。 */
+  /** 保留提供证据原文的渠道。 */
   function mergeText(target, work, field, provider) {
     var text = String(work[field] || '');
     if (!text) return;
@@ -55,8 +55,8 @@
     var byKey = new Map(), order = [];
     (Array.isArray(groups) ? groups : []).forEach(function (group) {
       (group && Array.isArray(group.works) ? group.works : []).filter(Boolean).forEach(function (work) {
-        var keys = identityKeys(work);
-        if (options && options.canonicalIds && (work.id || work.workId)) keys = ['id:' + (work.id || work.workId)];
+        var id = work.id || work.workId;
+        var keys = options?.canonicalIds && id ? ['id:' + id] : identityKeys(work);
         var doiKey = keys.find(key => key.startsWith('doi:'));
         var target = keys.map(key => byKey.get(key)).find(function (row) {
           return row && (!doiKey || !row.doi || identityKeys(row).includes(doiKey));

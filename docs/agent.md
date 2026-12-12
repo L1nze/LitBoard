@@ -48,6 +48,7 @@
 - 国内渠道在 `routes[].coverage` 给出已扫页数 `pagesScanned`、记录数 `recordsScanned`、上游总量 `upstreamTotal` 和结果页是否扫尽 `exhausted`。`null` 表示未知。`status=scan_limit` 表示已扫范围内无合格记录，`empty` 且 `exhausted=true` 表示该查询扫尽仍无合格记录。默认检索遇到 `verification_required` 时，可指定该来源重试，由用户在弹出的来源窗口完成验证。`closed`、`timeout`、`upstream_error` 分别表示窗口关闭、超时和上游错误。`unavailable` 表示工具调用未收到该渠道的报告。
 - `foundIn` 为本次命中渠道。列表中的 `snippet.text` 取自来源片段，`get_research_work.abstract` 读取已存摘要。详情有片段时单列 `snippet`，`snippet.source` 为 `snippet`。`snippet.provider` 读取 `field_provenance` 中与保留原文对应的渠道。旧片段缺少这条来源记录时返回 `null`。工具按完整 JSON 的 11500 字符预算展示，并报告省略量。
 - `find_literature` 在同一远端论点预算内为含汉字的论点加查知网和万方。`claims[].coverage` 只列出该论点实际查询的国内渠道，逐源保留状态与扫描范围。引用前核对证据原文，`evidence.source` 区分摘要、片段和标题，`evidence.provider` 标明提供该句的渠道。
+- 后续翻页失败时保留已核实的题录，`search_papers` 返回 `partial=true`，对应渠道的 `status` 标明中断原因。关闭检索窗会终止该来源，停止本轮会取消全部来源。
 
 ## 回归入口
 

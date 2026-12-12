@@ -2,26 +2,19 @@
 'use strict';
 
 const { normalizePmid } = require('../js/research.js');
+const { searchYears } = require('./research-paper-filter.js');
 const { arxivFeed, pubmedFeed, preprintRow, inYears, upstreamCount, upstreamError } = require('./research-discovery-records.js');
 const arxivUrl = 'https://export.arxiv.org/api/query';
 const pubmedUrl = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/';
 const preprintsUrl = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search';
 const sourceBudgetMs = 12000;
 
-/** 提取 API 支持的四位年份。 */
-function year(value) {
-  const n = Math.floor(Number(value));
-  return n > 1000 && n <= 9999 ? n : null;
-}
-
 /** 校验检索词、闭区间和单页大小。 */
 function searchParams(input, source) {
   const query = String(input.query || '').trim().replace(/\s+/g, ' ').slice(0, 500);
   if (!query) throw new Error(`${source} 检索词为空`);
-  const yearFrom = year(input.yearFrom), yearTo = year(input.yearTo);
-  if (yearFrom && yearTo && yearFrom > yearTo) throw new Error('起始年份晚于终止年份');
   const limit = Math.max(1, Math.min(50, Math.floor(Number(input.limit) || 20)));
-  return { query, yearFrom, yearTo, limit };
+  return { query, ...searchYears(input), limit };
 }
 
 /** 让两个日期参数都使用来源所需的格式。 */

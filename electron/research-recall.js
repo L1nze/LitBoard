@@ -1,19 +1,13 @@
 /* """按论点从本地调研库和学术来源召回候选，逐路保留命中和失败状态。""" */
 'use strict';
 
-const { mergeCandidates } = require('../js/litsearch.js');
+const { fitsYear } = require('./research-paper-filter.js');
 const research = require('../js/research.js');
 const web = require('../js/webfetch.js');
 const { selectSources, domesticSources } = require('../js/agentdiscovery.js');
 const { boundedSearch, searchSource, fetchRoute } = require('./research-discovery.js');
 const { sourceBudgetMs } = require('./research-discovery-net.js');
 const { ingestCandidates } = require('./research-ingest.js');
-
-/** 筛除已知年份超出范围的候选。 */
-function fitsYear(row, params) {
-  const year = Number(row.year);
-  return !(year > 1000 && ((params.yearFrom && year < params.yearFrom) || (params.yearTo && year > params.yearTo)));
-}
 
 /** 获取某个语言版本的本地调研候选。 */
 async function localHits(ctx, id, params) {
@@ -119,7 +113,7 @@ async function recallForClaim(ctx, claim, opts) {
   } else {
     routes.push({ id: 'remote', ok: true, count: 0, skipped: 'over_budget' });
   }
-  return { candidates: mergeCandidates(groups, { canonicalIds: true }), routes };
+  return { groups, routes };
 }
 
-module.exports = { recallForClaim, fitsYear };
+module.exports = { recallForClaim };

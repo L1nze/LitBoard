@@ -12,6 +12,21 @@ const LitBib = require('../js/bibtex.js');
 const entry = path.join(__dirname, '../scripts/mcp-server.js');
 const richText = '文献📖\t"实验"\\\n';
 
+test('末页按实际空游标计入响应预算', () => {
+  const { searchPapers } = require('../electron/mcp-catalog.js');
+  const { maxResponseBytes, fitsResponse } = require('../electron/mcp-budget.js');
+  const paper = { id: '1', key: 'a', title: '', authors: [], year: 2025, venue: '', doi: '', tags: [], attachments: [] };
+  const db = { loadState: () => ({ papers: [paper] }) };
+  const emptyBytes = Buffer.byteLength(JSON.stringify(JSON.stringify(searchPapers(db, {}), null, 2)));
+  paper.title = 'x'.repeat(maxResponseBytes - emptyBytes);
+  assert.equal(searchPapers(db, {}).papers[0].title, paper.title);
+  paper.title += 'x';
+  const last = searchPapers(db, {});
+  assert.ok(fitsResponse(last));
+  assert.equal(last.papers[0].summaryTruncated, true);
+  assert.equal(last.nextOffset, null);
+});
+
 /** 预置两个大字段和一批中文元数据。 */
 async function fixture(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'litboard-mcp-window-'));

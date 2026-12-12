@@ -3,12 +3,12 @@
 
 const { defaultSleep, withSignal } = require('./net-throttle.js');
 const { normalizeChineseId } = require('../js/research.js');
+const { domesticSources } = require('../js/agentdiscovery.js');
 const { documentTypes } = require('./research-paper-filter.js');
 const { SearchWindow, searchError, createDeadline, siteUrl } = require('./chinese-search-window.js');
 const { listRecord, mergeDetail, uniqueRecords, pageKey, outcome, matches, mayMatch } = require('./chinese-search-records.js');
-const sources = new Set(['cnki', 'wanfang', 'cqvip', 'pubscholar']);
 const busySources = new Set();
-const vipDetailLimits = { detailTimeoutMs: 8000, detailBudgetMs: 20000 };
+const slowDetailLimits = { detailTimeoutMs: 8000, detailBudgetMs: 20000 };
 const defaults = { pageTimeoutMs: 25000, verificationTimeoutMs: 240000, pollMs: 300,
   detailTimeoutMs: 3500, detailBudgetMs: 10000, clickTimeoutMs: 1200,
   loadSite: source => require('./chinese-page-' + source + '.js') };
@@ -50,27 +50,18 @@ async function submitForm(ctx, signal) {
 
 /** 等待确认的空页或实际更新过的列表。 */
 async function readPage(ctx, scan, deadline, previous) {
-  let stale = false;
-  try {
-    while (true) {
-      const page = await ctx.view.execute('inspect', ctx.params, deadline.signal);
-      handleVerification(ctx, page?.state, deadline);
-      if (page?.state === 'empty') return page;
-      if (page?.state === 'results') {
-        if (!Array.isArray(page.rows) || !page.rows.length) throw searchError('upstream_error', '结果页缺少可识别的书目');
-        const key = pageKey(page);
-        if (!scan.pages.has(key)) return page;
-        if (key !== previous) return null;
-        stale = true;
-      } else if (page?.state === 'form' && !scan.pages.size) await submitForm(ctx, deadline.signal);
-      else if (!['loading', 'verify', 'form'].includes(page?.state)) throw searchError('upstream_error', '站点未返回有效的检索页面');
-      await defaultSleep(ctx.options.pollMs, deadline.signal);
-    }
-  } catch (error) {
-    ctx.view.signal.throwIfAborted();
-    if (stale && deadline.signal.reason?.code === 'timeout') return null;
-    deadline.signal.throwIfAborted();
-    throw error;
+  while (true) {
+    const page = await ctx.view.execute('inspect', ctx.params, deadline.signal);
+    handleVerification(ctx, page?.state, deadline);
+    if (page?.state === 'empty') return page;
+    if (page?.state === 'results') {
+      if (!Array.isArray(page.rows) || !page.rows.length) throw searchError('upstream_error', '结果页缺少可识别的书目');
+      const key = pageKey(page);
+      if (!scan.pages.has(key)) return page;
+      if (key !== previous) return null;
+    } else if (page?.state === 'form' && !scan.pages.size) await submitForm(ctx, deadline.signal);
+    else if (!['loading', 'verify', 'form'].includes(page?.state)) throw searchError('upstream_error', '站点未返回有效的检索页面');
+    await defaultSleep(ctx.options.pollMs, deadline.signal);
   }
 }
 
@@ -126,8 +117,13 @@ async function scanLists(ctx) {
     }
     if (!scan.rows.length && scan.unresolved) throw searchError('upstream_error', '站点返回了书目，但未能确认其详情地址');
     return scan;
-  } catch (error) { deadline.signal.throwIfAborted(); throw error; }
-  finally { deadline.clear(); ctx.view.expectPopup = false; }
+  } catch (error) {
+    ctx.view.signal.throwIfAborted();
+    const reason = deadline.signal.reason || error;
+    if (!scan.rows.some(row => matches(row, ctx.params))) throw reason;
+    scan.interrupted = ['timeout', 'verification_required'].includes(reason?.code) ? reason.code : 'upstream_error';
+    return scan;
+  } finally { deadline.clear(); ctx.view.expectPopup = false; }
 }
 
 /** 在单篇期限内等待动态详情或站点验证。 */
@@ -137,7 +133,7 @@ async function readDetail(ctx, row, url, remaining) {
   try {
     await withSignal(deadline.signal, () => ctx.view.load(url));
     while (true) {
-      const fields = await ctx.view.execute('detail', { ...ctx.params, row }, deadline.signal);
+      const fields = await ctx.view.execute('detail', { ...ctx.params, row, detailUrl: url }, deadline.signal);
       if (fields?.state === 'error') { handleVerification(ctx, 'error', deadline); return; }
       if (!fields?.state && mergeDetail(row, fields, ctx.source, ctx.site.hosts)) {
         handleVerification(ctx, 'results', deadline);
@@ -145,10 +141,7 @@ async function readDetail(ctx, row, url, remaining) {
         const settled = current === previous && (ctx.source !== 'cqvip' || !!row.abstract);
         if ((row.doi && row.abstract) || settled) return;
         previous = current;
-      } else {
-        const status = fields?.state ? fields : await ctx.view.execute('inspect', ctx.params, deadline.signal);
-        handleVerification(ctx, status?.state, deadline);
-      }
+      } else if (fields?.state) handleVerification(ctx, fields.state, deadline);
       await defaultSleep(ctx.options.pollMs, deadline.signal);
     }
   } catch (error) { deadline.signal.throwIfAborted(); throw error; }
@@ -183,10 +176,12 @@ async function searchInWindow(options, source, input) {
   try {
     view.configure();
     const scan = await scanLists(ctx);
-    await enrichRows(ctx, scan.rows);
+    if (!scan.interrupted) await enrichRows(ctx, scan.rows);
     input.signal?.throwIfAborted();
     if (view.signal.reason?.code === 'closed') throw view.signal.reason;
-    return outcome(scan, params, source);
+    const result = outcome(scan, params, source);
+    if (scan.interrupted) result.interrupted = scan.interrupted;
+    return result;
   } finally { await view.dispose(); }
 }
 
@@ -194,11 +189,11 @@ async function searchInWindow(options, source, input) {
 function createChineseBrowserSearch(dependencies) {
   return async function search(source, input) {
     input.signal?.throwIfAborted();
-    if (!sources.has(source)) throw searchError('invalid_source', '未知的中文检索来源');
+    if (!domesticSources.includes(source)) throw searchError('invalid_source', '未知的中文检索来源');
     if (busySources.has(source)) throw searchError('busy', '该来源已有检索窗口');
     busySources.add(source);
     try {
-      const options = { ...defaults, ...(source === 'cqvip' ? vipDetailLimits : {}), ...dependencies };
+      const options = { ...defaults, ...(['cqvip', 'cnki'].includes(source) ? slowDetailLimits : {}), ...dependencies };
       const result = await searchInWindow(options, source, input);
       input.signal?.throwIfAborted();
       return result;

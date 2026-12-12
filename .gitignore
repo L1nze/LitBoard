@@ -111,6 +111,7 @@ docs/assets/gif/*.mp4
 !/test/research-discovery-net.test.js
 !/test/research-discovery-identity.test.js
 !/test/research-discovery-ipc.test.js
+!/test/research-find.test.js
 !/test/agent-discovery-results.test.js
 !/test/chinese-search-browser.test.js
 !/test/chinese-page-cnki-wanfang.test.js

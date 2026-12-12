@@ -44,14 +44,14 @@ function searchPapers(db, args) {
   const result = { total: matches.length, offset, nextOffset: null, papers: [] };
   for (const paper of matches.slice(offset, offset + resultLimit(args))) {
     result.papers.push(paperSummary(paper));
-    result.nextOffset = offset + result.papers.length;
+    const end = offset + result.papers.length;
+    result.nextOffset = end < matches.length ? end : null;
     if (fitsResponse(result)) continue;
     const oversized = result.papers.pop();
     if (!result.papers.length) result.papers.push(compactSummary(oversized));
+    else result.nextOffset = end - 1;
     break;
   }
-  const end = offset + result.papers.length;
-  result.nextOffset = end < matches.length ? end : null;
   return result;
 }
 

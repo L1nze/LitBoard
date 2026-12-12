@@ -85,6 +85,7 @@ test('知网从真实列提取期刊、学位身份和日期，稳定链接不�
   const result = await doc.run('inspect');
   assert.deepEqual([result.state, result.count, result.hasNext], ['results', 20245, true]);
   assert.deepEqual(result.rows[0], { title: '上海地区城市绿地天牛类害虫群落结构调查及分析', cnkiId: 'CJFQ.SLYK202606033',
+    detailUrl: 'https://kns.cnki.net/kcms2/article/abstract?v=list',
     pageUrl: 'https://kns.cnki.net/kcms/detail/detail.aspx?dbcode=CJFQ&filename=SLYK202606033', authors: [{ name: '刘莹' }],
     pubdate: '2026-11-26', year: 2026, sourceName: '上海农业科技', type: 'journal-article', abstract: '', snippet: '', keywords: [] });
   assert.deepEqual(result.rows.slice(1).map(r => [r.cnkiId, r.type, r.year]), [
@@ -134,6 +135,31 @@ test('知网单篇 DOM 核对编号并提取全文摘要与本文 DOI', async ()
   assert.deepEqual(await doc.run('detail', { row: { cnkiId: 'CDFD.L120' } }), {});
   assert.deepEqual(await doc.run('detail', { row: { title: '另一篇论文' } }), {});
   assert.deepEqual(await page(cnki, markup).run('detail'), {});
+});
+
+test('知网详情无编号时须同时匹配原始链接、题名和列表身份', async () => {
+  const html = cnkiList(cnkiRow({ title: '城市绿地', code: 'CAPJ' }));
+  const [row] = (await page(cnki, html).run('inspect')).rows;
+  const detailUrl = 'https://kns.cnki.net/kcms2/article/abstract?v=list';
+  const article = '<div class="wx-tit"><h1>城市绿地</h1></div><input id="abstract_text" value="正文摘要。"/>';
+  const doc = page(cnki, article, detailUrl);
+  const params = { row, detailUrl };
+  const patch = await doc.run('detail', params);
+  assert.equal(patch.abstract, '正文摘要。');
+  assert.equal(patch.cnkiId, row.cnkiId);
+  assert.equal(patch.pageUrl, row.pageUrl);
+  assert.deepEqual(await doc.run('detail', { ...params, detailUrl: detailUrl + '2' }), {});
+  assert.deepEqual(await doc.run('detail', { ...params, row: { ...row, title: '另一篇' } }), {});
+  assert.deepEqual(await doc.run('detail', { ...params, row: { ...row, cnkiId: 'CAPJ.OTHER' } }), {});
+  const conflict = article + '<input id="paramdbcode" value="CAPJ"/><input id="paramfilename" value="OTHER"/>';
+  assert.deepEqual(await page(cnki, conflict, detailUrl).run('detail', params), {});
+  const video = article.replace('城市绿地', '城市绿地 <span>附视频</span>') + '<input id="param-filename" value="SLYK202606033"/>';
+  const withVideo = page(cnki, video, detailUrl);
+  withVideo.document.title = '城市绿地 - 中国知网';
+  assert.deepEqual(await withVideo.run('detail', params), patch);
+  const mismatch = page(cnki, video.replace('SLYK202606033', 'OTHER'), detailUrl);
+  mismatch.document.title = withVideo.document.title;
+  assert.deepEqual(await mismatch.run('detail', params), {});
 });
 
 test('知网只给临时链接时按详情题名与本文编号回填规范身份', async () => {

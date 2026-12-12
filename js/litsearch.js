@@ -236,11 +236,21 @@
     return { verdict: verdict, polarityMismatch: best.polarityMismatch, best: best, matches: top, note: note };
   }
 
-  /**
-   * 多变体证据判定（跨语言的关键）：同一条论点可能同时给中文与英文两版，
-   * 逐版评一次、取**最好**的判定——中文论点查中文文献、英文论点查英文文献，
-   * 而不是让中文论点在英文摘要上必然落空。
-   */
+  /** 按原始位置配对译文，只计入非空论点。 */
+  function claimInputs(input) {
+    const raw = Array.isArray(input.claims) ? input.claims : [];
+    const translations = Array.isArray(input.claimsEn) ? input.claimsEn : [];
+    const claims = [], claimsEn = [];
+    for (let i = 0; i < raw.length && claims.length < MAX_CLAIMS; i++) {
+      const text = String(raw[i] || '').trim();
+      if (!text) continue;
+      claims.push(text);
+      if (i < translations.length) claimsEn.push(String(translations[i] || '').trim());
+    }
+    return { claims, claimsEn: claims.length ? claimsEn : translations.slice(0, MAX_CLAIMS) };
+  }
+
+  /** 逐版评估，保留实际命中最佳证据的论点。 */
   function assessVariants(variants, work) {
     var list = (Array.isArray(variants) ? variants : []).filter(function (v) { return v; });
     if (!list.length) return assessEvidence('', work);
@@ -248,20 +258,12 @@
     var best = null;
     list.forEach(function (v) {
       var ev = assessEvidence(v, work);
+      if (ev.best) ev.matchedVariant = v;
       if (!best) { best = ev; return; }
       if (rank[ev.verdict] < rank[best.verdict]) { best = ev; return; }
       if (rank[ev.verdict] === rank[best.verdict] &&
         ev.best && (!best.best || ev.best.score > best.best.score)) best = ev;
     });
-    // 附上「这是哪一版论点命中的」，便于模型判断证据语言
-    if (best && best.best) {
-      var hitVariant = null;
-      list.forEach(function (v) {
-        if (!hitVariant && assessEvidence(v, work).best &&
-          assessEvidence(v, work).best.text === best.best.text) hitVariant = v;
-      });
-      best.matchedVariant = hitVariant || list[0];
-    }
     return best;
   }
 
@@ -272,6 +274,7 @@
     EVIDENCE_MIN_SCORE: EVIDENCE_MIN_SCORE,
     termsOf: termsOf,
     overlapRatio: overlapRatio,
+    claimInputs,
     splitClaims: splitClaims,
     splitSentences: splitSentences,
     hasNegation: hasNegation,

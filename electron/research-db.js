@@ -1263,6 +1263,7 @@ function createResearchDb(options) {
     close: close,
     upsertWorks: upsertWorks,
     queryWorks: queryWorks,
+    resolveWorkIds,
     getWorks: getWorks,
     findByExtId: findByExtId,
     getRefsSnapshot: getRefsSnapshot,
