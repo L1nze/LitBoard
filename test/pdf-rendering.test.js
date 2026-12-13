@@ -389,7 +389,8 @@ test('reader search options: caseSensitive and wholeWord keep folding and bounda
 
 test('reader search app wiring: options UI bound and all rendered pages repainted on query change', function () {
   const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-  const appSource = fs.readFileSync(path.join(root, 'js', 'app.js'), 'utf8');
+  const appSource = ['pdf-events.js', 'pdf-find.js'].map(name =>
+    fs.readFileSync(path.join(root, 'js', 'app', name), 'utf8')).join('\n');
 
   assert.match(html, /id="pdf-search-case"/);
   assert.match(html, /id="pdf-search-word"/);

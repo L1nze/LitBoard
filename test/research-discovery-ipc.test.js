@@ -13,8 +13,7 @@ const { createResearchNet } = require('../electron/research-net.js');
 const { createLibraryDb } = require('../electron/db.js');
 const { createResearchDb } = require('../electron/research-db.js');
 const operations = require('../electron/agent-operations.js');
-const handlers = new Map();
-const sender = {};
+const handlers = new Map(), sender = {};
 const doi = '10.5555/sleep-duration';
 const title = 'A cohort study of sleep duration and alertness';
 const quote = 'Longer sleep duration improves daytime alertness in this cohort.';
@@ -37,7 +36,6 @@ function registerIpc() {
   } finally { Module._load = load; }
 }
 const ctx = registerIpc();
-
 /** 模拟渲染层通过 preload 发起的调用。 */
 async function invoke(channel, input) { return handlers.get('research:' + channel)({ sender, senderFrame: null }, input); }
 
@@ -122,6 +120,7 @@ test('指定来源走真实 PubMed 两步请求，五源重复结果使用可读
   assert.equal(first.alreadyInResearch, false);
   const initial = await run('get_research_work', { workId: first.workId });
   assert.ok(initial.abstract.includes(quote));
+  assert.equal(initial.abstractProvider, 'pubmed');
   const found = await run('search_papers', args);
   assert.equal(found.routes.length, 5);
   assert.equal(found.works.length, 3);
@@ -190,6 +189,7 @@ test('中文默认渠道与显式选源可读回，硕士论文无 DOI 仍可准
     assert.deepEqual(out.works[0].snippet, { source: 'snippet', provider: source, text: '城市绿地影响…' });
     assert.deepEqual(detail.snippet, out.works[0].snippet);
     assert.ok(detail.pageUrl);
+    assert.equal(detail.abstractProvider, source);
   }
   const masters = await run('search_papers', { query: gardens, sources: ['cnki'], yearFrom: 2023, documentType: 'master' });
   assert.equal(log.at(-1).params.documentType, 'master');
@@ -211,6 +211,7 @@ test('待验证与扫描未命中分别报告，错误不阻塞其他中文渠�
   const { run, calls, db } = await fixture(t, upstream, browser);
   const out = await run('search_papers', { query: gardens, sources: ['pubscholar', 'wanfang', 'cnki'], documentType: 'doctoral' });
   assert.deepEqual(out.routes.map(item => item.status), ['verification_required', 'scan_limit', 'scan_limit']);
+  assert.deepEqual(out.retrySources, ['pubscholar']);
   assert.equal(out.routes[2].coverage.exhausted, true);
   assert.equal(out.routes[2].count, null);
   assert.equal(out.routes[1].coverage.upstreamTotal, 500);
@@ -280,18 +281,19 @@ test('较晚到达的后台回填保留新来源已取得的完整摘要', async
   assert.equal(db.getWorks([row.id])[0].abstract, quote);
 });
 
-test('停止检索后不写入返回过晚的候选', async t => {
-  const { db } = await fixture(t);
-  let resolveStarted;
-  const started = new Promise(resolve => { resolveStarted = resolve; });
-  let finish;
-  ctx.researchNet.searchPubmed = ({ signal }) => new Promise(resolve => { finish = resolve; resolveStarted(signal); });
-  const work = invoke('search-papers', { query: 'sleep', sources: ['pubmed'], sessionId: 'cancel', turnId: 'once' });
-  const signal = await started;
-  operations.cancel('cancel', 'once');
-  await assert.rejects(work, { name: 'AbortError' });
-  assert.ok(signal.aborted);
-  finish({ count: 1, results: [{ pmid: '44123456', title, abstract: quote }] });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(db.queryWorks({ q: '', limit: 4 }).works.length, 0);
-});
+for (const [id, method] of Object.entries({ papers:'searchPubmed', openalex:'searchOpenAlex',
+  semanticscholar:'searchSemanticScholar', crossref:'searchCrossref', scopus:'searchScopus' })) {
+  test('停止检索后不写入返回过晚的候选 ' + id, async t => {
+    const { db } = await fixture(t);
+    const started = Promise.withResolvers(), delayed = Promise.withResolvers();
+    ctx.researchNet[method] = ({signal}) => { started.resolve(signal); return delayed.promise; };
+    const work = invoke('search-' + id, {query:'sleep', sources:['pubmed'], sessionId:'stop', turnId:id});
+    const signal = await started.promise;
+    operations.cancel('stop', id);
+    await assert.rejects(work, { name: 'AbortError' });
+    assert.ok(signal.aborted);
+    delayed.resolve({count:1, hits:[{title}], results:[{pmid:'44123456', title, abstract:quote}]});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(db.queryWorks({q:'', limit:4}).works.length, 0);
+  });
+}

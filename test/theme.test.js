@@ -120,7 +120,8 @@ test('theme system: theme module defines comprehensive themes, metadata, and men
   // app.js 保留适配层与设置页绑定
   const appJs = fs.readFileSync(APP_JS_PATH, 'utf8');
   assert.ok(appJs.includes('window.LitTheme'), 'app.js wires the theme module');
-  assert.ok(appJs.includes('sync-theme-select'), 'app.js binds sync-theme-select');
+  const events = fs.readFileSync(path.join(ROOT_DIR, 'js/app/settings-events.js'), 'utf8');
+  assert.ok(events.includes('sync-theme-select'), 'settings bind sync-theme-select');
 });
 
 /* ---- LitTheme 模块单元级：create(options) 全注入，Node 可测 ---- */

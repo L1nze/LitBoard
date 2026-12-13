@@ -117,7 +117,7 @@ function manualView(papers, respond) {
     localStorage: {}, T: s => s, $: () => null, save() {}, renderAll() {}, openDrawer() {},
     getById: id => state.papers.find(p => p.id === id), drawerId: '', drawerEnriching: false,
     toast(s) { if (/完成|已补全|已完整/.test(s)) finish(); } });
-  vm.runInContext(source.slice(source.indexOf('  var enrichLedger'), source.indexOf('  // ---------- 导出 ----------')), context);
+  vm.runInContext(source.slice(source.indexOf('  var enrichLedger'), source.indexOf('  const { download, stamp,')), context);
   vm.runInContext(source.slice(source.indexOf('    function enrichDrawerPaper('), source.indexOf("    $('#d-fetch-pdf').addEventListener")), context);
   return { context, finished, calls, state };
 }

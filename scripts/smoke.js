@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-/* 标准功能冒烟：隔离目录启动 Electron，跑 index.html / 主流程断言（断言本体在 electron/main.js）。
+/* 标准功能冒烟：隔离目录启动 Electron，跑 index.html / 主流程断言（断言本体在 electron/smoke/）。
  * 用法：npm run smoke [-- /path/to/electron.exe]
  * 可选：LITBOARD_SMOKE_PDF=<pdf> 验证渲染；LITBOARD_SMOKE_SHOT=<png> 截图；LITBOARD_SMOKE_SCALE=<倍数>。
  * 退出码 0 = 全部断言通过。切勿用真实 userData 运行。

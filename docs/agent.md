@@ -45,8 +45,8 @@
 - OA 下载走 safe-fetch；外部检索按主机节流。已收到文本、推理或工具片段的模型请求不自动重发。
 - 网络重试限明确的 HTTP 429/502/503/504、DNS/连接拒绝，最多退避两次；Retry-After 超过 10 秒交由用户稍后续接。输出上限被明确拒绝时另有一次按报错上限降额重试。
 - `search_papers` 默认查 OpenAlex、Crossref、arXiv、PubMed、Europe PMC 预印本。检索词含汉字时加查知网（`cnki`）和万方（`wanfang`）。维普（`cqvip`）和 PubScholar 公益学术平台（`pubscholar`）可显式选择。传 `sources` 时只查询所选渠道，补全也遵守该范围。例如 `sources=["cnki","wanfang"]` 配合 `documentType=master` 检索硕士论文，`journal` 和 `doctoral` 分别表示期刊论文和博士论文。
-- 国内渠道在 `routes[].coverage` 给出已扫页数 `pagesScanned`、记录数 `recordsScanned`、上游总量 `upstreamTotal` 和结果页是否扫尽 `exhausted`。`null` 表示未知。`status=scan_limit` 表示已扫范围内无合格记录，`empty` 且 `exhausted=true` 表示该查询扫尽仍无合格记录。默认检索遇到 `verification_required` 时，可指定该来源重试，由用户在弹出的来源窗口完成验证。`closed`、`timeout`、`upstream_error` 分别表示窗口关闭、超时和上游错误。`unavailable` 表示工具调用未收到该渠道的报告。
-- `foundIn` 为本次命中渠道。列表中的 `snippet.text` 取自来源片段，`get_research_work.abstract` 读取已存摘要。详情有片段时单列 `snippet`，`snippet.source` 为 `snippet`。`snippet.provider` 读取 `field_provenance` 中与保留原文对应的渠道。旧片段缺少这条来源记录时返回 `null`。工具按完整 JSON 的 11500 字符预算展示，并报告省略量。
+- 国内渠道在 `routes[].coverage` 给出已扫页数 `pagesScanned`、记录数 `recordsScanned`、上游总量 `upstreamTotal` 和结果页是否扫尽 `exhausted`。`null` 表示未知。`status=scan_limit` 表示已扫范围内无合格记录，`empty` 且 `exhausted=true` 表示该查询扫尽仍无合格记录。默认检索遇到 `verification_required` 时，可指定该来源重试，由用户在弹出的来源窗口完成验证。`closed`、`timeout`、`upstream_error` 分别表示窗口关闭、超时和上游错误。`busy` 表示该站已有检索窗口，`unavailable` 表示未收到报告。可把非空 `retrySources` 传回 `sources`，只重试失败或中断的来源。
+- `foundIn` 为本次命中渠道。列表中的 `snippet.text` 取自来源片段，`get_research_work.abstract` 读取已存摘要，已知来源时返回 `abstractProvider`。跨站合并按实际保留的原文分别追踪摘要和片段。详情有片段时单列 `snippet`，`snippet.source` 为 `snippet`。`snippet.provider` 读取 `field_provenance` 中与保留原文对应的渠道。旧片段缺少这条来源记录时返回 `null`。工具按完整 JSON 的 11500 字符预算展示，并报告省略量。
 - `find_literature` 在同一远端论点预算内为含汉字的论点加查知网和万方。`claims[].coverage` 只列出该论点实际查询的国内渠道，逐源保留状态与扫描范围。引用前核对证据原文，`evidence.source` 区分摘要、片段和标题，`evidence.provider` 标明提供该句的渠道。
 - 后续翻页失败时保留已核实的题录，`search_papers` 返回 `partial=true`，对应渠道的 `status` 标明中断原因。关闭检索窗会终止该来源，停止本轮会取消全部来源。
 

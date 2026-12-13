@@ -96,6 +96,17 @@ const handlers = new Map([
 function createMcpHandlers(dataDir) {
   const resolvedDir = resolveDataDir(dataDir);
   const db = createLibraryDb(resolvedDir, { readOnly: true });
+  let cached, version;
+  /** 按只读连接观察到的提交版本复用列表和导出。 */
+  function readCatalog() {
+    const next = db.dataVersion();
+    if (!cached || next !== version) {
+      cached = db.loadState();
+      version = next;
+    }
+    return cached;
+  }
+  const reader = { ...db, loadState: readCatalog };
   let opening = null;
   async function callTool(name, args) {
     const handler = handlers.get(name);
@@ -105,11 +116,12 @@ function createMcpHandlers(dataDir) {
       throw error;
     });
     await opening;
-    return handler(db, args || {});
+    return handler(reader, args || {});
   }
   async function close() {
     if (opening) await opening;
     await db.close();
+    cached = null;
     opening = null;
   }
   return { dataDir: resolvedDir, tools: TOOLS, callTool, close };

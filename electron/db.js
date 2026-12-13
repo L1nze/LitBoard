@@ -6,7 +6,7 @@
  * 设计要点：
  * - 基于 Electron/Node 内置 node:sqlite，零外部依赖，FTS5(trigram) 全文索引；
  * - papers.data 存 normalize 后的完整 JSON（保真往返），常用字段冗余为列；
- * - 实体级保存：渲染层发送全量工作区 + 最近确认签名的 baseSignatures，
+ * - 实体级保存：渲染层发送变更批次 + 最近确认签名的 baseSignatures，
  *   只写「相对 base 有本地修改」的实体；本地未改的实体绝不覆盖库内（可能是扩展新写入的）版本，
  *   双方同时修改则返回冲突由渲染层三方合并后重提；
  * - replaceState 保留「整库镜像替换」语义，仅供 JSON 整库恢复等显式场景使用；
@@ -605,7 +605,9 @@ function createLibraryDb(baseDir, settings) {
   //   下一次保存自动重算并重新锚定到库内真实状态（自愈）。
   // recordReadAt 不失效：lastReadAt 不参与 entitySignature，缓存仍然为真。
   let signaturesCache = null;
-  function invalidateSignaturesCache() { signaturesCache = null; }
+  let revision = 0;
+  /** 提交后同步失效实体签名和收藏索引。 */
+  function invalidateSignaturesCache() { signaturesCache = null; revision++; }
 
   /** 冲突裁决时按需回读单个实体（normalize 后，与 loadState 输出同构） */
   function loadEntityById(collection, key) {
@@ -717,7 +719,8 @@ function createLibraryDb(baseDir, settings) {
     };
 
     const currentSigs = signaturesCache || LitModel.workspaceSignatures(loadState());
-    const trustedSigs = validatedIncomingSignatures(value && value.nextSignatures, workspace);
+    const delta = value?.delta === true;
+    const trustedSigs = !delta && validatedIncomingSignatures(value && value.nextSignatures, workspace);
     const incomingSigs = trustedSigs || LitModel.workspaceSignatures(workspace);
     stats.signaturesFromCaller = !!trustedSigs;
     const resultSigs = {
@@ -796,8 +799,15 @@ function createLibraryDb(baseDir, settings) {
     }
     // 本轮写完的签名表就是下一轮保存的「库内当前签名」
     signaturesCache = resultSigs;
-    stats.signatures = resultSigs;
+    if (stats.papersWritten) revision++;
+    stats.signatures = delta ? batchSignatures(resultSigs, incomingSigs) : resultSigs;
     return stats;
+  }
+
+  /** 增量回执不携带无关实体的内容签名。 */
+  function batchSignatures(current, incoming) {
+    return Object.fromEntries(Object.keys(incoming).map(name => [name,
+      Object.fromEntries(Object.keys(incoming[name]).map(id => [id, current[name][id]]))]));
   }
 
   /**
@@ -973,10 +983,10 @@ function createLibraryDb(baseDir, settings) {
           const paper = LitModel.normalizePaper(existing);
           paper.id = existing.id;
           writePaper(d, paper, now);
-          invalidateSignaturesCache();
           existing = paper;
         }
         d.exec('COMMIT');
+        if (changed) invalidateSignaturesCache();
         return { paper: LitModel.normalizePaper(existing), duplicated: true, changed: changed };
       }
       const paper = LitModel.normalizePaper(Object.assign({
@@ -1007,8 +1017,8 @@ function createLibraryDb(baseDir, settings) {
         bibtexExtra: input.translatorError ? { translatorError: String(input.translatorError).slice(0, 300) } : undefined
       }));
       writePaper(d, paper, now);
-      invalidateSignaturesCache();
       d.exec('COMMIT');
+      invalidateSignaturesCache();
       return { paper: paper, duplicated: false };
     } catch (error) {
       try { d.exec('ROLLBACK'); } catch (rollbackError) {}
@@ -1039,9 +1049,9 @@ function createLibraryDb(baseDir, settings) {
         LitModel.touch(paper);
         paper = LitModel.normalizePaper(paper);
         writePaper(d, paper, now);
-        invalidateSignaturesCache();
       }
       d.exec('COMMIT');
+      if (updating || !exists) invalidateSignaturesCache();
       return paper;
     } catch (error) {
       try { d.exec('ROLLBACK'); } catch (rollbackError) {}
@@ -1057,11 +1067,28 @@ function createLibraryDb(baseDir, settings) {
 
   /** 按 id 取单篇文献（normalize 后），不存在返回 null */
   function getPaper(paperId) {
-    const row = requireDb().prepare('SELECT data FROM papers WHERE id = ?').get(String(paperId));
-    if (!row) return null;
-    try { return LitModel.normalizePaper(JSON.parse(row.data)); } catch (error) {
-      throw corruptionError('papers.data 无法解析（id=' + paperId + '）');
-    }
+    return loadEntityById('papers', String(paperId));
+  }
+
+  /** 以同一只读快照取得单篇文献和关联笔记。 */
+  function paperRecord(id, key) {
+    const d = requireDb();
+    d.exec('BEGIN');
+    try {
+      let paper = id && getPaper(id);
+      if ((!paper || paper.deletedAt) && key) {
+        const row = d.prepare('SELECT id FROM papers WHERE citekey = ? COLLATE NOCASE AND deleted_at IS NULL LIMIT 1').get(key);
+        paper = row && getPaper(row.id);
+      }
+      if (!paper || paper.deletedAt || !paper.key) return null;
+      const notes = d.prepare('SELECT id, data FROM notes WHERE paper_id = ? ORDER BY rowid').all(paper.id).map(row => {
+        try { return JSON.parse(row.data); }
+        catch { throw corruptionError('notes.data 无法解析（id=' + row.id + '）'); }
+      });
+      const folders = d.prepare('SELECT id, name FROM folders WHERE deleted_at IS NULL AND id IN ' +
+        '(SELECT folder_id FROM folder_items WHERE paper_id = ?)').all(paper.id);
+      return LitModel.normalizeWorkspace({papers: [paper], notes, folders});
+    } finally { d.exec('ROLLBACK'); }
   }
 
   /**
@@ -1364,12 +1391,15 @@ function createLibraryDb(baseDir, settings) {
     open: open,
     runDeferredIntegrityCheck: runDeferredIntegrityCheck,
     loadState: loadState,
+    getRevision: () => revision,
     saveState: saveState,
     replaceState: replaceState,
     bridgeUpsertPaper: bridgeUpsertPaper,
     bridgeAttachPdf: bridgeAttachPdf,
     attachItemFile: attachItemFile,
     getPaper: getPaper,
+    paperRecord,
+    dataVersion: () => requireDb().prepare('PRAGMA data_version').get().data_version,
     recordReadAt: recordReadAt,
     snapshotTo: snapshotTo,
     getSetting: getSetting,

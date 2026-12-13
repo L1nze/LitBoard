@@ -11,7 +11,8 @@ const css = fs.readFileSync(path.join(__dirname, '../css/style.css'), 'utf8');
 test('普通关键词检索接入相关度排序与命中原因展示', function () {
   assert.match(app, /LitQuery\.rankPlainText\(p, f\.q, queryContext\)/);
   assert.match(app, /plainSearchMatches\[b\.id\].*\.score/s);
-  assert.match(app, /search-match-reason/);
+  const table = fs.readFileSync(path.join(__dirname, '../js/app/paper-table.js'), 'utf8');
+  assert.match(table, /paperTitleWithReason\(p, searchMatch\)/);
   assert.match(css, /\.search-match-reason/);
 });
 

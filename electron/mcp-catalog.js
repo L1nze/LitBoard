@@ -116,10 +116,11 @@ function fieldWindow(result, args) {
 
 /** 按 ID 或引文键读取文献与关联笔记。 */
 function getPaper(db, args) {
-  const state = db.loadState();
-  const papers = activePapers(state);
   const id = String(args.id || '').trim();
   const key = String(args.citekey || '').trim().toLowerCase();
+  // 旧库可能有空引文键，回退至全库分配后的身份。
+  const state = db.paperRecord(id, key) || db.loadState();
+  const papers = activePapers(state);
   const paper = papers.find(p => p.id === id) || (key && papers.find(p => p.key.toLowerCase() === key));
   if (!paper) return { found: false };
   const notes = state.notes.filter(n => !n.deletedAt && n.paperId === paper.id)

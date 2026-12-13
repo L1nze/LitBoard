@@ -72,7 +72,7 @@ test('合并到已有文献只改新挂入的 PDF，保留旧附件', async () =
     backfillPdfFingerprints: async () => {}, queueImportedPdfIndex() {}, enrichImportedInBackground() {} });
   loadPart(ctx, '  function newPaper(', '  function getById(');
   ctx.getById = id => ctx.state.papers.find(p => p.id === id);
-  loadPart(ctx, '  var renameQueue', '  // ---------- 相关文献');
+  loadPart(ctx, '  var renameQueue', '  var relatedPickerPaperId');
   loadPart(ctx, '  async function finishImportedPdfs', '  function finishPdfImport');
   const result = ctx.addPapers([{ doi: base.doi, title: base.title,
     attachments: [{ id: 'b', kind: 'pdf', fileName: 'new.pdf', path: 'new.pdf' }] }], {});

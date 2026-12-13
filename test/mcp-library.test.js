@@ -43,6 +43,24 @@ test('合成库拒绝已有数据，MCP 首次并发读取保留库和备份', a
   await assert.rejects(fs.access(dbFile + '.bak.stamp'), { code: 'ENOENT' });
 });
 
+test('同一 MCP 连接在桌面提交后刷新列表、单篇关联笔记和导出', async t => {
+  const dir = await fixture(t);
+  const db = createLibraryDb(dir), mcp = createMcpHandlers(dir);
+  await db.open();
+  try {
+    assert.equal((await mcp.callTool('search_papers')).total, 1);
+    db.replaceState({ papers: [{ id: 'a', title: 'New article', key: 'RefA', folderIds: ['f'] }, { id: 'b', title: 'Other' }],
+      folders: [{ id: 'f', name: 'Folder' }], notes: [{ id: 'n', paperId: 'a', content: 'Kept' },
+        { id: 'n1', paperId: 'a', deletedAt: 1, content: 'Deleted' }, { id: 'n2', paperId: 'b', content: 'Other' }] });
+    assert.equal((await mcp.callTool('search_papers')).total, 2);
+    const result = await mcp.callTool('get_paper', { citekey: 'refa' });
+    assert.deepEqual(result.paper.folderIds, ['f']);
+    assert.deepEqual(result.notes.map(n => n.content), ['Kept']);
+    assert.equal((await mcp.callTool('get_paper', { id: 'live' })).found, false);
+    assert.match((await mcp.callTool('export_bibtex', { ids: ['a'] })).bibtex, /New article/);
+  } finally { await mcp.close(); await db.close(); }
+});
+
 test('MCP 使用文献库目录，缺库时不创建目录', async t => {
   const dir = await fixture(t);
   const config = path.join(dir, 'LitBoard');

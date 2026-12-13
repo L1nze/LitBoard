@@ -86,14 +86,14 @@ async function searchOpenAlex(ctx, gate, req) {
 }
 
 /** 分批反查 OpenAlex ID 或 DOI，保留批次顺序。 */
-async function fetchWorks(ctx, input, byDoi) {
+async function fetchWorks(ctx, input, byDoi, signal) {
   const normalize = byDoi ? research.normalizeDoi : research.shortWorkId;
   const valid = byDoi ? /^10\.\d{4,9}\// : /^W\d+$/;
   const ids = [...new Set((Array.isArray(input) ? input : []).map(normalize).filter(id => valid.test(id)))];
   const size = byDoi ? 25 : 100, requests = [];
   for (let i = 0; i < ids.length; i += size) {
     const filter = (byDoi ? 'doi:' : 'openalex_id:') + ids.slice(i, i + size).join('|');
-    requests.push(Promise.resolve(ctx.getConfig()).then(cfg => openalexWorks(ctx, openalexParams(cfg, { filter, per_page: size }))));
+    requests.push(withSignal(signal, ctx.getConfig).then(cfg => openalexWorks(ctx, openalexParams(cfg, { filter, per_page: size }), signal)));
   }
   const batches = await Promise.all(requests);
   return batches.flatMap(data => (Array.isArray(data?.results) ? data.results : []).map(research.normalizeOpenAlexWork).filter(row => row.id));
@@ -195,7 +195,7 @@ function createIndexNet(ctx, options) {
       const row = research.normalizeCrossrefWork(await fetchCrossrefMessage(ctx, doi));
       return row.title ? row : null;
     },
-    fetchWorksByIds: ids => fetchWorks(ctx, ids, false), fetchWorksByDois: ids => fetchWorks(ctx, ids, true),
+    fetchWorksByIds: ids => fetchWorks(ctx, ids, false), fetchWorksByDois: (ids, signal) => fetchWorks(ctx, ids, true, signal),
     autocomplete: (entity, query) => autocomplete(ctx, entity, query), testOpenAlex: () => testOpenAlex(ctx)
   };
 }

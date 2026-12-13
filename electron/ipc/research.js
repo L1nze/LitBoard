@@ -10,7 +10,8 @@ const { storeFileInto } = require('../integrations.js');
 const { itemAttachmentDir } = require('../item-storage.js');
 const LitResearch = require('../../js/research.js');
 const LitGraphGen = require('../../js/graphgen.js');
-const { searchPapers } = require('../research-discovery.js');
+const { withSignal } = require('../net-throttle.js');
+const { searchPapers, searchIndex } = require('../research-discovery.js');
 const { findLiterature } = require('../research-find.js');
 const LitWebFetch = require('../../js/webfetch.js');
 const LitMarkdown = require('../../js/markdown.js');
@@ -83,11 +84,7 @@ function cacheFetchPage(key, entry) {
   fetchedPageCache.set(key, entry);
 }
 
-/* R15/R16：正式库已收藏索引（researchId + DOI 两路）——「调研库已有」与「正式库已收藏」
- * 是两件事，旧实现用一个 collected=!isNew 把前者冒充后者，模型据此误报「已在你库里」。
- * 结果按「正式库最后一次写入」缓存：loadState 要 JSON.parse + normalize 整库（实测 6k 篇
- * ~110-130ms），而 web_search/find_literature 每次召回都要问一遍——主进程即窗口的消息泵，
- * 每轮白付一次就会看到「一调工具就卡」。库一写 lastLibraryWriteAt 就变，缓存随之失效。 */
+/* 按数据库实例与成功提交的版本缓存正式收藏，兼容旧接口的写入时间。 */
 const IN_LIBRARY_CACHE_MS = 30000;
 let inLibraryCache = { key: -1, at: 0, index: new Set() };
 
@@ -96,8 +93,9 @@ let inLibraryCache = { key: -1, at: 0, index: new Set() };
 let activeRegisterRun = null;
 
 async function inLibraryIndex() {
-  const key = Number(ctx.lastLibraryWriteAt) || 0;
-  if (inLibraryCache.key === key && Date.now() - inLibraryCache.at < IN_LIBRARY_CACHE_MS) {
+  const db = ctx.libraryDb;
+  const key = db.getRevision?.() ?? ctx.lastLibraryWriteAt;
+  if (inLibraryCache.db === db && inLibraryCache.key === key && Date.now() - inLibraryCache.at < IN_LIBRARY_CACHE_MS) {
     return inLibraryCache.index;
   }
   const out = new Set();
@@ -110,7 +108,7 @@ async function inLibraryIndex() {
       });
       if (p.doi) out.add('doi:' + LitResearch.normalizeDoi(p.doi));
     });
-    inLibraryCache = { key: key, at: Date.now(), index: out };
+    inLibraryCache = { db, key, at: Date.now(), index: out };
   } catch (error) {
     // 正式库读不到就报「未知已收藏」= 全部未命中，不阻断检索（也不缓存这份空结果）
     return out;
@@ -136,6 +134,19 @@ function discoverPapers(_event, input) {
   }, signal));
 }
 
+/** 将单源检索挂在当前助手轮次，停止后拒绝写入。 */
+function indexHandler(method, source) {
+  return (_event, input) => operations.run(input, async signal => {
+    if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
+    const { reply, stored } = await searchIndex(ctx, method, source, input || {}, inLibraryIndex, signal);
+    if (source === 'openalex') {
+      scheduleAutoBackfill(stored);
+      scheduleAutoEmbed();
+    }
+    return reply;
+  });
+}
+
 function register() {
   // ===== 调研助手（一期）：调研库 / OpenAlex 检索 / LLM 流式 / 会话 =====
   ctx.handle('research:query', function (_event, input) {
@@ -150,37 +161,17 @@ function register() {
     return ctx.researchDb ? ctx.researchDb.stats() : { error: ctx.T('调研库未就绪') };
   });
   ctx.handle('research:search-papers', discoverPapers);
-  ctx.handle('research:search-openalex', async function (_event, input) {
-    if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
-    const req = input || {};
-    // mode='semantic' 走 OpenAlex 的 search.semantic（整段自然语言，1 req/s）
-    const result = await ctx.researchNet.searchOpenAlex(req);
-    const stored = ingestCandidates(result.results).filter(Boolean);
-    ctx.researchDb.recordSearch({ q: req.query, filters: { yearFrom: req.yearFrom, yearTo: req.yearTo, mode: result.mode }, count: result.count });
-    scheduleAutoBackfill(stored); // 本批缺摘要的新条目自动回填（后台，不阻塞返回）
-    // 检索结果自动嵌入（向量模型就绪 + 构建器空闲）：走 maybeAutoBuild——
-    // 失败批次有持久 failed 标记时不再自动发起（R14 计费红线），手动构建才会清除标记
-    scheduleAutoEmbed();
-    return {
-      mode: result.mode,
-      count: result.count,
-      stored: stored.length,
-      works: stored.slice(0, 50).map(function (row) {
-        return {
-          id: row.id, doi: row.doi, title: row.title, year: row.year,
-          sourceName: row.sourceName, citedBy: row.citedBy, isOa: row.isOa,
-          hasAbstract: !!(row.abstract && row.abstract.length)
-        };
-      })
-    };
-  });
+  ctx.handle('research:search-openalex', indexHandler('searchOpenAlex', 'openalex'));
+  ctx.handle('research:search-crossref', indexHandler('searchCrossref', 'crossref'));
+  ctx.handle('research:search-semanticscholar', indexHandler('searchSemanticScholar', 'semanticscholar'));
   /* Scopus 检索（Elsevier Search API）：作为 OpenAlex 的互补发现源——Scopus 引用数、
    * 独立召回；结果按 DOI 归并进调研库（已存在→标注；OpenAlex 反查到 W-id→以 OpenAlex
    * 元数据入库；查不到→建 local: 身份兜底）。检索结果本身不含摘要（API 限制）。 */
-  ctx.handle('research:search-scopus', async function (_event, input) {
+  ctx.handle('research:search-scopus', (_event, input) => operations.run(input, async signal => {
     if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
     const req = input || {};
-    const result = await ctx.researchNet.searchScopus(req);
+    const result = await withSignal(signal, () => ctx.researchNet.searchScopus({ ...req, signal }));
+    signal.throwIfAborted();
     const hits = result.hits || [];
     const byDoi = {};
     const missing = [];
@@ -193,8 +184,11 @@ function register() {
     });
     let resolved = [];
     if (missing.length) {
-      try { resolved = await ctx.researchNet.fetchWorksByDois(missing); } catch (error) { /* 反查失败不阻断，走 local 兜底 */ }
+      try { resolved = await withSignal(signal, () => ctx.researchNet.fetchWorksByDois(missing, signal)); }
+      catch { signal.throwIfAborted(); }
     }
+    const inLibrary = await withSignal(signal, inLibraryIndex);
+    signal.throwIfAborted();
     const resolvedDoi = {};
     resolved.forEach(function (row) { if (row.doi) resolvedDoi[row.doi] = row; });
     if (resolved.length) ctx.researchDb.upsertWorks(resolved);
@@ -225,7 +219,6 @@ function register() {
     ctx.researchDb.recordSearch({ q: req.query, filters: { source: 'scopus', yearFrom: req.yearFrom, yearTo: req.yearTo }, count: result.count });
     // A-followup #3：正式库收藏状态必须来自**正式库反查**——此前工具层拿「调研库已有」
     // （existed）冒充「已收藏到正式库」，模型据此误报「已在你库里」或跳过用户想做的收藏
-    const inLibrary = await inLibraryIndex();
     return {
       count: result.count,
       stored: resolved.length + locals.length,
@@ -245,58 +238,7 @@ function register() {
         };
       }).filter(function (w) { return w.id; })
     };
-  });
-
-  /* Semantic Scholar 相关度检索（R16）：结果按 DOI/s2 标识归位后入库调研库，
-   * 与 OpenAlex 互补（S2 的引用数与被引语境常与 OpenAlex 不同；OA PDF 直链来自 openAccessPdf）。 */
-  ctx.handle('research:search-semanticscholar', async function (_event, input) {
-    if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
-    const req = input || {};
-    const result = await ctx.researchNet.searchSemanticScholar(req);
-    const before = ctx.researchDb.getWorks((result.results || []).map(function (row) {
-      return row.doi ? ctx.researchDb.findByExtId('doi', row.doi) : null;
-    }).filter(Boolean));
-    const existedIds = {};
-    before.forEach(function (row) { existedIds[row.id] = true; });
-    const candidates = ingestCandidates(result.results);
-    const works = candidates.filter(Boolean).map(function (c) {
-      return {
-        id: c.workId, doi: c.doi, title: c.title, year: c.year,
-        sourceName: c.sourceName, citedBy: c.citedBy, oaUrl: c.oaUrl,
-        hasAbstract: !!c.abstract, existed: !!existedIds[c.workId]
-      };
-    });
-    ctx.researchDb.recordSearch({ q: req.query, filters: { source: 'semanticscholar' }, count: works.length });
-    return { count: result.total, stored: works.length, hasMore: result.hasMore, works: works };
-  });
-  /* Crossref 检索（DOI 注册库，无需 Key 常开）：出版商一登记就收录，是 OpenAlex / S2
-   * 尚未索引的最新文献的主发现渠道。身份按 DOI → 规范化标题 → local: 归位（ingestCandidates，
-   * 新建 local: 不绑 DOI ext——等 upsertWorks 归属汇聚认领，纪律同 web-search）。 */
-  ctx.handle('research:search-crossref', async function (_event, input) {
-    if (!ctx.researchDb || !ctx.researchNet) throw new Error(ctx.T('调研库未就绪'));
-    const req = input || {};
-    const result = await ctx.researchNet.searchCrossref(req);
-    const before = ctx.researchDb.getWorks((result.results || []).map(function (row) {
-      return row.doi ? ctx.researchDb.findByExtId('doi', row.doi) : null;
-    }).filter(Boolean));
-    const existedIds = {};
-    before.forEach(function (row) { existedIds[row.id] = true; });
-    const candidates = ingestCandidates(result.results);
-    const works = candidates.filter(Boolean).map(function (c) {
-      return {
-        id: c.workId, doi: c.doi, title: c.title, year: c.year,
-        sourceName: c.sourceName, citedBy: c.citedBy, pageUrl: c.pageUrl,
-        hasAbstract: !!c.abstract, existed: !!existedIds[c.workId]
-      };
-    });
-    // A-followup #3 同纪律：「正式库已收藏」必须来自正式库反查，调研库已有只算 existed
-    const inLibrary = await inLibraryIndex();
-    works.forEach(function (w) {
-      w.inLibrary = inLibrary.has(w.id) || !!(w.doi && inLibrary.has('doi:' + LitResearch.normalizeDoi(w.doi)));
-    });
-    ctx.researchDb.recordSearch({ q: req.query, filters: { source: 'crossref', yearFrom: req.yearFrom, yearTo: req.yearTo }, count: result.count });
-    return { count: result.count, stored: works.length, hasMore: result.hasMore, works: works };
-  });
+  }));
   /* 语义检索（库内相似文献，R16 入口一）：向量可用则走向量，否则**降级为关键词**——
    * 用户没配 embedding 时这个按钮不该变成摆设，只是召回质量如实降级并说明。
    * mode: 'auto'（默认）| 'vector' | 'keyword' */

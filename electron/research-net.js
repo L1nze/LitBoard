@@ -2,7 +2,7 @@
 'use strict';
 
 const { crossrefAbstract: parseCrossrefAbstract } = require('../js/research.js');
-const { createThrottleQueue, classifyTestError } = require('./net-throttle.js');
+const { createThrottleQueue, classifyTestError, withSignal } = require('./net-throttle.js');
 const { createIndexNet, createEndpointGate, fetchCrossrefMessage } = require('./research-indexes.js');
 const { createDiscoveryNet } = require('./research-discovery-net.js');
 
@@ -55,12 +55,12 @@ function normalizeScopusHit(entry) {
 
 /** 使用已配置 Key 读取 Scopus STANDARD 结果。 */
 async function searchScopus(ctx, input) {
-  const cfg = await ctx.getConfig();
+  const cfg = await withSignal(input?.signal, ctx.getConfig);
   if (!cfg?.elsevierApiKey) throw Object.assign(new Error('Elsevier API Key 未配置（设置 → 集成与服务 → 检索与元数据服务）'), { code: 'NO_KEY' });
   const req = input || {};
   const params = new URLSearchParams({ query: buildScopusQuery(req), view: 'STANDARD', count: Math.max(1, Math.min(25, Number(req.limit) || 20)), start: '0', httpAccept: 'application/json' });
   let data;
-  try { data = await ctx.json('https://api.elsevier.com/content/search/scopus?' + params, { 'X-ELS-APIKey': cfg.elsevierApiKey }); }
+  try { data = await ctx.json('https://api.elsevier.com/content/search/scopus?' + params, { 'X-ELS-APIKey': cfg.elsevierApiKey }, req.signal); }
   catch (error) {
     if (error?.status !== 401 && error?.status !== 403) throw error;
     throw Object.assign(new Error(`Scopus 检索权限不足（HTTP ${error.status}）：Key 未开通 Scopus Search，或需要机构订阅（insttoken）`), { status: error.status });

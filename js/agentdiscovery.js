@@ -174,7 +174,8 @@
       yearFrom: input.yearFrom, yearTo: input.yearTo, documentType: input.documentType,
       openalexTotal: oa?.count ?? null, crossrefTotal: cr?.count ?? null, crossrefOnly: cr?.returned ?? null,
       stored: available.length && available.every(route => route.stored != null) ? available.reduce((sum, route) => sum + route.stored, 0) : null,
-      routes: stats, omitted: stats.reduce((sum, route) => sum + (route.omitted || 0), 0), works: [],
+      routes: stats, retrySources: stats.filter(route => !route.ok).map(route => route.source),
+      omitted: stats.reduce((sum, route) => sum + (route.omitted || 0), 0), works: [],
       note: [yearNote, scanNote, 'foundIn 为本次命中渠道，ranks 为各源原始名次。snippet.text 为来源片段，摘要见 get_research_work.abstract。count 为已知总量，returned 为取回条数，shown 为展示条数，omitted 为取回去重后省略的条数。truncated 表示扫描、取回或展示有省略，null 为未知。crossrefOnly 为展示中仅 Crossref 命中的文献数。'].filter(Boolean).join('。'),
       error: error ? shortText(error, 480) : undefined
     };
@@ -233,6 +234,7 @@
       authors: (work.authors || []).slice(0, 10).map(author => author.name), keywords: (work.keywords || []).slice(0, 10),
       abstract: '', abstractOmittedChars: text.length };
     for (const key of nativeIdFields) if (work[key]) row[key] = work[key];
+    if (text && work.evidenceProviders?.abstract) row.abstractProvider = shortText(work.evidenceProviders.abstract, 80);
     if (work.snippet) row.snippet = snippetView(work.snippet, work.evidenceProviders?.snippet, 600);
     if (JSON.stringify(row).length > toolBudget) compactDetails(row);
     row.abstract = textPrefix(text, toolBudget - JSON.stringify(row).length, abstractLimit);

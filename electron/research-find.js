@@ -1,6 +1,7 @@
 /* """将论点分批召回，通过摘要核对证据并报告覆盖范围。""" */
 'use strict';
 
+const { withSignal } = require('./net-throttle.js');
 const research = require('../js/research.js');
 const evidence = require('../js/litsearch.js');
 const { sourceNames } = require('../js/agentdiscovery.js');
@@ -78,14 +79,14 @@ async function findLiterature(input, ctx, libraryIndex, webEnabled, signal) {
   const claims = claimList(input);
   if (!claims.length) throw new Error(ctx.T('没有可检索的论点'));
   const years = searchYears(input);
-  const vector = await vectorStatus(ctx);
+  const vector = await withSignal(signal, () => vectorStatus(ctx));
   const budget = Math.max(1, Math.min(evidence.MAX_CLAIMS, Math.floor(Number(input.remoteClaimBudget) || 4)));
-  const params = { ...years, budget, vectorReady: vector.ready, web: await webEnabled(), signal };
+  const params = { ...years, budget, vectorReady: vector.ready, web: await withSignal(signal, webEnabled), signal };
   const batches = [];
   for (const claim of claims) {
     batches.push(await recallForClaim(ctx, claim, { ...params, remote: batches.length < budget }));
   }
-  const library = await libraryIndex();
+  const library = await withSignal(signal, libraryIndex);
   signal.throwIfAborted();
   const merged = filterCandidates(ctx.researchDb, batches, params);
   const findings = evidence.buildFindings(claims, merged.rows, { perClaim: Math.max(1, Math.min(10, Number(input.perClaim) || 5)) });

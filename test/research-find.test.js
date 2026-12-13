@@ -38,6 +38,63 @@ test('空白论点不使后续英文查询错位', async t => {
   }
 });
 
+test('重启后回读摘要来源，较短正文不能认领旧摘要', async t => {
+  const {db,net,run} = await fixture(t);
+  const claim = '城市绿地显著降低夏季地表温度';
+  const shared = {doi:'10.5555/urban', title:claim, year:2025};
+  const kept = { ...shared, cnkiId:'CJFQ.URBAN', abstract:claim+'。', evidenceProviders:{abstract:'cnki'} };
+  const [first] = ingestCandidates(db,[kept]);
+  ingestCandidates(db,[{...shared, abstract:'预览', evidenceProviders:{abstract:'wanfang'}}]);
+  db.close();
+  await db.open();
+  const [stored] = db.getWorks([first.id]);
+  assert.equal(stored.evidenceProviders.abstract,'cnki');
+  assert.equal(stored.abstract,kept.abstract);
+  net.searchChinese = async () => ({count:0, results:[]});
+  const out = await run({claims:[claim]});
+  assert.equal(out.claims[0].candidates[0].evidence.provider,'cnki');
+  db.upsertWorks([{id:first.id, title:claim, abstract:'replacement without provider'}]);
+  assert.equal(db.getWorks([first.id])[0].evidenceProviders?.abstract,undefined);
+});
+
+test('后补 DOI 合并身份时，摘要和片段分别保留实际来源', async t => {
+  const {db} = await fixture(t);
+  const title = '城市绿地与热环境', doi = '10.1234/merge';
+  const cnki = {title,doi,cnkiId:'CJFQ.ART',abstract:'短摘要',snippet:'保留片段',
+    evidenceProviders:{abstract:'cnki',snippet:'cnki'}};
+  const wanfang = {title,wanfangId:'periodical_A19',abstract:'万方提供的更完整摘要。',snippet:'旧片段',
+    evidenceProviders:{abstract:'wanfang',snippet:'wanfang'}};
+  const [a,b] = ingestCandidates(db,[cnki,wanfang]);
+  assert.notEqual(a.id,b.id);
+  ingestCandidates(db,[{title,doi,wanfangId:wanfang.wanfangId}]);
+  const [merged] = db.getWorks([b.id]);
+  assert.equal(merged.id,a.id);
+  assert.deepEqual([merged.abstract,merged.snippet],[wanfang.abstract,cnki.snippet]);
+  assert.deepEqual(merged.evidenceProviders,{abstract:'wanfang',snippet:'cnki'});
+});
+
+test('单独重试失败来源，不重跑成功和空结果来源', async t => {
+  const {db,net} = await fixture(t);
+  const calls = [];
+  net.searchChinese = async source => {
+    calls.push(source);
+    if (source === 'cnki' && calls.length <= 3) throw Object.assign(Error('busy'), {code:'busy'});
+    if (source === 'pubscholar') return {count:0,results:[]};
+    return {count:1,results:[{title:'城市绿地',year:2025,doi:'10.1234/one'}]};
+  };
+  const ctx = {researchDb:db,researchNet:net};
+  const researchSearchPapers = input => searchPapers(input,ctx,()=>new Set(),()=>{},new AbortController().signal);
+  const tools = createTools({desktop:{researchSearchPapers}});
+  const search = async sources => JSON.parse(await tools.execute('search_papers',{query:'城市绿地',sources},{}));
+  const first = await search(['cnki','wanfang','pubscholar']);
+  assert.deepEqual(first.retrySources,['cnki']);
+  assert.equal(first.routes[0].status,'busy');
+  const retry = await search(first.retrySources);
+  assert.deepEqual(calls,['cnki','wanfang','pubscholar','cnki']);
+  assert.deepEqual(retry.retrySources,[]);
+  assert.equal(first.works[0].workId,retry.works[0].workId);
+});
+
 test('查证年份倒置时在任何远程请求前报错', async t => {
   const { queries, run } = await fixture(t);
   const result = await run({ claims: ['城市绿地'], yearFrom: 2025, yearTo: 2020 });

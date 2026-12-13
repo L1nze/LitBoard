@@ -154,7 +154,7 @@ test('bulk Delete in a folder routes the paper to Trash', async function () {
 
 test('Delete key trashes selected papers, but leaves folder focus and input alone', function () {
   const start = appSource.indexOf('    // M1 弹窗栈：注册覆盖层（Esc 只关最顶层）');
-  const end = appSource.indexOf("    $('#d-status').addEventListener", start);
+  const end = appSource.indexOf('\n  }', start);
   assert.ok(start >= 0 && end > start);
   let onKeydown;
   const calls = [];

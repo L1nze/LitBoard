@@ -5,9 +5,10 @@ const { fitsYear } = require('./research-paper-filter.js');
 const research = require('../js/research.js');
 const web = require('../js/webfetch.js');
 const { selectSources, domesticSources } = require('../js/agentdiscovery.js');
-const { boundedSearch, searchSource, fetchRoute } = require('./research-discovery.js');
+const { searchSource, fetchRoute } = require('./research-discovery.js');
 const { sourceBudgetMs } = require('./research-discovery-net.js');
-const { ingestCandidates } = require('./research-ingest.js');
+const { boundedSearch, runSources, sourceFailure, withProvider, ingestBatches } = require('./research-tasks.js');
+const { withSignal } = require('./net-throttle.js');
 
 /** 获取某个语言版本的本地调研候选。 */
 async function localHits(ctx, id, params) {
@@ -30,7 +31,7 @@ async function localRecall(ctx, queries, opts) {
     for (const query of queries) {
       opts.signal.throwIfAborted();
       try {
-        const works = await localHits(ctx, id, { ...opts, query });
+        const works = await withSignal(opts.signal, () => localHits(ctx, id, { ...opts, query }));
         groups.push({ provider: id, works });
         routes.push({ id, ok: true, count: works.length, query });
       } catch (err) {
@@ -60,7 +61,7 @@ async function remoteHits(ctx, id, query, opts) {
   }
   if (id === 'semanticscholar') {
     const r = await boundedSearch(signal => ctx.researchNet.searchSemanticScholar({ ...params, signal }), opts.signal);
-    return { rows: r.results, count: r.countIsExact === false ? null : r.total };
+    return { rows: r.results.map(row => withProvider(row, id)), count: r.countIsExact === false ? null : r.total };
   }
   if (!id.startsWith('openalex-')) return searchSource(ctx.researchNet, id, params, opts.signal);
   params.mode = id === 'openalex-semantic' ? 'semantic' : 'keyword';
@@ -71,8 +72,7 @@ async function remoteHits(ctx, id, query, opts) {
 async function fetchVariants(ctx, id, queries, opts) {
   if (domesticSources.includes(id)) {
     const params = { query: queries[0], limit: 15, yearFrom: opts.yearFrom, yearTo: opts.yearTo, allowInteraction: false };
-    const { source, rows, count, ...status } = await fetchRoute(ctx.researchNet, id, params, opts.signal);
-    return { rows, route: { id: source, ...status, total: count, count: rows.length } };
+    return fetchRoute(ctx.researchNet, id, params, opts.signal);
   }
   const rows = [], errors = [];
   const signal = AbortSignal.any([opts.signal, AbortSignal.timeout(sourceBudgetMs)]);
@@ -86,13 +86,13 @@ async function fetchVariants(ctx, id, queries, opts) {
       if (Number.isFinite(batch.count)) total = Math.max(total || 0, batch.count);
     } catch (err) {
       opts.signal.throwIfAborted();
-      errors.push(err.name === 'TimeoutError' ? '该来源检索超时' : String(err.message || err).slice(0, 250));
+      errors.push(sourceFailure(err).error.slice(0, 250));
       if (signal.aborted) break;
     }
   }
-  const route = { id, ok: !errors.length, total, count: rows.length };
+  const route = { source: id, ok: !errors.length, count: total };
   if (errors.length) route.error = [...new Set(errors)].join(' / ');
-  return { route, rows };
+  return { ...route, rows };
 }
 
 /** 并发检索并按路由顺序认领最终身份。 */
@@ -100,15 +100,11 @@ async function recallForClaim(ctx, claim, opts) {
   const queries = claim.variants;
   const { groups, routes } = await localRecall(ctx, queries, opts);
   if (opts.remote) {
-    const results = await Promise.all(remoteRoutes(opts.web, claim.text).map(id => fetchVariants(ctx, id, queries, opts)));
-    opts.signal.throwIfAborted();
-    const hits = ingestCandidates(ctx.researchDb, results.flatMap(batch => batch.rows));
-    let offset = 0;
-    for (const { rows, route } of results) {
-      const works = hits.slice(offset, offset + rows.length).filter(Boolean);
-      offset += rows.length;
-      routes.push({ ...route, count: works.length });
-      groups.push({ provider: route.id, works });
+    const sources = remoteRoutes(opts.web, claim.text);
+    const results = await runSources(sources, opts.signal, id => fetchVariants(ctx, id, queries, opts));
+    for (const { source, count, works, ...route } of ingestBatches(ctx.researchDb, results, opts.signal)) {
+      routes.push({ ...route, id: source, total: count, count: works.length });
+      groups.push({ provider: source, works });
     }
   } else {
     routes.push({ id: 'remote', ok: true, count: 0, skipped: 'over_budget' });

@@ -19,7 +19,6 @@ const LitResearch = require('../js/research.js');
 const { prepareIdentityLookup, resolveWorkIdentity, preferredMetadata } = require('./research-ingest.js');
 
 const RESEARCH_DB_VERSION = 6;
-const clearSnippetSourceSql = "DELETE FROM field_provenance WHERE work_id = ? AND field = 'snippet'";
 const nativeNames = { arxiv: 'arxivId', pmid: 'pmid', ppr: 'pprId', ...LitResearch.chineseIdFields };
 
 function createResearchDb(options) {
@@ -309,10 +308,16 @@ function createResearchDb(options) {
     const moveExts = db.prepare('UPDATE ext_ids SET work_id = ? WHERE work_id = ?');
     const moveFulltext = db.prepare(`INSERT OR IGNORE INTO works_fulltext(work_id, content, chars, fetched_at)
       SELECT ?, content, chars, fetched_at FROM works_fulltext WHERE work_id = ?`);
+    // 与 absorb 使用同一取舍，换入无来源正文时也要去掉旧标记。
+    const incoming = `SELECT 'abstract' FROM works s, works d WHERE s.id=@survivor AND d.id=@dup
+        AND length(trim(d.abstract)) > length(trim(COALESCE(s.abstract,'')))
+      UNION ALL SELECT 'snippet' FROM works WHERE id=@survivor AND COALESCE(snippet,'')=''
+      UNION ALL SELECT 'title' FROM works WHERE id=@survivor AND title=''`;
+    const forgetOld = db.prepare(`DELETE FROM field_provenance WHERE work_id=@survivor AND field IN (${incoming})`);
     const moveProvenance = db.prepare(`INSERT OR REPLACE INTO field_provenance(work_id, field, source, fetched_at)
-      SELECT @survivor, field, source, fetched_at FROM field_provenance WHERE work_id = @dup AND
-        (field != 'snippet' OR EXISTS (SELECT 1 FROM works WHERE id = @survivor AND COALESCE(snippet, '') = ''))`);
-    const clearSnippetSource = db.prepare(clearSnippetSourceSql);
+      SELECT @survivor, field, source, fetched_at FROM field_provenance WHERE work_id=@dup AND
+        (field NOT IN ('title','abstract','snippet') OR field IN (${incoming}))`);
+    const forgetMerged = db.prepare('DELETE FROM field_provenance WHERE work_id=?');
     const dropFts = db.prepare('DELETE FROM works_fts WHERE work_id = ?');
     const rebuildFts = db.prepare(`INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
       SELECT w.id, w.title, w.abstract, w.snippet, COALESCE(f.content, '') FROM works w
@@ -330,8 +335,9 @@ function createResearchDb(options) {
         list.slice().sort()[0];
       list.forEach(function (dup) {
         if (dup === survivor) return;
+        forgetOld.run({ survivor, dup });
         moveProvenance.run({ survivor, dup });
-        clearSnippetSource.run(dup);
+        forgetMerged.run(dup);
         absorb.run(survivor, dup);
         moveExts.run(survivor, dup);
         moveFulltext.run(survivor, dup);
@@ -395,7 +401,10 @@ function createResearchDb(options) {
       sourceName: row.source_name || '',
       abstract: row.abstract || '',
       snippet: row.snippet || '',
-      ...(row.snippet && row.snippet_provider ? { evidenceProviders: { snippet: row.snippet_provider } } : {}),
+      ...(row.snippet_provider || row.abstract_provider ? { evidenceProviders: {
+        ...(row.snippet && row.snippet_provider ? { snippet: row.snippet_provider } : {}),
+        ...(row.abstract && row.abstract_provider ? { abstract: row.abstract_provider } : {})
+      } } : {}),
       pageUrl: row.page_url || '',
       lang: row.lang || '',
       citedBy: Number(row.cited_by) || 0,
@@ -519,9 +528,8 @@ function createResearchDb(options) {
   function prepareWorkBatch() {
     return {
       lookup: prepareIdentityLookup(works), upsert: works.prepare(upsertWorkSql),
-      putSnippetSource: works.prepare(`INSERT OR REPLACE INTO field_provenance(work_id, field, source, fetched_at)
-        VALUES(?, 'snippet', ?, ?)`),
-      clearSnippetSource: works.prepare(clearSnippetSourceSql),
+      putSource: works.prepare('INSERT OR REPLACE INTO field_provenance(work_id,field,source,fetched_at) VALUES(?,?,?,?)'),
+      clearSource: works.prepare('DELETE FROM field_provenance WHERE work_id=? AND field=?'),
       ftsDelete: works.prepare('DELETE FROM works_fts WHERE work_id = ?'),
       ftsInsert: works.prepare(`INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
         VALUES(?, ?, ?, ?, COALESCE((SELECT content FROM works_fulltext WHERE work_id = ?), ''))`),
@@ -595,13 +603,16 @@ function createResearchDb(options) {
     key.previous = batch.lookup.work.get(key.id);
   }
 
-  /** 按实际写入的片段保留或清除字段来源。 */
-  function saveSnippetSource(batch, columns, previous, provider) {
-    if (!columns.snippet) return;
-    if (typeof provider === 'string' && provider.trim()) {
-      batch.putSnippetSource.run(columns.id, provider.trim(), columns.now);
-    } else if (columns.snippet !== previous?.snippet) {
-      batch.clearSnippetSource.run(columns.id);
+  /** 只为实际采用的摘要或片段写入来源。 */
+  function saveEvidenceSources(batch, columns, previous, input) {
+    for (const field of ['abstract', 'snippet']) {
+      if (!columns[field]) continue;
+      const provider = input.evidenceProviders?.[field];
+      if (typeof provider === 'string' && provider.trim() && String(input[field] || '').startsWith(columns[field])) {
+        batch.putSource.run(columns.id, field, provider.trim(), columns.now);
+      } else if (columns[field] !== previous?.[field]) {
+        batch.clearSource.run(columns.id, field);
+      }
     }
   }
 
@@ -613,7 +624,7 @@ function createResearchDb(options) {
     const draft = preferredMetadata(key.row, key.previous, !!(options.discovery || redirected));
     const columns = workToColumns({ ...draft, id: key.id });
     batch.upsert.run(columns);
-    saveSnippetSource(batch, columns, key.previous, draft.evidenceProviders?.snippet);
+    saveEvidenceSources(batch, columns, key.previous, key.row);
     syncWorkIndexes(batch, key.id, key.previous);
     saveWorkAliases(batch, key, options);
     if (redirected) batch.redirects[key.requested] = key.id;
@@ -770,9 +781,10 @@ function createResearchDb(options) {
     if (!list.length) return [];
     const resolved = resolveWorkIds(list);
     const placeholders = resolved.map(function () { return '?'; }).join(',');
-    const stmt = works.prepare(`SELECT works.*, p.source AS snippet_provider,
+    const stmt = works.prepare(`SELECT works.*, p.source AS snippet_provider, a.source AS abstract_provider,
       (SELECT chars FROM works_fulltext f WHERE f.work_id = works.id) AS fulltext_chars FROM works
-      LEFT JOIN field_provenance p ON p.work_id = works.id AND p.field = 'snippet' WHERE works.id IN (${placeholders})`);
+      LEFT JOIN field_provenance p ON p.work_id = works.id AND p.field = 'snippet'
+      LEFT JOIN field_provenance a ON a.work_id = works.id AND a.field = 'abstract' WHERE works.id IN (${placeholders})`);
     const rows = stmt.all(...resolved);
     const byWork = new Map();
     const kinds = Object.keys(nativeNames);

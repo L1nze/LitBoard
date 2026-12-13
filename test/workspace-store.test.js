@@ -288,7 +288,7 @@ test('彻底清除带笔记的文献后连续保存均落库（内存投影漂�
   assert.ok(saved.papers.find(function (p) { return p.id === 'p2'; }).deletedAt);
 });
 
-test('写后校验失败后锚点推进到库端真实签名，下一次保存可自愈', async function () {
+test('写后校验失败保留已知基线，下一次保存可重试', async function () {
   const state = { papers: [], notes: [], folders: [], folderTombstones: [], savedSearches: [],
     savedSearchTombstones: [], tagColors: {}, tagColorRecords: [] };
   const model = makeModel();
@@ -314,7 +314,8 @@ test('写后校验失败后锚点推进到库端真实签名，下一次保存�
   assert.equal(await store.save(true), false); // 第一次校验失败：报错但不死锁
   assert.equal(toasts.length, 1);
   sabotage = false;
-  assert.equal(await store.save(true), true); // 锚点已推进到库端真实签名，自愈
+  assert.equal(store.getBase().papers.p1.title, 'base');
+  assert.equal(await store.save(true), true);
   assert.equal(toasts.length, 1);
 });
 
@@ -398,9 +399,10 @@ test('maxWait 到期强制落库（持续编辑不会无限推迟）', async fun
   // trailing 极长（永不因静默触发），只靠 maxWait
   const store = debounceStore(state, desktop, model, { saveDebounceMs: 60000, saveMaxWaitMs: 100 });
   await store.load();
+  state.papers[0].title = 'pending';
   const saved = store.save();
   await new Promise(function (r) { setTimeout(r, 250); });
-  assert.equal(calls.length, 1, 'maxWait 到期即落库');
+  assert.deepEqual(calls, ['pending'], 'maxWait 到期即落库');
   assert.equal(await saved, true);
 });
 
@@ -438,7 +440,7 @@ test('applyIncoming 立即落库，不受去抖窗口影响', async function () 
   assert.equal(await store.waitForIdle(), true);
 });
 
-test('persistDesktop 携带 nextSignatures，主进程直传签名与本地重算逐实体一致', async function (t) {
+test('增量保存的数据库回执与本地签名一致，未编辑文献不参与往返', async function (t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'litboard-store-sigpass-'));
   const db = createLibraryDb(dir);
   await db.open();
@@ -446,16 +448,14 @@ test('persistDesktop 携带 nextSignatures，主进程直传签名与本地重�
   db.replaceState({ papers: [{ id: 'p1', title: 'One' }, { id: 'p2', title: 'Two' }], folders: [{ id: 'f1', name: 'F' }] });
   const state = { papers: [], notes: [], folders: [], folderTombstones: [], savedSearches: [],
     savedSearchTombstones: [], tagColors: {}, tagColorRecords: [] };
-  let seen = null;
+  let seen = null, reply;
   const desktop = {
     loadLibrary: function () { return Promise.resolve(db.loadState()); },
     saveLibrary: function (value, base) {
       seen = value;
-      // 与 ipc/library.js 相同的转发口径（preload 只透传 workspace/base）
-      return Promise.resolve(db.saveState(Object.assign({}, value, {
-        baseSignatures: base,
-        nextSignatures: value.nextSignatures || null
-      })));
+      assert.deepEqual(Object.keys(base.papers), ['p1']);
+      reply = db.saveState({...value, baseSignatures:base});
+      return Promise.resolve(reply);
     }
   };
   const store = createStore({
@@ -467,15 +467,14 @@ test('persistDesktop 携带 nextSignatures，主进程直传签名与本地重�
   await store.load();
   state.papers[0].title = 'One Edited';
   assert.equal(await store.save(true), true);
-  assert.ok(seen && seen.nextSignatures, 'payload 必须捎带 nextSignatures');
-  // 直传值与「主进程口径的本地重算」逐实体一致（对同一 payload 重新 normalize+签名）
+  assert.equal(seen.nextSignatures, undefined);
   const recomputed = LitModel.workspaceSignatures(LitModel.normalizeWorkspace(seen));
   for (const collection of ['papers', 'notes', 'folders', 'savedSearches', 'tagColorRecords']) {
-    assert.deepEqual(seen.nextSignatures[collection], recomputed[collection], collection + ' 直传签名与重算一致');
+    assert.deepEqual(reply.signatures[collection], recomputed[collection]);
   }
   const reloaded = db.loadState();
   assert.equal(reloaded.papers.find(function (p) { return p.id === 'p1'; }).title, 'One Edited');
-  // 干净实体（p2 未动）的直传签名与库端 loadState 重算一致
-  const fromDb = LitModel.workspaceSignatures(reloaded);
-  assert.equal(seen.nextSignatures.papers.p2, fromDb.papers.p2);
+  assert.equal(seen.delta, true);
+  assert.deepEqual(Object.keys(reply.signatures.papers), ['p1']);
+  assert.equal(store.getBase().papers.p2.title, 'Two');
 });

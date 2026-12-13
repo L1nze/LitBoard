@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../js/app.js'), 'utf8');
 const start = source.indexOf('    // 拖动表格行到左侧文件夹归类');
-const end = source.indexOf('    // 补全 / 导出菜单', start);
+const end = source.indexOf('\n  }', start);
 assert.ok(start >= 0 && end > start);
 
 function harness() {

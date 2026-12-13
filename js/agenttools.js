@@ -331,7 +331,7 @@
       name: 'search_papers',
       network: true,
       def: function () {
-        return schema('search_papers', '联网检索文献并存入调研库。默认查 OpenAlex、Crossref、arXiv、PubMed 和 Europe PMC 预印本，检索词含汉字时加查知网和万方。显式 sources 限定检索和补全的渠道。foundIn 为本次命中来源，type 为文献类型，snippet 为列表片段。按 routes 的 status 和 coverage 报告已扫范围。默认检索遇到 verification_required 时可指定该源重试，在来源窗口完成人工验证。', {
+        return schema('search_papers', '联网检索文献并存入调研库。默认查 OpenAlex、Crossref、arXiv、PubMed 和 Europe PMC 预印本，检索词含汉字时加查知网和万方。显式 sources 限定检索和补全的渠道。foundIn 为本次命中来源，type 为文献类型，snippet 为列表片段。按 routes 的 status 和 coverage 报告已扫范围。retrySources 只列出失败或中断的来源，按需用作 sources 单独重试。默认检索遇到 verification_required 时可指定该源重试，在来源窗口完成人工验证。', {
           query: { type: 'string', description: '关键词、标题或供 OpenAlex 语义检索的自然语言段落' },
           yearFrom: yearFromNetProp, yearTo: yearToProp,
           limit: { type: 'integer', minimum: 1, maximum: MAX_ITEMS, description: '每源取回条数上限，默认 20。合并结果受单次展示预算限制。' },
@@ -365,7 +365,7 @@
       name: 'get_research_work',
       parallel: true, // 可与其它本地只读工具并发执行
       def: function () {
-        return schema('get_research_work', '用 workId 读取调研库已保存的元数据、来源链接及国内来源原生编号（cnkiId、wanfangId、cqvipId、pubscholarId）。abstract 为来源摘要，最多 2000 字符。snippet.text 为检索片段或来源概述，snippet.source 标明片段类型，provider 为已知提供方。接受 W 开头的 OpenAlex ID 和 local: 开头的本地身份。', {
+        return schema('get_research_work', '用 workId 读取调研库已保存的元数据、来源链接、摘要来源 abstractProvider 和国内来源原生编号（cnkiId、wanfangId、cqvipId、pubscholarId）。abstract 为来源摘要，最多 2000 字符。snippet.text 为检索片段或来源概述，snippet.source 标明片段类型，provider 为已知提供方。接受 W 开头的 OpenAlex ID 和 local: 开头的本地身份。', {
                 workId: { type: 'string', description: '检索结果中的完整 workId，例如 W123 或 local:abc' }
               }, ['workId']);
       },
@@ -842,6 +842,7 @@
         if (!desktop.researchSearchSemanticscholar) return '当前环境不支持 Semantic Scholar 检索';
         var scYearFrom = netYearFrom(a);
         var sc = await desktop.researchSearchSemanticscholar({
+          sessionId: context.sessionId, turnId: context.turnId,
           query: String(a.query || ''),
           yearFrom: scYearFrom,
           yearTo: Number(a.yearTo) || null,
@@ -879,6 +880,7 @@
         if (!desktop.researchSearchCrossref) return '当前环境不支持 Crossref 检索';
         var crYearFrom = netYearFrom(a);
         var cr = await desktop.researchSearchCrossref({
+          sessionId: context.sessionId, turnId: context.turnId,
           query: String(a.query || ''),
           yearFrom: crYearFrom,
           yearTo: Number(a.yearTo) || null,
@@ -913,6 +915,7 @@
         var desktop = env.desktop;
         var scpYearFrom = netYearFrom(a);
         var scp = await desktop.researchSearchScopus({
+          sessionId: context.sessionId, turnId: context.turnId,
           query: String(a.query || ''),
           yearFrom: scpYearFrom,
           yearTo: Number(a.yearTo) || null,

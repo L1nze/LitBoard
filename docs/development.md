@@ -32,7 +32,7 @@ ZCode 等客户端通过 `node scripts/mcp-server.js` 连接 stdio，CLI 示例�
 
 全文结果中的 `coverage` 给出索引行数和可索引附件数。顶层 `truncated=true` 表示仍有候选页未经核验，此时 `totalIsExact=false`，零命中也可能漏检。每次对前 24 个命中各取最多 3 个片段，`snippetStatus` 说明片段是否完整。遇到 `group_limit` 可传该命中的 `offset` 重查，其余命中页可按 `locations` 回读。
 
-响应按序列化后的 UTF-8 字节数分段。按同一库状态续取，字符游标使用服务端返回的 UTF-16 偏移。
+单篇详情按 ID 或引文键读取关联笔记，旧数据缺键时回退到完整目录。列表和导出按 SQLite `data_version` 更新只读缓存。响应按序列化后的 UTF-8 字节数分段。按同一库状态续取，字符游标使用服务端返回的 UTF-16 偏移。
 
 ## 实现边界
 
@@ -46,7 +46,7 @@ ZCode 等客户端通过 `node scripts/mcp-server.js` 连接 stdio，CLI 示例�
 ## 验证
 
 - 开发和测试使用隔离目录，真实数据目录 `%APPDATA%\LitBoard` 不用于验证。
-- UI 结构改动同步更新 `electron/main.js` 冒烟断言；生命周期改动运行关闭、重启冒烟。
+- UI 结构改动同步更新 `electron/smoke/` 中的冒烟断言；生命周期改动运行关闭、重启冒烟。
 - 标准冒烟可用 `LITBOARD_SMOKE_PDF` / `LITBOARD_SMOKE_EPUB` 指定样本，`LITBOARD_SMOKE_SHOT` 指定截图，`LITBOARD_SMOKE_SCALE` 指定缩放。
 - 手动启动冒烟时同时设置 `LITBOARD_SMOKE_TEST=1`、`LITBOARD_SMOKE_RESULT`，并传 `--user-data-dir=<隔离目录>`。
 - 文档修改检查链接、路径、命令与事实来源；产品代码提交前运行全量测试和 lint。
