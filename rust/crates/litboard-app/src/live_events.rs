@@ -1,13 +1,15 @@
-//! 后台集成事件消费：处理浏览器扩展入库/挂 PDF 与后台元数据检索/批量补全增量落盘。
+//! 后台集成事件消费：处理浏览器扩展入库、批量补全增量落盘、OA PDF 挂接与 GitHub Release 更新回显。
 
 use crate::actions_library::now_millis;
 use crate::live_bridge::{BridgeEvent, apply_pdf_to_paper};
 use crate::live_enrich::{EnrichEvent, EnrichedMetadata, merge_enriched_into_paper};
+use crate::live_oa_pdf::DownloadedPdf;
 use crate::state::AppState;
 use litboard_model::normalize_paper;
+use litboard_platform::UpdateStatus;
 
 impl AppState {
-    /// 轮询浏览器扩展桥与后台批量补全通道，将新文献与补丁持久化并返回待弹 Toast。
+    /// 轮询浏览器扩展桥、后台批量补全与在线更新通道，持久化变更并返回待弹 Toast。
     pub fn poll_background_integrations(&mut self) -> Vec<String> {
         let mut toasts = Vec::new();
         for ev in self.integrations.bridge.drain_events() {
@@ -15,6 +17,9 @@ impl AppState {
         }
         for ev in self.integrations.enrich.drain_events() {
             self.apply_enrich_event(ev, &mut toasts);
+        }
+        for st in self.integrations.updater.drain_statuses() {
+            self.apply_update_status(st, &mut toasts);
         }
         self.view.integrations.bridge = self.integrations.bridge.to_view_state();
         toasts
@@ -40,7 +45,7 @@ impl AppState {
         }
     }
 
-    /// 消费单条后台元数据检索或批量补全事件。
+    /// 消费单条后台元数据检索、批量补全或 OA PDF 下载事件。
     fn apply_enrich_event(&mut self, ev: EnrichEvent, toasts: &mut Vec<String>) {
         match ev {
             EnrichEvent::SingleLookup(Ok(m)) => self.apply_single_lookup_ok(m, toasts),
@@ -59,6 +64,60 @@ impl AppState {
             EnrichEvent::BatchFinished { done, total, updated, cancelled } => {
                 self.finish_batch_enrich(done, total, updated, cancelled, toasts);
             }
+            EnrichEvent::OaPdfFetched { paper_id, result } => {
+                self.apply_oa_pdf_result(&paper_id, result, toasts);
+            }
+        }
+    }
+
+    /// 消费后台 GitHub Releases 更新检查状态并更新顶栏与手动下载链接。
+    fn apply_update_status(&mut self, status: UpdateStatus, toasts: &mut Vec<String>) {
+        self.update_status = status.clone();
+        match status {
+            UpdateStatus::UpToDate { current_version } => {
+                self.view.integrations.update_release_url = None;
+                self.view.update_status_text = format!("已是最新 ({current_version})");
+                toasts.push(self.view.update_status_text.clone());
+            }
+            UpdateStatus::Available { version, release_url } => {
+                self.view.integrations.update_release_url = Some(release_url);
+                self.view.update_status_text = format!("发现新版 {version}");
+                toasts.push(format!("发现新版本 {version}，可点击顶栏链接手动下载"));
+            }
+            UpdateStatus::Error(err) => {
+                self.view.integrations.update_release_url = None;
+                self.view.update_status_text = format!("检查失败：{err}");
+                toasts.push(self.view.update_status_text.clone());
+            }
+            UpdateStatus::Checking => {
+                self.view.update_status_text = "正在检查更新…".into();
+            }
+            UpdateStatus::Idle => {
+                self.view.update_status_text = "v0.2.0".into();
+            }
+        }
+    }
+
+    /// 将开放获取 PDF 下载结果挂载为本地附件并增量落盘 SQLite。
+    fn apply_oa_pdf_result(
+        &mut self,
+        paper_id: &str,
+        result: Result<DownloadedPdf, String>,
+        toasts: &mut Vec<String>,
+    ) {
+        if self.view.integrations.enrich.pdf_fetching_id.as_deref() == Some(paper_id) {
+            self.view.integrations.enrich.pdf_fetching_id = None;
+        }
+        match result {
+            Ok(pdf) => {
+                if let Some(mut p) = self.workspace_ref().papers.iter().find(|p| p.id.as_str() == paper_id).cloned() {
+                    let path_str = pdf.path.to_string_lossy().into_owned();
+                    apply_pdf_to_paper(&mut p, &pdf.file_name, &path_str);
+                    self.upsert_paper_and_persist(p);
+                    toasts.push(format!("已下载并挂载 OA PDF：{}（{} KB）", pdf.file_name, pdf.bytes_len.div_ceil(1024)));
+                }
+            }
+            Err(err) => toasts.push(format!("获取 PDF 失败：{err}")),
         }
     }
 
@@ -83,11 +142,7 @@ impl AppState {
         journal_rank: Option<litboard_model::JournalRankSnapshot>,
     ) {
         self.integrations.enrich.mark_attempted(paper_id);
-        let Some(mut p) =
-            self.workspace_ref().papers.iter().find(|p| p.id.as_str() == paper_id).cloned()
-        else {
-            return;
-        };
+        let Some(mut p) = self.workspace_ref().papers.iter().find(|p| p.id.as_str() == paper_id).cloned() else { return };
         let mut changed = merge_enriched_into_paper(&mut p, meta);
         if let Some(rank) = journal_rank {
             p.journal_rank = Some(rank);
@@ -101,27 +156,16 @@ impl AppState {
         }
     }
 
-    /// 刷新顶栏批量补全进度计数。
     fn update_enrich_progress(&mut self, done: usize, total: usize, updated: usize) {
         self.view.integrations.enrich.done = done;
         self.view.integrations.enrich.total = total;
         self.view.integrations.enrich.updated = updated;
     }
 
-    /// 结束或中断批量补全并输出断点保留提示。
-    fn finish_batch_enrich(
-        &mut self,
-        done: usize,
-        total: usize,
-        updated: usize,
-        cancelled: bool,
-        toasts: &mut Vec<String>,
-    ) {
+    fn finish_batch_enrich(&mut self, done: usize, total: usize, updated: usize, cancelled: bool, toasts: &mut Vec<String>) {
         self.view.integrations.enrich.running = false;
         self.update_enrich_progress(done, total, updated);
-        if !cancelled {
-            self.integrations.enrich.reset_checkpoint();
-        }
+        if !cancelled { self.integrations.enrich.reset_checkpoint(); }
         let msg = if cancelled {
             format!("已中断批量补全（已完成 {done}/{total}，保留 {updated} 篇结果，下次将断点续跑）")
         } else {

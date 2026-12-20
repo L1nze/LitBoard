@@ -33,10 +33,21 @@ pub(crate) fn render_topbar(
         });
 }
 
-/// 渲染版本号与检查更新按钮（移除品牌图标与名称，常态无框无底色）。
+/// 渲染版本号、检查更新与发现新版时的手动下载入口（常态无框无底色）。
 fn render_brand_group(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
     ui.text("v0.2").text_sm().muted();
-    if ui
+    if let Some(url) = &state.integrations.update_release_url {
+        if ui
+            .button(&state.update_status_text)
+            .icon(IconName::ExternalLink)
+            .outline()
+            .small()
+            .tooltip(format!("打开 GitHub Release 下载页：{url}"))
+            .clicked()
+        {
+            actions.push(UiAction::Integration(IntegrationAction::OpenUpdateReleaseUrl));
+        }
+    } else if ui
         .button("检查更新")
         .icon(IconName::Refresh)
         .ghost()
