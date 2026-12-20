@@ -64,6 +64,22 @@ pub struct SnapshotManifest {
     pub assets: Vec<SnapshotAssetEntry>,
 }
 
+/// 生成同毫秒内不碰撞的唯一快照 ID。
+fn unique_snapshot_id(snap_dir: &Path, stamp: i64) -> String {
+    let base = format!("snap-{stamp}");
+    if !snap_dir.join(&base).exists() && !snap_dir.join(format!(".staging-{base}")).exists() {
+        return base;
+    }
+    let mut seq = 1usize;
+    loop {
+        let candidate = format!("{base}-{seq:03}");
+        if !snap_dir.join(&candidate).exists() && !snap_dir.join(format!(".staging-{candidate}")).exists() {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
 /// 创建完整快照（staging 临时目录校验 → 原子改名发布 → 按 `keep_limit` 轮换与对象回收）。
 pub fn create_snapshot(
     db: &LibraryDb,
@@ -78,12 +94,11 @@ pub fn create_snapshot(
     fs::create_dir_all(&obj_root).map_err(|e| e.to_string())?;
 
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let snap_id = format!("snap-{stamp}");
+    let snap_id = unique_snapshot_id(&snap_dir, stamp);
     let staging = snap_dir.join(format!(".staging-{snap_id}"));
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
 
-    let result = build_staging_snapshot(db, &staging, &obj_root, &snap_id, stamp);
-    let manifest = match result {
+    let manifest = match build_staging_snapshot(db, &staging, &obj_root, &snap_id, stamp) {
         Ok(m) => m,
         Err(err) => {
             let _ = fs::remove_dir_all(&staging);
@@ -134,7 +149,7 @@ fn build_staging_snapshot(
     Ok(manifest)
 }
 
-/// 仅读 manifest 列出已有快照（按时间降序，避免列表时全盘深检）。
+/// 仅读 manifest 列出已有快照（按时间与快照 ID 稳定降序，避免同毫秒乱序）。
 pub fn list_snapshots(backup_root: &Path) -> Result<Vec<SnapshotManifest>, String> {
     let snap_dir = backup_root.join("snapshots");
     if !snap_dir.exists() {
@@ -154,7 +169,7 @@ pub fn list_snapshots(backup_root: &Path) -> Result<Vec<SnapshotManifest>, Strin
             list.push(m);
         }
     }
-    list.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.snapshot_id.cmp(&a.snapshot_id)));
     Ok(list)
 }
 
@@ -200,7 +215,23 @@ pub fn verify_snapshot(backup_root: &Path, snapshot_id: &str) -> Result<Snapshot
     Ok(manifest)
 }
 
-/// 恢复指定快照：深度校验 → 原库及 WAL/SHM 改名 `*.corrupt-*` 保留 → 还原库与受管资产。
+/// 为 `.corrupt-*` 归档生成不碰撞的时间戳标记，避免同毫秒恢复冲突。
+fn unique_corrupt_tag(target_library_dir: &Path) -> String {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let mut seq = 0usize;
+    loop {
+        let tag = if seq == 0 { stamp.to_string() } else { format!("{stamp}-{seq}") };
+        let collision = ["", "-wal", "-shm"]
+            .iter()
+            .any(|s| target_library_dir.join(format!("litboard.sqlite.corrupt-{tag}{s}")).exists());
+        if !collision {
+            return tag;
+        }
+        seq += 1;
+    }
+}
+
+/// 恢复指定快照：深度校验 → 临时解压核验 → 原库及 WAL/SHM 改名 `*.corrupt-*` → 原子切换与资产还原。
 pub fn restore_snapshot(
     backup_root: &Path,
     snapshot_id: &str,
@@ -210,30 +241,49 @@ pub fn restore_snapshot(
     let manifest = verify_snapshot(backup_root, snapshot_id)?;
     fs::create_dir_all(target_library_dir).map_err(|e| e.to_string())?;
     let db_file = target_library_dir.join("litboard.sqlite");
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let gz_path = backup_root.join("snapshots").join(snapshot_id).join(&manifest.database.file);
+    let tmp_db = target_library_dir.join(".restore-tmp.sqlite");
+    gunzip_file(&gz_path, &tmp_db)?;
+    if !quick_check_healthy(&tmp_db) {
+        let _ = fs::remove_file(&tmp_db);
+        return Err("restored sqlite failed quick_check".into());
+    }
+    let tag = unique_corrupt_tag(target_library_dir);
     for suffix in ["", "-wal", "-shm"] {
         let existing = target_library_dir.join(format!("litboard.sqlite{suffix}"));
         if existing.exists() {
-            let preserved = target_library_dir.join(format!("litboard.sqlite.corrupt-{stamp}{suffix}"));
+            let preserved = target_library_dir.join(format!("litboard.sqlite.corrupt-{tag}{suffix}"));
             fs::rename(&existing, &preserved).map_err(|e| e.to_string())?;
         }
     }
-    let gz_path = backup_root.join("snapshots").join(snapshot_id).join(&manifest.database.file);
-    gunzip_file(&gz_path, &db_file)?;
-    let restored_dir = target_config_dir.join("restored-assets").join(snapshot_id);
-    if !manifest.assets.is_empty() {
-        fs::create_dir_all(&restored_dir).map_err(|e| e.to_string())?;
-        for asset in &manifest.assets {
-            let safe_name = Path::new(&asset.name)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or("asset.bin");
-            let src = backup_root.join(&asset.archive_path);
-            fs::copy(&src, restored_dir.join(safe_name)).map_err(|e| e.to_string())?;
-        }
-    }
+    fs::rename(&tmp_db, &db_file).map_err(|e| e.to_string())?;
+    restore_manifest_assets(backup_root, snapshot_id, &manifest.assets, target_config_dir)?;
     Ok(db_file)
+}
+
+/// 还原快照资产到 `restored-assets/<snapshot_id>/`（同名异哈希自动带 `item_id` 防覆盖）。
+fn restore_manifest_assets(
+    backup_root: &Path,
+    snapshot_id: &str,
+    assets: &[SnapshotAssetEntry],
+    target_config_dir: &Path,
+) -> Result<(), String> {
+    if assets.is_empty() {
+        return Ok(());
+    }
+    let restored_dir = target_config_dir.join("restored-assets").join(snapshot_id);
+    fs::create_dir_all(&restored_dir).map_err(|e| e.to_string())?;
+    for asset in assets {
+        let safe_name = Path::new(&asset.name)
+            .file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("asset.bin");
+        let src = backup_root.join(&asset.archive_path);
+        let mut dst = restored_dir.join(safe_name);
+        if dst.exists() && sha256_file(&dst).map(|(h, _)| h != asset.hash).unwrap_or(true) {
+            dst = restored_dir.join(format!("{}-{safe_name}", asset.item_id));
+        }
+        fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// 按保留份数上限清理旧快照并回收不再被引用的对象仓文件。

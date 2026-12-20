@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+mod delta;
 pub mod migrate;
 mod read;
 mod write;
 
-use litboard_core::{SaveVerdict, WorkspaceSignatures, decide_entity_save, workspace_signatures};
+use delta::apply_delta_tx;
+use litboard_core::{WorkspaceSignatures, workspace_signatures};
 use litboard_model::{WorkspaceSnapshot, normalize_workspace};
 use migrate::migrate_schema;
 use read::{
@@ -20,18 +22,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use write::{
-    delete_paper_cascade, write_folder, write_note, write_paper, write_saved_search,
-    write_tag_color,
+    apply_incremental, delete_paper_cascade, write_folder, write_note, write_paper,
+    write_saved_search, write_tag_color,
 };
 
+pub use delta::WorkspaceDelta;
 pub use migrate::DB_VERSION;
 pub use read::quick_check_healthy;
 
-/// 数据库错误（损坏错误带 `LITBOARD_DB_CORRUPT` 标记，严格 fail-closed）。
+/// 数据库错误（损坏错误带 `LITBOARD_DB_CORRUPT`，并发冲突带 `LITBOARD_CONFLICT`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
     /// 检测到损坏或孤儿 WAL，拒绝覆盖或建空库。
     Corrupt(String),
+    /// 检测到并发保存冲突，拒绝覆盖对端提交。
+    Conflict(Vec<SaveConflict>),
     /// 常规 SQLite 或 IO 错误。
     Io(String),
 }
@@ -40,6 +45,10 @@ impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Corrupt(msg) => write!(f, "LITBOARD_DB_CORRUPT: {msg}"),
+            Self::Conflict(items) => {
+                let list: Vec<String> = items.iter().map(|c| format!("{}:{}", c.collection, c.id)).collect();
+                write!(f, "LITBOARD_CONFLICT: {}", list.join(", "))
+            }
             Self::Io(msg) => write!(f, "db error: {msg}"),
         }
     }
@@ -57,7 +66,7 @@ pub struct SaveConflict {
 }
 
 /// 增量保存回执。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SaveReceipt {
     /// 本次写入文献数。
     pub papers_written: usize,
@@ -71,8 +80,20 @@ pub struct SaveReceipt {
     pub tag_colors_written: usize,
     /// 检测到的并发冲突列表。
     pub conflicts: Vec<SaveConflict>,
-    /// 提交后的最新全库签名表。
+    /// 提交后的最新签名表（全量保存返回全集，delta 保存返回本次写入子集）。
     pub signatures: WorkspaceSignatures,
+}
+
+impl SaveReceipt {
+    /// 若本次保存检测到并发冲突，返回标准化错误码 `LITBOARD_CONFLICT`。
+    pub fn error_code(&self) -> Option<&'static str> {
+        (!self.conflicts.is_empty()).then_some("LITBOARD_CONFLICT")
+    }
+
+    /// 在存在并发冲突时将回执转为 `DbError::Conflict`（`LITBOARD_CONFLICT`）。
+    pub fn into_result(self) -> Result<Self, DbError> {
+        if self.conflicts.is_empty() { Ok(self) } else { Err(DbError::Conflict(self.conflicts)) }
+    }
 }
 
 /// LitBoard 主 SQLite 数据库句柄（结合 `PRAGMA data_version` 校验跨连接并发变更）。
@@ -80,6 +101,7 @@ pub struct LibraryDb {
     path: PathBuf,
     conn: Connection,
     signatures_cache: Option<(i64, WorkspaceSignatures)>,
+    commit_revision: u64,
 }
 
 impl LibraryDb {
@@ -98,12 +120,22 @@ impl LibraryDb {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
             .map_err(|e| DbError::Corrupt(e.to_string()))?;
         migrate_schema(&conn, &file).map_err(DbError::Corrupt)?;
-        Ok(Self { path: file, conn, signatures_cache: None })
+        Ok(Self { path: file, conn, signatures_cache: None, commit_revision: 0 })
     }
 
     /// 返回主库磁盘路径。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 返回当前连接的 `PRAGMA data_version`（跨连接提交后自动递增）。
+    pub fn data_version(&self) -> Result<i64, DbError> {
+        read_data_version(&self.conn)
+    }
+
+    /// 返回本句柄累计提交版本号（供外部缓存失效联动）。
+    pub fn commit_revision(&self) -> u64 {
+        self.commit_revision
     }
 
     /// 读取并归一化完整工作区快照（损坏 JSON 严格 fail-closed）。
@@ -119,33 +151,54 @@ impl LibraryDb {
         }))
     }
 
-    /// 实体级增量保存（带 `baseSignatures` 并发冲突检测，跨连接写入时自动刷新签名基线）。
+    /// 在同一读快照内加载工作区并预热签名缓存，避免首次增量保存二次全库扫描。
+    pub fn load_state_with_signatures(&mut self) -> Result<(WorkspaceSnapshot, WorkspaceSignatures), DbError> {
+        self.conn.execute_batch("BEGIN DEFERRED").map_err(|e| DbError::Io(e.to_string()))?;
+        let step = (|| {
+            let ws = self.load_state()?;
+            let ver = read_data_version(&self.conn)?;
+            Ok((ws, ver))
+        })();
+        match step {
+            Ok((ws, ver)) => {
+                let _ = self.conn.execute_batch("COMMIT");
+                let sigs = workspace_signatures(&ws);
+                self.signatures_cache = Some((ver, sigs.clone()));
+                Ok((ws, sigs))
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// 实体级增量保存（先取 `BEGIN IMMEDIATE` 再检 `data_version`，杜绝跨连接 TOCTOU 竞态）。
     pub fn save_state(
         &mut self,
         incoming: WorkspaceSnapshot,
         base: Option<&WorkspaceSignatures>,
     ) -> Result<SaveReceipt, DbError> {
         let ws = normalize_workspace(incoming);
-        let data_ver = read_data_version(&self.conn)?;
-        let current = match &self.signatures_cache {
-            Some((cached_ver, sigs)) if *cached_ver == data_ver => sigs.clone(),
-            _ => workspace_signatures(&self.load_state()?),
-        };
         let next = workspace_signatures(&ws);
-        let mut result_sigs = current.clone();
         let now = now_ms();
-        let mut rcpt = SaveReceipt {
-            papers_written: 0, notes_written: 0, folders_written: 0,
-            searches_written: 0, tag_colors_written: 0, conflicts: Vec::new(),
-            signatures: WorkspaceSignatures::default(),
-        };
+        let mut rcpt = SaveReceipt::default();
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| DbError::Io(e.to_string()))?;
-        let res = self.apply_incremental(&ws, base, &current, &next, &mut result_sigs, &mut rcpt, now);
+        let res = (|| -> Result<(i64, WorkspaceSignatures), DbError> {
+            let tx_ver = read_data_version(&self.conn)?;
+            let current = match &self.signatures_cache {
+                Some((v, sigs)) if *v == tx_ver => sigs.clone(),
+                _ => workspace_signatures(&self.load_state()?),
+            };
+            let mut result_sigs = current.clone();
+            apply_incremental(&self.conn, &ws, base, &current, &next, &mut result_sigs, &mut rcpt, now)?;
+            Ok((tx_ver, result_sigs))
+        })();
         match res {
-            Ok(()) => {
+            Ok((tx_ver, result_sigs)) => {
                 self.conn.execute_batch("COMMIT").map_err(|e| DbError::Io(e.to_string()))?;
-                let new_ver = read_data_version(&self.conn)?;
-                self.signatures_cache = Some((new_ver, result_sigs.clone()));
+                self.commit_revision += 1;
+                self.signatures_cache = Some((tx_ver, result_sigs.clone()));
                 rcpt.signatures = result_sigs;
                 Ok(rcpt)
             }
@@ -156,56 +209,37 @@ impl LibraryDb {
         }
     }
 
-    /// 在事务内逐集合裁决并写入差异实体。
-    #[allow(clippy::too_many_arguments)]
-    fn apply_incremental(&self, ws: &WorkspaceSnapshot, base: Option<&WorkspaceSignatures>, current: &WorkspaceSignatures, next: &WorkspaceSignatures, result_sigs: &mut WorkspaceSignatures, rcpt: &mut SaveReceipt, now: i64) -> Result<(), DbError> {
-        for p in &ws.papers {
-            let k = p.id.as_str();
-            let sig = &next.papers[k];
-            match decide_entity_save(base.and_then(|b| b.papers.get(k)).map(String::as_str), current.papers.get(k).map(String::as_str), sig) {
-                SaveVerdict::Skip => {}
-                SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "papers", id: k.to_owned() }),
-                SaveVerdict::Write => { write_paper(&self.conn, p, now).map_err(DbError::Io)?; result_sigs.papers.insert(k.to_owned(), sig.clone()); rcpt.papers_written += 1; }
+    /// 按变更实体集合执行 O(|delta|) 增量保存与跨连接冲突检测。
+    pub fn save_delta(
+        &mut self,
+        delta: &WorkspaceDelta,
+        base: Option<&WorkspaceSignatures>,
+    ) -> Result<SaveReceipt, DbError> {
+        if delta.is_empty() {
+            return Ok(SaveReceipt::default());
+        }
+        let now = now_ms();
+        let mut rcpt = SaveReceipt::default();
+        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| DbError::Io(e.to_string()))?;
+        let res = (|| -> Result<(i64, Option<WorkspaceSignatures>), DbError> {
+            let tx_ver = read_data_version(&self.conn)?;
+            let mut cached = self.signatures_cache.take().and_then(|(v, s)| (v == tx_ver).then_some(s));
+            apply_delta_tx(&self.conn, delta, base, cached.as_mut(), &mut rcpt, now)?;
+            Ok((tx_ver, cached))
+        })();
+        match res {
+            Ok((tx_ver, cached)) => {
+                self.conn.execute_batch("COMMIT").map_err(|e| DbError::Io(e.to_string()))?;
+                self.commit_revision += 1;
+                self.signatures_cache = cached.map(|s| (tx_ver, s));
+                Ok(rcpt)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                self.signatures_cache = None;
+                Err(err)
             }
         }
-        for n in &ws.notes {
-            let sig = &next.notes[&n.id];
-            match decide_entity_save(base.and_then(|b| b.notes.get(&n.id)).map(String::as_str), current.notes.get(&n.id).map(String::as_str), sig) {
-                SaveVerdict::Skip => {}
-                SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "notes", id: n.id.clone() }),
-                SaveVerdict::Write => { write_note(&self.conn, n).map_err(DbError::Io)?; result_sigs.notes.insert(n.id.clone(), sig.clone()); rcpt.notes_written += 1; }
-            }
-        }
-        for f in &ws.folders {
-            let sig = &next.folders[&f.id];
-            match decide_entity_save(base.and_then(|b| b.folders.get(&f.id)).map(String::as_str), current.folders.get(&f.id).map(String::as_str), sig) {
-                SaveVerdict::Skip => {}
-                SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "folders", id: f.id.clone() }),
-                SaveVerdict::Write => { write_folder(&self.conn, f, now).map_err(DbError::Io)?; result_sigs.folders.insert(f.id.clone(), sig.clone()); rcpt.folders_written += 1; }
-            }
-        }
-        self.apply_incremental_meta(ws, base, current, next, result_sigs, rcpt)
-    }
-
-    /// 裁决并写入智能检索与标签颜色差异。
-    fn apply_incremental_meta(&self, ws: &WorkspaceSnapshot, base: Option<&WorkspaceSignatures>, current: &WorkspaceSignatures, next: &WorkspaceSignatures, result_sigs: &mut WorkspaceSignatures, rcpt: &mut SaveReceipt) -> Result<(), DbError> {
-        for s in &ws.saved_searches {
-            let sig = &next.saved_searches[&s.id];
-            match decide_entity_save(base.and_then(|b| b.saved_searches.get(&s.id)).map(String::as_str), current.saved_searches.get(&s.id).map(String::as_str), sig) {
-                SaveVerdict::Skip => {}
-                SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "savedSearches", id: s.id.clone() }),
-                SaveVerdict::Write => { write_saved_search(&self.conn, s).map_err(DbError::Io)?; result_sigs.saved_searches.insert(s.id.clone(), sig.clone()); rcpt.searches_written += 1; }
-            }
-        }
-        for r in &ws.tag_color_records {
-            let sig = &next.tag_color_records[&r.tag];
-            match decide_entity_save(base.and_then(|b| b.tag_color_records.get(&r.tag)).map(String::as_str), current.tag_color_records.get(&r.tag).map(String::as_str), sig) {
-                SaveVerdict::Skip => {}
-                SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "tagColorRecords", id: r.tag.clone() }),
-                SaveVerdict::Write => { write_tag_color(&self.conn, r).map_err(DbError::Io)?; result_sigs.tag_color_records.insert(r.tag.clone(), sig.clone()); rcpt.tag_colors_written += 1; }
-            }
-        }
-        Ok(())
     }
 
     /// 整库替换工作区（供显式备份恢复或初始导入使用）。
@@ -217,20 +251,21 @@ impl LibraryDb {
              DELETE FROM attachments; DELETE FROM annotations; DELETE FROM notes;
              DELETE FROM folders; DELETE FROM saved_searches; DELETE FROM tag_colors;",
         ).map_err(|e| DbError::Io(e.to_string()))?;
-        let step = (|| -> Result<(), String> {
+        let step = (|| -> Result<i64, String> {
+            let tx_ver = read_data_version(&self.conn).map_err(|e| e.to_string())?;
             for p in &ws.papers { write_paper(&self.conn, p, now)?; }
             for n in &ws.notes { write_note(&self.conn, n)?; }
             for f in &ws.folders { write_folder(&self.conn, f, now)?; }
             for s in &ws.saved_searches { write_saved_search(&self.conn, s)?; }
             for r in &ws.tag_color_records { write_tag_color(&self.conn, r)?; }
-            Ok(())
+            Ok(tx_ver)
         })();
         match step {
-            Ok(()) => {
+            Ok(tx_ver) => {
                 self.conn.execute_batch("COMMIT").map_err(|e| DbError::Io(e.to_string()))?;
+                self.commit_revision += 1;
                 let sigs = workspace_signatures(&ws);
-                let new_ver = read_data_version(&self.conn)?;
-                self.signatures_cache = Some((new_ver, sigs.clone()));
+                self.signatures_cache = Some((tx_ver, sigs.clone()));
                 Ok(sigs)
             }
             Err(e) => { let _ = self.conn.execute_batch("ROLLBACK"); Err(DbError::Io(e)) }
@@ -243,6 +278,7 @@ impl LibraryDb {
         match delete_paper_cascade(&self.conn, paper_id) {
             Ok(()) => {
                 self.conn.execute_batch("COMMIT").map_err(|e| DbError::Io(e.to_string()))?;
+                self.commit_revision += 1;
                 self.signatures_cache = None;
                 Ok(())
             }
@@ -256,9 +292,7 @@ impl LibraryDb {
             .query_row("SELECT data FROM papers WHERE id = ?1", [paper_id], |r| r.get(0)).ok();
         let Some(text) = raw else { return Ok(false) };
         let mut val: Value = serde_json::from_str(&text).map_err(|e| DbError::Corrupt(e.to_string()))?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("lastReadAt".into(), Value::from(at));
-        }
+        if let Some(obj) = val.as_object_mut() { obj.insert("lastReadAt".into(), Value::from(at)); }
         let updated = serde_json::to_string(&val).map_err(|e| DbError::Io(e.to_string()))?;
         self.conn.execute("UPDATE papers SET data = ?1 WHERE id = ?2", params![updated, paper_id])
             .map_err(|e| DbError::Io(e.to_string()))?;
@@ -286,6 +320,7 @@ impl LibraryDb {
     }
 }
 
+/// 读取当前 Unix 毫秒时间戳。
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }

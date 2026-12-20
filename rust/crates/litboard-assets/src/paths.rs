@@ -83,10 +83,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     Ok(copied)
 }
 
-/// 按搬移语义将受管子目录迁移到目标配置目录并清理源目录。
+/// 按搬移语义将受管子目录迁移到目标配置目录并清理源目录（先校验重叠避免半搬移）。
 pub fn move_managed_dirs(from_dir: &Path, to_dir: &Path) -> Result<Vec<PathBuf>, String> {
     if from_dir == to_dir {
         return Ok(Vec::new());
+    }
+    if to_dir.starts_with(from_dir) {
+        return Err(format!("cannot move managed dirs into subdirectory: {}", to_dir.display()));
     }
     fs::create_dir_all(to_dir).map_err(|e| e.to_string())?;
     let mut moved = Vec::new();

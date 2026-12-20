@@ -92,45 +92,59 @@ pub(crate) fn vec_clear(vec: &Connection) -> Result<(), ResearchError> {
     Ok(())
 }
 
-/// 跨库删向量前先备份快照，便于主库回滚时恢复。
+/// 读取单条待删除向量的回滚快照。
+fn read_vec_backup(conn: &Connection, id: &str) -> Result<Option<VecRowBackup>, ResearchError> {
+    let row = conn
+        .query_row(
+            "SELECT work_id, model, dim, recipe, content_hash, vec, updated_at FROM vecs WHERE work_id = ?1",
+            [id],
+            |r| {
+                Ok(VecRowBackup {
+                    work_id: r.get(0)?,
+                    model: r.get(1)?,
+                    dim: r.get(2)?,
+                    recipe: r.get(3)?,
+                    content_hash: r.get(4)?,
+                    vec_blob: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// 跨库删向量前先备份快照（单事务原子删除），便于主库回滚时恢复。
 pub(crate) fn drop_stale_vectors(
     vec: &Connection,
     ids: &[String],
 ) -> Result<Vec<VecRowBackup>, ResearchError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = vec.unchecked_transaction()?;
     let mut backups = Vec::new();
     for id in ids {
-        let row = vec
-            .query_row(
-                "SELECT work_id, model, dim, recipe, content_hash, vec, updated_at FROM vecs WHERE work_id = ?1",
-                [id],
-                |r| {
-                    Ok(VecRowBackup {
-                        work_id: r.get(0)?,
-                        model: r.get(1)?,
-                        dim: r.get(2)?,
-                        recipe: r.get(3)?,
-                        content_hash: r.get(4)?,
-                        vec_blob: r.get(5)?,
-                        updated_at: r.get(6)?,
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(item) = row {
-            vec.execute("DELETE FROM vecs WHERE work_id = ?1", [&item.work_id])?;
+        if let Some(item) = read_vec_backup(&tx, id)? {
+            tx.execute("DELETE FROM vecs WHERE work_id = ?1", [&item.work_id])?;
             backups.push(item);
         }
     }
+    tx.commit()?;
     Ok(backups)
 }
 
-/// 主库事务回滚时恢复已删除的向量快照。
+/// 主库事务回滚时恢复已删除的向量快照（单事务原子恢复）。
 pub(crate) fn restore_vec_rows(
     vec: &Connection,
     rows: &[VecRowBackup],
 ) -> Result<(), ResearchError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = vec.unchecked_transaction()?;
     for row in rows {
-        vec.execute(
+        tx.execute(
             "INSERT INTO vecs(work_id, model, dim, recipe, content_hash, vec, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(work_id) DO NOTHING",
             params![
@@ -144,6 +158,7 @@ pub(crate) fn restore_vec_rows(
             ],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
