@@ -26,6 +26,7 @@ pub mod live_oa_pdf;
 pub mod live_update;
 pub mod live_word;
 pub mod live_word_transport;
+pub mod ocr_ort_bridge;
 pub mod projection;
 mod reader_ops;
 pub mod reader_services;

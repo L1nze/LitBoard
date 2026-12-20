@@ -1,9 +1,16 @@
-//! PaddleOCR 模型资产检查与幂等补齐（对齐 `<configDir>/ocr/paddle/{det,rec}.tar`）。
+//! PaddleOCR 模型资产检查、SSRF 防护纯 Rust HTTP 下载器与原子落盘（对齐 `<configDir>/ocr/paddle/{det,rec}.tar`）。
 
 use crate::OcrError;
+use litboard_net::{UrlPolicy, validate_url};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 单个模型包最大下载体积上限（256 MiB）。
+const MAX_MODEL_TAR_BYTES: usize = 256 * 1024 * 1024;
 
 /// 单个 OCR 模型资产规格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +21,7 @@ pub struct OcrModelSpec {
     pub url: &'static str,
 }
 
-/// PP-OCRv5 mobile 默认模型清单（对齐 `electron/ipc/ocr.js`）。
+/// PP-OCRv5 mobile 默认模型清单（与 `electron/ipc/ocr.js` 完全同源）。
 pub const OCR_MODEL_SPECS: [OcrModelSpec; 2] = [
     OcrModelSpec {
         file_name: "det.tar",
@@ -48,28 +55,121 @@ pub struct ModelDownloadProgress {
     pub bytes: usize,
 }
 
+/// 下载流式分块进度回调签名 `(file_name, received_bytes, total_bytes)`。
+pub type StreamProgressCallback = Arc<dyn Fn(&str, usize, Option<usize>) + Send + Sync>;
+
 /// 可注入的模型下载器 trait，隔离网络层并支持离线测试。
 pub trait ModelDownloader {
     /// 下载指定规格的模型字节流。
     fn download(&self, spec: &OcrModelSpec) -> Result<Vec<u8>, OcrError>;
 }
 
-/// 检查模型目录内所需文件是否齐全。
-pub fn check_model_status(model_dir: &Path) -> OcrDataStatus {
-    let mut missing = Vec::new();
-    for spec in OCR_MODEL_SPECS {
-        if !model_dir.join(spec.file_name).is_file() {
-            missing.push(spec.file_name.to_owned());
-        }
-    }
-    OcrDataStatus {
-        ready: missing.is_empty(),
-        dir: model_dir.to_path_buf(),
-        missing,
+/// 纯 Rust `ureq` 模型下载器（带防 SSRF 校验、体积上限保护与流式进度回调）。
+pub struct HttpModelDownloader {
+    policy: UrlPolicy,
+    timeout_secs: u64,
+    on_chunk: Option<StreamProgressCallback>,
+}
+
+impl Default for HttpModelDownloader {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// 幂等补齐缺失的模型文件（已存在的文件直接跳过，采用临时文件原子落盘）。
+impl HttpModelDownloader {
+    /// 创建默认公网 HTTPS 模型下载器。
+    pub fn new() -> Self {
+        Self {
+            policy: UrlPolicy::PublicHttpsOnly,
+            timeout_secs: 180,
+            on_chunk: None,
+        }
+    }
+
+    /// 配置 URL 安全策略（默认 `PublicHttpsOnly`，集成测试可设为 `HttpsOrLocalhost`）。
+    pub fn with_url_policy(mut self, policy: UrlPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// 注册流式下载进度回调。
+    pub fn with_progress_callback(mut self, cb: StreamProgressCallback) -> Self {
+        self.on_chunk = Some(cb);
+        self
+    }
+
+    /// 下载任意经过安全策略校验的 URL 并返回完整字节。
+    pub fn download_url(&self, name: &str, url: &str) -> Result<Vec<u8>, OcrError> {
+        let parsed = validate_url(url, self.policy).map_err(|e| OcrError::DownloadFailed {
+            name: name.to_owned(),
+            reason: format!("URL 被安全策略拦截：{e}"),
+        })?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(self.timeout_secs))
+            .user_agent("LitBoard-OCR/0.2")
+            .build();
+        let resp = agent.get(&parsed.raw).call().map_err(|e| OcrError::DownloadFailed {
+            name: name.to_owned(),
+            reason: e.to_string(),
+        })?;
+        let total = resp.header("content-length").and_then(|s| s.parse::<usize>().ok());
+        read_bounded_stream(name, resp.into_reader(), total, self.on_chunk.as_ref())
+    }
+}
+
+impl ModelDownloader for HttpModelDownloader {
+    fn download(&self, spec: &OcrModelSpec) -> Result<Vec<u8>, OcrError> {
+        self.download_url(spec.file_name, spec.url)
+    }
+}
+
+/// 分块读取响应体、上报实时字节进度并限制体积上限。
+fn read_bounded_stream(
+    name: &str,
+    mut reader: impl Read,
+    total: Option<usize>,
+    on_chunk: Option<&StreamProgressCallback>,
+) -> Result<Vec<u8>, OcrError> {
+    let mut out = Vec::with_capacity(total.unwrap_or(0).min(16 * 1024 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| OcrError::DownloadFailed {
+            name: name.to_owned(),
+            reason: format!("读取响应流失败：{e}"),
+        })?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > MAX_MODEL_TAR_BYTES {
+            return Err(OcrError::DownloadFailed {
+                name: name.to_owned(),
+                reason: "模型体积超出 256 MiB 安全上限".into(),
+            });
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if let Some(cb) = on_chunk {
+            cb(name, out.len(), total);
+        }
+    }
+    Ok(out)
+}
+
+/// 检查模型目录内所需文件是否齐全（零下载复用已安装 Electron 版模型）。
+pub fn check_model_status(model_dir: &Path) -> OcrDataStatus {
+    let mut missing = Vec::new();
+    for spec in OCR_MODEL_SPECS {
+        let path = model_dir.join(spec.file_name);
+        let ok = fs::metadata(&path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false);
+        if !ok {
+            missing.push(spec.file_name.to_owned());
+        }
+    }
+    OcrDataStatus { ready: missing.is_empty(), dir: model_dir.to_path_buf(), missing }
+}
+
+/// 幂等补齐缺失的模型文件（已存在非空文件直接跳过，采用 `.part` 临时文件原子落盘）。
 pub fn ensure_model_files<D, F>(
     model_dir: &Path,
     downloader: &D,
@@ -82,17 +182,14 @@ where
     fs::create_dir_all(model_dir).map_err(|e| OcrError::Io(e.to_string()))?;
     for spec in OCR_MODEL_SPECS {
         let target = model_dir.join(spec.file_name);
-        if target.is_file() {
+        if fs::metadata(&target).map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
             continue;
         }
         let bytes = downloader.download(&spec)?;
         let temp = model_dir.join(format!("{}.part", spec.file_name));
         fs::write(&temp, &bytes).map_err(|e| OcrError::Io(e.to_string()))?;
         fs::rename(&temp, &target).map_err(|e| OcrError::Io(e.to_string()))?;
-        on_progress(ModelDownloadProgress {
-            name: spec.file_name.to_owned(),
-            bytes: bytes.len(),
-        });
+        on_progress(ModelDownloadProgress { name: spec.file_name.to_owned(), bytes: bytes.len() });
     }
     Ok(check_model_status(model_dir))
 }
