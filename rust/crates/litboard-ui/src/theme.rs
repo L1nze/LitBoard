@@ -1,6 +1,6 @@
 //! LitBoard 主题预设、CPUI `Theme` 构建器与 Fluent 国际化配置。
 
-pub use crate::palette::{UiPalette, tag_tint};
+pub use crate::palette::{UiPalette, rank_chip_colors, tag_tint};
 use cpui::i18n::Translations;
 use cpui::{Appearance, Color, Theme};
 

@@ -5,7 +5,7 @@ use crate::right_detail_parts::{render_attachments_block, render_inline_edit_for
 use crate::right_panels_extra::{render_ai_panel, render_annotations_notes_panel};
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::RightPanelTab;
-use crate::theme::{UiPalette, tag_tint};
+use crate::theme::{UiPalette, rank_chip_colors, tag_tint};
 use cpui::{Color, IconName, Ui};
 
 /// 渲染右侧常驻多面板主体（填充 `ui.resizable` 第二栏）。
@@ -114,7 +114,7 @@ fn render_detail_panel(
     });
 }
 
-/// 渲染文献详情顶部操作条（状态切换、编辑/保存、引用、删除/恢复）。
+/// 渲染文献详情顶部操作条（严格对齐发布版状态切换、编辑、引用、阅读、删除与清除选择）。
 fn render_detail_header(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -127,13 +127,13 @@ fn render_detail_header(
         .w_fill()
         .px(10)
         .py(8)
-        .gap(5)
+        .gap(4)
         .items_center()
-        .bg(palette.surface_2)
+        .bg(palette.card_bg)
         .border(1, border)
         .children(|ui| {
             let next_status = if paper.status == "reading" { "unread" } else { "reading" };
-            let status_lbl = if paper.status == "reading" { "● 在读" } else { "○ 未读" };
+            let status_lbl = if paper.status == "reading" { "◐ 在读" } else { "○ 未读" };
             if ui.button(status_lbl).outline().small().tooltip("点击切换阅读状态").clicked() {
                 actions.push(UiAction::SetPaperStatus(paper.id.clone(), next_status.into()));
             }
@@ -153,11 +153,14 @@ fn render_detail_header(
                 if ui.button("引用").icon(IconName::Quote).ghost().small().clicked() {
                     state.cite_dialog_open = true;
                 }
+                if ui.button("阅读").icon(IconName::FileOpen).icon_only().ghost().small().tooltip("打开阅读标签").clicked() {
+                    actions.push(UiAction::OpenPaperReader(paper.id.clone()));
+                }
                 if paper.deleted {
-                    if ui.button("恢复").icon(IconName::Undo).ghost().small().clicked() {
+                    if ui.button("恢复").icon(IconName::Undo).icon_only().ghost().small().tooltip("恢复文献").clicked() {
                         actions.push(UiAction::RestorePaper(paper.id.clone()));
                     }
-                } else if ui.button("删除").icon(IconName::Trash).icon_only().ghost().small().tooltip("删除文献").clicked() {
+                } else if ui.button("删除").icon(IconName::Trash).icon_only().ghost().small().tooltip("移入回收站").clicked() {
                     ui.open_dialog("confirm-delete");
                 }
             }
@@ -177,7 +180,7 @@ fn render_detail_readonly(
     ui.text(format_args!("{} · {} · {}", paper.authors, yr, paper.venue))
         .text_sm()
         .text_color(palette.text_secondary);
-    render_rank_and_rating_row(ui, paper, palette, actions);
+    render_rank_and_rating_row(ui, paper, state.theme_preset.is_dark(), actions);
     if !paper.doi.is_empty() {
         ui.row().w_fill().px(8).py(4).rounded(6).bg(palette.surface_2).children(|ui| {
             ui.text(format_args!("DOI  {}", paper.doi)).text_sm().mono().truncate();
@@ -188,17 +191,18 @@ fn render_detail_readonly(
     render_abstract_and_notes_block(ui, state, paper, palette);
 }
 
-/// 渲染分区徽标与可点击 5 星评分条。
+/// 渲染分区语义徽标与可点击 5 星评分条。
 fn render_rank_and_rating_row(
     ui: &mut Ui<'_>,
     paper: &PaperRowView,
-    palette: &UiPalette,
+    is_dark: bool,
     actions: &mut Vec<UiAction>,
 ) {
     ui.row().w_fill().gap(6).items_center().children(|ui| {
         if !paper.journal_rank.is_empty() {
-            ui.row().px(6).py(2).rounded(999).bg(palette.amber_soft).children(|ui| {
-                ui.text(&paper.journal_rank).text_sm().text_color(palette.amber_text).font_semibold();
+            let (bg, border, fg) = rank_chip_colors(&paper.journal_rank, is_dark);
+            ui.row().px(6).py(2).rounded(6).bg(bg).border(1, border).children(|ui| {
+                ui.text(&paper.journal_rank).text_size(11).text_color(fg).font_semibold();
             });
         }
         ui.spacer();
@@ -235,19 +239,26 @@ fn render_tags_and_folders_block(
         });
     }
     if !state.folders.is_empty() {
+        let border = ui.theme().border;
         ui.text("所在文件夹").text_sm().font_semibold().muted();
-        ui.flow().w_fill().gap(4).children(|ui| {
+        ui.flow().w_fill().gap(5).children(|ui| {
             for folder in &state.folders {
                 let inside = paper.folder_ids.contains(&folder.id);
-                let label = if inside { format!("✓ {}", folder.name) } else { format!("+ {}", folder.name) };
-                let btn = if inside { ui.button(&label).primary().small() } else { ui.button(&label).outline().small() };
-                if btn.clicked() {
-                    actions.push(UiAction::TogglePaperFolder(paper.id.clone(), folder.id.clone()));
-                }
+                let (bg, bd, fg, label) = if inside {
+                    (palette.accent_soft, palette.accent_text.alpha(0.32), palette.accent_text, format!("{}  ×", folder.name))
+                } else {
+                    (palette.surface_2, border, palette.text_secondary, format!("+ {}", folder.name))
+                };
+                let (_, resp) = ui
+                    .row().px(8).py(3).rounded(999).bg(bg).border(1, bd)
+                    .hover(|s| s.bg(palette.accent_soft))
+                    .active(|s| s.opacity(0.82))
+                    .children_with_response(|ui| { ui.text(label).text_size(11.5).text_color(fg); });
+                if resp.hovered() { ui.set_cursor(cpui::CursorIcon::Pointer); }
+                if resp.clicked() { actions.push(UiAction::TogglePaperFolder(paper.id.clone(), folder.id.clone())); }
             }
         });
     }
-    let _ = palette;
 }
 
 /// 渲染摘要与支持原生 Markdown 渲染的阅读笔记区（编辑/预览切换）。

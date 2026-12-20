@@ -9,6 +9,8 @@ mod dialogs;
 mod dialogs_extra;
 mod markdown;
 mod markdown_math;
+mod math_parser;
+mod math_symbols;
 mod palette;
 mod reader;
 mod right_detail_parts;
@@ -47,6 +49,14 @@ pub(crate) struct DragPaper {
 /// 声明式绘制 LitBoard 完整主工作区并收集本帧用户动作。
 pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiAction> {
     let mut actions = Vec::new();
+    let cpui_dark = ui.theme().is_dark();
+    if state.theme_preset.is_dark() != cpui_dark {
+        state.theme_preset = if cpui_dark {
+            ThemePreset::CatppuccinMocha
+        } else {
+            ThemePreset::AcademicSlate
+        };
+    }
     let palette = UiPalette::for_preset(state.theme_preset);
     ui.column().fill().bg(palette.page_bg).children(|ui| {
         topbar::render_topbar(ui, state, &palette, &mut actions);
@@ -156,4 +166,47 @@ fn render_center_column(
         center::render_filter_bar(ui, state, palette, actions);
         center::render_table_card(ui, state, palette, actions);
     });
+}
+
+#[cfg(test)]
+mod math_tests {
+    use crate::math_parser::{MathNode, parse_latex};
+    use crate::math_symbols::{InlineSeg, extract_math_block, split_inline_math};
+
+    #[test]
+    fn inline_math_matches_js_katex_boundary_rules() {
+        // 金额 $5-$10 不误判为公式，严格对齐 js/markdown.js mathInline。
+        assert_eq!(split_inline_math("价格 $5-$10 区间"), vec![InlineSeg::Prose("价格 $5-$10 区间")]);
+        // 下划线与星号在公式内部保留，不被强调吞掉。
+        assert_eq!(
+            split_inline_math("计算 $x_1 + y_2 = \\alpha$ 与 \\(a * b\\)"),
+            vec![
+                InlineSeg::Prose("计算 "),
+                InlineSeg::InlineMath("x_1 + y_2 = \\alpha"),
+                InlineSeg::Prose(" 与 "),
+                InlineSeg::InlineMath("a * b"),
+            ]
+        );
+        // 代码反引号中的 $ 不触发公式；行内 $$...$$ 提取为 DisplayMath。
+        assert_eq!(
+            split_inline_math("代码 `$x$` 与 $$E=mc^2$$"),
+            vec![InlineSeg::Prose("代码 `$x$` 与 "), InlineSeg::DisplayMath("E=mc^2")]
+        );
+    }
+
+    #[test]
+    fn block_math_supports_dollar_bracket_and_unclosed_fallback() {
+        assert_eq!(extract_math_block(&["$$ a + b $$"], 0), Some(("a + b".into(), 1)));
+        assert_eq!(extract_math_block(&["\\[", "x^2", "\\]"], 0), Some(("x^2".into(), 3)));
+        assert_eq!(extract_math_block(&["$$", "unclosed"], 0), None);
+    }
+
+    #[test]
+    fn latex_parser_builds_2d_frac_script_bigop_and_sqrt_ast() {
+        let ast = parse_latex(r"\frac{T_{\text{old}}}{T_{\text{rust}}} + \sum_{i=1}^{N} \sqrt{x_i}");
+        let MathNode::Seq(items) = ast else { panic!("expected Seq") };
+        assert!(matches!(items[0], MathNode::Frac { .. }));
+        assert!(matches!(items[2], MathNode::BigOp { ref sym, sup: Some(_), sub: Some(_) } if sym == "∑"));
+        assert!(matches!(items[3], MathNode::Sqrt { .. }));
+    }
 }

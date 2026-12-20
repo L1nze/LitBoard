@@ -1,8 +1,9 @@
-//! 原生 CPUI Markdown 渲染器（参考 Winc 排版风格，基于 `ui.rich_text` 与 `FontKind::Math`）。
-//! 支持标题、粗斜体、行内代码、删除线、引用块、代码块、列表、任务框、表格与 LaTeX 公式。
+//! 原生 CPUI Markdown 渲染器（严格对照 `js/markdown.js` + `js/agentchatrich.js` 实现）。
+//! 支持标题、粗斜体、行内代码、删除线、引用块、代码块、列表、任务框、表格与完整二维 LaTeX 公式。
 
-use crate::markdown_math::{
-    format_latex_math, is_table_line, is_table_sep, render_math_block, render_md_table,
+use crate::markdown_math::{render_math_block, render_math_inline, render_md_table};
+use crate::math_symbols::{
+    InlineSeg, extract_math_block, is_table_line, is_table_sep, split_inline_math,
     split_table_cells,
 };
 use crate::theme::UiPalette;
@@ -21,8 +22,8 @@ pub(crate) fn render_markdown(ui: &mut Ui<'_>, source: &str, palette: &UiPalette
             }
             if trimmed.starts_with("```") {
                 i = render_code_fence(ui, &lines, i, palette);
-            } else if trimmed.starts_with("$$") {
-                i = consume_math_block(ui, &lines, i, palette);
+            } else if let Some(next_i) = try_consume_math_block(ui, &lines, i, palette) {
+                i = next_i;
             } else if is_table_line(trimmed) && lines.get(i + 1).is_some_and(|l| is_table_sep(l.trim())) {
                 i = consume_table_block(ui, &lines, i, palette);
             } else {
@@ -33,23 +34,11 @@ pub(crate) fn render_markdown(ui: &mut Ui<'_>, source: &str, palette: &UiPalette
     });
 }
 
-/// 解析并渲染单行或多行 `$$ ... $$` 块级公式。
-fn consume_math_block(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &UiPalette) -> usize {
-    let first = lines[start].trim();
-    if let Some(inner) = first.strip_prefix("$$").and_then(|s| s.strip_suffix("$$"))
-        && !inner.trim().is_empty()
-    {
-        render_math_block(ui, inner, palette);
-        return start + 1;
-    }
-    let mut end = start + 1;
-    let mut body = Vec::new();
-    while end < lines.len() && !lines[end].trim().starts_with("$$") {
-        body.push(lines[end].trim());
-        end += 1;
-    }
-    render_math_block(ui, &body.join(" "), palette);
-    if end < lines.len() { end + 1 } else { end }
+/// 对照 `js/markdown.js` `mathBlock` 规则消费独立行 `$$...$$`（同行/跨行）与 `\[...\]`；未闭合时不消费。
+fn try_consume_math_block(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &UiPalette) -> Option<usize> {
+    let (body, next_idx) = extract_math_block(lines, start)?;
+    render_math_block(ui, &body, palette);
+    Some(next_idx)
 }
 
 /// 解析并渲染连续 Markdown 管道表格块。
@@ -86,7 +75,7 @@ fn render_single_line(ui: &mut Ui<'_>, trimmed: &str, palette: &UiPalette) {
     } else if let Some((num, rest)) = split_ordered_item(trimmed) {
         render_ordered_item(ui, num, rest, palette);
     } else {
-        render_inline_rich(ui, trimmed, fg, palette);
+        render_inline_line(ui, trimmed, fg, palette);
     }
 }
 
@@ -114,7 +103,7 @@ fn render_blockquote(ui: &mut Ui<'_>, text: &str, palette: &UiPalette) {
     let accent = ui.theme().accent;
     ui.row().w_fill().gap(8).px(8).py(5).rounded(6).bg(palette.accent_soft).children(|ui| {
         ui.column().w(3).h_fill().rounded(2).bg(accent);
-        render_inline_rich(ui, text, palette.text_secondary, palette);
+        render_inline_line(ui, text, palette.text_secondary, palette);
     });
 }
 
@@ -125,7 +114,7 @@ fn render_task_item(ui: &mut Ui<'_>, text: &str, done: bool, palette: &UiPalette
     let fg = if done { ui.theme().muted_foreground } else { ui.theme().foreground };
     ui.row().w_fill().gap(6).items_start().children(|ui| {
         ui.icon(icon).size(13).text_color(color);
-        render_inline_rich(ui, text, fg, palette);
+        render_inline_line(ui, text, fg, palette);
     });
 }
 
@@ -133,7 +122,7 @@ fn render_task_item(ui: &mut Ui<'_>, text: &str, done: bool, palette: &UiPalette
 fn render_bullet_item(ui: &mut Ui<'_>, text: &str, palette: &UiPalette) {
     ui.row().w_fill().gap(6).items_start().children(|ui| {
         ui.text("•").text_sm().font_bold().text_color(palette.accent_text);
-        render_inline_rich(ui, text, ui.theme().foreground, palette);
+        render_inline_line(ui, text, ui.theme().foreground, palette);
     });
 }
 
@@ -141,7 +130,7 @@ fn render_bullet_item(ui: &mut Ui<'_>, text: &str, palette: &UiPalette) {
 fn render_ordered_item(ui: &mut Ui<'_>, num: &str, text: &str, palette: &UiPalette) {
     ui.row().w_fill().gap(6).items_start().children(|ui| {
         ui.text(format_args!("{num}.")).text_sm().font_semibold().text_color(palette.accent_text).tabular_nums(true);
-        render_inline_rich(ui, text, ui.theme().foreground, palette);
+        render_inline_line(ui, text, ui.theme().foreground, palette);
     });
 }
 
@@ -152,41 +141,77 @@ fn split_ordered_item(trimmed: &str) -> Option<(&str, &str)> {
     (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then_some((num, &trimmed[dot + 2..]))
 }
 
-/// 使用 CPUI `rich_text` 解析行内 `**粗体**`、`*斜体*`、`` `代码` ``、`$公式$`、`~~删除线~~` 与 `[链接](url)`。
-fn render_inline_rich(ui: &mut Ui<'_>, line: &str, base_color: Color, palette: &UiPalette) {
-    let accent = palette.accent_text;
-    ui.rich_text::<()>(|t| {
-        let mut rest = line;
-        while !rest.is_empty() {
-            if let Some((content, after)) = take_delimited(rest, "**") {
-                t.bold(content);
-                rest = after;
-            } else if let Some((content, after)) = take_delimited(rest, "`") {
-                t.code(content);
-                rest = after;
-            } else if let Some((content, after)) = take_delimited(rest, "$") {
-                t.italic(format_latex_math(content)).text_color(accent);
-                rest = after;
-            } else if let Some((content, after)) = take_delimited(rest, "~~") {
-                t.text(content).line_through().muted();
-                rest = after;
-            } else if let Some((content, after)) = take_delimited(rest, "*") {
-                t.italic(content);
-                rest = after;
-            } else if let Some((label, after)) = take_md_link(rest) {
-                t.text(label).text_color(accent).underline();
-                rest = after;
-            } else {
-                let next_pos = next_special_offset(rest);
-                t.text(&rest[..next_pos]);
-                rest = &rest[next_pos..];
+/// 渲染单行内容：含数学公式时用流式布局混排二维公式与正文，否则走原生 `rich_text`。
+fn render_inline_line(ui: &mut Ui<'_>, line: &str, base_color: Color, palette: &UiPalette) {
+    let segs = split_inline_math(line);
+    if segs.iter().all(|s| matches!(s, InlineSeg::Prose(_))) {
+        render_inline_rich(ui, line, base_color, palette, true);
+        return;
+    }
+    let mut flow_buf: Vec<InlineSeg<'_>> = Vec::new();
+    for seg in segs {
+        if let InlineSeg::DisplayMath(body) = seg {
+            flush_inline_flow(ui, &flow_buf, base_color, palette);
+            flow_buf.clear();
+            render_math_block(ui, body, palette);
+        } else {
+            flow_buf.push(seg);
+        }
+    }
+    flush_inline_flow(ui, &flow_buf, base_color, palette);
+}
+
+/// 将连续正文与行内公式片段渲染为自适应换行的 `ui.flow()` 混排行。
+fn flush_inline_flow(ui: &mut Ui<'_>, segs: &[InlineSeg<'_>], base_color: Color, palette: &UiPalette) {
+    if segs.is_empty() {
+        return;
+    }
+    ui.flow().w_fill().items_center().gap(2).children(|ui| {
+        for seg in segs {
+            match seg {
+                InlineSeg::Prose(text) if !text.is_empty() => {
+                    render_inline_rich(ui, text, base_color, palette, false);
+                }
+                InlineSeg::InlineMath(tex) => render_math_inline(ui, tex, base_color),
+                _ => {}
             }
         }
-    })
-    .text_sm()
-    .text_color(base_color)
-    .w_fill()
-    .selectable();
+    });
+}
+
+/// 使用 CPUI `rich_text` 解析行内 `**粗体**`、`*斜体*`、`` `代码` ``、`~~删除线~~` 与 `[链接](url)`。
+fn render_inline_rich(ui: &mut Ui<'_>, line: &str, base_color: Color, palette: &UiPalette, fill: bool) {
+    let accent = palette.accent_text;
+    let rt = ui
+        .rich_text::<()>(|t| {
+            let mut rest = line;
+            while !rest.is_empty() {
+                if let Some((content, after)) = take_delimited(rest, "**") {
+                    t.bold(content);
+                    rest = after;
+                } else if let Some((content, after)) = take_delimited(rest, "`") {
+                    t.code(content);
+                    rest = after;
+                } else if let Some((content, after)) = take_delimited(rest, "~~") {
+                    t.text(content).line_through().muted();
+                    rest = after;
+                } else if let Some((content, after)) = take_delimited(rest, "*") {
+                    t.italic(content);
+                    rest = after;
+                } else if let Some((label, after)) = take_md_link(rest) {
+                    t.text(label).text_color(accent).underline();
+                    rest = after;
+                } else {
+                    let next_pos = next_special_offset(rest);
+                    t.text(&rest[..next_pos]);
+                    rest = &rest[next_pos..];
+                }
+            }
+        })
+        .text_sm()
+        .text_color(base_color)
+        .selectable();
+    if fill { rt.w_fill(); }
 }
 
 /// 提取成对分隔符包裹的行内片段。
@@ -208,8 +233,7 @@ fn take_md_link(s: &str) -> Option<(&str, &str)> {
 /// 查找下一个可能触发行内样式的字节偏移（至少前进一个完整 UTF-8 字符）。
 fn next_special_offset(s: &str) -> usize {
     let first_len = s.chars().next().map_or(0, char::len_utf8);
-    let tail = &s[first_len..];
-    match tail.find(['*', '`', '~', '[', '$']) {
+    match s[first_len..].find(['*', '`', '~', '[']) {
         Some(idx) => first_len + idx,
         None => s.len(),
     }

@@ -201,11 +201,14 @@ fn build_structured_agent_reply(view: &litboard_ui::UiViewState, saved: &[String
         "### 架构与性能要点\n针对 **{title}** 的核心指标对比：{att_line}\n\
 | 指标 | 纯 Rust CPUI | 传统方案 |\n\
 | --- | --- | --- |\n\
-| 50k 滚动帧 | `1.2ms` | `18ms` |\n\
-| 活跃文献 | {} 篇 | 本地 WAL |\n\n\
-加速比估算公式：\n\
-$$ S = \\frac{{T_{{old}}}}{{T_{{rust}}}} \\approx 15\\times $$\n\
-支持点左下角 `附件` 按钮或直接拖入 **PNG/JPG 图片** 与 **TXT/MD 文本**。",
+| 50k 滚动帧 | $T_{{\\text{{rust}}}} < 2\\text{{ms}}$ | `18ms` |\n\
+| 活跃文献 | {} 篇 | $O(\\log n)$ |\n\n\
+加速比与目标函数（支持行内 $\\alpha_1 + \\beta_2$ 与块级二维公式）：\n\
+$$ S = \\frac{{T_{{\\text{{old}}}}}}{{T_{{\\text{{rust}}}}}} \\approx 15\\times $$\n\
+$$\n\
+\\mathcal{{L}}(\\theta) = \\frac{{1}}{{N}} \\sum_{{i=1}}^{{N}} \\sqrt{{(y_i - \\hat{{y}}_i)^2}} + \\lambda \\|\\theta\\|_2^2\n\
+$$\n\
+支持点左下角 `附件` 按钮或拖入 **PNG/JPG 图片** 与 **TXT/MD 文本**。",
         view.stats.total_active
     )
 }
