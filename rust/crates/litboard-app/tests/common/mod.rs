@@ -5,7 +5,7 @@ use litboard_app::LitBoardApp;
 use litboard_sync::{
     SyncError, WebDavMethod, WebDavRequest, WebDavResponse, WebDavTransport, create_sync_envelope,
 };
-use litboard_ui::{install_translations, litboard_light_theme};
+use litboard_ui::install_translations;
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -117,6 +117,7 @@ impl MockWebDavServer {
 }
 
 /// 创建最小真实 `zotero.sqlite` 数据库供 Zotero 导入集成测试使用。
+#[allow(dead_code)]
 pub fn create_sample_zotero_sqlite(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).expect("zotero dir");
     let db_path = dir.join("zotero.sqlite");
@@ -153,11 +154,11 @@ pub fn render_app_png(out_path: &Path, setup: impl FnOnce(&mut LitBoardApp)) {
         fs::create_dir_all(parent).expect("png dir");
     }
     let mut target = Offscreen::new(1280.0, 820.0, 1.0).expect("offscreen");
-    let mut theme = litboard_light_theme();
-    theme.motion = 0.0;
-    let mut ctx = Context::new(theme);
     let mut app = LitBoardApp::with_synthetic_count(24);
     setup(&mut app);
+    let mut theme = litboard_ui::theme_for_preset(app.state.view.theme_preset);
+    theme.motion = 0.0;
+    let mut ctx = Context::new(theme);
     ctx.frame(&mut target, &mut app);
     ctx.frame(&mut target, &mut app);
     let snap = target.snapshot();

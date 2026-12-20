@@ -1,10 +1,11 @@
-//! 四套策展视觉主题的补充三层表面语义色板与标签色彩派生。
+//! 全 10 套 Electron 亮/暗主题与策展预设的三层表面语义色板与标签色彩派生。
 
 use crate::theme::ThemePreset;
+use crate::theme_specs::{ThemeColorSpec, spec_for};
 use cpui::Color;
 
 /// 补充 CPUI `Theme` 之外的三层表面与语义微色令牌。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiPalette {
     /// 顶栏背景色。
     pub topbar_bg: Color,
@@ -49,112 +50,34 @@ pub struct UiPalette {
 impl UiPalette {
     /// 根据当前主题预设生成配套三层纵深语义色板。
     pub fn for_preset(preset: ThemePreset) -> Self {
-        match preset {
-            ThemePreset::AcademicSlate => slate_palette(),
-            ThemePreset::CatppuccinLatte => latte_palette(),
-            ThemePreset::CatppuccinMocha => mocha_palette(),
-            ThemePreset::WarmEditorial => editorial_palette(),
-        }
+        palette_from_spec(spec_for(preset))
     }
 }
 
-/// 学术经典（亮色三层纵深：侧栏 `#eaeef4` / 画布 `#f8f9fb` / 卡片 `#ffffff`）。
-fn slate_palette() -> UiPalette {
+/// 由主题十六进制规格统一构建 `UiPalette`。
+fn palette_from_spec(s: ThemeColorSpec) -> UiPalette {
+    let soft_a = if s.is_dark { 0.15 } else { 0.11 };
+    let row_a = if s.is_dark { 0.045 } else { 0.035 };
     UiPalette {
-        topbar_bg: Color::hex(0xffffff),
-        tabbar_bg: Color::hex(0xeff2f7),
-        sidebar_bg: Color::hex(0xeaeef4),
-        rail_bg: Color::hex(0xe4e9f1),
-        page_bg: Color::hex(0xf8f9fb),
-        card_bg: Color::hex(0xffffff),
-        surface_2: Color::hex(0xf1f3f7),
-        accent_soft: Color::hex(0x3b66f5).alpha(0.11),
-        accent_text: Color::hex(0x234bd4),
-        green_soft: Color::hex(0x10b981).alpha(0.12),
-        green_text: Color::hex(0x059669),
-        amber_soft: Color::hex(0xf59e0b).alpha(0.14),
-        amber_text: Color::hex(0xb45309),
-        danger_soft: Color::hex(0xef4444).alpha(0.12),
-        bar_fill: Color::hex(0x3b66f5),
-        bar_dim: Color::hex(0xbfd1fd),
-        gridline: Color::hex(0xe5ebf4),
-        row_alt: Color::hex(0x0f172a).alpha(0.035),
-        text_secondary: Color::hex(0x475569),
-    }
-}
-
-/// 静谧奶白（Catppuccin Latte）。
-fn latte_palette() -> UiPalette {
-    UiPalette {
-        topbar_bg: Color::hex(0xeff1f5),
-        tabbar_bg: Color::hex(0xe0e4ec),
-        sidebar_bg: Color::hex(0xdce0e8),
-        rail_bg: Color::hex(0xd4d8e2),
-        page_bg: Color::hex(0xe6e9ef),
-        card_bg: Color::hex(0xf6f8fb),
-        surface_2: Color::hex(0xe2e6ee),
-        accent_soft: Color::hex(0x1a5ad0).alpha(0.12),
-        accent_text: Color::hex(0x1a5ad0),
-        green_soft: Color::hex(0x40a02b).alpha(0.13),
-        green_text: Color::hex(0x2f7d1f),
-        amber_soft: Color::hex(0xdf8e1d).alpha(0.15),
-        amber_text: Color::hex(0xb36d0e),
-        danger_soft: Color::hex(0xd20f39).alpha(0.12),
-        bar_fill: Color::hex(0x1e66f5),
-        bar_dim: Color::hex(0xb3c8f9),
-        gridline: Color::hex(0xd8dde8),
-        row_alt: Color::hex(0x4c4f69).alpha(0.045),
-        text_secondary: Color::hex(0x5c5f77),
-    }
-}
-
-/// 深邃夜读（Catppuccin Mocha：侧栏 `#11111b` / 画布 `#181825` / 卡片 `#1e1e2e`）。
-fn mocha_palette() -> UiPalette {
-    UiPalette {
-        topbar_bg: Color::hex(0x1e1e2e),
-        tabbar_bg: Color::hex(0x11111b),
-        sidebar_bg: Color::hex(0x11111b),
-        rail_bg: Color::hex(0x0e0e17),
-        page_bg: Color::hex(0x181825),
-        card_bg: Color::hex(0x1e1e2e),
-        surface_2: Color::hex(0x27273a),
-        accent_soft: Color::hex(0x89b4fa).alpha(0.16),
-        accent_text: Color::hex(0xb4befe),
-        green_soft: Color::hex(0xa6e3a1).alpha(0.14),
-        green_text: Color::hex(0xa6e3a1),
-        amber_soft: Color::hex(0xf9e2af).alpha(0.14),
-        amber_text: Color::hex(0xf9e2af),
-        danger_soft: Color::hex(0xf38ba8).alpha(0.16),
-        bar_fill: Color::hex(0x89b4fa),
-        bar_dim: Color::hex(0x3e4b6b),
-        gridline: Color::hex(0x2b2b3d),
-        row_alt: Color::hex(0xcdd6f4).alpha(0.045),
-        text_secondary: Color::hex(0xb0b9cf),
-    }
-}
-
-/// 暖纸书房（Warm Editorial 羊皮纸感 + 琥珀墨色）。
-fn editorial_palette() -> UiPalette {
-    UiPalette {
-        topbar_bg: Color::hex(0xfffdf8),
-        tabbar_bg: Color::hex(0xf0eadc),
-        sidebar_bg: Color::hex(0xede6d8),
-        rail_bg: Color::hex(0xe5dccb),
-        page_bg: Color::hex(0xf7f3ea),
-        card_bg: Color::hex(0xfffdf8),
-        surface_2: Color::hex(0xf1eadc),
-        accent_soft: Color::hex(0x9a5b13).alpha(0.12),
-        accent_text: Color::hex(0x874d0d),
-        green_soft: Color::hex(0x3d7a4a).alpha(0.13),
-        green_text: Color::hex(0x2f643a),
-        amber_soft: Color::hex(0xc47d17).alpha(0.15),
-        amber_text: Color::hex(0x9a5b13),
-        danger_soft: Color::hex(0xc43c35).alpha(0.12),
-        bar_fill: Color::hex(0x9a5b13),
-        bar_dim: Color::hex(0xdfc39a),
-        gridline: Color::hex(0xe8dfd0),
-        row_alt: Color::hex(0x3c3228).alpha(0.045),
-        text_secondary: Color::hex(0x5a5045),
+        topbar_bg: Color::hex(s.topbar),
+        tabbar_bg: Color::hex(s.tabbar),
+        sidebar_bg: Color::hex(s.sidebar),
+        rail_bg: Color::hex(s.rail),
+        page_bg: Color::hex(s.page),
+        card_bg: Color::hex(s.surface),
+        surface_2: Color::hex(s.surface_2),
+        accent_soft: Color::hex(s.accent).alpha(soft_a),
+        accent_text: Color::hex(s.accent_text),
+        green_soft: Color::hex(s.success).alpha(0.13),
+        green_text: Color::hex(s.success),
+        amber_soft: Color::hex(s.warning).alpha(0.14),
+        amber_text: Color::hex(s.warning),
+        danger_soft: Color::hex(s.danger).alpha(0.13),
+        bar_fill: Color::hex(s.accent),
+        bar_dim: Color::hex(s.bar_dim),
+        gridline: Color::hex(s.gridline),
+        row_alt: Color::hex(s.border_rgb).alpha(row_a),
+        text_secondary: Color::hex(s.fg_secondary),
     }
 }
 

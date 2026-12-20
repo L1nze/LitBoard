@@ -43,6 +43,7 @@ impl LitBoardApp {
         rx: Receiver<SecondInstanceMessage>,
         waker_slot: SharedWaker,
     ) -> Self {
+        self.state.set_shared_waker(Arc::clone(&waker_slot));
         self.second_instance_rx = Some(rx);
         self.waker_slot = Some(waker_slot);
         self
@@ -149,6 +150,9 @@ impl LitBoardApp {
 impl App for LitBoardApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.poll_file_dialogs(ui);
+        let bg_fx = self.state.poll_background_jobs();
+        self.apply_effects(ui, bg_fx);
+        self.state.maybe_trigger_auto_sync();
         let prev_sort = self.state.view.table_sort;
         let actions = render_workspace(ui, &mut self.state.view);
         if self.state.view.table_sort != prev_sort {

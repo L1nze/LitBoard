@@ -1,25 +1,56 @@
-//! LitBoard 主题预设、CPUI `Theme` 构建器与 Fluent 国际化配置。
+//! LitBoard 全 10 套 Electron 亮/暗主题与策展预设、CPUI `Theme` 构建器及 Fluent 国际化。
 
 pub use crate::palette::{UiPalette, rank_chip_colors, tag_tint};
+use crate::theme_specs::spec_for;
 use cpui::i18n::Translations;
 use cpui::{Appearance, Color, Theme};
 
-/// 策展视觉主题预设（对齐发布版现代学术仪表盘并拓展暖纸书房风格）。
+/// 策展视觉主题预设（完整覆盖 Electron 发布版 10 套亮/暗主题及默认学术预设）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
-    /// 学术经典（Academic Slate / Paper + 钴蓝强调）。
+    /// 学术经典（默认亮色 Cobalt Slate）。
     #[default]
     AcademicSlate,
-    /// 静谧奶白（Catppuccin Latte）。
+    /// GitHub Light（经典白）。
+    GithubLight,
+    /// Catppuccin Latte（柔和浅色）。
     CatppuccinLatte,
-    /// 深邃夜读（Catppuccin Mocha）。
-    CatppuccinMocha,
+    /// Solarized Light（日耀米黄）。
+    SolarizedLight,
+    /// One Light（原子浅灰）。
+    OneLight,
+    /// Gruvbox Light（复古羊皮）。
+    GruvboxLight,
     /// 暖纸书房（Warm Editorial 琥珀墨韵）。
     WarmEditorial,
+    /// Catppuccin Mocha（经典摩卡深色）。
+    CatppuccinMocha,
+    /// Dracula（德古拉紫）。
+    Dracula,
+    /// Tokyo Night（东京夜色）。
+    TokyoNight,
+    /// Nord（极光冷灰）。
+    Nord,
+    /// One Dark（原子深灰）。
+    OneDark,
 }
 
 impl ThemePreset {
-    /// 返回所有可选主题预设顺序。
+    /// Electron 发布版 10 套独立亮/暗主题列表。
+    pub const ELECTRON_ALL: [ThemePreset; 10] = [
+        Self::GithubLight,
+        Self::CatppuccinLatte,
+        Self::SolarizedLight,
+        Self::OneLight,
+        Self::GruvboxLight,
+        Self::CatppuccinMocha,
+        Self::Dracula,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::OneDark,
+    ];
+
+    /// 返回顶栏快捷循环使用的 4 套策展主题预设。
     pub const ALL: [ThemePreset; 4] = [
         Self::AcademicSlate,
         Self::CatppuccinLatte,
@@ -27,13 +58,38 @@ impl ThemePreset {
         Self::WarmEditorial,
     ];
 
+    /// 返回对应的 Electron 设置主题 ID。
+    pub const fn theme_id(self) -> &'static str {
+        match self {
+            Self::AcademicSlate | Self::GithubLight => "light-github",
+            Self::CatppuccinLatte => "light-catppuccin",
+            Self::SolarizedLight => "light-solarized",
+            Self::OneLight => "light-onelight",
+            Self::GruvboxLight => "light-gruvbox",
+            Self::WarmEditorial => "warm-editorial",
+            Self::CatppuccinMocha => "dark-catppuccin",
+            Self::Dracula => "dark-dracula",
+            Self::TokyoNight => "dark-tokyonight",
+            Self::Nord => "dark-nord",
+            Self::OneDark => "dark-onedark",
+        }
+    }
+
     /// 返回预设中文展示名。
     pub const fn label(self) -> &'static str {
         match self {
             Self::AcademicSlate => "学术经典",
+            Self::GithubLight => "GitHub Light",
             Self::CatppuccinLatte => "静谧奶白",
-            Self::CatppuccinMocha => "深邃夜读",
+            Self::SolarizedLight => "日耀米黄",
+            Self::OneLight => "原子浅灰",
+            Self::GruvboxLight => "复古羊皮",
             Self::WarmEditorial => "暖纸书房",
+            Self::CatppuccinMocha => "深邃夜读",
+            Self::Dracula => "德古拉紫",
+            Self::TokyoNight => "东京夜色",
+            Self::Nord => "极光冷灰",
+            Self::OneDark => "原子深灰",
         }
     }
 
@@ -41,24 +97,32 @@ impl ThemePreset {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Self::AcademicSlate => "Cobalt Slate · 亮色",
+            Self::GithubLight => "Primer · 亮色",
             Self::CatppuccinLatte => "Catppuccin Latte · 柔白",
-            Self::CatppuccinMocha => "Catppuccin Mocha · 暗色",
+            Self::SolarizedLight => "Solarized Light · 米黄",
+            Self::OneLight => "One Light · 浅灰",
+            Self::GruvboxLight => "Gruvbox Light · 羊皮",
             Self::WarmEditorial => "Warm Editorial · 暖纸",
+            Self::CatppuccinMocha => "Catppuccin Mocha · 暗色",
+            Self::Dracula => "Dracula · 暗紫",
+            Self::TokyoNight => "Tokyo Night · 夜蓝",
+            Self::Nord => "Nord · 极光",
+            Self::OneDark => "One Dark · 深灰",
         }
     }
 
     /// 判断当前预设是否属于暗色体系。
     pub const fn is_dark(self) -> bool {
-        matches!(self, Self::CatppuccinMocha)
+        spec_for(self).is_dark
     }
 
     /// 循环切换到下一个策展预设。
     pub const fn next(self) -> Self {
         match self {
-            Self::AcademicSlate => Self::CatppuccinMocha,
-            Self::CatppuccinMocha => Self::CatppuccinLatte,
-            Self::CatppuccinLatte => Self::WarmEditorial,
-            Self::WarmEditorial => Self::AcademicSlate,
+            Self::AcademicSlate | Self::GithubLight => Self::CatppuccinMocha,
+            Self::CatppuccinMocha | Self::Dracula | Self::TokyoNight | Self::Nord | Self::OneDark => Self::CatppuccinLatte,
+            Self::CatppuccinLatte | Self::SolarizedLight | Self::OneLight => Self::WarmEditorial,
+            Self::WarmEditorial | Self::GruvboxLight => Self::AcademicSlate,
         }
     }
 }
@@ -148,109 +212,42 @@ pub fn install_translations() {
         .install();
 }
 
-/// 构建指定策展预设对应的完整 CPUI `Theme`。
+/// 构建指定主题预设对应的完整 CPUI `Theme`（全 10 套 Electron 主题独立色值）。
 pub fn theme_for_preset(preset: ThemePreset) -> Theme {
-    match preset {
-        ThemePreset::AcademicSlate => litboard_light_theme(),
-        ThemePreset::CatppuccinLatte => build_latte_theme(),
-        ThemePreset::CatppuccinMocha => litboard_dark_theme(),
-        ThemePreset::WarmEditorial => build_editorial_theme(),
+    let s = spec_for(preset);
+    let base = if s.is_dark { Theme::dark() } else { Theme::light() };
+    let border_a = if s.is_dark { 0.10 } else { 0.12 };
+    let strong_a = if s.is_dark { 0.20 } else { 0.24 };
+    Theme {
+        background: Color::hex(s.page),
+        foreground: Color::hex(s.fg),
+        surface: Color::hex(s.surface),
+        muted: Color::hex(s.surface_2),
+        muted_foreground: Color::hex(s.fg_muted),
+        border: Color::hex(s.border_rgb).alpha(border_a),
+        border_strong: Color::hex(s.border_rgb).alpha(strong_a),
+        accent: Color::hex(s.accent),
+        accent_hover: Color::hex(s.accent_hover),
+        accent_active: Color::hex(s.accent_active),
+        accent_foreground: Color::hex(s.on_accent),
+        secondary: Color::hex(s.surface_3),
+        secondary_foreground: Color::hex(s.fg),
+        success: Color::hex(s.success),
+        warning: Color::hex(s.warning),
+        danger: Color::hex(s.danger),
+        danger_foreground: Color::hex(s.on_accent),
+        ring: Color::hex(s.accent).alpha(0.25),
+        selection: Color::hex(s.accent).alpha(if s.is_dark { 0.24 } else { 0.16 }),
+        ..base.with_font_size(13).with_radius(7.0).compact()
     }
 }
 
 /// 构建默认浅色主题（学术经典 Cobalt Slate）。
 pub fn litboard_light_theme() -> Theme {
-    Theme {
-        background: Color::hex(0xf8f9fb),
-        foreground: Color::hex(0x0f172a),
-        surface: Color::hex(0xffffff),
-        muted: Color::hex(0xf1f3f7),
-        muted_foreground: Color::hex(0x5f7086),
-        border: Color::hex(0x0f172a).alpha(0.09),
-        border_strong: Color::hex(0x0f172a).alpha(0.18),
-        accent: Color::hex(0x3b66f5),
-        accent_hover: Color::hex(0x2b54e3),
-        accent_active: Color::hex(0x1f45c9),
-        accent_foreground: Color::hex(0xffffff),
-        secondary: Color::hex(0xe9edf5),
-        secondary_foreground: Color::hex(0x0f172a),
-        success: Color::hex(0x10b981),
-        warning: Color::hex(0xf59e0b),
-        danger: Color::hex(0xef4444),
-        ring: Color::hex(0x3b66f5).alpha(0.22),
-        selection: Color::hex(0x3b66f5).alpha(0.16),
-        ..Theme::light().with_font_size(13).with_radius(7.0).compact()
-    }
+    theme_for_preset(ThemePreset::AcademicSlate)
 }
 
 /// 构建默认深色主题（Catppuccin Mocha）。
 pub fn litboard_dark_theme() -> Theme {
-    Theme {
-        background: Color::hex(0x181825),
-        foreground: Color::hex(0xe2e8f7),
-        surface: Color::hex(0x1e1e2e),
-        muted: Color::hex(0x27273a),
-        muted_foreground: Color::hex(0x7f849c),
-        border: Color::hex(0xcdd6f4).alpha(0.10),
-        border_strong: Color::hex(0xcdd6f4).alpha(0.20),
-        accent: Color::hex(0x89b4fa),
-        accent_hover: Color::hex(0x9cc0fc),
-        accent_active: Color::hex(0x74c7ec),
-        accent_foreground: Color::hex(0x11111b),
-        secondary: Color::hex(0x313244),
-        secondary_foreground: Color::hex(0xe2e8f7),
-        success: Color::hex(0xa6e3a1),
-        warning: Color::hex(0xf9e2af),
-        danger: Color::hex(0xf38ba8),
-        danger_foreground: Color::hex(0x11111b),
-        ring: Color::hex(0x89b4fa).alpha(0.28),
-        selection: Color::hex(0x89b4fa).alpha(0.24),
-        ..Theme::dark().with_font_size(13).with_radius(7.0).compact()
-    }
-}
-
-/// 构建 Catppuccin Latte 主题。
-fn build_latte_theme() -> Theme {
-    Theme {
-        background: Color::hex(0xe6e9ef),
-        foreground: Color::hex(0x4c4f69),
-        surface: Color::hex(0xf6f8fb),
-        muted: Color::hex(0xdce0e8),
-        muted_foreground: Color::hex(0x676a84),
-        border: Color::hex(0x4c4f69).alpha(0.14),
-        border_strong: Color::hex(0x4c4f69).alpha(0.26),
-        accent: Color::hex(0x1a5ad0),
-        accent_hover: Color::hex(0x174cb0),
-        accent_active: Color::hex(0x133e93),
-        accent_foreground: Color::hex(0xffffff),
-        secondary: Color::hex(0xccd0da),
-        secondary_foreground: Color::hex(0x4c4f69),
-        success: Color::hex(0x40a02b),
-        warning: Color::hex(0xdf8e1d),
-        danger: Color::hex(0xd20f39),
-        ..litboard_light_theme()
-    }
-}
-
-/// 构建暖纸书房 Warm Editorial 主题。
-fn build_editorial_theme() -> Theme {
-    Theme {
-        background: Color::hex(0xf7f3ea),
-        foreground: Color::hex(0x241e18),
-        surface: Color::hex(0xfffdf8),
-        muted: Color::hex(0xede6d8),
-        muted_foreground: Color::hex(0x786c5e),
-        border: Color::hex(0x3c3228).alpha(0.13),
-        border_strong: Color::hex(0x3c3228).alpha(0.25),
-        accent: Color::hex(0x9a5b13),
-        accent_hover: Color::hex(0x814b0e),
-        accent_active: Color::hex(0x6b3d0a),
-        accent_foreground: Color::hex(0xffffff),
-        secondary: Color::hex(0xe6decd),
-        secondary_foreground: Color::hex(0x241e18),
-        success: Color::hex(0x3d7a4a),
-        warning: Color::hex(0xc47d17),
-        danger: Color::hex(0xc43c35),
-        ..litboard_light_theme()
-    }
+    theme_for_preset(ThemePreset::CatppuccinMocha)
 }

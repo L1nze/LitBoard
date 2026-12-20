@@ -1,33 +1,51 @@
-//! 设置中心「集成与服务」及「偏好」动作分发器（BibTeX、MCP、AI、检索、嵌入与外观）。
+//! 设置中心「集成与服务」及「偏好」动作分发器（含真实后台网络探测与 10 套主题映射）。
 
+use crate::actions_library::now_millis;
 use crate::app_settings::{AiProviderConfig, language_from_id, preset_from_theme_id};
 use crate::cred_vault::{
-    CRED_EMBED, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT, cred_translator_key, has_credential,
+    CRED_ELSEVIER, CRED_EMBED, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT,
+    cred_translator_key, has_credential,
 };
-use crate::settings_ops::{export_bibtex_to_path_op, generate_mcp_config_json, research_stats_op};
-use crate::settings_projection::project_settings_view;
+use crate::settings_bg::BgJobResult;
+use crate::settings_ops::{
+    export_bibtex_to_path_op, generate_mcp_config_json, register_library_to_research_op,
+    research_stats_op,
+};
+use crate::settings_probes::{
+    ServiceEndpoints, backfill_research_abstracts_real, probe_journal_rank_real,
+    probe_research_sources_real, probe_translator_real,
+};
+use crate::settings_projection::{project_settings_view, sync_view_to_settings};
 use crate::state::{AppState, DispatchEffects};
 use litboard_platform::ClipboardAction;
+use litboard_research::{EMBED_RECIPE, ResearchDb};
 use litboard_ui::{SettingsAction, UiAppearance};
 use std::path::PathBuf;
 
 impl AppState {
+    /// 覆写外部学术与集成服务基址（供本地 `127.0.0.1` HTTP 集成测试使用）。
+    pub fn set_service_endpoints(&mut self, endpoints: ServiceEndpoints) {
+        self.settings_rt.endpoints = endpoints;
+    }
+
     /// 处理「集成与服务」与「偏好」分组的意图动作，其余转发给云同步分发器。
     pub(crate) fn dispatch_integ_prefs_action(&mut self, action: SettingsAction, fx: &mut DispatchEffects) {
         match action {
+            SettingsAction::BackfillResearchAbstracts => self.handle_backfill_abstracts(fx),
+            SettingsAction::RegisterLibraryResearch => self.handle_register_research(fx),
             SettingsAction::ExportBibNow => self.handle_export_bib_now(fx),
             SettingsAction::ClearBibPath => { self.view.settings.bib_export_path.clear(); self.save_settings_now(fx); }
             SettingsAction::CopyMcpConfig => self.handle_copy_mcp(fx),
-            SettingsAction::TestTranslator => self.handle_test_translator(),
-            SettingsAction::TestJournalRank => self.handle_test_rank(),
+            SettingsAction::TestTranslator => self.handle_test_translator(fx),
+            SettingsAction::TestJournalRank => self.handle_test_rank(fx),
             SettingsAction::AddAiProvider => self.handle_add_ai_provider(fx),
             SettingsAction::RemoveAiProvider(i) => self.handle_remove_ai_provider(i, fx),
             SettingsAction::AddAiModel(i) => self.handle_add_ai_model(i, fx),
             SettingsAction::RemoveAiModel { provider_idx, model_idx } => self.handle_remove_ai_model(provider_idx, model_idx, fx),
             SettingsAction::SetActiveAiModel { provider_id, model } => self.handle_set_active_ai_model(provider_id, model, fx),
-            SettingsAction::TestResearchSources => self.handle_test_research_sources(),
-            SettingsAction::TestEmbedding => self.handle_test_embedding(),
-            SettingsAction::BuildEmbeddingIndex => self.handle_build_embedding(),
+            SettingsAction::TestResearchSources => self.handle_test_research_sources(fx),
+            SettingsAction::TestEmbedding => self.handle_test_embedding(fx),
+            SettingsAction::BuildEmbeddingIndex => self.handle_build_embedding(fx),
             SettingsAction::SelectThemeId(id) => self.handle_select_theme_id(id, fx),
             SettingsAction::SelectLanguageId(id) => self.handle_select_language_id(id, fx),
             SettingsAction::SetFontScale(pct) => self.handle_set_font_scale(pct, fx),
@@ -54,36 +72,37 @@ impl AppState {
         fx.toast = Some("MCP 配置已复制到剪贴板".into());
     }
 
-    /// 校验划词翻译凭据与端点配置。
-    fn handle_test_translator(&mut self) {
-        let p = &self.view.settings.translator_provider;
-        let free = matches!(p.as_str(), "volc" | "tencent" | "google" | "cnki" | "mymemory");
-        let has_key = has_credential(self.credentials.as_ref(), &cred_translator_key(p));
-        self.view.settings.translator_test_status = if free || has_key {
-            format!("翻译服务 [{p}] 配置就绪（目标语言：{}）", self.view.settings.translator_target)
-        } else {
-            format!("翻译服务 [{p}] 需先填写 API Key")
-        };
+    /// 后台真实调用 `TranslationService::test_connection` 探测划词翻译。
+    fn handle_test_translator(&mut self, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
+        let prov = self.settings.translator_provider.clone();
+        let target = self.settings.translator_target.clone();
+        let model = self.settings.translator_model.clone();
+        let key = self.credentials.get(&cred_translator_key(&prov)).ok().flatten().unwrap_or_default();
+        let ep = self.settings_rt.endpoints.clone();
+        self.view.settings.translator_test_status = format!("正在测试翻译服务 [{prov}]…");
+        self.settings_rt.bg.spawn(move |cancel| {
+            BgJobResult::TranslatorTest(probe_translator_real(&prov, &target, &model, &key, &ep, Some(cancel)))
+        });
     }
 
-    /// 校验期刊分区服务商凭据状态。
-    fn handle_test_rank(&mut self) {
-        let p = &self.view.settings.rank_provider;
-        let key = if p == "easyscholar" { CRED_RANK_EASYSCHOLAR } else { CRED_RANK_SCIGREAT };
-        self.view.settings.rank_test_status = if has_credential(self.credentials.as_ref(), key) {
-            format!("期刊分区服务 [{p}] 凭据已就绪")
-        } else {
-            format!("请先填写 [{p}] 的 API Key")
-        };
+    /// 后台真实用 `"Nature"` 调用 `JournalRankService::query` 探测期刊分区 API。
+    fn handle_test_rank(&mut self, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
+        let prov = self.settings.rank_provider.clone();
+        let cred_key = if prov == "easyscholar" { CRED_RANK_EASYSCHOLAR } else { CRED_RANK_SCIGREAT };
+        let key = self.credentials.get(cred_key).ok().flatten().unwrap_or_default();
+        let ep = self.settings_rt.endpoints.clone();
+        let now = now_millis();
+        self.view.settings.rank_test_status = format!("正在查询 Nature 分区 [{prov}]…");
+        self.settings_rt.bg.spawn(move |cancel| {
+            BgJobResult::JournalRankTest(probe_journal_rank_real(&prov, &key, now, &ep, Some(cancel)))
+        });
     }
 
     /// 添加一个新 AI 服务商（先同步已有草稿再追加，避免冲掉未落盘修改）。
     fn handle_add_ai_provider(&mut self, fx: &mut DispatchEffects) {
-        let _ = crate::settings_projection::sync_view_to_settings(
-            &mut self.settings,
-            &mut self.view.settings,
-            self.credentials.as_ref(),
-        );
+        let _ = sync_view_to_settings(&mut self.settings, &mut self.view.settings, self.credentials.as_ref());
         let id = format!("provider_{}", self.next_seq());
         self.settings.providers.push(AiProviderConfig {
             id, name: format!("新服务商 {}", self.settings.providers.len() + 1),
@@ -133,28 +152,45 @@ impl AppState {
         fx.toast = Some(format!("已切换默认模型：{model}"));
     }
 
-    /// 检查科研检索服务凭据与邮箱配置状态。
-    fn handle_test_research_sources(&mut self) {
-        let email = if self.settings.openalex_email.is_empty() { "未填邮箱（匿名池）" } else { "已配 polite pool 邮箱" };
-        let web = if self.settings.web_search_enabled { "网页检索已开启" } else { "网页检索关闭" };
-        self.view.settings.sources_test_status = format!("OpenAlex/Crossref：{email} · {web}");
+    /// 后台真实探测 OpenAlex 与 Crossref polite pool 可达性。
+    fn handle_test_research_sources(&mut self, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
+        let email = self.settings.openalex_email.clone();
+        let oa_key = self.credentials.get(CRED_OPENALEX).ok().flatten().unwrap_or_default();
+        let ep = self.settings_rt.endpoints.clone();
+        self.view.settings.sources_test_status = "正在探测 OpenAlex / Crossref 服务…".into();
+        self.settings_rt.bg.spawn(move |cancel| {
+            BgJobResult::ResearchSourcesTest(probe_research_sources_real(&email, &oa_key, &ep, Some(cancel)))
+        });
     }
 
-    /// 校验向量嵌入端点与模型配置。
-    fn handle_test_embedding(&mut self) {
+    /// 如实检查可选向量嵌入配置（未配置时明确说明，不伪报就绪）。
+    fn handle_test_embedding(&mut self, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
         self.refresh_embed_source_hint();
         let has_key = has_credential(self.credentials.as_ref(), CRED_EMBED) || self.settings.embed_provider == "ollama";
-        self.view.settings.embed_status = if !self.settings.embed_model.is_empty() && has_key {
-            format!("向量模型 {} 端点就绪", self.settings.embed_model)
-        } else {
-            "请先填写向量模型名与对应 API Key（ollama 免 Key）".into()
-        };
+        if self.settings.embed_model.trim().is_empty() || !has_key {
+            self.view.settings.embed_status = "向量嵌入为可选功能（当前未配置模型与密钥，不影响正常使用）".into();
+            return;
+        }
+        self.view.settings.embed_status = format!("可选向量模型 [{}] 配置完整（端点：{}）", self.settings.embed_model, self.view.settings.embed_source_hint);
     }
 
-    /// 触发调研库向量索引统计检查。
-    fn handle_build_embedding(&mut self) {
-        self.view.settings.embed_usage_hint = research_stats_op(&self.settings_rt.config_dir);
-        self.view.settings.embed_status = "已完成调研库待嵌入队列扫描".into();
+    /// 如实报告调研库可选向量覆盖情况（未配置时不伪报扫描完成）。
+    fn handle_build_embedding(&mut self, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
+        if self.settings.embed_model.trim().is_empty() {
+            self.view.settings.embed_status = "未配置向量模型：当前按无向量嵌入模式运行（FTS 全文检索可用）".into();
+            return;
+        }
+        let dir = self.settings_rt.config_dir.join("research");
+        match ResearchDb::open(&dir).and_then(|db| db.pending_embeddings(&self.settings.embed_model, EMBED_RECIPE, 100)) {
+            Ok(pending) => {
+                self.view.settings.embed_usage_hint = format!("待嵌入队列：{} 篇（模型 {}）", pending.len(), self.settings.embed_model);
+                self.view.settings.embed_status = "向量索引需外部嵌入端点在线执行，当前已统计待处理数量".into();
+            }
+            Err(e) => { self.view.settings.embed_status = format!("读取调研库失败：{e}"); }
+        }
     }
 
     /// 刷新向量嵌入端点解析提示文案。
@@ -164,12 +200,12 @@ impl AppState {
         } else if self.settings.embed_provider == "ollama" {
             "http://127.0.0.1:11434/v1"
         } else {
-            "沿用当前激活 AI 助手端点"
+            "未配置（可选，默认不启用向量嵌入）"
         };
         self.view.settings.embed_source_hint = url.to_owned();
     }
 
-    /// 应用多套亮暗主题风格 ID 并落盘。
+    /// 应用 10 套 Electron 亮/暗主题风格 ID 并落盘。
     fn handle_select_theme_id(&mut self, id: String, fx: &mut DispatchEffects) {
         self.view.settings.theme_id = id.clone();
         let preset = preset_from_theme_id(&id);
@@ -206,5 +242,31 @@ impl AppState {
         self.view.settings.font_scale_pct = clamped;
         fx.font_scale_pct = Some(clamped);
         self.save_settings_now(fx);
+    }
+
+    /// 将文献库活跃文献注册关联到调研库。
+    fn handle_register_research(&mut self, fx: &mut DispatchEffects) {
+        let ws = self.workspace_ref().clone();
+        match register_library_to_research_op(&self.settings_rt.config_dir, &ws) {
+            Ok(msg) => {
+                self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir);
+                self.view.settings.research_status = msg.clone();
+                fx.toast = Some(msg);
+            }
+            Err(err) => { self.view.settings.research_status = format!("关联失败：{err}"); }
+        }
+    }
+
+    /// 后台真实扫描 `ResearchDb` 缺摘要文献并经 Crossref/OpenAlex/Elsevier 回填写库。
+    fn handle_backfill_abstracts(&mut self, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
+        let cfg_dir = self.settings_rt.config_dir.clone();
+        let email = self.settings.openalex_email.clone();
+        let els_key = self.credentials.get(CRED_ELSEVIER).ok().flatten().unwrap_or_default();
+        let ep = self.settings_rt.endpoints.clone();
+        self.view.settings.research_status = "正在后台扫描调研库并回填摘要…".into();
+        self.settings_rt.bg.spawn(move |cancel| {
+            BgJobResult::AbstractBackfillDone(backfill_research_abstracts_real(&cfg_dir, &email, &els_key, &ep, Some(cancel)))
+        });
     }
 }

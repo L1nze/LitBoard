@@ -171,33 +171,41 @@ fn webdav_sync_conflict_resolution_and_mirror_confirm_guard() {
     let server = MockWebDavServer::with_remote("https://dav.example.com/dav/LitBoard", &remote_ws, &[("stale.pdf", b"old")]);
     state.set_webdav_transport(Box::new(server));
 
-    // 测试登录 + 查看云端
+    let wait = std::time::Duration::from_secs(3);
+    // 测试登录 + 查看云端（后台非阻塞执行后回传）
     state.dispatch(UiAction::Settings(SettingsAction::TestWebDav));
+    state.wait_for_background_jobs(wait);
     assert!(state.view.settings.webdav_test_status.contains("登录成功"));
     state.dispatch(UiAction::Settings(SettingsAction::InspectRemote));
+    state.wait_for_background_jobs(wait);
     assert!(state.view.settings.remote_status.contains("1 篇文献"));
 
     // 对比本机与云端 -> 发现 title 冲突 -> 导出 JSON -> 选择采用云端 -> 应用同步
     state.dispatch(UiAction::Settings(SettingsAction::PrepareRemoteMerge));
+    state.wait_for_background_jobs(wait);
     assert!(state.view.sync_dialogs.remote_plan_open);
     assert!(!state.view.sync_dialogs.conflicts.is_empty());
     let fx_exp = state.dispatch(UiAction::Settings(SettingsAction::ExportConflictsJson));
     assert!(fx_exp.clipboard.is_some());
     state.dispatch(UiAction::Settings(SettingsAction::ResolveAllUnresolved { use_local: false }));
     state.dispatch(UiAction::Settings(SettingsAction::ApplyRemotePlan));
+    state.wait_for_background_jobs(wait);
     assert!(!state.view.sync_dialogs.remote_plan_open);
     assert_eq!(state.view.visible_papers[0].title, "Remote Version Title");
 
     // 以本机为准整理云端：未勾选确认前被拦阻，勾选后执行归档
     remote_ws.papers[0].title = "Remote Version Title".into();
     state.dispatch(UiAction::Settings(SettingsAction::PrepareRemoteMirror));
+    state.wait_for_background_jobs(wait);
     assert_eq!(state.view.sync_dialogs.mode, SyncDialogMode::Mirror);
     assert_eq!(state.view.sync_dialogs.mirror_extras, vec!["stale.pdf".to_owned()]);
     state.dispatch(UiAction::Settings(SettingsAction::ApplyRemotePlan));
+    state.wait_for_background_jobs(wait);
     assert!(state.view.sync_dialogs.plan_status.contains("整理失败"));
     state.view.sync_dialogs.mirror_confirm = true;
     state.view.sync_dialogs.mirror_cleanup = true;
     state.dispatch(UiAction::Settings(SettingsAction::ApplyRemotePlan));
+    state.wait_for_background_jobs(wait);
     assert!(!state.view.sync_dialogs.remote_plan_open);
     assert!(state.view.settings.remote_status.contains("归档多余附件 1"));
     drop(state);
