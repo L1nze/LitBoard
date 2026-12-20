@@ -42,6 +42,7 @@ pub mod state_types;
 mod stats;
 mod sync_dialogs;
 pub mod theme;
+mod theme_specs;
 mod topbar;
 
 use cpui::{IconName, Ui};

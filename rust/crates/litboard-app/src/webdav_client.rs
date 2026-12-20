@@ -1,59 +1,91 @@
-//! 基于系统 `curl` 的 HTTPS WebDAV 传输客户端实现（凭据经 stdin 传入，避免命令行泄露）。
+//! 纯 Rust `ureq` 无损二进制 WebDAV 客户端与通用 HTTP 传输适配（支持取消令牌与本地桩重定向）。
 
-use litboard_net::{UrlPolicy, validate_url};
+use litboard_integrations::{HttpRequest, HttpResponse, HttpTransport, IntegrationError};
+use litboard_net::{CancelToken, UrlPolicy, validate_url};
 use litboard_sync::{SyncError, WebDavMethod, WebDavRequest, WebDavResponse, WebDavTransport};
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::Read;
+use std::time::Duration;
 
-/// 通过系统 `curl` 实现的真实 HTTPS WebDAV 传输客户端。
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 基于纯 Rust `ureq` 的无损二进制 WebDAV 传输客户端（零外部命令、支持取消）。
 pub struct WebDavClient {
-    timeout_secs: u64,
+    agent: ureq::Agent,
+    cancel: Option<CancelToken>,
 }
 
 impl Default for WebDavClient {
     fn default() -> Self {
-        Self { timeout_secs: 25 }
+        Self::new(None)
+    }
+}
+
+impl WebDavClient {
+    /// 构建带超时与可选取消令牌的 `ureq` WebDAV 客户端。
+    pub fn new(cancel: Option<CancelToken>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(25))
+            .build();
+        Self { agent, cancel }
     }
 }
 
 impl WebDavTransport for WebDavClient {
     fn execute(&mut self, request: WebDavRequest) -> Result<WebDavResponse, SyncError> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(SyncError::Transport("已取消同步请求".into()));
+        }
         validate_url(&request.url, UrlPolicy::HttpsOrLocalhost)
             .map_err(|e| SyncError::Transport(format!("WebDAV URL 校验未通过：{e}")))?;
-        let config = build_curl_config(&request, self.timeout_secs);
-        let mut cmd = Command::new("curl");
-        cmd.args(["-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        if !request.body.is_empty() {
-            cmd.args(["--data-binary", &String::from_utf8_lossy(&request.body)]);
+        let mut req = self.agent.request(webdav_method_str(request.method), &request.url);
+        for (k, v) in &request.headers {
+            req = req.set(k, v);
         }
-        let mut child = cmd.spawn().map_err(|e| SyncError::Transport(format!("启动 curl 失败：{e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(config.as_bytes());
+        let outcome = if request.body.is_empty() {
+            req.call()
+        } else {
+            req.send_bytes(&request.body)
+        };
+        let resp = match outcome {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => {
+                return Err(SyncError::Transport(format!("WebDAV 网络错误：{t}")));
+            }
+        };
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(SyncError::Transport("已取消同步请求".into()));
         }
-        let output = child.wait_with_output().map_err(|e| SyncError::Transport(format!("WebDAV 请求失败：{e}")))?;
-        if !output.status.success() && output.stdout.is_empty() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(SyncError::Transport(format!("网络请求失败：{}", err.trim())));
-        }
-        parse_http_raw_response(&output.stdout)
+        read_ureq_webdav_response(resp)
     }
 }
 
-/// 组装传给 `curl -K -` 的配置文本（避免认证头出现在进程命令行参数中）。
-fn build_curl_config(request: &WebDavRequest, timeout_secs: u64) -> String {
-    let method = webdav_method_str(request.method);
-    let mut cfg = format!(
-        "request = \"{method}\"\nurl = \"{}\"\nsilent\nshow-error\ninclude\nconnect-timeout = 10\nmax-time = {timeout_secs}\n",
-        escape_curl_str(&request.url)
-    );
-    for (k, v) in &request.headers {
-        cfg.push_str(&format!("header = \"{}: {}\"\n", escape_curl_str(k), escape_curl_str(v)));
-    }
-    cfg
+/// 读取 `ureq::Response` 状态码、响应头与原始无损二进制响应体。
+fn read_ureq_webdav_response(resp: ureq::Response) -> Result<WebDavResponse, SyncError> {
+    let status = resp.status();
+    let headers = collect_headers(&resp);
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take(MAX_RESPONSE_BYTES)
+        .read_to_end(&mut body)
+        .map_err(|e| SyncError::Transport(format!("读取响应字节失败：{e}")))?;
+    Ok(WebDavResponse { status, headers, body })
 }
 
-/// 将 `WebDavMethod` 转换为 HTTP 动词字符串。
+/// 提取 `ureq::Response` 全部响应头（键统一小写）。
+fn collect_headers(resp: &ureq::Response) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for name in resp.headers_names() {
+        if let Some(val) = resp.header(&name) {
+            map.insert(name.to_ascii_lowercase(), val.to_owned());
+        }
+    }
+    map
+}
+
+/// 将 `WebDavMethod` 映射为标准 WebDAV HTTP 动词字符串。
 fn webdav_method_str(m: WebDavMethod) -> &'static str {
     match m {
         WebDavMethod::Get => "GET",
@@ -67,28 +99,65 @@ fn webdav_method_str(m: WebDavMethod) -> &'static str {
     }
 }
 
-/// 转义 curl 配置文件中的双引号与反斜杠。
-fn escape_curl_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+/// 基于 `ureq` 的通用 `HttpTransport`（供翻译、期刊分区、检索探测与摘要回填复用）。
+pub struct UreqHttpTransport {
+    agent: ureq::Agent,
+    cancel: Option<CancelToken>,
+    url_rewrites: Vec<(String, String)>,
 }
 
-/// 解析 `curl --include` 输出的状态行、响应头与正文。
-fn parse_http_raw_response(raw: &[u8]) -> Result<WebDavResponse, SyncError> {
-    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4))
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)));
-    let Some((head_end, skip)) = sep else {
-        return Err(SyncError::Transport("无法解析 WebDAV HTTP 响应头".into()));
-    };
-    let head = String::from_utf8_lossy(&raw[..head_end]);
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status = status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| SyncError::Transport(format!("无效状态行：{status_line}")))?;
-    let mut headers = BTreeMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-        }
+impl UreqHttpTransport {
+    /// 构造通用 HTTP 客户端，支持超时、取消令牌与测试用基址重定向表。
+    pub fn new(cancel: Option<CancelToken>, url_rewrites: Vec<(String, String)>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15))
+            .build();
+        Self { agent, cancel, url_rewrites }
     }
-    Ok(WebDavResponse { status, headers, body: raw[head_end + skip..].to_vec() })
+
+    /// 按重定向前缀映射目标 URL（生产为空表直连，测试可指向 `127.0.0.1` 桩）。
+    fn rewrite_url(&self, raw: &str) -> String {
+        for (from, to) in &self.url_rewrites {
+            if let Some(rest) = raw.strip_prefix(from.as_str()) {
+                return format!("{}{}", to.trim_end_matches('/'), rest);
+            }
+        }
+        raw.to_owned()
+    }
+}
+
+impl HttpTransport for UreqHttpTransport {
+    fn send(&mut self, request: HttpRequest) -> Result<HttpResponse, IntegrationError> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(IntegrationError::Http("请求已取消".into()));
+        }
+        let target_url = self.rewrite_url(&request.url);
+        validate_url(&target_url, UrlPolicy::HttpsOrLocalhost)
+            .map_err(|e| IntegrationError::Http(format!("URL 安全校验未通过：{e}")))?;
+        let mut req = self.agent.request(&request.method, &target_url);
+        for (k, v) in &request.headers {
+            req = req.set(k, v);
+        }
+        let outcome = if request.body.is_empty() {
+            req.call()
+        } else {
+            req.send_bytes(&request.body)
+        };
+        let resp = match outcome {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Transport(t)) => {
+                return Err(IntegrationError::Http(format!("HTTP 传输错误：{t}")));
+            }
+        };
+        let status = resp.status();
+        let headers = collect_headers(&resp);
+        let mut body = Vec::new();
+        resp.into_reader()
+            .take(MAX_RESPONSE_BYTES)
+            .read_to_end(&mut body)
+            .map_err(|e| IntegrationError::Http(format!("读取响应失败：{e}")))?;
+        Ok(HttpResponse { status, headers, body })
+    }
 }

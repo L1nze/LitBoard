@@ -168,12 +168,20 @@ pub fn save_settings_atomic(config_dir: &Path, settings: &AppSettings) -> Result
     atomic_write_bytes(&path, &json)
 }
 
-/// 将多套主题 ID 映射为 CPUI 策展 `ThemePreset`。
+/// 将 10 套 Electron 主题 ID 1 对 1 映射为真实独立的 `ThemePreset`。
 pub fn preset_from_theme_id(id: &str) -> ThemePreset {
     match id {
+        "light-github" => ThemePreset::GithubLight,
         "light-catppuccin" => ThemePreset::CatppuccinLatte,
-        "light-solarized" | "light-gruvbox" | "warm-editorial" => ThemePreset::WarmEditorial,
-        s if s.starts_with("dark-") || s == "catppuccin-mocha" => ThemePreset::CatppuccinMocha,
+        "light-solarized" => ThemePreset::SolarizedLight,
+        "light-onelight" => ThemePreset::OneLight,
+        "light-gruvbox" => ThemePreset::GruvboxLight,
+        "warm-editorial" => ThemePreset::WarmEditorial,
+        "dark-catppuccin" | "catppuccin-mocha" => ThemePreset::CatppuccinMocha,
+        "dark-dracula" => ThemePreset::Dracula,
+        "dark-tokyonight" => ThemePreset::TokyoNight,
+        "dark-nord" => ThemePreset::Nord,
+        "dark-onedark" => ThemePreset::OneDark,
         _ => ThemePreset::AcademicSlate,
     }
 }

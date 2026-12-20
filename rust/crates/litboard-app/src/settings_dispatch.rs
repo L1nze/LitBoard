@@ -5,12 +5,13 @@ use crate::app_settings::{
     appearance_from_str, language_from_id, load_settings, preset_from_theme_id,
     save_settings_atomic,
 };
+use crate::settings_bg::BgRuntime;
 use crate::settings_ops::{
     build_fulltext_index_op, create_backup_op, detect_zotero_dir, fulltext_stats_op,
     generate_mcp_config_json, import_zotero_op, list_backups_op, open_folder_in_explorer,
-    register_library_to_research_op, research_stats_op, restore_backup_op,
-    validate_and_move_data_dirs,
+    research_stats_op, restore_backup_op, validate_and_move_data_dirs,
 };
+use crate::settings_probes::ServiceEndpoints;
 use crate::settings_projection::{project_settings_view, sync_view_to_settings};
 use crate::state::{AppState, DispatchEffects};
 use litboard_agent::PermissionMode;
@@ -18,6 +19,7 @@ use litboard_model::WorkspaceSnapshot;
 use litboard_sync::{CloudMirrorPlan, PinMap, SyncPlan, WebDavTransport};
 use litboard_ui::SettingsAction;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// 应用层持有的设置路径、同步计划缓存与可选自定义 WebDAV 传输桩。
 pub struct SettingsRuntime {
@@ -34,7 +36,11 @@ pub struct SettingsRuntime {
     /// 持久化本机保留登记表。
     pub sync_pins: PinMap,
     /// 可选自定义 WebDAV 传输器（默认走真实 `WebDavClient`，测试可注入）。
-    pub webdav_override: Option<Box<dyn WebDavTransport + Send>>,
+    pub webdav_override: Option<Arc<Mutex<Box<dyn WebDavTransport + Send>>>>,
+    /// 非阻塞后台同步与探测调度器。
+    pub bg: BgRuntime,
+    /// 外部学术与集成服务基址配置（测试可指向 `127.0.0.1` 桩）。
+    pub endpoints: ServiceEndpoints,
 }
 
 impl SettingsRuntime {
@@ -43,6 +49,7 @@ impl SettingsRuntime {
         Self {
             config_dir, library_dir, active_sync_plan: None, active_mirror_plan: None,
             sync_base: None, sync_pins: PinMap::new(), webdav_override: None,
+            bg: BgRuntime::new(), endpoints: ServiceEndpoints::default(),
         }
     }
 }
@@ -96,8 +103,6 @@ impl AppState {
             SettingsAction::BuildFulltextIndex => self.handle_build_fulltext(fx),
             SettingsAction::ClearFulltextIndex => self.handle_clear_fulltext(fx),
             SettingsAction::RefreshResearchStats => { self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir); }
-            SettingsAction::BackfillResearchAbstracts => { self.view.settings.research_status = "已登记摘要回填任务（Crossref → Elsevier）".into(); }
-            SettingsAction::RegisterLibraryResearch => self.handle_register_research(fx),
             other => self.dispatch_integ_prefs_action(other, fx),
         }
     }
@@ -280,19 +285,6 @@ impl AppState {
                 }
                 Err(err) => { self.view.settings.pdf_index_status = format!("清除失败：{err}"); }
             }
-        }
-    }
-
-    /// 将文献库活跃文献注册关联到调研库。
-    fn handle_register_research(&mut self, fx: &mut DispatchEffects) {
-        let ws = self.workspace_ref().clone();
-        match register_library_to_research_op(&self.settings_rt.config_dir, &ws) {
-            Ok(msg) => {
-                self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir);
-                self.view.settings.research_status = msg.clone();
-                fx.toast = Some(msg);
-            }
-            Err(err) => { self.view.settings.research_status = format!("关联失败：{err}"); }
         }
     }
 }

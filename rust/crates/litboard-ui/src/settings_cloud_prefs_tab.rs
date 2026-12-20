@@ -2,7 +2,8 @@
 
 use crate::settings_actions::SettingsAction;
 use crate::settings_dialog::{
-    inline_status, setting_check_row, setting_secret_field, setting_text_field, settings_card,
+    aligned_row, inline_status, setting_check_row, setting_secret_field, setting_text_field,
+    settings_card,
 };
 use crate::state::{UiAction, UiViewState};
 use crate::theme::{UiAppearance, UiPalette};
@@ -123,15 +124,13 @@ fn render_theme_and_lang_card(
             ("dark-nord".to_owned(), "Nord（极光冷灰）"),
             ("dark-onedark".to_owned(), "One Dark（原子深灰）"),
         ];
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("界面主题风格").text_sm().muted();
-            if ui.select(&mut state.settings.theme_id, &themes).w(260).small().changed() {
+        aligned_row(ui, "界面主题风格", |ui| {
+            if ui.select(&mut state.settings.theme_id, &themes).w(240).small().changed() {
                 actions.push(UiAction::Settings(SettingsAction::SelectThemeId(state.settings.theme_id.clone())));
             }
         });
         let mut app_idx = state.appearance.as_index();
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.text("明暗外观").text_sm().muted();
+        aligned_row(ui, "明暗外观", |ui| {
             if ui.segmented(&mut app_idx).small().children(|g| {
                 g.item(0, "跟随系统");
                 g.item(1, "浅色");
@@ -145,9 +144,8 @@ fn render_theme_and_lang_card(
             ("zh-CN".to_owned(), "简体中文"),
             ("en".to_owned(), "English"),
         ];
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("界面语言 / Language").text_sm().muted();
-            if ui.select(&mut state.settings.language_id, &langs).w(200).small().changed() {
+        aligned_row(ui, "界面语言 / Language", |ui| {
+            if ui.select(&mut state.settings.language_id, &langs).w(240).small().changed() {
                 actions.push(UiAction::Settings(SettingsAction::SelectLanguageId(state.settings.language_id.clone())));
             }
         });

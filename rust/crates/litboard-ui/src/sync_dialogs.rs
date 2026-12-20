@@ -35,7 +35,7 @@ fn render_remote_plan_dialog(
         ui.sheet("sync-remote-plan")
             .title(title)
             .side(Side::Right)
-            .size(820)
+            .size(680)
             .children(|ui| render_remote_plan_body(ui, state, palette, actions));
         if ui.dialog_dismissed("sync-remote-plan") {
             state.sync_dialogs.remote_plan_open = false;
@@ -224,7 +224,7 @@ fn render_conflict_report_dialog(
 ) {
     ui.key("overlay-sync-conflict-report", |ui| {
         sync_dialog_flag(ui, "sync-conflict-report", state.sync_dialogs.conflict_report_open);
-        ui.sheet("sync-conflict-report").title("同步冲突报告").side(Side::Right).size(700).children(|ui| {
+        ui.sheet("sync-conflict-report").title("同步冲突报告").side(Side::Right).size(620).children(|ui| {
             ui.column().fill().gap(10).children(|ui| {
                 ui.text("以下条目在两台设备上均有改动，可导出冲突对照 JSON 留底。").text_sm().muted();
                 ui.scroll().fill().children(|ui| {

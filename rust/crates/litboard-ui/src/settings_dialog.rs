@@ -20,9 +20,8 @@ pub(crate) fn render_settings_dialog(
         sync_dialog_flag(ui, "settings", state.settings_open);
         ui.sheet("settings")
             .title("设置")
-            .description("数据位置、云同步、外部集成、AI 服务商与界面偏好")
             .side(Side::Right)
-            .size(880)
+            .size(700)
             .children(|ui| render_settings_shell(ui, state, palette, actions));
         if ui.dialog_dismissed("settings") {
             state.settings_open = false;
@@ -40,7 +39,7 @@ fn render_settings_shell(
     actions: &mut Vec<UiAction>,
 ) {
     ui.column().fill().gap(10).children(|ui| {
-        ui.row().fill().gap(12).children(|ui| {
+        ui.row().fill().gap(12).items_start().children(|ui| {
             render_settings_nav(ui, state, palette);
             render_settings_content(ui, state, palette, actions);
         });
@@ -49,14 +48,14 @@ fn render_settings_shell(
     });
 }
 
-/// 渲染左侧 4 大分组导航栏。
+/// 渲染左侧 4 大分组导航栏（左对齐图标与文案，紧凑贴合顶部）。
 fn render_settings_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
     let border = ui.theme().border;
     ui.column()
-        .w(142)
-        .h_fill()
+        .w(132)
+        .self_start()
         .p(6)
-        .gap(4)
+        .gap(2)
         .rounded(8)
         .bg(palette.surface_2)
         .border(1, border)
@@ -67,15 +66,7 @@ fn render_settings_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPal
                 (SettingsTab::Integrations, "集成与服务", IconName::Package),
                 (SettingsTab::Prefs, "偏好", IconName::Settings),
             ] {
-                let active = state.settings.active_tab == tab;
-                let btn = if active {
-                    ui.button(label).icon(icon).primary().small().w_fill()
-                } else {
-                    ui.button(label).icon(icon).ghost().small().w_fill()
-                };
-                if btn.clicked() {
-                    state.settings.active_tab = tab;
-                }
+                ui.sidebar_item(&mut state.settings.active_tab, tab, label).icon(icon);
             }
         });
 }
@@ -205,4 +196,14 @@ pub(crate) fn inline_status(ui: &mut Ui<'_>, text: &str, palette: &UiPalette) {
     if !text.is_empty() {
         ui.text(text).text_sm().text_color(palette.accent_text);
     }
+}
+
+/// 渲染定宽左标签 + 右控件的垂直对齐表单行。
+pub(crate) fn aligned_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.row().w(124).children(|ui| {
+            ui.text(label).text_sm().muted();
+        });
+        control(ui);
+    });
 }

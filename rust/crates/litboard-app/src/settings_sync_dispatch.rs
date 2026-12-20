@@ -1,24 +1,50 @@
-//! 云同步、远端对照、冲突决议与云端整理动作分发器（接入 `litboard-sync`）。
+//! 非阻塞 WebDAV 云同步、远端对照、取消中止与 15 分钟自动同步动作分发器。
 
 use crate::actions_library::now_millis;
+use crate::settings_bg::{BgJobResult, RunSyncOutcome};
 use crate::settings_webdav::{
     WebDavClient, apply_resolved_sync_plan, build_mirror_plan_from_remote,
     build_sync_plan_from_remote, build_webdav_options, execute_mirror_plan, export_conflicts_json,
-    inspect_remote_summary, populate_mirror_dialog, populate_plan_dialog, test_webdav_login,
+    inspect_remote_summary, test_webdav_login,
 };
 use crate::state::{AppState, DispatchEffects};
+use litboard_net::CancelToken;
 use litboard_platform::ClipboardAction;
-use litboard_sync::{ConflictChoice, SyncMode, WebDavOptions, WebDavTransport};
+use litboard_sync::{ConflictChoice, SyncError, SyncMode, WebDavRequest, WebDavResponse, WebDavTransport};
 use litboard_ui::{SettingsAction, SyncDialogMode};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+type SharedTransport = Arc<Mutex<Box<dyn WebDavTransport + Send>>>;
 
 impl AppState {
-    /// 注入自定义 WebDAV 传输器（用于离线集成测试验证全链路同步与冲突对照）。
+    /// 注入自定义 WebDAV 传输器（供离线集成测试在后台线程中验证完整同步与取消链路）。
     pub fn set_webdav_transport(&mut self, transport: Box<dyn WebDavTransport + Send>) {
-        self.settings_rt.webdav_override = Some(transport);
+        self.settings_rt.webdav_override = Some(Arc::new(Mutex::new(transport)));
     }
 
-    /// 处理云同步分组与远端同步对照弹窗的所有意图动作。
+    /// 调整自动同步间隔（生产默认 15 分钟，供测试加速验证）。
+    pub fn set_auto_sync_interval(&mut self, interval: Duration) {
+        self.settings_rt.bg.auto_sync_interval = interval;
+    }
+
+    /// 检查是否达到 15 分钟自动同步间隔；满足条件时在后台静默核对一次。
+    pub fn maybe_trigger_auto_sync(&mut self) {
+        if !self.settings.auto_sync || self.settings_rt.bg.in_flight > 0 {
+            return;
+        }
+        if self.settings_rt.bg.last_auto_sync.elapsed() < self.settings_rt.bg.auto_sync_interval {
+            return;
+        }
+        self.settings_rt.bg.last_auto_sync = Instant::now();
+        if build_webdav_options(&self.settings, self.credentials.as_ref()).is_err() {
+            return;
+        }
+        self.spawn_run_sync(true);
+    }
+
+    /// 处理云同步分组与远端同步对照弹窗的所有意图动作（均非阻塞后台执行）。
     pub(crate) fn dispatch_cloud_settings_action(
         &mut self,
         action: SettingsAction,
@@ -26,11 +52,8 @@ impl AppState {
     ) {
         match action {
             SettingsAction::TestWebDav => self.handle_test_webdav(fx),
-            SettingsAction::RunSyncNow => self.handle_run_sync_now(fx),
-            SettingsAction::StopSync => {
-                self.view.settings.sync_running = false;
-                self.view.settings.remote_status = "已停止当前同步".into();
-            }
+            SettingsAction::RunSyncNow => { self.save_settings_now(fx); self.spawn_run_sync(false); }
+            SettingsAction::StopSync => self.handle_stop_sync(fx),
             SettingsAction::InspectRemote => self.handle_inspect_remote(fx),
             SettingsAction::PrepareRemoteRestore => self.handle_prepare_sync_plan(SyncMode::Restore, SyncDialogMode::Restore, fx),
             SettingsAction::PrepareRemoteMerge => self.handle_prepare_sync_plan(SyncMode::Sync, SyncDialogMode::Merge, fx),
@@ -53,157 +76,147 @@ impl AppState {
         }
     }
 
-    /// 借用自定义或默认 `WebDavTransport` 执行一次远端操作。
-    fn with_webdav<R>(
-        &mut self,
-        f: impl FnOnce(&mut dyn WebDavTransport, &WebDavOptions) -> Result<R, String>,
-    ) -> Result<R, String> {
-        let opts = build_webdav_options(&self.settings, self.credentials.as_ref())?;
-        if let Some(mut custom) = self.settings_rt.webdav_override.take() {
-            let res = f(custom.as_mut(), &opts);
-            self.settings_rt.webdav_override = Some(custom);
-            res
-        } else {
-            let mut client = WebDavClient::default();
-            f(&mut client, &opts)
-        }
+    /// 触发 `CancelToken::cancel()` 真中止正在运行的后台同步任务。
+    fn handle_stop_sync(&mut self, fx: &mut DispatchEffects) {
+        let cancelled = self.settings_rt.bg.cancel_active();
+        self.view.settings.sync_running = false;
+        self.view.settings.remote_status = if cancelled { "已发送中止信号，正在停止同步".into() } else { "当前无运行中的同步任务".into() };
+        fx.toast = Some(self.view.settings.remote_status.clone());
     }
 
-    /// 测试 WebDAV 登录连通性。
+    /// 后台非阻塞测试 WebDAV 登录。
     fn handle_test_webdav(&mut self, fx: &mut DispatchEffects) {
         self.save_settings_now(fx);
-        match self.with_webdav(|t, o| test_webdav_login(&mut TransportRef(t), o)) {
-            Ok(msg) => {
-                self.view.settings.webdav_test_status = msg.clone();
-                fx.toast = Some(msg);
-            }
-            Err(err) => {
-                self.view.settings.webdav_test_status = format!("登录失败：{err}");
-            }
-        }
-    }
-
-    /// 先落盘设置再执行一次双向核对：无冲突则直接同步，有冲突则弹出对照窗口。
-    fn handle_run_sync_now(&mut self, fx: &mut DispatchEffects) {
-        self.save_settings_now(fx);
-        self.view.settings.sync_running = true;
-        let local = self.workspace_ref().clone();
-        let base = self.settings_rt.sync_base.clone();
-        let pins = self.settings_rt.sync_pins.clone();
-        let res = self.with_webdav(|t, o| {
-            let mut tr = TransportRef(t);
-            let plan = build_sync_plan_from_remote(&mut tr, o, base, local, pins, SyncMode::Sync, now_millis())?;
-            if plan.requires_resolution {
-                return Ok((plan, None));
-            }
-            let applied = apply_resolved_sync_plan(&mut tr, o, &plan, &BTreeMap::new(), false)?;
-            Ok((plan, Some(applied)))
+        let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) {
+            Ok(o) => o,
+            Err(e) => { self.view.settings.webdav_test_status = format!("登录失败：{e}"); return; }
+        };
+        let override_tr = self.settings_rt.webdav_override.clone();
+        self.view.settings.webdav_test_status = "正在后台测试 WebDAV 登录…".into();
+        self.settings_rt.bg.spawn(move |cancel| {
+            let mut tr = BgTransport::new(override_tr, cancel);
+            BgJobResult::WebDavTest(test_webdav_login(&mut tr, &opts))
         });
-        self.view.settings.sync_running = false;
-        match res {
-            Ok((_plan, Some(applied))) => self.commit_applied_sync(applied, fx),
-            Ok((plan, None)) => {
-                populate_plan_dialog(&plan, SyncDialogMode::Merge, &mut self.view.sync_dialogs);
-                self.settings_rt.active_sync_plan = Some(plan);
-                self.view.settings.remote_status = "检测到同步冲突，请逐项确认".into();
-            }
-            Err(err) => {
-                self.view.settings.remote_status = format!("同步失败：{err}");
-            }
-        }
     }
 
-    /// 只读查看云端文献库与附件数量。
+    /// 后台非阻塞执行一次双向核对（`silent=true` 用于 15 分钟自动同步）。
+    fn spawn_run_sync(&mut self, silent: bool) {
+        let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) {
+            Ok(o) => o,
+            Err(e) => { if !silent { self.view.settings.remote_status = format!("同步失败：{e}"); } return; }
+        };
+        self.view.settings.sync_running = true;
+        if !silent { self.view.settings.remote_status = "正在后台双向同步…".into(); }
+        let (local, base, pins) = (self.workspace_ref().clone(), self.settings_rt.sync_base.clone(), self.settings_rt.sync_pins.clone());
+        let override_tr = self.settings_rt.webdav_override.clone();
+        self.settings_rt.bg.last_auto_sync = Instant::now();
+        self.settings_rt.bg.spawn(move |cancel| {
+            let mut tr = BgTransport::new(override_tr, cancel);
+            let res = build_sync_plan_from_remote(&mut tr, &opts, base, local, pins, SyncMode::Sync, now_millis()).and_then(|plan| {
+                if plan.requires_resolution { return Ok(RunSyncOutcome::NeedsResolution(Box::new(plan))); }
+                apply_resolved_sync_plan(&mut tr, &opts, &plan, &BTreeMap::new(), false)
+                    .map(|a| RunSyncOutcome::Applied(Box::new(a)))
+            });
+            BgJobResult::RunSyncDone { silent, result: res }
+        });
+    }
+
+    /// 后台只读查看云端文献库与附件数量。
     fn handle_inspect_remote(&mut self, fx: &mut DispatchEffects) {
         self.save_settings_now(fx);
-        match self.with_webdav(|t, o| inspect_remote_summary(&mut TransportRef(t), o)) {
-            Ok(msg) => { self.view.settings.remote_status = msg.clone(); fx.toast = Some(msg); }
-            Err(err) => { self.view.settings.remote_status = format!("查看失败：{err}"); }
-        }
+        let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) {
+            Ok(o) => o,
+            Err(e) => { self.view.settings.remote_status = format!("查看失败：{e}"); return; }
+        };
+        let override_tr = self.settings_rt.webdav_override.clone();
+        self.view.settings.remote_status = "正在读取云端内容…".into();
+        self.settings_rt.bg.spawn(move |cancel| {
+            let mut tr = BgTransport::new(override_tr, cancel);
+            BgJobResult::RemoteInspect(inspect_remote_summary(&mut tr, &opts))
+        });
     }
 
-    /// 生成「对比本机与云端」或「从云端恢复」对照计划并打开弹窗。
+    /// 后台生成「对比本机与云端」或「从云端恢复」对照计划。
     fn handle_prepare_sync_plan(&mut self, mode: SyncMode, dialog_mode: SyncDialogMode, fx: &mut DispatchEffects) {
         self.save_settings_now(fx);
-        let local = self.workspace_ref().clone();
-        let base = self.settings_rt.sync_base.clone();
-        let pins = self.settings_rt.sync_pins.clone();
-        match self.with_webdav(|t, o| {
-            build_sync_plan_from_remote(&mut TransportRef(t), o, base, local, pins, mode, now_millis())
-        }) {
-            Ok(plan) => {
-                populate_plan_dialog(&plan, dialog_mode, &mut self.view.sync_dialogs);
-                self.settings_rt.active_sync_plan = Some(plan);
-            }
-            Err(err) => { self.view.settings.remote_status = format!("生成对照计划失败：{err}"); }
-        }
+        let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) {
+            Ok(o) => o,
+            Err(e) => { self.view.settings.remote_status = format!("生成对照计划失败：{e}"); return; }
+        };
+        let (local, base, pins) = (self.workspace_ref().clone(), self.settings_rt.sync_base.clone(), self.settings_rt.sync_pins.clone());
+        let override_tr = self.settings_rt.webdav_override.clone();
+        self.view.settings.remote_status = "正在后台生成同步对照计划…".into();
+        self.settings_rt.bg.spawn(move |cancel| {
+            let mut tr = BgTransport::new(override_tr, cancel);
+            let result = build_sync_plan_from_remote(&mut tr, &opts, base, local, pins, mode, now_millis()).map(Box::new);
+            BgJobResult::SyncPlanReady { mode: dialog_mode, result }
+        });
     }
 
-    /// 生成「以本机为准整理云端」计划并打开二次确认弹窗。
+    /// 后台生成「以本机为准整理云端」计划。
     fn handle_prepare_mirror(&mut self, fx: &mut DispatchEffects) {
         self.save_settings_now(fx);
+        let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) {
+            Ok(o) => o,
+            Err(e) => { self.view.settings.remote_status = format!("生成整理计划失败：{e}"); return; }
+        };
         let local = self.workspace_ref().clone();
         let plan_id = format!("plan_{}", now_millis());
-        match self.with_webdav(|t, o| build_mirror_plan_from_remote(&mut TransportRef(t), o, &local, &plan_id)) {
-            Ok(plan) => {
-                populate_mirror_dialog(&plan, &mut self.view.sync_dialogs);
-                self.settings_rt.active_mirror_plan = Some(plan);
-            }
-            Err(err) => { self.view.settings.remote_status = format!("生成整理计划失败：{err}"); }
-        }
+        let override_tr = self.settings_rt.webdav_override.clone();
+        self.view.settings.remote_status = "正在后台生成云端整理预览…".into();
+        self.settings_rt.bg.spawn(move |cancel| {
+            let mut tr = BgTransport::new(override_tr, cancel);
+            BgJobResult::MirrorPlanReady(build_mirror_plan_from_remote(&mut tr, &opts, &local, &plan_id).map(Box::new))
+        });
     }
 
-    /// 应用对照弹窗中的冲突决议或云端整理确认并写回远端与本机。
+    /// 后台提交对照弹窗决议或云端整理确认。
     fn handle_apply_remote_plan(&mut self, fx: &mut DispatchEffects) {
         if self.view.sync_dialogs.mode == SyncDialogMode::Mirror {
-            self.apply_active_mirror_plan(fx);
+            self.apply_active_mirror_plan();
             return;
         }
         let Some(plan) = self.settings_rt.active_sync_plan.clone() else { return };
+        let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) {
+            Ok(o) => o,
+            Err(e) => { self.view.sync_dialogs.plan_status = format!("提交失败：{e}"); return; }
+        };
         let mut choices = BTreeMap::new();
         for item in &self.view.sync_dialogs.conflicts {
             if let Some(use_local) = item.choice_local {
-                choices.insert(
-                    item.conflict_id.clone(),
-                    if use_local { ConflictChoice::Local } else { ConflictChoice::Remote },
-                );
+                choices.insert(item.conflict_id.clone(), if use_local { ConflictChoice::Local } else { ConflictChoice::Remote });
             }
         }
         let allow_bulk = self.view.sync_dialogs.allow_bulk_delete;
-        match self.with_webdav(|t, o| apply_resolved_sync_plan(&mut TransportRef(t), o, &plan, &choices, allow_bulk)) {
-            Ok(applied) => {
-                self.view.sync_dialogs.report_items = self.view.sync_dialogs.conflicts.clone();
-                self.view.sync_dialogs.remote_plan_open = false;
-                self.settings_rt.active_sync_plan = None;
-                self.commit_applied_sync(applied, fx);
-            }
-            Err(err) => { self.view.sync_dialogs.plan_status = format!("提交失败：{err}"); }
-        }
+        let override_tr = self.settings_rt.webdav_override.clone();
+        self.view.settings.sync_running = true;
+        self.view.sync_dialogs.plan_status = "正在后台应用决议并写入云端…".into();
+        let _ = fx;
+        self.settings_rt.bg.spawn(move |cancel| {
+            let mut tr = BgTransport::new(override_tr, cancel);
+            BgJobResult::ApplySyncDone(apply_resolved_sync_plan(&mut tr, &opts, &plan, &choices, allow_bulk).map(Box::new))
+        });
     }
 
-    /// 执行云端整理计划（校验确认复选框后提交 WebDAV）。
-    fn apply_active_mirror_plan(&mut self, fx: &mut DispatchEffects) {
+    /// 后台执行云端整理计划（校验确认复选框后提交 WebDAV）。
+    fn apply_active_mirror_plan(&mut self) {
         let Some(plan) = self.settings_rt.active_mirror_plan.clone() else { return };
-        let local = self.workspace_ref().clone();
-        let confirm = self.view.sync_dialogs.mirror_confirm;
-        let archive = self.view.sync_dialogs.mirror_cleanup;
-        match self.with_webdav(|t, o| {
-            execute_mirror_plan(&mut TransportRef(t), o, &plan, &local, confirm, archive, now_millis())
-        }) {
-            Ok(res) => {
-                self.view.sync_dialogs.remote_plan_open = false;
-                self.settings_rt.active_mirror_plan = None;
-                let msg = format!("云端整理完成：归档多余附件 {} 项（目录：{}）", res.moved, res.archive_path);
-                self.view.settings.remote_status = msg.clone();
-                self.view.sync_status = msg.clone();
-                fx.toast = Some(msg);
-            }
-            Err(err) => { self.view.sync_dialogs.plan_status = format!("整理失败：{err}"); }
-        }
+        let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) {
+            Ok(o) => o,
+            Err(e) => { self.view.sync_dialogs.plan_status = format!("整理失败：{e}"); return; }
+        };
+        let (local, confirm, archive) = (self.workspace_ref().clone(), self.view.sync_dialogs.mirror_confirm, self.view.sync_dialogs.mirror_cleanup);
+        let override_tr = self.settings_rt.webdav_override.clone();
+        self.view.settings.sync_running = true;
+        self.view.sync_dialogs.plan_status = "正在后台整理云端…".into();
+        self.settings_rt.bg.spawn(move |cancel| {
+            let mut tr = BgTransport::new(override_tr, cancel);
+            BgJobResult::ApplyMirrorDone(execute_mirror_plan(&mut tr, &opts, &plan, &local, confirm, archive, now_millis()))
+        });
     }
 
     /// 将已应用的同步结果写入本机工作区、更新基线与 pins。
-    fn commit_applied_sync(&mut self, applied: litboard_sync::AppliedSyncPlan, fx: &mut DispatchEffects) {
+    pub(crate) fn commit_applied_sync(&mut self, applied: litboard_sync::AppliedSyncPlan, fx: &mut DispatchEffects) {
         if let Some(svc) = &mut self.library {
             let _ = svc.replace_all(applied.local_workspace.clone());
         } else {
@@ -233,11 +246,32 @@ impl AppState {
     }
 }
 
-/// 将 `&mut dyn WebDavTransport` 适配为泛型 `WebDavTransport` 的轻量包装。
-struct TransportRef<'a>(&'a mut dyn WebDavTransport);
+/// 后台线程统一 WebDAV 传输包装：默认走纯 Rust `WebDavClient`，测试走注入桩并检测取消令牌。
+struct BgTransport {
+    override_tr: Option<SharedTransport>,
+    client: WebDavClient,
+    cancel: CancelToken,
+}
 
-impl WebDavTransport for TransportRef<'_> {
-    fn execute(&mut self, request: litboard_sync::WebDavRequest) -> Result<litboard_sync::WebDavResponse, litboard_sync::SyncError> {
-        self.0.execute(request)
+impl BgTransport {
+    fn new(override_tr: Option<SharedTransport>, cancel: CancelToken) -> Self {
+        Self { override_tr, client: WebDavClient::new(Some(cancel.clone())), cancel }
+    }
+}
+
+impl WebDavTransport for BgTransport {
+    fn execute(&mut self, request: WebDavRequest) -> Result<WebDavResponse, SyncError> {
+        if self.cancel.is_cancelled() {
+            return Err(SyncError::Transport("已取消同步请求".into()));
+        }
+        if let Some(shared) = &self.override_tr {
+            let mut guard = shared.lock().map_err(|_| SyncError::Transport("transport lock poisoned".into()))?;
+            let resp = guard.execute(request)?;
+            if self.cancel.is_cancelled() {
+                return Err(SyncError::Transport("已取消同步请求".into()));
+            }
+            return Ok(resp);
+        }
+        self.client.execute(request)
     }
 }
