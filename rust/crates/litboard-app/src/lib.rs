@@ -8,6 +8,7 @@ mod agent_actions;
 mod agent_commands;
 pub mod agent_runtime;
 pub mod projection;
+pub mod research_bridge;
 pub mod runner;
 pub mod screenshot;
 pub mod smoke;

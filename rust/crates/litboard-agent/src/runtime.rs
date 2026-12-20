@@ -8,7 +8,9 @@ use crate::budget::{RequestBudget, TurnPin, TurnPinStore};
 use crate::convert::{ChatMessage, ChatRequest, TokenUsage, ToolCall, ToolDefinition};
 use crate::error::AgentError;
 use crate::permissions::{ApprovalGrant, ApprovalLedger};
+use crate::plan::{SharedPlanState, SharedTranscriptSlot};
 use crate::protocol::detect_dialect;
+use crate::research_tools::SharedGraphSlot;
 use crate::runner::{build_stream_http_request, compute_retry_delay};
 use crate::runtime_types::{
     StepResult, aborted_outcome, build_chat_request, build_initial_messages, emit_stream_deltas,
@@ -25,12 +27,25 @@ use std::sync::Arc;
 pub type ApprovalWaiter<'a> =
     &'a mut dyn FnMut(&str, &str, &str, &CancelToken) -> Result<bool, AgentError>;
 
-/// 单轮运行所需的宿主工具集合（注册表与下发模型的 Schema 清单）。
+/// 单轮运行所需的宿主工具集合（注册表、Schema 清单及可选调研状态槽）。
 pub struct AgentToolSet<'a> {
-    /// 本地工具注册表。
+    /// 本地与调研工具注册表。
     pub registry: &'a ToolRegistry,
     /// 工具 JSON Schema 定义列表。
     pub definitions: &'a [ToolDefinition],
+    /// 可选调研计划共享槽（用于自动派发 `PlanUpdated` 事件）。
+    pub plan_slot: Option<SharedPlanState>,
+    /// 可选实时对话历史槽（供 `update_research_plan` 校验 `[cN]` 证据链）。
+    pub transcript_slot: Option<SharedTranscriptSlot>,
+    /// 可选引文图共享槽（用于自动派发 `CitationGraphBuilt` 事件）。
+    pub graph_slot: Option<SharedGraphSlot>,
+}
+
+impl<'a> AgentToolSet<'a> {
+    /// 以仅包含注册表与定义清单的最小形态构造工具集合。
+    pub fn simple(registry: &'a ToolRegistry, definitions: &'a [ToolDefinition]) -> Self {
+        Self { registry, definitions, plan_slot: None, transcript_slot: None, graph_slot: None }
+    }
 }
 
 /// 驱动真实 HTTPS/SSE 多轮对话与本地工具执行闭环的核心运行时。
@@ -72,7 +87,7 @@ impl<C: HttpClient> AgentRuntime<C> {
                 return Ok(done);
             }
             let calls = working.last().map(|m| m.tool_calls.clone()).unwrap_or_default();
-            if let Err(err) = self.execute_tool_batch(cfg, &calls, tools.registry, &mut budget, cancel, &mut working, &mut generated, on_event, wait_approval) {
+            if let Err(err) = self.execute_tool_batch(cfg, &calls, &tools, &mut budget, cancel, &mut working, &mut generated, on_event, wait_approval) {
                 return handle_tool_loop_error(err, generated, usage, on_event);
             }
         }
@@ -173,13 +188,13 @@ impl<C: HttpClient> AgentRuntime<C> {
         Ok(())
     }
 
-    /// 逐个执行本步工具调用（含预算/卡死检测与交互审批放行/拒绝）。
+    /// 逐个执行本步工具调用（含预算/卡死检测、交互审批与计划/引文图事件回传）。
     #[allow(clippy::too_many_arguments)]
     fn execute_tool_batch(
         &mut self,
         cfg: &AgentRuntimeConfig,
         calls: &[ToolCall],
-        registry: &ToolRegistry,
+        tools: &AgentToolSet<'_>,
         budget: &mut RequestBudget,
         cancel: &CancelToken,
         working: &mut Vec<ChatMessage>,
@@ -193,9 +208,11 @@ impl<C: HttpClient> AgentRuntime<C> {
             if budget.is_stuck() {
                 return Err(AgentError::BudgetExceeded(format!("检测到重复工具调用卡死：{}", call.function.name)));
             }
+            sync_transcript_slot(&tools.transcript_slot, working);
             on_event(AgentRunEvent::ToolCallStarted { id: call.id.clone(), name: call.function.name.clone(), args: call.function.arguments.clone() });
-            let (content, summary) = self.run_single_tool(cfg, call, registry, cancel, on_event, wait_approval)?;
+            let (content, summary) = self.run_single_tool(cfg, call, tools.registry, cancel, on_event, wait_approval)?;
             on_event(AgentRunEvent::ToolCallFinished { id: call.id.clone(), name: call.function.name.clone(), summary });
+            emit_post_tool_state(&call.function.name, tools, on_event);
             let msg = ChatMessage {
                 role: "tool".into(), content: truncate_tool_output(&content, budget.tool_output_cap),
                 tool_call_id: Some(call.id.clone()), name: Some(call.function.name.clone()), ..Default::default()
@@ -207,15 +224,7 @@ impl<C: HttpClient> AgentRuntime<C> {
     }
 
     /// 执行单个工具调用并在触发审批时等待宿主决策。
-    fn run_single_tool(
-        &mut self,
-        cfg: &AgentRuntimeConfig,
-        call: &ToolCall,
-        registry: &ToolRegistry,
-        cancel: &CancelToken,
-        on_event: &mut dyn FnMut(AgentRunEvent),
-        wait_approval: ApprovalWaiter<'_>,
-    ) -> Result<(String, String), AgentError> {
+    fn run_single_tool(&mut self, cfg: &AgentRuntimeConfig, call: &ToolCall, registry: &ToolRegistry, cancel: &CancelToken, on_event: &mut dyn FnMut(AgentRunEvent), wait_approval: ApprovalWaiter<'_>) -> Result<(String, String), AgentError> {
         let raw_args: Value = serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}));
         let first = {
             let mut ctx = make_tool_ctx(cfg, &call.id, &mut self.approvals, cancel);
@@ -236,18 +245,7 @@ impl<C: HttpClient> AgentRuntime<C> {
 
     /// 触发审批事件并等待宿主批准；批准后签发一次性授权并重新执行工具。
     #[allow(clippy::too_many_arguments)]
-    fn resolve_approval_and_retry(
-        &mut self,
-        cfg: &AgentRuntimeConfig,
-        call: &ToolCall,
-        tool: &str,
-        reason: &str,
-        raw_args: &Value,
-        registry: &ToolRegistry,
-        cancel: &CancelToken,
-        on_event: &mut dyn FnMut(AgentRunEvent),
-        wait_approval: ApprovalWaiter<'_>,
-    ) -> Result<Option<ToolOutcome>, AgentError> {
+    fn resolve_approval_and_retry(&mut self, cfg: &AgentRuntimeConfig, call: &ToolCall, tool: &str, reason: &str, raw_args: &Value, registry: &ToolRegistry, cancel: &CancelToken, on_event: &mut dyn FnMut(AgentRunEvent), wait_approval: ApprovalWaiter<'_>) -> Result<Option<ToolOutcome>, AgentError> {
         let summary = format!("{tool}（{reason}）：{}", short_args(&call.function.arguments));
         on_event(AgentRunEvent::ApprovalRequired { id: call.id.clone(), tool: tool.to_string(), summary: summary.clone() });
         if !wait_approval(&call.id, tool, &summary, cancel)? {
@@ -267,10 +265,23 @@ fn project_tool_outcome(call: &ToolCall, outcome: ToolOutcome, on_event: &mut dy
     match outcome {
         ToolOutcome::ReadOnly(val) => (val.to_string(), "已返回查询结果".into()),
         ToolOutcome::DomainCommand { command, summary } => {
-            on_event(AgentRunEvent::DomainCommandEmitted {
-                id: call.id.clone(), tool: call.function.name.clone(), command, summary: summary.clone(),
-            });
+            on_event(AgentRunEvent::DomainCommandEmitted { id: call.id.clone(), tool: call.function.name.clone(), command, summary: summary.clone() });
             (json!({ "ok": true, "dispatched": true, "summary": summary }).to_string(), summary)
         }
+    }
+}
+
+/// 同步当前工作消息序列至实时快照槽，供 `update_research_plan` 核验 `[cN]` 证据链。
+fn sync_transcript_slot(slot: &Option<SharedTranscriptSlot>, working: &[ChatMessage]) {
+    if let Some(s) = slot { *s.lock().unwrap_or_else(|e| e.into_inner()) = working.to_vec(); }
+}
+
+/// 工具完成后自动将更新后的调研计划或新建引文图推送给宿主 UI。
+fn emit_post_tool_state(tool_name: &str, tools: &AgentToolSet<'_>, on_event: &mut dyn FnMut(AgentRunEvent)) {
+    if tool_name == "update_research_plan" && let Some(slot) = &tools.plan_slot && let Some(plan) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        on_event(AgentRunEvent::PlanUpdated(plan));
+    }
+    if tool_name == "build_graph" && let Some(slot) = &tools.graph_slot && let Some(graph) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        on_event(AgentRunEvent::CitationGraphBuilt(graph));
     }
 }

@@ -251,8 +251,9 @@ pub struct ReaderTabView {
 }
 
 pub use crate::ai_state::{
-    AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
-    AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
+    AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentGraphSummaryView,
+    AgentMessageView, AgentPanelState, AgentPlanStepView, AgentPlanView, AgentProviderPresetView,
+    AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
 };
 
 /// 右侧文献详情行内编辑草稿。

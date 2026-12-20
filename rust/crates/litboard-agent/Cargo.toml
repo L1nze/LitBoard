@@ -7,8 +7,10 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 litboard-net = { path = "../litboard-net" }
 litboard-protocol = { path = "../litboard-protocol" }
+litboard-research = { path = "../litboard-research" }
 litboard-search = { path = "../litboard-search" }
 litboard-types = { path = "../litboard-types" }
 serde.workspace = true

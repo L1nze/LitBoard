@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 cpui.workspace = true
 litboard-agent = { path = "../litboard-agent" }
 litboard-citation = { path = "../litboard-citation" }
@@ -20,6 +21,7 @@ litboard-query = { path = "../litboard-query" }
 litboard-reader-core = { path = "../litboard-reader-core" }
 litboard-reader-epub = { path = "../litboard-reader-epub" }
 litboard-reader-pdf = { path = "../litboard-reader-pdf" }
+litboard-research = { path = "../litboard-research" }
 litboard-search = { path = "../litboard-search" }
 litboard-types = { path = "../litboard-types" }
 litboard-ui = { path = "../litboard-ui" }

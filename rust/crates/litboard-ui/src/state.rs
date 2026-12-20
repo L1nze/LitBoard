@@ -1,5 +1,6 @@
 //! 纯 UI 状态投影根结构与用户意图动作枚举（零数据库、网络与文件系统依赖）。
 
+use crate::graph_types::CitationGraphViewState;
 pub use crate::paper_view::PaperRowView;
 use crate::state_types::{
     AddPaperDraft, AgentAction, AgentPanelState, CitationStyle, EditPaperDraft, EntityHitView,
@@ -232,6 +233,8 @@ pub struct UiViewState {
     pub active_tab_id: Option<String>,
     /// AI 助手面板状态。
     pub agent: AgentPanelState,
+    /// 纯 Rust 引文网络三栏视图状态。
+    pub graph_view: CitationGraphViewState,
     /// 是否可撤销。
     pub can_undo: bool,
     /// 是否可重做。

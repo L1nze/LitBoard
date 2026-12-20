@@ -1,6 +1,8 @@
 //! AI 助手面板底部组件：待审批写入确认条、服务商/模型快捷切换器与多模态输入发送/停止栏。
 
-use crate::ai_state::{AgentAction, AgentApprovalView, AgentToolCallView};
+use crate::ai_state::{
+    AgentAction, AgentApprovalView, AgentGraphSummaryView, AgentPlanView, AgentToolCallView,
+};
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::{IconName, Ui};
@@ -206,6 +208,55 @@ pub(crate) fn render_tool_card(
             if !tool.summary.is_empty() {
                 ui.text(format_args!("结果：{}", tool.summary)).text_sm();
             }
+        }
+    });
+}
+
+/// 渲染可折叠的调研任务计划进度条（对齐发布版 `#agent-plan` + `[cN]` 证据徽标）。
+pub(crate) fn render_plan_progress_bar(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    plan: &AgentPlanView,
+    palette: &UiPalette,
+) {
+    let border = ui.theme().border;
+    let done = plan.steps.iter().filter(|s| s.status == "completed").count();
+    ui.column().w_fill().px(9).py(7).gap(4).bg(palette.page_bg).border(1, border).children(|ui| {
+        let (_, head) = ui.row().w_fill().gap(6).items_center().children_with_response(|ui| {
+            ui.icon(IconName::Checklist).size(13).text_color(palette.accent_text);
+            ui.text(format_args!("{} 调研计划 · {}", if state.agent.plan_collapsed { "▸" } else { "▾" }, plan.goal))
+                .text_sm().font_semibold().truncate();
+            ui.spacer();
+            ui.text(format_args!("{done}/{}", plan.steps.len())).text_sm().text_color(palette.accent_text).font_semibold();
+        });
+        if head.clicked() {
+            state.agent.plan_collapsed = !state.agent.plan_collapsed;
+        }
+        if state.agent.plan_collapsed { return; }
+        for step in &plan.steps {
+            let mark = match step.status.as_str() { "completed" => "✓", "in_progress" => "●", "blocked" => "!", _ => "○" };
+            let ev = if step.evidence_ids.is_empty() { String::new() } else { format!(" [{}]", step.evidence_ids.join(",")) };
+            let line = ui.text(format_args!("{mark} {}{ev}", step.content)).text_sm();
+            if step.status == "completed" { let _ = line.muted(); }
+        }
+    });
+}
+
+/// 渲染引文网络就绪摘要卡（展示节点/社区数与一键打开纯 Rust 三栏引文图入口）。
+pub(crate) fn render_graph_summary_bar(
+    ui: &mut Ui<'_>,
+    summary: &AgentGraphSummaryView,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let border = ui.theme().border;
+    ui.row().w_fill().px(9).py(6).gap(6).items_center().bg(palette.accent_soft).border(1, border).children(|ui| {
+        ui.icon(IconName::Sparkle).size(13).text_color(palette.accent_text);
+        ui.text(format_args!("引文图：{} 节点 · {} 边 · {} 社区", summary.node_count, summary.edge_count, summary.community_count))
+            .text_sm().text_color(palette.accent_text).truncate();
+        ui.spacer();
+        if ui.button("打开图谱").primary().small().clicked() {
+            actions.push(UiAction::Agent(AgentAction::OpenCitationGraph));
         }
     });
 }

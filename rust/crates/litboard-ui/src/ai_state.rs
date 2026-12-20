@@ -28,6 +28,12 @@ pub enum AgentAction {
     CycleReasoningEffort,
     /// 批量删除指定历史会话 ID 列表。
     DeleteSessions(Vec<String>),
+    /// 从当前会话指定消息下标分叉创建新会话。
+    ForkSessionAt(usize),
+    /// 打开纯 Rust 三栏引文网络视图（若尚无图则基于当前库构建）。
+    OpenCitationGraph,
+    /// 将引文网络中的指定调研文献一键收入正式主文献库。
+    CollectGraphWork(String),
 }
 
 /// 模型推理强度选项（对齐 Electron 发布版 `默认 / 低 / 中 / 高`）。
@@ -154,6 +160,43 @@ pub struct AgentAttachmentChipView {
     pub size_label: String,
 }
 
+/// 调研任务计划单步视图。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPlanStepView {
+    /// 步骤短标识。
+    pub id: String,
+    /// 步骤描述。
+    pub content: String,
+    /// 状态标签（`pending` / `in_progress` / `completed` / `blocked`）。
+    pub status: String,
+    /// 支撑完成的工具证据短别名列表（如 `c1`）。
+    pub evidence_ids: Vec<String>,
+    /// 可选简短备注。
+    pub note: String,
+}
+
+/// 调研任务计划进度条视图。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentPlanView {
+    /// 调研总目标。
+    pub goal: String,
+    /// 有序步骤清单。
+    pub steps: Vec<AgentPlanStepView>,
+}
+
+/// AI 面板内嵌的最新引文图摘要卡。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentGraphSummaryView {
+    /// 节点总数。
+    pub node_count: usize,
+    /// 引用边数。
+    pub edge_count: usize,
+    /// 引文社区数。
+    pub community_count: usize,
+    /// 关键桥文献标题摘要。
+    pub key_bridges: Vec<String>,
+}
+
 /// AI 助手右侧面板完整视图状态。
 #[derive(Debug, Clone, Default)]
 pub struct AgentPanelState {
@@ -221,4 +264,10 @@ pub struct AgentPanelState {
     pub expanded_tool_ids: BTreeSet<String>,
     /// 已展开查看推理过程的消息下标集合。
     pub expanded_reasoning_ids: BTreeSet<usize>,
+    /// 当前会话的调研任务计划进度条（由 `update_research_plan` 驱动）。
+    pub plan: Option<AgentPlanView>,
+    /// 调研计划卡片是否折叠。
+    pub plan_collapsed: bool,
+    /// 最近一次构建的引文图摘要（用于一键打开三栏引文图视图）。
+    pub latest_graph_summary: Option<AgentGraphSummaryView>,
 }

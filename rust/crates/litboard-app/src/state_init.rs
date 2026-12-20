@@ -43,7 +43,7 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         right_sidebar_width: 296.0, right_panel: RightPanelTab::Detail,
         detail_editing: false, notes_preview_mode: true, edit_draft: EditPaperDraft::default(),
         new_note_title: String::new(), new_note_content: String::new(),
-        reader_tabs: Vec::new(), active_tab_id: None, agent: Default::default(),
+        reader_tabs: Vec::new(), active_tab_id: None, agent: Default::default(), graph_view: Default::default(),
         can_undo: false, can_redo: false, sync_status: "本地 WAL 就绪".into(),
         detail_drawer_open: false, settings_open: false, add_dialog_open: false, add_draft: AddPaperDraft::default(),
         cite_dialog_open: false, citation_previews: Vec::new(),

@@ -1,8 +1,8 @@
 //! 升级版右侧 AI 助手面板：顶栏、历史会话搜索与批量删除、流式消息与工具/推理折叠卡片。
 
 use crate::ai_panel_composer::{
-    render_ai_composer, render_approval_bar, render_collapsible_reasoning, render_provider_picker,
-    render_tool_card,
+    render_ai_composer, render_approval_bar, render_collapsible_reasoning, render_graph_summary_bar,
+    render_plan_progress_bar, render_provider_picker, render_tool_card,
 };
 use crate::ai_state::{
     AgentAction, AgentMessageView, AgentSessionSummaryView, AgentToolCallView,
@@ -24,6 +24,12 @@ pub(crate) fn render_ai_panel(
         render_ai_history_panel(ui, state, palette, actions);
     }
     render_ai_messages(ui, state, palette, actions);
+    if let Some(summary) = state.agent.latest_graph_summary.clone() {
+        render_graph_summary_bar(ui, &summary, palette, actions);
+    }
+    if let Some(plan) = state.agent.plan.clone() {
+        render_plan_progress_bar(ui, state, &plan, palette);
+    }
     if let Some(approval) = state.agent.pending_approval.clone() {
         render_approval_bar(ui, &approval, palette, actions);
     }
@@ -54,6 +60,9 @@ fn render_ai_header(
         ui.spacer();
         if state.agent.is_streaming {
             ui.text("生成中").text_sm().text_color(palette.accent_text);
+        }
+        if ui.button("引文图").icon(IconName::Sparkle).ghost().small().tooltip("打开纯 Rust 引文网络视图").clicked() {
+            actions.push(UiAction::Agent(AgentAction::OpenCitationGraph));
         }
         if ui.button("历史会话").icon(IconName::History).icon_only().ghost().small().tooltip("历史会话与搜索").clicked() {
             state.agent.history_open = !state.agent.history_open;
@@ -172,7 +181,7 @@ fn render_ai_messages(
             return;
         }
         for (idx, msg) in messages.iter().enumerate() {
-            render_message_card(ui, state, idx, msg, palette);
+            render_message_card(ui, state, idx, msg, palette, actions);
         }
         if streaming {
             render_streaming_card(ui, state, &stream_text, &stream_reason, &stream_tools, &status_text, palette);
@@ -226,13 +235,14 @@ fn render_empty_suggestions(
     });
 }
 
-/// 渲染单条持久化消息气泡（支持推理折叠、工具调用折叠卡片与原生 Markdown/2D LaTeX）。
+/// 渲染单条持久化消息气泡（支持推理折叠、工具调用折叠卡片、分叉入口与原生 Markdown/2D LaTeX）。
 fn render_message_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     idx: usize,
     msg: &AgentMessageView,
     palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
     let is_user = msg.role == "user";
@@ -241,16 +251,16 @@ fn render_message_card(
     let role_lbl = if is_user { "研究者" } else if is_err { "系统提示" } else { "AI 助手" };
     let role_color = if is_user { palette.accent_text } else if is_err { palette.amber_text } else { palette.text_secondary };
     ui.column().w_fill().p(8).gap(4).rounded(8).bg(bg).border(1, border).children(|ui| {
-        ui.text(role_lbl).text_sm().font_semibold().text_color(role_color);
-        if let Some(reason) = &msg.reasoning {
-            render_collapsible_reasoning(ui, state, idx, reason, palette);
-        }
-        for tool in &msg.tool_calls {
-            render_tool_card(ui, state, tool, palette);
-        }
-        if !msg.content.is_empty() {
-            render_markdown(ui, &msg.content, palette);
-        }
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(role_lbl).text_sm().font_semibold().text_color(role_color);
+            ui.spacer();
+            if !is_user && !is_err && ui.button("分叉").ghost().small().tooltip("从此处分叉为新会话继续探索").clicked() {
+                actions.push(UiAction::Agent(AgentAction::ForkSessionAt(idx)));
+            }
+        });
+        if let Some(reason) = &msg.reasoning { render_collapsible_reasoning(ui, state, idx, reason, palette); }
+        for tool in &msg.tool_calls { render_tool_card(ui, state, tool, palette); }
+        if !msg.content.is_empty() { render_markdown(ui, &msg.content, palette); }
     });
 }
 

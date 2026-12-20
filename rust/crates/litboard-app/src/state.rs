@@ -2,6 +2,7 @@
 
 use crate::agent_runtime::AgentBridge;
 use crate::projection::{build_entity_hits, compute_stats, filter_and_sort_papers, project_folders, project_tags, FilterParams};
+use crate::research_bridge::init_research_db;
 use crate::state_init::{default_view_state, empty_workspace};
 use crate::synthetic::build_synthetic_workspace;
 use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store};
@@ -13,11 +14,12 @@ use litboard_platform::{
     UpdateStatus, WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
+use litboard_research::SharedResearchDb;
 use litboard_search::SharedFulltextStore;
 use litboard_types::RequestId;
 use litboard_ui::{ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,6 +58,10 @@ pub struct AppState {
     pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
     /// 全文检索引擎（线程安全共享，供检索与后台 AI 工具并发只读查询）。
     pub(crate) fulltext: Option<Arc<SharedFulltextStore>>,
+    /// 调研库双库句柄（`research.db`，供 AI 调研发现与纯 Rust 引文图视图共享）。
+    pub research_db: Option<Arc<SharedResearchDb>>,
+    /// 本地文献库目录（供下载 OA PDF 附件落盘）。
+    pub(crate) library_dir: Option<PathBuf>,
     /// AI 会话磁盘存储（`litboard-agent`）。
     pub(crate) agent_store: SessionStore,
     /// 后台非阻塞流式 Agent 运行时桥接器。
@@ -88,10 +94,11 @@ impl AppState {
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
         let fulltext = init_fulltext_store(Some(library_dir), svc.workspace())
             .map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let research_db = init_research_db(Some(library_dir), svc.workspace());
         let agent_store = SessionStore::at_workspace_root(config_dir);
         let credentials = MemoryCredentialStore::new();
         let view = default_view_state(credentials.backend_name());
-        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view);
+        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, research_db, Some(library_dir.to_path_buf()), agent_store, credentials, view);
         state.refresh_agent_panel(None);
         state.rebuild_projection();
         Ok(state)
@@ -105,11 +112,12 @@ impl AppState {
             .then(|| init_fulltext_store(None, &ws))
             .flatten()
             .map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let research_db = (count <= 500).then(|| init_research_db(None, &ws)).flatten();
         let seq = SYNTH_AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
         let agent_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}-{seq}", std::process::id()));
         let agent_store = SessionStore::at_workspace_root(&agent_root);
         let view = default_view_state(credentials.backend_name());
-        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view);
+        let mut state = Self::new_inner(None, ws, fulltext, research_db, None, agent_store, credentials, view);
         if count <= 500 {
             state.refresh_agent_panel(None);
         }
@@ -118,17 +126,20 @@ impl AppState {
     }
 
     /// 组装内部字段的统一构造器。
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         library: Option<WorkspaceService>,
         memory_ws: WorkspaceSnapshot,
         fulltext: Option<Arc<SharedFulltextStore>>,
+        research_db: Option<Arc<SharedResearchDb>>,
+        library_dir: Option<PathBuf>,
         agent_store: SessionStore,
         credentials: MemoryCredentialStore,
         view: UiViewState,
     ) -> Self {
         Self {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
-            fulltext, agent_store, agent_bridge: AgentBridge::default(),
+            fulltext, research_db, library_dir, agent_store, agent_bridge: AgentBridge::default(),
             permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
             view, lifecycle: WindowLifecycleState::default(), credentials,
