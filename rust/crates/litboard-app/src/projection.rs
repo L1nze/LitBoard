@@ -62,6 +62,7 @@ pub fn project_paper_row(p: &PaperSnapshot) -> PaperRowView {
         tags: p.tags.clone(), folder_ids: p.folder_ids.clone(),
         has_local_pdf, has_online_link, attachments, annotations,
         deleted: p.deleted_at.is_some(), last_read_at: p.last_read_at,
+        added_at: p.added_at, updated_at: p.updated_at,
     }
 }
 
@@ -113,10 +114,7 @@ pub fn compute_stats(ws: &WorkspaceSnapshot) -> LibraryStatsView {
     let mut year_map: BTreeMap<i64, usize> = BTreeMap::new();
     let mut filled_fields = 0usize;
     for p in &ws.papers {
-        if p.deleted_at.is_some() {
-            stats.trash_count += 1;
-            continue;
-        }
+        if p.deleted_at.is_some() { stats.trash_count += 1; continue; }
         stats.total_active += 1;
         if p.status == "reading" { stats.reading_count += 1; } else { stats.unread_count += 1; }
         if p.folder_ids.is_empty() { stats.unfiled_count += 1; }
@@ -126,17 +124,10 @@ pub fn compute_stats(ws: &WorkspaceSnapshot) -> LibraryStatsView {
         if p.abstract_text.trim().is_empty() { stats.missing_abstract_count += 1; } else { filled_fields += 1; }
         if !p.authors.is_empty() { filled_fields += 1; }
         if !p.venue.trim().is_empty() { filled_fields += 1; }
-        if let Some(y) = p.year {
-            filled_fields += 1;
-            *year_map.entry(y).or_insert(0) += 1;
-        }
+        if let Some(y) = p.year { filled_fields += 1; *year_map.entry(y).or_insert(0) += 1; }
     }
-    stats.pdf_coverage_pct = (stats.local_pdf_count * 100)
-        .checked_div(stats.total_active)
-        .unwrap_or(0) as u8;
-    stats.metadata_completeness_pct = (filled_fields * 100)
-        .checked_div(stats.total_active * 5)
-        .unwrap_or(0) as u8;
+    stats.pdf_coverage_pct = (stats.local_pdf_count * 100).checked_div(stats.total_active).unwrap_or(0) as u8;
+    stats.metadata_completeness_pct = (filled_fields * 100).checked_div(stats.total_active * 5).unwrap_or(0) as u8;
     stats.year_buckets = year_map.into_iter().map(|(year, count)| YearBucketView { year, count }).collect();
     stats.peak_year = stats.year_buckets.iter().max_by_key(|b| (b.count, b.year)).map(|b| (b.year, b.count));
     stats

@@ -1,14 +1,17 @@
 //! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
 
+use crate::governance_extra_ops::project_saved_searches;
 use crate::governance_scan::project_related_views;
 use crate::projection::{
     FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
     project_paper_notes, project_tags,
 };
+use crate::reader_services::{TranslateClient, project_annotations_for_paper};
 use crate::tools_bridge::{LoadedReaderDoc, build_citation_previews, run_fulltext_search};
 use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
+use litboard_ocr::{OcrCancelToken, OcrEngine};
 use litboard_platform::{
     ClipboardAction, DialogRequest, MemoryCredentialStore, OfflineUpdateService, UpdateStatus,
     WindowLifecycleState,
@@ -16,8 +19,9 @@ use litboard_platform::{
 use litboard_protocol::{CommandEnvelope, JsonPayload};
 use litboard_search::FulltextStore;
 use litboard_types::{PaperId, RequestId};
-use litboard_ui::{StatusFilter, ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
+use litboard_ui::{ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
@@ -60,6 +64,12 @@ pub struct AppState {
     pub(crate) pending_agent_files: Vec<std::path::PathBuf>,
     /// 已打开的 PDF/EPUB 阅读器句柄表。
     pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
+    /// 可注入的纯 Rust 划词翻译客户端。
+    pub(crate) translate_client: Arc<dyn TranslateClient>,
+    /// 可注入的 OCR 引擎（用于 `litboard-ocr` 批次识别）。
+    pub(crate) ocr_engine: Arc<dyn OcrEngine>,
+    /// 当前活跃 OCR 任务的协作取消令牌。
+    pub(crate) ocr_cancel_token: Option<OcrCancelToken>,
     /// 投射给 `litboard-ui` 的纯视图状态。
     pub view: UiViewState,
     /// 窗口生命周期状态机。
@@ -177,42 +187,11 @@ impl AppState {
             UiAction::RemovePendingAgentAttachment(idx) => self.remove_pending_agent_attachment(idx),
             UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
             UiAction::Governance(act) => self.dispatch_governance(act, fx),
+            UiAction::Reader(act) => self.dispatch_reader(act, fx),
             UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}
         }
-    }
-
-    /// 应用策展主题预设并同步外观标志。
-    fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
-        self.view.theme_preset = preset;
-        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
-        fx.theme_preset = Some(preset);
-    }
-
-    /// 应用亮暗外观并切换对应学术亮色或 Mocha 暗色预设。
-    fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
-        self.view.appearance = app;
-        let preset = match app {
-            UiAppearance::Dark => ThemePreset::CatppuccinMocha,
-            UiAppearance::Light => ThemePreset::AcademicSlate,
-            UiAppearance::System => self.view.theme_preset,
-        };
-        self.view.theme_preset = preset;
-        fx.appearance = Some(app);
-        fx.theme_preset = Some(preset);
-    }
-
-    /// 清除所有激活筛选并刷新视图。
-    pub(crate) fn clear_filters(&mut self) {
-        self.view.search_query.clear();
-        self.view.status_filter = StatusFilter::All;
-        self.view.selected_folder = None;
-        self.view.selected_tag = None;
-        self.view.selected_year = None;
-        self.view.fulltext_enabled = false;
-        self.view.fulltext_status.clear();
-        self.rebuild_projection();
     }
 
     /// 处理选中行变更并刷新右侧笔记与引文预览。
@@ -230,7 +209,7 @@ impl AppState {
     pub fn rebuild_projection(&mut self) {
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
         let ft_ids = self.compute_fulltext_ids();
-        let (rows, folders, tags, stats, hits) = {
+        let (rows, folders, tags, stats, hits, saved) = {
             let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
             let params = FilterParams {
                 scope: self.view.scope, status: self.view.status_filter,
@@ -244,16 +223,22 @@ impl AppState {
                 project_tags(ws),
                 compute_stats(ws),
                 build_entity_hits(ws, self.view.result_view, &self.view.search_query),
+                project_saved_searches(ws),
             )
         };
         self.view.folders = folders;
         self.view.tags = tags;
         self.view.stats = stats;
         self.view.entity_hits = hits;
+        self.view.gov.saved_searches = saved;
         self.view.selected_row = selected_id
             .and_then(|id| rows.iter().position(|p| p.id == id))
             .or_else(|| (!rows.is_empty()).then_some(0));
         self.view.visible_papers = rows;
+        let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+        for tab in &mut self.view.reader_tabs {
+            tab.annotations = project_annotations_for_paper(ws, &tab.paper_id);
+        }
         self.sync_selected_paper_extras();
     }
 

@@ -11,6 +11,7 @@ mod governance_actions;
 mod governance_bars;
 mod governance_dialogs;
 mod governance_extra;
+mod governance_more;
 pub mod governance_types;
 mod markdown;
 mod markdown_math;
@@ -18,6 +19,8 @@ mod math_parser;
 mod math_symbols;
 mod palette;
 mod reader;
+mod reader_panel;
+pub mod reader_types;
 mod right_detail_parts;
 mod right_panel;
 mod right_panels_extra;
@@ -34,8 +37,9 @@ use cpui::{IconName, Ui};
 pub use governance_types::{
     AuthorGroupView, AuthorVariantItem, BulkEditDraft, DedupeGroupView, DedupePaperItem, GovAction,
     GovernanceState, IssueItemView, QueryCondRow, QueryField, QueryJoin, RelatedPaperView,
-    build_query_expression,
+    SavedSearchItemView, build_query_expression,
 };
+pub use reader_types::ReaderAction;
 pub use state::{PaperRowView, UiAction, UiViewState};
 pub use state_types::{
     AddPaperDraft, AgentAttachmentChipView, AgentMessageView, AgentPanelState,

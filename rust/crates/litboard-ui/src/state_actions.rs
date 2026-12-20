@@ -1,6 +1,7 @@
 //! 纯 UI 意图动作枚举（由 `litboard-ui` 产出、`litboard-app` 统一分发执行）。
 
 use crate::governance_types::GovAction;
+use crate::reader_types::ReaderAction;
 use crate::state_types::{
     AddPaperDraft, CitationStyle, EditPaperDraft, ExportFormat, LibraryScope, ResultViewMode,
     RightPanelTab, StatusFilter,
@@ -146,6 +147,8 @@ pub enum UiAction {
     CycleAgentPermissionMode,
     /// 文献库治理与批量操作子动作。
     Governance(GovAction),
+    /// 交互式阅读器子动作（位图缩放、跳转、批注摘录、翻译与 OCR）。
+    Reader(ReaderAction),
     /// 放弃未保存修改并退出。
     ConfirmQuit,
     /// 取消退出确认。

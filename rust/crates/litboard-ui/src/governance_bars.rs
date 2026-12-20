@@ -115,6 +115,9 @@ fn render_normal_bulk_buttons(
     if ui.button("批量编辑").icon(IconName::Edit).outline().small().clicked() {
         state.gov.bulk_edit_open = true;
     }
+    if ui.button("重命名 PDF").icon(IconName::FileText).ghost().small().tooltip("按模板批量重命名本地 PDF 文件").clicked() {
+        state.gov.bulk_rename_open = true;
+    }
     if ui.button("BibTeX").icon(IconName::Upload).ghost().small().tooltip("批量导出已选 BibTeX").clicked() {
         actions.push(UiAction::Governance(GovAction::BulkExport(ExportFormat::Bibtex)));
     }

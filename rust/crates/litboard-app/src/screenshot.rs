@@ -3,8 +3,8 @@
 use crate::runner::LitBoardApp;
 use cpui::{Context, Offscreen};
 use litboard_ui::{
-    GovAction, QueryCondRow, QueryField, QueryJoin, RightPanelTab, ThemePreset, UiAction,
-    install_translations, theme_for_preset,
+    GovAction, QueryCondRow, QueryField, QueryJoin, ReaderAction, RightPanelTab, ThemePreset,
+    UiAction, install_translations, theme_for_preset,
 };
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -59,6 +59,46 @@ pub fn export_visual_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String>
         app.state.view.gov.query_builder_open = true;
     })?;
     written.push(gov_path);
+
+    let reader_path = out_dir.join("litboard-ui-reader.png");
+    render_preset_screenshot(&reader_path, ThemePreset::AcademicSlate, |app| {
+        if let Some(pid) = app.state.view.visible_papers.first().map(|p| p.id.clone()) {
+            app.state.dispatch(UiAction::OpenPaperReader(pid));
+            if let Some(tid) = app.state.view.active_tab_id.clone() {
+                app.state.dispatch(UiAction::Reader(ReaderAction::CreateAnnotation {
+                    tab_id: tid.clone(),
+                    kind: "highlight".into(),
+                    color_hex: 0xffd400,
+                    text: "Pure Rust CPU-rendered workspace achieves 1.2ms virtual table scroll.".into(),
+                    comment: "核心性能基准结论".into(),
+                    write_back_pdf: false,
+                }));
+                if let Some(tab) = app.state.view.reader_tabs.iter_mut().find(|t| t.id == tid) {
+                    tab.excerpt_text = "Pure Rust CPU-rendered workspace achieves 1.2ms virtual table scroll.".into();
+                    tab.translate_result = "纯 Rust CPU 渲染工作台可实现 1.2 毫秒虚拟表格滚动。".into();
+                    tab.translate_status = "翻译完成".into();
+                    tab.ocr_status = "OCR 已识别 1 页并写入全文检索".into();
+                }
+            }
+        }
+    })?;
+    written.push(reader_path);
+
+    let cols_saved_path = out_dir.join("litboard-ui-columns-saved.png");
+    render_preset_screenshot(&cols_saved_path, ThemePreset::AcademicSlate, |app| {
+        app.state.dispatch(UiAction::Governance(GovAction::SaveCurrentSearch {
+            name: "近两年 Rust".into(),
+            query: "year>=2024 tag:Rust".into(),
+        }));
+        app.state.dispatch(UiAction::Governance(GovAction::SaveCurrentSearch {
+            name: "缺 DOI 待补全".into(),
+            query: "missing:doi".into(),
+        }));
+        app.state.view.gov.show_col_tags = true;
+        app.state.view.gov.show_col_doi = true;
+        app.state.view.gov.columns_open = true;
+    })?;
+    written.push(cols_saved_path);
 
     Ok(written)
 }

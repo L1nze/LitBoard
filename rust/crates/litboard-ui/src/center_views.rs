@@ -88,8 +88,8 @@ pub(crate) fn render_empty_state(
     });
 }
 
-/// 渲染文献矩阵底部状态栏。
-pub(crate) fn render_table_footer(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette) {
+/// 渲染文献矩阵底部状态栏（含右侧「列设置」按钮）。
+pub(crate) fn render_table_footer(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
     let border = ui.theme().border;
     let active_year = state.selected_year.map(|y| format!(" · 年份 {y}")).unwrap_or_default();
     let active_tag = state.selected_tag.as_ref().map(|t| format!(" · 标签 #{t}")).unwrap_or_default();
@@ -113,7 +113,10 @@ pub(crate) fn render_table_footer(ui: &mut Ui<'_>, state: &UiViewState, palette:
             .muted()
             .tabular_nums(true);
             ui.spacer();
-            ui.text("↑↓ 切换 · Enter 快速抽屉 · 双击阅读 · Esc 关闭弹窗").text_sm().muted();
+            ui.text("↑↓ 切换 · Enter 抽屉 · 双击阅读").text_sm().muted();
+            if ui.button("列设置").icon(IconName::Table).ghost().small().tooltip("勾选显示扩展列（标签 / 添加时间 / 修改时间 / DOI）").clicked() {
+                state.gov.columns_open = true;
+            }
         });
 }
 

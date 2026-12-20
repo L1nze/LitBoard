@@ -164,6 +164,17 @@ pub struct IssueItemView {
     pub time_label: String,
 }
 
+/// 左侧栏「已保存检索」投影条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedSearchItemView {
+    /// 检索记录唯一 ID。
+    pub id: String,
+    /// 显示名称。
+    pub name: String,
+    /// `litboard-query` 检索表达式。
+    pub query: String,
+}
+
 /// 治理与批量操作子状态集合（挂载于 `UiViewState.gov`）。
 #[derive(Debug, Clone)]
 pub struct GovernanceState {
@@ -209,6 +220,36 @@ pub struct GovernanceState {
     pub issues_open: bool,
     /// 最近最多 20 条错误与警告记录。
     pub issues: Vec<IssueItemView>,
+    /// 已保存智能检索列表（持久化于 SQLite `saved_searches`）。
+    pub saved_searches: Vec<SavedSearchItemView>,
+    /// 是否折叠已保存检索区块。
+    pub saved_searches_collapsed: bool,
+    /// 是否展开「保存当前检索」命名表单。
+    pub save_search_open: bool,
+    /// 新建已保存检索名称草稿。
+    pub save_search_name: String,
+    /// 文献表「列设置」弹窗开关。
+    pub columns_open: bool,
+    /// 是否显示扩展列：标签。
+    pub show_col_tags: bool,
+    /// 是否显示扩展列：添加时间。
+    pub show_col_added: bool,
+    /// 是否显示扩展列：修改时间。
+    pub show_col_updated: bool,
+    /// 是否显示扩展列：DOI。
+    pub show_col_doi: bool,
+    /// 批量重命名 PDF 弹窗开关。
+    pub bulk_rename_open: bool,
+    /// 批量重命名 PDF 模板草稿。
+    pub bulk_rename_template: String,
+    /// 按 bibkey 检索快捷弹窗开关。
+    pub bibkey_search_open: bool,
+    /// 按 bibkey 检索输入草稿。
+    pub bibkey_input: String,
+    /// 清空全部数据二次确认弹窗开关。
+    pub clear_all_open: bool,
+    /// 清空全部数据二次确认输入框。
+    pub clear_all_confirm_text: String,
 }
 
 impl Default for GovernanceState {
@@ -222,7 +263,13 @@ impl Default for GovernanceState {
             query_rows: vec![QueryCondRow::default()], related_picker_open: false,
             related_search: String::new(), selected_related: Vec::new(),
             all_active_refs: Vec::new(), shortcuts_open: false, issues_open: false,
-            issues: Vec::new(),
+            issues: Vec::new(), saved_searches: Vec::new(), saved_searches_collapsed: false,
+            save_search_open: false, save_search_name: String::new(), columns_open: false,
+            show_col_tags: false, show_col_added: false, show_col_updated: false,
+            show_col_doi: false, bulk_rename_open: false,
+            bulk_rename_template: "{author} - {year} - {title}".into(),
+            bibkey_search_open: false, bibkey_input: String::new(),
+            clear_all_open: false, clear_all_confirm_text: String::new(),
         }
     }
 }
@@ -232,6 +279,7 @@ impl GovernanceState {
     pub fn any_dialog_open(&self) -> bool {
         self.bulk_edit_open || self.dedupe_open || self.author_merge_open || self.tag_manager_open
             || self.query_builder_open || self.related_picker_open || self.shortcuts_open
-            || self.issues_open
+            || self.issues_open || self.columns_open || self.bulk_rename_open
+            || self.bibkey_search_open || self.clear_all_open
     }
 }

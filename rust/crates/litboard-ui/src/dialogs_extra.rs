@@ -4,6 +4,7 @@
 use crate::dialogs::sync_dialog_flag;
 use crate::governance_dialogs::render_governance_dialogs;
 use crate::governance_extra::render_governance_extra_dialogs;
+use crate::governance_more::render_governance_more_dialogs;
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::ExportFormat;
 use crate::theme::UiPalette;
@@ -24,6 +25,7 @@ pub(crate) fn render_tool_dialogs(
     render_bridge_dialog(ui, state, palette);
     render_governance_dialogs(ui, state, palette, actions);
     render_governance_extra_dialogs(ui, state, palette, actions);
+    render_governance_more_dialogs(ui, state, palette, actions);
 }
 
 /// 渲染快速/手动添加文献弹窗。

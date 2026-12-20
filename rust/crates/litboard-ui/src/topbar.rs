@@ -130,6 +130,10 @@ fn render_export_and_gov_menu(ui: &mut Ui<'_>, state: &mut UiViewState, actions:
             if ui.menu_item("标签管理…").icon(IconName::Tag).clicked() {
                 actions.push(UiAction::Governance(GovAction::OpenTagManager));
             }
+            ui.menu_separator();
+            if ui.menu_item("清空全部数据…").icon(IconName::Trash).danger().clicked() {
+                state.gov.clear_all_open = true;
+            }
         });
     });
 }
@@ -144,6 +148,9 @@ fn render_more_menu(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<
             }
             if ui.menu_item("导入文件夹…").icon(IconName::FolderPlus).clicked() {
                 actions.push(UiAction::RequestImportFolderDialog);
+            }
+            if ui.menu_item("按 bibkey 检索…").icon(IconName::Key).clicked() {
+                state.gov.bibkey_search_open = true;
             }
             if ui.menu_item("键盘快捷键").icon(IconName::Keyboard).clicked() {
                 state.gov.shortcuts_open = true;

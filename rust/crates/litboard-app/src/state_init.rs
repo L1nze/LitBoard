@@ -1,6 +1,7 @@
 //! 应用状态构造器、初始视图投影与合成模式撤销/持久化辅助函数。
 
-use crate::state::AppState;
+use crate::reader_services::{FallbackOcrEngine, UreqTranslateClient};
+use crate::state::{AppState, DispatchEffects};
 use crate::synthetic::build_synthetic_workspace;
 use crate::tools_bridge::{init_fulltext_store, sync_agent_panel};
 use litboard_agent::{PermissionMode, SessionStore};
@@ -18,6 +19,7 @@ use litboard_ui::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 /// 构造空领域工作区快照。
 pub(crate) fn empty_workspace() -> WorkspaceSnapshot {
@@ -105,10 +107,45 @@ impl AppState {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
             fulltext, agent_store, permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
+            translate_client: Arc::new(UreqTranslateClient::default()),
+            ocr_engine: Arc::new(FallbackOcrEngine),
+            ocr_cancel_token: None,
             view, lifecycle: WindowLifecycleState::default(), credentials,
             update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
             next_request_seq: 1, command_log: Vec::new(),
         }
+    }
+
+    /// 应用策展主题预设并同步外观标志。
+    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
+        self.view.theme_preset = preset;
+        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
+        fx.theme_preset = Some(preset);
+    }
+
+    /// 应用亮暗外观并切换对应学术亮色或 Mocha 暗色预设。
+    pub(crate) fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
+        self.view.appearance = app;
+        let preset = match app {
+            UiAppearance::Dark => ThemePreset::CatppuccinMocha,
+            UiAppearance::Light => ThemePreset::AcademicSlate,
+            UiAppearance::System => self.view.theme_preset,
+        };
+        self.view.theme_preset = preset;
+        fx.appearance = Some(app);
+        fx.theme_preset = Some(preset);
+    }
+
+    /// 清除所有激活筛选并刷新视图。
+    pub(crate) fn clear_filters(&mut self) {
+        self.view.search_query.clear();
+        self.view.status_filter = StatusFilter::All;
+        self.view.selected_folder = None;
+        self.view.selected_tag = None;
+        self.view.selected_year = None;
+        self.view.fulltext_enabled = false;
+        self.view.fulltext_status.clear();
+        self.rebuild_projection();
     }
 
     /// 将文献更新写入真实库或内存快照并刷新视图。

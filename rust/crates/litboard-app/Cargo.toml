@@ -14,6 +14,8 @@ litboard-core = { path = "../litboard-core" }
 litboard-import = { path = "../litboard-import" }
 litboard-library = { path = "../litboard-library" }
 litboard-model = { path = "../litboard-model" }
+litboard-ocr = { path = "../litboard-ocr" }
+litboard-pdf-sys = { path = "../litboard-pdf-sys" }
 litboard-platform = { path = "../litboard-platform" }
 litboard-protocol = { path = "../litboard-protocol" }
 litboard-query = { path = "../litboard-query" }
@@ -27,6 +29,7 @@ png.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 
 [lints]
 workspace = true

@@ -4,10 +4,13 @@
 
 mod actions_library;
 mod actions_tools;
+mod governance_extra_ops;
 mod governance_merge;
 mod governance_ops;
 pub mod governance_scan;
 pub mod projection;
+mod reader_ops;
+pub mod reader_services;
 pub mod runner;
 pub mod screenshot;
 pub mod smoke;
