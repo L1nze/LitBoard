@@ -20,12 +20,19 @@ pub struct LitBoardApp {
     second_instance_rx: Option<Receiver<SecondInstanceMessage>>,
     /// 共享唤醒器句柄。
     waker_slot: Option<SharedWaker>,
+    /// 后台线程在 `update` 中产生的待弹出提示。
+    pending_toasts: Vec<String>,
 }
 
 impl LitBoardApp {
     /// 创建带指定合成文献数的应用实例。
     pub fn with_synthetic_count(count: usize) -> Self {
-        Self { state: AppState::with_synthetic_count(count), second_instance_rx: None, waker_slot: None }
+        Self {
+            state: AppState::with_synthetic_count(count),
+            second_instance_rx: None,
+            waker_slot: None,
+            pending_toasts: Vec::new(),
+        }
     }
 
     /// 以真实本地配置与 SQLite 目录创建应用实例。
@@ -34,6 +41,7 @@ impl LitBoardApp {
             state: AppState::open_library(config_dir, library_dir)?,
             second_instance_rx: None,
             waker_slot: None,
+            pending_toasts: Vec::new(),
         })
     }
 
@@ -88,6 +96,16 @@ impl LitBoardApp {
                 .filter("多模态附件", &["png", "jpg", "jpeg", "webp", "txt", "md", "pdf", "json", "csv"]);
             ui.show_file_dialog("agent-attach", dlg);
         }
+        if fx.open_csl_dialog {
+            let dlg = FileDialog::open_file().title("导入自定义 CSL 引文样式").filter("CSL 样式", &["csl"]);
+            ui.show_file_dialog("word-csl-file", dlg);
+        }
+        if fx.open_graph_export_dialog {
+            let dlg = FileDialog::save_file()
+                .title("导出离线引文网络 HTML 快照")
+                .file_name("litboard-citation-graph.html");
+            ui.show_file_dialog("graph-export-html", dlg);
+        }
         if let Some(msg) = fx.toast {
             ui.toast(msg);
         }
@@ -101,6 +119,24 @@ impl LitBoardApp {
         if let Some(paths) = ui.file_dialog_result("agent-attach") {
             let str_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let fx = self.state.dispatch(litboard_ui::UiAction::AttachAgentPaths(str_paths));
+            self.apply_effects(ui, fx);
+        }
+        if let Some(paths) = ui.file_dialog_result("word-csl-file")
+            && let Some(first) = paths.first()
+        {
+            let p = first.to_string_lossy().into_owned();
+            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
+                litboard_ui::IntegrationAction::SetCustomCslPath(p),
+            ));
+            self.apply_effects(ui, fx);
+        }
+        if let Some(paths) = ui.file_dialog_result("graph-export-html")
+            && let Some(first) = paths.first()
+        {
+            let p = first.to_string_lossy().into_owned();
+            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
+                litboard_ui::IntegrationAction::ExportGraphHtmlTo(p),
+            ));
             self.apply_effects(ui, fx);
         }
         if let Some(paths) = ui.file_dialog_result("import-files") {
@@ -129,6 +165,10 @@ impl LitBoardApp {
 
 impl App for LitBoardApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.pending_toasts.extend(self.state.poll_background_integrations());
+        for msg in self.pending_toasts.drain(..) {
+            ui.toast(msg);
+        }
         self.poll_file_dialogs(ui);
         let prev_sort = self.state.view.table_sort;
         let actions = render_workspace(ui, &mut self.state.view);
@@ -152,9 +192,11 @@ impl App for LitBoardApp {
     }
 
     fn update(&mut self, control: &mut AppControl<'_>) {
+        self.state.set_shared_waker(control.waker());
         if let Some(slot) = &self.waker_slot && let Ok(mut guard) = slot.lock() && guard.is_none() {
             *guard = Some(control.waker());
         }
+        self.pending_toasts.extend(self.state.poll_background_integrations());
         let mut received = Vec::new();
         if let Some(rx) = &self.second_instance_rx {
             while let Ok(msg) = rx.try_recv() {

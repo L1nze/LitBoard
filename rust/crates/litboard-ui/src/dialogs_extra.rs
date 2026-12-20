@@ -2,6 +2,8 @@
 //! 每个弹窗均置于独立 `ui.key(...)` 作用域中，确保 Overlay ID 稳定不漂移。
 
 use crate::dialogs::sync_dialog_flag;
+use crate::integration_dialogs::render_integration_dialogs;
+use crate::integration_state::IntegrationAction;
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::ExportFormat;
 use crate::theme::UiPalette;
@@ -19,43 +21,61 @@ pub(crate) fn render_tool_dialogs(
     render_export_dialog(ui, state, palette, actions);
     render_paste_bibtex_dialog(ui, state, actions);
     render_search_help_dialog(ui, state, palette, actions);
-    render_bridge_dialog(ui, state, palette);
+    render_integration_dialogs(ui, state, palette, actions);
 }
 
-/// 渲染快速/手动添加文献弹窗。
+/// 渲染快速/手动添加文献弹窗（支持 DOI / arXiv / 标题在线检索补全自动回填）。
 fn render_add_dialog(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
     ui.key("overlay-add-dialog", |ui| {
         sync_dialog_flag(ui, "add-paper", state.add_dialog_open);
         ui.dialog("add-paper").title("添加文献").children(|ui| {
-            ui.column().w(440).gap(10).children(|ui| {
-                ui.text("输入 DOI / arXiv / 论文标题快速录入，或补全详细元数据：").text_sm().muted();
-                ui.text_input(&mut state.add_draft.quick_input)
-                    .placeholder("如 10.1038/s41586-021-03819-2 或论文标题…")
-                    .w_fill()
-                    .small();
-                ui.text_input(&mut state.add_draft.title).placeholder("标题（留空则沿用上方输入）").w_fill().small();
-                ui.text_input(&mut state.add_draft.authors).placeholder("作者（分号或逗号分隔）").w_fill().small();
-                ui.row().w_fill().gap(6).children(|ui| {
-                    ui.text_input(&mut state.add_draft.year).placeholder("年份").w(90).small();
-                    ui.text_input(&mut state.add_draft.venue).placeholder("期刊 / 会议").w_fill().small();
-                });
-                ui.text_input(&mut state.add_draft.doi).placeholder("DOI（可选）").w_fill().small();
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("取消").ghost().small().clicked() {
-                        ui.close_dialog("add-paper");
-                        state.add_dialog_open = false;
-                    }
-                    if ui.button("添加到文献库").icon(IconName::Plus).primary().small().clicked() {
-                        actions.push(UiAction::SubmitAddPaper(state.add_draft.clone()));
-                        ui.close_dialog("add-paper");
-                        state.add_dialog_open = false;
-                    }
-                });
-            });
+            render_add_dialog_body(ui, state, actions);
         });
         if ui.dialog_dismissed("add-paper") {
             state.add_dialog_open = false;
         }
+    });
+}
+
+/// 渲染添加文献弹窗表单主体与在线检索补全按钮。
+fn render_add_dialog_body(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+    ui.column().w_fill().gap(8).children(|ui| {
+        ui.text("粘贴 DOI / arXiv ID / 论文标题，可联网自动检索补全：").text_sm().muted();
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text_input(&mut state.add_draft.quick_input)
+                .placeholder("如 10.1038/s41586-021-03819-2 / arXiv:1706.03762 / 标题…")
+                .w_fill()
+                .small();
+            let busy = state.integrations.enrich.add_lookup_busy;
+            let lbl = if busy { "检索中…" } else { "在线检索补全" };
+            if ui.button(lbl).icon(IconName::Search).outline().small().disabled(busy).clicked() {
+                let q = state.add_draft.quick_input.clone();
+                actions.push(UiAction::Integration(IntegrationAction::LookupAddPaperOnline(q)));
+            }
+        });
+        ui.text(&state.integrations.enrich.add_lookup_status).text_sm().muted();
+        ui.text_input(&mut state.add_draft.title).placeholder("标题（留空则沿用上方输入）").w_fill().small();
+        ui.text_input(&mut state.add_draft.authors).placeholder("作者（分号或逗号分隔）").w_fill().small();
+        ui.row().w_fill().gap(6).children(|ui| {
+            ui.text_input(&mut state.add_draft.year).placeholder("年份").w(90).small();
+            ui.text_input(&mut state.add_draft.venue).placeholder("期刊 / 会议").w_fill().small();
+            ui.text_input(&mut state.add_draft.doi).placeholder("DOI").w(150).small();
+        });
+        ui.textarea(&mut state.integrations.enrich.add_abstract)
+            .placeholder("摘要（在线检索补全后自动回填，也可手动输入）")
+            .w_fill()
+            .multiline(3);
+        ui.row().w_fill().gap(8).justify_end().children(|ui| {
+            if ui.button("取消").ghost().small().clicked() {
+                ui.close_dialog("add-paper");
+                state.add_dialog_open = false;
+            }
+            if ui.button("添加到文献库").icon(IconName::Plus).primary().small().clicked() {
+                actions.push(UiAction::SubmitAddPaper(state.add_draft.clone()));
+                ui.close_dialog("add-paper");
+                state.add_dialog_open = false;
+            }
+        });
     });
 }
 
@@ -224,30 +244,6 @@ fn render_search_help_dialog(
         });
         if ui.dialog_dismissed("search-help") {
             state.search_help_open = false;
-        }
-    });
-}
-
-/// 渲染浏览器扩展桥接状态说明弹窗。
-fn render_bridge_dialog(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
-    ui.key("overlay-bridge-dialog", |ui| {
-        sync_dialog_flag(ui, "bridge-info", state.bridge_dialog_open);
-        ui.dialog("bridge-info").title("浏览器扩展连接桥").children(|ui| {
-            ui.column().w(420).gap(10).children(|ui| {
-                ui.column().w_fill().p(10).gap(4).rounded(8).bg(palette.surface_2).children(|ui| {
-                    ui.text("本地接收端点：http://127.0.0.1:27124").text_sm().mono();
-                    ui.text("支持从 Google Scholar、arXiv、CNKI 与出版商页面一键抓取元数据与 PDF。").text_sm().muted();
-                });
-                ui.row().w_fill().justify_end().children(|ui| {
-                    if ui.button("知道了").primary().small().clicked() {
-                        ui.close_dialog("bridge-info");
-                        state.bridge_dialog_open = false;
-                    }
-                });
-            });
-        });
-        if ui.dialog_dismissed("bridge-info") {
-            state.bridge_dialog_open = false;
         }
     });
 }

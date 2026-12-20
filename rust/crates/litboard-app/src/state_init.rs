@@ -48,7 +48,7 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         search_help_open: false, bridge_dialog_open: false, close_confirm_open: false,
         theme_preset: ThemePreset::AcademicSlate, appearance: UiAppearance::Light, language: UiLanguage::ZhCn,
         credential_backend: credential_backend.to_owned(), update_status_text: "v0.2.0-rust".to_owned(),
-        status_banner: None, dirty: false,
+        status_banner: None, dirty: false, integrations: Default::default(),
     }
 }
 

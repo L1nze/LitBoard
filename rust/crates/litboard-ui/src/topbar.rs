@@ -1,6 +1,7 @@
 //! 顶部紧凑工具栏（44px，静谧无框工艺，仅「添加」为实心主按钮）与 Zotero 式 30px 标签条。
 //! 严格对齐 Electron 发布版 `index.html` 与 `css/style.css` 的布局与文案节奏。
 
+use crate::integration_state::IntegrationAction;
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::{Color, CursorIcon, IconName, Ui};
@@ -47,7 +48,7 @@ fn render_brand_group(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<Ui
     }
 }
 
-/// 渲染顶栏左侧五项核心动作（仅「添加」为实心主色按钮，其余常态静谧无框）。
+/// 渲染顶栏左侧核心动作（仅「添加」为实心主色按钮，其余常态静谧无框）。
 fn render_primary_actions(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -56,17 +57,36 @@ fn render_primary_actions(
     if ui.button("导入文件").icon(IconName::FolderOpen).ghost().small().tooltip("导入 .bib / .ris / .pdf / .json 文件").clicked() {
         actions.push(UiAction::RequestImportDialog);
     }
-    if ui.button("添加").icon(IconName::Plus).primary().small().tooltip("按 DOI / arXiv / 标题添加，或手动录入").clicked() {
+    if ui.button("添加").icon(IconName::Plus).primary().small().tooltip("按 DOI / arXiv / 标题联网添加或手动录入").clicked() {
         state.add_dialog_open = true;
     }
-    if ui.button("一键补全").icon(IconName::Sparkle).ghost().small().tooltip("补全缺失元数据").clicked() {
-        actions.push(UiAction::QuickEnrichMetadata);
+    render_enrich_button_group(ui, state, actions);
+    if ui.button("插入引文").icon(IconName::Quote).ghost().small().tooltip("Word 写作（COM 自动化插引文/刷新/参考文献表）").clicked() {
+        actions.push(UiAction::Integration(IntegrationAction::OpenWordDialog));
     }
-    if ui.button("插入引文").icon(IconName::Quote).ghost().small().tooltip("生成并复制 APA / 国标 / MLA / BibTeX 引文").clicked() {
-        state.cite_dialog_open = true;
+    if ui.button("引文网络").icon(IconName::Share).ghost().small().tooltip("引文网络图（度 / PageRank / 关键桥 / 社区）").clicked() {
+        actions.push(UiAction::Integration(IntegrationAction::OpenCitationGraph));
     }
-    if ui.button("浏览器扩展").icon(IconName::Package).ghost().small().tooltip("浏览器扩展：接收服务状态与令牌").clicked() {
+    let bridge_tip = if state.integrations.bridge.running {
+        format!("浏览器扩展运行中：{}", state.integrations.bridge.endpoint)
+    } else {
+        "浏览器扩展：接收服务状态与令牌".into()
+    };
+    if ui.button("浏览器扩展").icon(IconName::Package).ghost().small().tooltip(bridge_tip).clicked() {
         state.bridge_dialog_open = true;
+    }
+}
+
+/// 渲染顶栏一键补全按钮及运行时的实时进度与「中断补全」控件。
+fn render_enrich_button_group(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
+    let enrich = &state.integrations.enrich;
+    if enrich.running {
+        ui.text(format_args!("补全 {}/{}", enrich.done, enrich.total)).text_sm().muted();
+        if ui.button("中断补全").icon(IconName::Stop).outline().small().tooltip("中止批量补全并保留已补全结果").clicked() {
+            actions.push(UiAction::Integration(IntegrationAction::CancelBatchEnrich));
+        }
+    } else if ui.button("一键补全").icon(IconName::Sparkle).ghost().small().tooltip("后台批量补全缺失的摘要、DOI、期刊与年份").clicked() {
+        actions.push(UiAction::Integration(IntegrationAction::StartBatchEnrich));
     }
 }
 
@@ -107,6 +127,12 @@ fn render_right_controls(
             }
             if ui.menu_item("导入文件夹…").icon(IconName::FolderPlus).clicked() {
                 actions.push(UiAction::RequestImportFolderDialog);
+            }
+            if ui.menu_item("生成学术引用…").icon(IconName::Quote).clicked() {
+                state.cite_dialog_open = true;
+            }
+            if ui.menu_item("查询选中文献期刊分区").icon(IconName::Sparkle).clicked() {
+                actions.push(UiAction::Integration(IntegrationAction::QuerySelectedJournalRank));
             }
             ui.menu_separator();
             if ui.menu_item("载入示例数据").icon(IconName::Sparkle).clicked() {
