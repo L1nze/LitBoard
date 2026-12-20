@@ -3,9 +3,9 @@
 
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
-use cpui::{Color, IconName, Ui};
+use cpui::{Color, CursorIcon, IconName, Ui};
 
-/// 渲染 44px 紧凑顶栏（严格对齐发布版左/右分区与静谧无框按钮工艺）。
+/// 渲染 44px 紧凑顶栏（无边框拖拽标题栏 + 静谧无框按钮工艺 + 自绘窗口控制钮）。
 pub(crate) fn render_topbar(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -16,16 +16,19 @@ pub(crate) fn render_topbar(
     ui.row()
         .w_fill()
         .h(44)
-        .px(14)
+        .pl(14)
+        .pr(0)
         .gap(8)
         .items_center()
         .bg(palette.topbar_bg)
         .border(1, border)
+        .drag_window()
         .children(|ui| {
             render_brand_group(ui, state, actions);
             render_primary_actions(ui, state, actions);
             ui.spacer();
             render_right_controls(ui, state, actions);
+            render_window_controls(ui, palette);
         });
 }
 
@@ -111,6 +114,59 @@ fn render_right_controls(
             }
         });
     });
+}
+
+/// 渲染无边框窗口右侧自绘控制按钮（最小化 / 最大化还原 / 关闭，对齐 Electron `.window-controls`）。
+fn render_window_controls(ui: &mut Ui<'_>, palette: &UiPalette) {
+    let fg = palette.text_secondary;
+    let hover_bg = palette.surface_2;
+    let maximized = ui.window_maximized();
+    ui.row().h(44).pl(6).gap(0).items_center().children(|ui| {
+        if win_ctrl_btn(ui, hover_bg, fg, "最小化", |p, c| {
+            p.line((1.0, 5.5), (10.0, 5.5), 1.1, c);
+        }) {
+            ui.minimize_window();
+        }
+        let max_tip = if maximized { "还原窗口" } else { "最大化" };
+        if win_ctrl_btn(ui, hover_bg, fg, max_tip, |p, c| {
+            p.line((1.5, 1.5), (9.5, 1.5), 1.1, c);
+            p.line((9.5, 1.5), (9.5, 9.5), 1.1, c);
+            p.line((9.5, 9.5), (1.5, 9.5), 1.1, c);
+            p.line((1.5, 9.5), (1.5, 1.5), 1.1, c);
+        }) {
+            ui.set_window_maximized(!maximized);
+        }
+        if win_ctrl_btn(ui, palette.danger_soft, fg, "关闭", |p, c| {
+            p.line((1.5, 1.5), (9.5, 9.5), 1.1, c);
+            p.line((9.5, 1.5), (1.5, 9.5), 1.1, c);
+        }) {
+            ui.close_window();
+        }
+    });
+}
+
+/// 绘制单个 42×44 矢量窗口控制按钮并返回是否被点击。
+fn win_ctrl_btn(
+    ui: &mut Ui<'_>,
+    hover_bg: Color,
+    fg: Color,
+    tip: &str,
+    draw: impl FnOnce(&mut cpui::Painter<'_>, Color),
+) -> bool {
+    let (_, resp) = ui
+        .row()
+        .w(42)
+        .h(44)
+        .center()
+        .hover(|s| s.bg(hover_bg))
+        .children_with_response(|ui| {
+            ui.canvas(11, 11).paint(|p| draw(p, fg));
+        });
+    ui.tooltip(&resp, tip);
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    resp.clicked()
 }
 
 /// 渲染 30px Zotero 式顶层标签页（固定文献库主标签 + 可关闭阅读标签页）。

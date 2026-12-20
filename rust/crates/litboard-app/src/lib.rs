@@ -59,6 +59,17 @@ mod tests {
     }
 
     #[test]
+    fn system_dark_mode_syncs_palette_to_prevent_white_on_white() {
+        litboard_ui::install_translations();
+        let mut target = Offscreen::new(1280.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(litboard_ui::litboard_dark_theme());
+        let mut app = LitBoardApp::with_synthetic_count(12);
+        assert!(!app.state.view.theme_preset.is_dark());
+        ctx.frame(&mut target, &mut app);
+        assert!(app.state.view.theme_preset.is_dark(), "dark OS theme must auto-sync dark palette");
+    }
+
+    #[test]
     fn app_state_runs_against_real_sqlite_library_and_persists_full_mutations() {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_nanos();
         let dir = std::env::temp_dir().join(format!("litboard-app-real-{stamp}"));

@@ -48,22 +48,25 @@ impl LitBoardApp {
         self
     }
 
-    /// 按平台窗口配置构建 CPUI 启动选项。
+    /// 按平台窗口配置构建 CPUI 启动选项（无系统标题栏，顶栏原生拖拽与自绘控制按钮）。
     pub fn window_options(config: &WindowConfig) -> Options {
         Options::new(config.title.clone())
             .app_id(config.app_id.clone())
             .size(config.width, config.height)
             .min_size(config.min_width, config.min_height)
             .centered()
+            .decorations(false)
             .themes(litboard_light_theme(), litboard_dark_theme())
     }
 
-    /// 将单次动作产生的副作用桥接到 CPUI 控件接口。
+    /// 将单次动作产生的副作用桥接到 CPUI 控件接口（保证主题预设与明暗外观始终一致）。
     fn apply_effects(&mut self, ui: &mut Ui<'_>, fx: DispatchEffects) {
         if let Some(preset) = fx.theme_preset {
+            let app = if preset.is_dark() { cpui::Appearance::Dark } else { cpui::Appearance::Light };
+            ui.set_appearance(app);
             ui.set_theme(theme_for_preset(preset));
-        }
-        if let Some(app) = fx.appearance {
+        } else if let Some(app) = fx.appearance {
+            ui.set_themes(litboard_light_theme(), litboard_dark_theme());
             ui.set_appearance(app.to_cpui());
         }
         if let Some(lang) = fx.language {

@@ -49,6 +49,14 @@ pub(crate) struct DragPaper {
 /// 声明式绘制 LitBoard 完整主工作区并收集本帧用户动作。
 pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiAction> {
     let mut actions = Vec::new();
+    let cpui_dark = ui.theme().is_dark();
+    if state.theme_preset.is_dark() != cpui_dark {
+        state.theme_preset = if cpui_dark {
+            ThemePreset::CatppuccinMocha
+        } else {
+            ThemePreset::AcademicSlate
+        };
+    }
     let palette = UiPalette::for_preset(state.theme_preset);
     ui.column().fill().bg(palette.page_bg).children(|ui| {
         topbar::render_topbar(ui, state, &palette, &mut actions);
