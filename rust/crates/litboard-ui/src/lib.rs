@@ -10,6 +10,9 @@ mod center;
 mod center_views;
 mod dialogs;
 mod dialogs_extra;
+mod integration_dialogs;
+mod integration_graph;
+pub mod integration_state;
 mod markdown;
 mod markdown_math;
 mod math_parser;
@@ -36,6 +39,10 @@ pub mod theme;
 mod topbar;
 
 use cpui::{IconName, Ui};
+pub use integration_state::{
+    BridgeViewState, CitationGraphViewState, EnrichViewState, GraphEdgeView, GraphNodeView,
+    IntegrationAction, IntegrationViewState, WordDocView, WordStyleOption, WordViewState,
+};
 pub use settings_actions::{
     SettingsAction, SyncConflictItemView, SyncDialogMode, SyncDialogsState,
 };

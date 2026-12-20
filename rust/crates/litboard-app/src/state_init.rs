@@ -59,6 +59,7 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         status_banner: None, dirty: false,
         settings: SettingsViewState::default(),
         sync_dialogs: SyncDialogsState::default(),
+        integrations: Default::default(),
     }
 }
 
@@ -217,6 +218,7 @@ impl AppState {
             .or_else(|| (!rows.is_empty()).then_some(0));
         self.view.visible_papers = rows;
         self.sync_selected_paper_extras();
+        self.sync_integrations_projection();
     }
 
     /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。

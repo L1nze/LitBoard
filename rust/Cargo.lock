@@ -1503,6 +1503,7 @@ dependencies = [
  "cpui",
  "litboard-agent",
  "litboard-assets",
+ "litboard-bridge",
  "litboard-citation",
  "litboard-import",
  "litboard-integrations",
@@ -1525,6 +1526,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "ureq",
 ]
 
 [[package]]
@@ -3825,6 +3827,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

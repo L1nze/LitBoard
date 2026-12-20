@@ -3,6 +3,7 @@
 use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
 use crate::cred_vault::ProtectedFileCredentialStore;
+use crate::live_dispatch::IntegrationRuntime;
 use crate::settings_dispatch::SettingsRuntime;
 use crate::state_init::{default_view_state, empty_workspace};
 use crate::synthetic::build_synthetic_workspace;
@@ -28,68 +29,42 @@ static SYNTH_AGENT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
 pub struct DispatchEffects {
-    /// 需要应用的策展主题预设。
-    pub theme_preset: Option<ThemePreset>,
-    /// 需要应用的外观模式变更。
-    pub appearance: Option<UiAppearance>,
-    /// 需要应用的语言标签变更。
-    pub language: Option<UiLanguage>,
-    /// 需要写入系统剪贴板的文本。
-    pub clipboard: Option<ClipboardAction>,
-    /// 需要弹出的原生文件对话框。
-    pub file_dialog: Option<DialogRequest>,
-    /// 需要打开 AI 多模态附件选择框（图片/txt/md/pdf）。
-    pub open_agent_attach_dialog: bool,
-    /// 需要调整界面字体缩放百分比（85–130）。
-    pub font_scale_pct: Option<u16>,
-    /// 需要打开设置中心目录/文件选择对话框（键名）。
-    pub settings_file_dialog: Option<String>,
-    /// 需要展示的轻提示文案。
-    pub toast: Option<String>,
-    /// 是否确认退出应用。
-    pub should_quit: bool,
+    #[doc = "需要应用的策展主题预设。"] pub theme_preset: Option<ThemePreset>,
+    #[doc = "需要应用的外观模式变更。"] pub appearance: Option<UiAppearance>,
+    #[doc = "需要应用的语言标签变更。"] pub language: Option<UiLanguage>,
+    #[doc = "需要写入系统剪贴板的文本。"] pub clipboard: Option<ClipboardAction>,
+    #[doc = "需要弹出的原生文件对话框。"] pub file_dialog: Option<DialogRequest>,
+    #[doc = "需要打开 AI 多模态附件选择框（图片/txt/md/pdf）。"] pub open_agent_attach_dialog: bool,
+    #[doc = "需要调整界面字体缩放百分比（85–130）。"] pub font_scale_pct: Option<u16>,
+    #[doc = "需要打开设置中心目录/文件选择对话框（键名）。"] pub settings_file_dialog: Option<String>,
+    #[doc = "需要打开自定义 CSL 样式文件选择框。"] pub open_csl_dialog: bool,
+    #[doc = "需要打开离线引文网络 HTML 快照保存框。"] pub open_graph_export_dialog: bool,
+    #[doc = "需要展示的轻提示文案。"] pub toast: Option<String>,
+    #[doc = "是否确认退出应用。"] pub should_quit: bool,
 }
 
 /// 组合根持有的完整应用状态（支持真实 SQLite `WorkspaceService` 或内存合成工作区）。
 pub struct AppState {
-    /// 真实 SQLite 文献库服务。
-    pub(crate) library: Option<WorkspaceService>,
-    /// 合成模式下的内存领域快照。
-    pub(crate) memory_ws: WorkspaceSnapshot,
-    /// 合成模式撤销栈。
-    pub(crate) memory_undo: Vec<WorkspaceSnapshot>,
-    /// 合成模式重做栈。
-    pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
-    /// 全文检索引擎（线程安全共享，供检索与后台 AI 工具并发只读查询）。
-    pub(crate) fulltext: Option<Arc<SharedFulltextStore>>,
-    /// AI 会话磁盘存储（`litboard-agent`）。
-    pub(crate) agent_store: SessionStore,
-    /// 后台非阻塞流式 Agent 运行时桥接器。
-    pub(crate) agent_bridge: AgentBridge,
-    /// 当前 AI 权限模式。
-    pub(crate) permission_mode: PermissionMode,
-    /// 待随下一条 AI 消息发送的多模态本地附件路径。
-    pub(crate) pending_agent_files: Vec<std::path::PathBuf>,
-    /// 已打开的 PDF/EPUB 阅读器句柄表。
-    pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
-    /// 投射给 `litboard-ui` 的纯视图状态。
-    pub view: UiViewState,
-    /// 持久化应用设置（4 大分组）。
-    pub settings: AppSettings,
-    /// 设置中心运行时与云同步计划缓存。
-    pub(crate) settings_rt: SettingsRuntime,
-    /// 窗口生命周期状态机。
-    pub lifecycle: WindowLifecycleState,
-    /// 凭据存储后端（真实模式落盘受保护文件，演示模式内存隔离）。
-    pub credentials: Box<dyn CredentialStore>,
-    /// 更新检查服务。
-    pub(crate) update_service: OfflineUpdateService,
-    /// 当前更新状态。
-    pub update_status: UpdateStatus,
-    /// 递增序号。
-    next_request_seq: u64,
-    /// 已分发命令历史。
-    pub command_log: Vec<CommandEnvelope>,
+    #[doc = "真实 SQLite 文献库服务。"] pub(crate) library: Option<WorkspaceService>,
+    #[doc = "合成模式下的内存领域快照。"] pub(crate) memory_ws: WorkspaceSnapshot,
+    #[doc = "合成模式撤销栈。"] pub(crate) memory_undo: Vec<WorkspaceSnapshot>,
+    #[doc = "合成模式重做栈。"] pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
+    #[doc = "全文检索引擎（线程安全共享）。"] pub(crate) fulltext: Option<Arc<SharedFulltextStore>>,
+    #[doc = "AI 会话磁盘存储（`litboard-agent`）。"] pub(crate) agent_store: SessionStore,
+    #[doc = "后台非阻塞流式 Agent 运行时桥接器。"] pub(crate) agent_bridge: AgentBridge,
+    #[doc = "当前 AI 权限模式。"] pub(crate) permission_mode: PermissionMode,
+    #[doc = "待随下一条 AI 消息发送的多模态本地附件路径。"] pub(crate) pending_agent_files: Vec<std::path::PathBuf>,
+    #[doc = "已打开的 PDF/EPUB 阅读器句柄表。"] pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
+    #[doc = "外部集成运行时（浏览器扩展桥、Word 写作、在线补全与引文图）。"] pub(crate) integrations: IntegrationRuntime,
+    #[doc = "投射给 `litboard-ui` 的纯视图状态。"] pub view: UiViewState,
+    #[doc = "持久化应用设置（4 大分组）。"] pub settings: AppSettings,
+    #[doc = "设置中心运行时与云同步计划缓存。"] pub(crate) settings_rt: SettingsRuntime,
+    #[doc = "窗口生命周期状态机。"] pub lifecycle: WindowLifecycleState,
+    #[doc = "凭据存储后端。"] pub credentials: Box<dyn CredentialStore>,
+    #[doc = "更新检查服务。"] pub(crate) update_service: OfflineUpdateService,
+    #[doc = "当前更新状态。"] pub update_status: UpdateStatus,
+    #[doc = "递增序号。"] next_request_seq: u64,
+    #[doc = "已分发命令历史。"] pub command_log: Vec<CommandEnvelope>,
 }
 
 impl AppState {
@@ -102,7 +77,8 @@ impl AppState {
         let credentials: Box<dyn CredentialStore> = Box::new(ProtectedFileCredentialStore::open(config_dir));
         let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(config_dir.to_path_buf(), library_dir.to_path_buf());
-        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view, rt);
+        let integrations = IntegrationRuntime::new(Some(config_dir), Some(library_dir));
+        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view, rt, integrations);
         state.hydrate_settings_from_disk();
         state.refresh_agent_panel(None);
         state.rebuild_projection();
@@ -122,7 +98,8 @@ impl AppState {
         let agent_store = SessionStore::at_workspace_root(&demo_root);
         let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(demo_root.clone(), demo_root);
-        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view, rt);
+        let integrations = IntegrationRuntime::new(None, None);
+        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view, rt, integrations);
         if count <= 500 {
             state.hydrate_settings_from_disk();
             state.refresh_agent_panel(None);
@@ -132,6 +109,7 @@ impl AppState {
     }
 
     /// 组装内部字段的统一构造器。
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         library: Option<WorkspaceService>,
         memory_ws: WorkspaceSnapshot,
@@ -140,12 +118,13 @@ impl AppState {
         credentials: Box<dyn CredentialStore>,
         view: UiViewState,
         settings_rt: SettingsRuntime,
+        integrations: IntegrationRuntime,
     ) -> Self {
         Self {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
             fulltext, agent_store, agent_bridge: AgentBridge::default(),
             permission_mode: PermissionMode::Auto,
-            pending_agent_files: Vec::new(), open_docs: HashMap::new(),
+            pending_agent_files: Vec::new(), open_docs: HashMap::new(), integrations,
             view, settings: AppSettings::default(), settings_rt,
             lifecycle: WindowLifecycleState::default(), credentials,
             update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
@@ -180,14 +159,8 @@ impl AppState {
             UiAction::SetStatusFilter(s) => { self.view.status_filter = s; self.rebuild_projection(); }
             UiAction::SetResultView(v) => { self.view.result_view = v; self.rebuild_projection(); }
             UiAction::SelectFolder(f) => { self.view.selected_folder = f; self.rebuild_projection(); }
-            UiAction::ToggleTagFilter(tag) => {
-                self.view.selected_tag = (self.view.selected_tag.as_deref() != Some(tag.as_str())).then_some(tag);
-                self.rebuild_projection();
-            }
-            UiAction::ToggleYearFilter(y) => {
-                self.view.selected_year = (self.view.selected_year != Some(y)).then_some(y);
-                self.rebuild_projection();
-            }
+            UiAction::ToggleTagFilter(t) => { self.view.selected_tag = (self.view.selected_tag.as_deref() != Some(t.as_str())).then_some(t); self.rebuild_projection(); }
+            UiAction::ToggleYearFilter(y) => { self.view.selected_year = (self.view.selected_year != Some(y)).then_some(y); self.rebuild_projection(); }
             UiAction::ClearAllFilters => self.clear_filters(),
             UiAction::ToggleFulltextSearch => { self.view.fulltext_enabled = !self.view.fulltext_enabled; self.rebuild_projection(); }
             UiAction::SelectPaper(id) => self.handle_select_paper(id),
@@ -203,6 +176,7 @@ impl AppState {
             UiAction::ToggleLeftSidebar => self.view.left_sidebar_collapsed = !self.view.left_sidebar_collapsed,
             UiAction::ToggleRightSidebar => self.view.right_sidebar_collapsed = !self.view.right_sidebar_collapsed,
             UiAction::SetRightPanel(tab) => { self.view.right_panel = tab; self.view.right_sidebar_collapsed = false; }
+            UiAction::Integration(act) => self.dispatch_integration(act, &mut fx),
             other => self.dispatch_extended(other, &mut fx),
         }
         fx
@@ -215,7 +189,7 @@ impl AppState {
             UiAction::RequestImportFolderDialog => { self.record_command("files:pick-folder", "{}"); fx.file_dialog = Some(DialogRequest::PickFolder); }
             UiAction::QuickEnrichMetadata => self.handle_quick_enrich(fx),
             UiAction::SubmitPasteBibtex(txt) => self.handle_paste_bibtex(&txt, fx),
-            UiAction::SubmitAddPaper(draft) => self.handle_add_paper(draft, fx),
+            UiAction::SubmitAddPaper(draft) => self.submit_add_paper_with_abstract(draft, fx),
             UiAction::CreateFolder { name, parent_id } => self.handle_create_folder(name, parent_id, fx),
             UiAction::Undo => self.handle_undo_redo(true, fx),
             UiAction::Redo => self.handle_undo_redo(false, fx),
