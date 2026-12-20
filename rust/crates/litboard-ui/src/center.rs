@@ -7,7 +7,7 @@ use crate::center_views::{
 };
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::{LibraryScope, ResultViewMode, StatusFilter};
-use crate::theme::UiPalette;
+use crate::theme::{UiPalette, rank_chip_colors};
 use cpui::{Align, IconName, TableColumn, Ui};
 
 /// 渲染智能检索与状态/结果视图筛选条。
@@ -23,7 +23,7 @@ pub(crate) fn render_filter_bar(
             .text_input(&mut state.search_query)
             .icon(IconName::Search)
             .clearable()
-            .placeholder("搜索标题、作者、missing:doi、tag:…")
+            .placeholder("搜索标题、作者、摘要…")
             .w_fill()
             .small()
             .response();
@@ -52,9 +52,9 @@ fn render_fulltext_toggle(
     actions: &mut Vec<UiAction>,
 ) {
     let btn = if state.fulltext_enabled {
-        ui.button("全文").icon(IconName::FileSearch).primary().small()
+        ui.button("全文检索").icon(IconName::FileSearch).primary().small()
     } else {
-        ui.button("全文").icon(IconName::FileSearch).outline().small()
+        ui.button("全文检索").icon(IconName::FileSearch).ghost().small()
     };
     if btn.tooltip("在 SQLite pdf_text 正文中执行全文检索").clicked() {
         actions.push(UiAction::ToggleFulltextSearch);
@@ -104,7 +104,6 @@ pub(crate) fn render_table_card(
         .rounded(11)
         .bg(palette.card_bg)
         .border(1, border)
-        .shadow_sm()
         .overflow_hidden()
         .children(|ui| {
             render_context_action_bar(ui, state, palette, actions);
@@ -116,13 +115,16 @@ pub(crate) fn render_table_card(
         });
 }
 
-/// 渲染回收站恢复/彻底删除栏或常态快捷操作栏。
+/// 仅在回收站视图渲染恢复/彻底删除栏；常态选中单篇不插入或覆盖表头上方区域。
 fn render_context_action_bar(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
+    if state.scope != LibraryScope::Trash {
+        return;
+    }
     let Some(paper) = state.selected_paper().cloned() else { return };
     let border = ui.theme().border;
     ui.row()
@@ -134,28 +136,13 @@ fn render_context_action_bar(
         .bg(palette.surface_2)
         .border(1, border)
         .children(|ui| {
-            ui.text(format_args!("已选：{}", truncate_inline(&paper.title, 28))).text_sm().font_medium();
+            ui.text(format_args!("回收站已选：{}", truncate_inline(&paper.title, 28))).text_sm().font_medium();
             ui.spacer();
-            if state.scope == LibraryScope::Trash {
-                if ui.button("恢复").icon(IconName::Undo).primary().small().clicked() {
-                    actions.push(UiAction::RestorePaper(paper.id.clone()));
-                }
-                if ui.button("彻底删除").icon(IconName::Trash).danger().small().clicked() {
-                    actions.push(UiAction::PurgePaper(paper.id));
-                }
-            } else {
-                if ui.button("阅读").icon(IconName::FileOpen).outline().small().clicked() {
-                    actions.push(UiAction::OpenPaperReader(paper.id.clone()));
-                }
-                if ui.button("引用").icon(IconName::Quote).ghost().small().clicked() {
-                    state.cite_dialog_open = true;
-                }
-                if ui.button("详情抽屉").icon(IconName::PanelRight).ghost().small().clicked() {
-                    actions.push(UiAction::ToggleDetailDrawer(!state.detail_drawer_open));
-                }
-                if ui.button("删除").icon(IconName::Trash).ghost().small().clicked() {
-                    ui.open_dialog("confirm-delete");
-                }
+            if ui.button("恢复").icon(IconName::Undo).primary().small().clicked() {
+                actions.push(UiAction::RestorePaper(paper.id.clone()));
+            }
+            if ui.button("彻底删除").icon(IconName::Trash).danger().small().clicked() {
+                actions.push(UiAction::PurgePaper(paper.id));
             }
         });
 }
@@ -173,27 +160,29 @@ fn render_papers_body(
     }
     handle_table_keyboard(ui, state, actions);
     let columns = [
-        TableColumn::new("PDF").w(44).align(Align::Center),
+        TableColumn::new("PDF").w(38).align(Align::Center),
         TableColumn::new("标题").w_fill().sortable().resizable(),
-        TableColumn::new("状态").w(50).sortable(),
+        TableColumn::new("状态").w(54).sortable(),
         TableColumn::new("作者").w(96).sortable().resizable(),
         TableColumn::new("年份").w(44).align(Align::End).sortable(),
-        TableColumn::new("期刊 / 会议").w(104).sortable().resizable(),
-        TableColumn::new("分区").w(56).sortable(),
+        TableColumn::new("期刊 / 会议").w(108).sortable().resizable(),
+        TableColumn::new("分区").w(60).sortable(),
         TableColumn::new("评分").w(58).sortable(),
     ];
     let prev_row = state.selected_row;
     let in_trash = state.scope == LibraryScope::Trash;
+    let is_dark = state.theme_preset.is_dark();
     let resp = ui
         .table(&columns, state.visible_papers.len())
-        .row_height(32)
+        .row_height(30)
         .h_fill()
         .selected(&mut state.selected_row)
         .sort(&mut state.table_sort)
         .show(|row, idx| {
             let paper = &state.visible_papers[idx];
             let row_resp = row.response();
-            render_table_row(row, paper, palette, &row_resp, in_trash, actions);
+            let is_alt = idx % 2 == 1 && prev_row != Some(idx);
+            render_table_row(row, paper, palette, &row_resp, (is_alt, in_trash, is_dark), actions);
         });
     if state.selected_row != prev_row {
         state.detail_editing = false;
@@ -206,22 +195,31 @@ fn render_papers_body(
     }
 }
 
-/// 填充单行 8 列文献矩阵单元格（并在末格绑定行级拖拽源与 Winc 风格右键菜单）。
+/// 填充单行 8 列文献矩阵单元格（对齐发布版 30px 紧凑斑马纹、图标状态与语义分区）。
 fn render_table_row(
     row: &mut cpui::TableRow<'_, '_>,
     p: &PaperRowView,
     palette: &UiPalette,
     row_resp: &cpui::Response,
-    in_trash: bool,
+    flags: (bool, bool, bool),
     actions: &mut Vec<UiAction>,
 ) {
-    row.cell(|ui| render_pdf_badge(ui, p, palette));
+    let (is_alt, in_trash, is_dark) = flags;
+    let stripe_w = row_resp.rect().w.max(960.0);
+    row.cell(|ui| {
+        ui.row().w_fill().h(30).center().children(|ui| {
+            if is_alt {
+                ui.column().absolute().left(-12).top(0).w(stripe_w).h(30).bg(palette.row_alt);
+            }
+            render_pdf_badge(ui, p, palette);
+        });
+    });
     row.text(&p.title).truncate();
-    row.cell(|ui| render_status_pill(ui, &p.status, palette));
+    row.cell(|ui| render_status_dot(ui, &p.status, palette));
     row.text(&p.authors).muted().truncate();
     row.text(p.year.map(|y| y.to_string()).unwrap_or_default()).muted().tabular_nums(true);
     row.text(&p.venue).muted().truncate();
-    row.cell(|ui| render_rank_pill(ui, &p.journal_rank, palette));
+    row.cell(|ui| render_rank_pill(ui, &p.journal_rank, is_dark));
     row.cell(|ui| {
         render_rating_stars(ui, p.rating, palette);
         ui.drag_source(row_resp, || DragPaper { paper_id: p.id.clone(), title: p.title.clone() });
@@ -229,42 +227,37 @@ fn render_table_row(
     });
 }
 
-/// 渲染 PDF 本地/在线徽标。
+/// 渲染 PDF 本地/在线图标状态（严格对齐发布版 `.attachment-state`）。
 fn render_pdf_badge(ui: &mut Ui<'_>, p: &PaperRowView, palette: &UiPalette) {
     if p.has_local_pdf {
-        ui.row().px(5).py(1).rounded(999).bg(palette.green_soft).children(|ui| {
-            ui.text("PDF").text_sm().text_color(palette.green_text).font_semibold();
-        });
+        ui.icon(IconName::FileText).size(14).text_color(palette.bar_fill);
     } else if p.has_online_link {
-        ui.row().px(5).py(1).rounded(999).bg(palette.accent_soft).children(|ui| {
-            ui.text("在线").text_sm().text_color(palette.accent_text);
-        });
+        ui.icon(IconName::Globe).size(13).text_color(palette.accent_text);
     } else {
         ui.text("—").text_sm().muted();
     }
 }
 
-/// 渲染阅读状态语义药丸（在读/未读）。
-fn render_status_pill(ui: &mut Ui<'_>, status: &str, palette: &UiPalette) {
+/// 渲染阅读状态圆点与文字（严格对齐发布版 `.cell-status` + `.status-dot`）。
+fn render_status_dot(ui: &mut Ui<'_>, status: &str, palette: &UiPalette) {
     let reading = status == "reading";
-    let (bg, fg, label) = if reading {
-        (palette.accent_soft, palette.accent_text, "在读")
-    } else {
-        (palette.surface_2, ui.theme().muted_foreground, "未读")
-    };
-    ui.row().px(6).py(1).rounded(999).bg(bg).children(|ui| {
-        ui.text(label).text_sm().text_color(fg);
+    let dot_color = if reading { palette.bar_fill } else { ui.theme().muted_foreground };
+    let label = if reading { "在读" } else { "未读" };
+    ui.row().gap(5).items_center().children(|ui| {
+        ui.column().w(7).h(7).rounded(999).bg(dot_color);
+        ui.text(label).text_sm().text_color(palette.text_secondary);
     });
 }
 
-/// 渲染期刊分区胶囊。
-fn render_rank_pill(ui: &mut Ui<'_>, rank: &str, palette: &UiPalette) {
+/// 渲染期刊分区语义胶囊（严格对齐发布版 `.rank-chip` 分级色彩）。
+fn render_rank_pill(ui: &mut Ui<'_>, rank: &str, is_dark: bool) {
     if rank.is_empty() {
         ui.text("—").text_sm().muted();
         return;
     }
-    ui.row().px(5).py(1).rounded(999).bg(palette.amber_soft).children(|ui| {
-        ui.text(rank).text_sm().text_color(palette.amber_text).font_medium();
+    let (bg, border, fg) = rank_chip_colors(rank, is_dark);
+    ui.row().px(6).py(1).rounded(6).bg(bg).border(1, border).children(|ui| {
+        ui.text(rank).text_size(11).text_color(fg).font_semibold();
     });
 }
 

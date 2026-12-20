@@ -1,11 +1,11 @@
-//! 顶部紧凑工具栏（44px）与 Zotero 式顶层标签页（30px）。
-//! 包含品牌徽标、核心操作组、撤销重做、主题预设切换、更多菜单与阅读标签条。
+//! 顶部紧凑工具栏（44px，静谧无框工艺，仅「添加」为实心主按钮）与 Zotero 式 30px 标签条。
+//! 严格对齐 Electron 发布版 `index.html` 与 `css/style.css` 的布局与文案节奏。
 
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
-use cpui::{Color, IconName, Rect, Ui};
+use cpui::{Color, IconName, Ui};
 
-/// 渲染 44px 紧凑顶栏（品牌区、核心操作、撤销/重做、导出、主题与更多菜单）。
+/// 渲染 44px 紧凑顶栏（严格对齐发布版左/右分区与静谧无框按钮工艺）。
 pub(crate) fn render_topbar(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -16,44 +16,22 @@ pub(crate) fn render_topbar(
     ui.row()
         .w_fill()
         .h(44)
-        .px(12)
+        .px(14)
         .gap(8)
         .items_center()
         .bg(palette.topbar_bg)
         .border(1, border)
         .children(|ui| {
-            render_brand_group(ui, state, palette, actions);
-            ui.vertical_separator();
+            render_brand_group(ui, state, actions);
             render_primary_actions(ui, state, actions);
             ui.spacer();
-            render_right_controls(ui, state, palette, actions);
+            render_right_controls(ui, state, actions);
         });
 }
 
-/// 渲染品牌几何徽标、版本胶囊与检查更新按钮。
-fn render_brand_group(
-    ui: &mut Ui<'_>,
-    state: &UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    let accent = ui.theme().accent;
-    ui.canvas(22, 22).paint(|p| {
-        p.rounded(Rect::new(0.0, 0.0, 22.0, 22.0), 6.0, accent);
-        let white = Color::hex(0xffffff);
-        p.rounded(Rect::new(4.5, 4.5, 5.5, 13.0), 1.5, white.alpha(0.95));
-        p.rounded(Rect::new(12.0, 4.5, 5.5, 8.0), 1.5, white.alpha(0.72));
-        p.rounded(Rect::new(12.0, 14.0, 5.5, 3.5), 1.2, white.alpha(0.95));
-    });
-    ui.text("LitBoard").font_bold().text_size(14);
-    ui.row()
-        .px(6)
-        .py(1)
-        .rounded(999)
-        .bg(palette.accent_soft)
-        .children(|ui| {
-            ui.text("v0.2").text_sm().text_color(palette.accent_text).font_semibold();
-        });
+/// 渲染版本号与检查更新按钮（移除品牌图标与名称，常态无框无底色）。
+fn render_brand_group(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
+    ui.text("v0.2").text_sm().muted();
     if ui
         .button("检查更新")
         .icon(IconName::Refresh)
@@ -66,43 +44,42 @@ fn render_brand_group(
     }
 }
 
-/// 渲染顶栏左侧核心学术操作组。
+/// 渲染顶栏左侧五项核心动作（仅「添加」为实心主色按钮，其余常态静谧无框）。
 fn render_primary_actions(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     actions: &mut Vec<UiAction>,
 ) {
-    if ui.button("导入").icon(IconName::FolderOpen).outline().small().tooltip("导入 .bib / .ris / .pdf / .json").clicked() {
+    if ui.button("导入文件").icon(IconName::FolderOpen).ghost().small().tooltip("导入 .bib / .ris / .pdf / .json 文件").clicked() {
         actions.push(UiAction::RequestImportDialog);
     }
-    if ui.button("添加").icon(IconName::Plus).primary().small().tooltip("按 DOI / arXiv / 标题添加或手动录入").clicked() {
+    if ui.button("添加").icon(IconName::Plus).primary().small().tooltip("按 DOI / arXiv / 标题添加，或手动录入").clicked() {
         state.add_dialog_open = true;
     }
-    if ui.button("补全").icon(IconName::Sparkle).ghost().small().tooltip("一键补全缺失元数据").clicked() {
+    if ui.button("一键补全").icon(IconName::Sparkle).ghost().small().tooltip("补全缺失元数据").clicked() {
         actions.push(UiAction::QuickEnrichMetadata);
     }
-    if ui.button("引文").icon(IconName::Quote).ghost().small().tooltip("生成并复制 APA / 国标 / MLA / BibTeX 引文").clicked() {
+    if ui.button("插入引文").icon(IconName::Quote).ghost().small().tooltip("生成并复制 APA / 国标 / MLA / BibTeX 引文").clicked() {
         state.cite_dialog_open = true;
     }
-    if ui.button("扩展").icon(IconName::Package).ghost().small().tooltip("浏览器扩展接收桥状态").clicked() {
+    if ui.button("浏览器扩展").icon(IconName::Package).ghost().small().tooltip("浏览器扩展：接收服务状态与令牌").clicked() {
         state.bridge_dialog_open = true;
     }
 }
 
-/// 渲染顶栏右侧撤销/重做、导出、同步、主题预设、设置与更多菜单。
+/// 渲染顶栏右侧工具簇（撤销/重做/导出 | 同步/主题/设置 | 更多）。
 fn render_right_controls(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
-    palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    if ui.button("撤销").icon(IconName::Undo).icon_only().ghost().small().disabled(!state.can_undo).tooltip("撤销").clicked() {
+    if ui.button("撤销").icon(IconName::Undo).icon_only().ghost().small().disabled(!state.can_undo).tooltip("撤销 (Ctrl+Z)").clicked() {
         actions.push(UiAction::Undo);
     }
-    if ui.button("重做").icon(IconName::Redo).icon_only().ghost().small().disabled(!state.can_redo).tooltip("重做").clicked() {
+    if ui.button("重做").icon(IconName::Redo).icon_only().ghost().small().disabled(!state.can_redo).tooltip("重做 (Ctrl+Y)").clicked() {
         actions.push(UiAction::Redo);
     }
-    if ui.button("导出").icon(IconName::Upload).outline().small().clicked() {
+    if ui.button("导出").icon(IconName::Upload).ghost().small().tooltip("导出 BibTeX / RIS / CSL-JSON / JSON").clicked() {
         state.export_dialog_open = true;
         actions.push(UiAction::SelectExportFormat(state.export_format));
     }
@@ -111,35 +88,29 @@ fn render_right_controls(
         actions.push(UiAction::TriggerSyncCheck);
     }
     let theme_icon = if state.theme_preset.is_dark() { IconName::Moon } else { IconName::Sun };
-    if ui
-        .button(state.theme_preset.label())
-        .icon(theme_icon)
-        .outline()
-        .small()
-        .tooltip("一键切换视觉风格预设")
-        .clicked()
-    {
+    let theme_tip = format!("切换主题（当前：{}）", state.theme_preset.label());
+    if ui.button("主题").icon(theme_icon).icon_only().ghost().small().tooltip(theme_tip).clicked() {
         actions.push(UiAction::CycleThemePreset);
     }
-    if ui.button("设置").icon(IconName::Settings).icon_only().ghost().small().tooltip("应用与主题设置").clicked() {
+    if ui.button("设置").icon(IconName::Settings).icon_only().ghost().small().tooltip("设置").clicked() {
         actions.push(UiAction::OpenSettings);
     }
-    let more_btn = ui.button("更多").icon(IconName::More).icon_only().ghost().small().tooltip("更多导入操作").response();
+    ui.vertical_separator();
+    let more_btn = ui.button("更多").icon(IconName::More).icon_only().ghost().small().tooltip("更多操作").response();
     ui.key("topbar-more-menu", |ui| {
         ui.dropdown_menu(&more_btn).children(|ui| {
-            if ui.menu_item("粘贴 BibTeX…").icon(IconName::FileText).clicked() {
+            if ui.menu_item("粘贴 BibTeX").icon(IconName::FileText).clicked() {
                 state.paste_dialog_open = true;
             }
             if ui.menu_item("导入文件夹…").icon(IconName::FolderPlus).clicked() {
                 actions.push(UiAction::RequestImportFolderDialog);
             }
             ui.menu_separator();
-            if ui.menu_item("载入示例文献库").icon(IconName::Sparkle).clicked() {
+            if ui.menu_item("载入示例数据").icon(IconName::Sparkle).clicked() {
                 actions.push(UiAction::LoadDemoData);
             }
         });
     });
-    let _ = palette;
 }
 
 /// 渲染 30px Zotero 式顶层标签页（固定文献库主标签 + 可关闭阅读标签页）。
@@ -198,8 +169,7 @@ fn render_tab_item(
         .children(|ui| {
             let fg = if active { palette.accent_text } else { palette.text_secondary };
             ui.icon(icon).size(12).text_color(fg);
-            let clicked = ui.button(label).ghost().small().clicked();
-            if clicked {
+            if ui.button(label).ghost().small().clicked() {
                 actions.push(UiAction::SelectTab(tab_id.clone()));
             }
             if closable

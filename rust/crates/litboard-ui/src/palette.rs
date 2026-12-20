@@ -40,6 +40,8 @@ pub struct UiPalette {
     pub bar_dim: Color,
     /// 图表网格与基准线颜色。
     pub gridline: Color,
+    /// 斑马纹奇偶交替行底色（对齐 `css/style.css` `--row-alt`）。
+    pub row_alt: Color,
     /// 次级正文颜色。
     pub text_secondary: Color,
 }
@@ -76,6 +78,7 @@ fn slate_palette() -> UiPalette {
         bar_fill: Color::hex(0x3b66f5),
         bar_dim: Color::hex(0xbfd1fd),
         gridline: Color::hex(0xe5ebf4),
+        row_alt: Color::hex(0x0f172a).alpha(0.035),
         text_secondary: Color::hex(0x475569),
     }
 }
@@ -100,6 +103,7 @@ fn latte_palette() -> UiPalette {
         bar_fill: Color::hex(0x1e66f5),
         bar_dim: Color::hex(0xb3c8f9),
         gridline: Color::hex(0xd8dde8),
+        row_alt: Color::hex(0x4c4f69).alpha(0.045),
         text_secondary: Color::hex(0x5c5f77),
     }
 }
@@ -107,7 +111,7 @@ fn latte_palette() -> UiPalette {
 /// 深邃夜读（Catppuccin Mocha：侧栏 `#11111b` / 画布 `#181825` / 卡片 `#1e1e2e`）。
 fn mocha_palette() -> UiPalette {
     UiPalette {
-        topbar_bg: Color::hex(0x141421),
+        topbar_bg: Color::hex(0x1e1e2e),
         tabbar_bg: Color::hex(0x11111b),
         sidebar_bg: Color::hex(0x11111b),
         rail_bg: Color::hex(0x0e0e17),
@@ -124,6 +128,7 @@ fn mocha_palette() -> UiPalette {
         bar_fill: Color::hex(0x89b4fa),
         bar_dim: Color::hex(0x3e4b6b),
         gridline: Color::hex(0x2b2b3d),
+        row_alt: Color::hex(0xcdd6f4).alpha(0.045),
         text_secondary: Color::hex(0xb0b9cf),
     }
 }
@@ -148,6 +153,7 @@ fn editorial_palette() -> UiPalette {
         bar_fill: Color::hex(0x9a5b13),
         bar_dim: Color::hex(0xdfc39a),
         gridline: Color::hex(0xe8dfd0),
+        row_alt: Color::hex(0x3c3228).alpha(0.045),
         text_secondary: Color::hex(0x5a5045),
     }
 }
@@ -165,4 +171,24 @@ pub fn tag_tint(name: &str, custom_hex: Option<u32>, is_dark: bool) -> (Color, C
     } else {
         (base.alpha(0.11), base.mix(Color::hex(0x000000), 0.18))
     }
+}
+
+/// 按期刊分区语义返回 `(底色, 边框色, 文字色)`，严格对齐发布版 `.rank-chip` 分级色彩。
+pub fn rank_chip_colors(rank: &str, is_dark: bool) -> (Color, Color, Color) {
+    let upper = rank.to_ascii_uppercase();
+    let (light, dark) = if upper.contains("TOP") {
+        ((0xef4444, 0xb91c1c), (0xf87171, 0xfca5a5))
+    } else if upper.contains("Q1") || upper.contains("CCF-A") || upper.contains("T1") || rank.contains("1区") {
+        ((0x10b981, 0x047857), (0x34d399, 0x6ee7b7))
+    } else if upper.contains("Q2") || upper.contains("CCF-B") || rank.contains("2区") {
+        ((0x3b82f6, 0x1d4ed8), (0x60a5fa, 0x93c5fd))
+    } else if upper.contains("Q3") || upper.contains("CCF-C") || rank.contains("3区") {
+        ((0xf59e0b, 0xb45309), (0xfbbf24, 0xfde68a))
+    } else {
+        ((0x64748b, 0x475569), (0x94a3b8, 0xcbd5e1))
+    };
+    let (base_hex, fg_hex) = if is_dark { dark } else { light };
+    let base = Color::hex(base_hex);
+    let (bg_a, bd_a) = if is_dark { (0.16, 0.32) } else { (0.12, 0.28) };
+    (base.alpha(bg_a), base.alpha(bd_a), Color::hex(fg_hex))
 }
