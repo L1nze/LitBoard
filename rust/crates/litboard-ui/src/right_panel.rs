@@ -1,0 +1,285 @@
+//! 右侧常驻多面板侧栏（可拖拽调宽）、最右 42px 竖向图标轨与面板 1（文献详情+Markdown 预览）。
+
+use crate::markdown::render_markdown;
+use crate::right_detail_parts::{render_attachments_block, render_inline_edit_form};
+use crate::right_panels_extra::{render_ai_panel, render_annotations_notes_panel};
+use crate::state::{PaperRowView, UiAction, UiViewState};
+use crate::state_types::RightPanelTab;
+use crate::theme::{UiPalette, tag_tint};
+use cpui::{Color, IconName, Ui};
+
+/// 渲染右侧常驻多面板主体（填充 `ui.resizable` 第二栏）。
+pub(crate) fn render_right_panel_body(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let border = ui.theme().border;
+    ui.column()
+        .fill()
+        .bg(palette.card_bg)
+        .border(1, border)
+        .children(|ui| match state.right_panel {
+            RightPanelTab::Detail => render_detail_panel(ui, state, palette, actions),
+            RightPanelTab::AiAssistant => render_ai_panel(ui, state, palette, actions),
+            RightPanelTab::AnnotationsNotes => {
+                render_annotations_notes_panel(ui, state, palette, actions);
+            }
+        });
+}
+
+/// 渲染最右 42px 竖向图标轨（带激活态柔色底框与悬停/按下微动效）。
+pub(crate) fn render_right_icon_rail(
+    ui: &mut Ui<'_>,
+    state: &UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let border = ui.theme().border;
+    ui.column()
+        .w(42)
+        .h_fill()
+        .py(8)
+        .gap(6)
+        .items_center()
+        .bg(palette.rail_bg)
+        .border(1, border)
+        .children(|ui| {
+            let tabs = [
+                (RightPanelTab::Detail, IconName::Info, "文献详情"),
+                (RightPanelTab::AiAssistant, IconName::Sparkle, "AI 助手"),
+                (RightPanelTab::AnnotationsNotes, IconName::PenTool, "批注与笔记"),
+            ];
+            for (tab, icon, label) in tabs {
+                let active = !state.right_sidebar_collapsed && state.right_panel == tab;
+                let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
+                let clicked = ui
+                    .row()
+                    .size(32, 32)
+                    .center()
+                    .rounded(7)
+                    .bg(bg)
+                    .hover(|s| s.bg(palette.surface_2))
+                    .active(|s| s.opacity(0.84))
+                    .children(|ui| {
+                        ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked()
+                    });
+                if clicked {
+                    actions.push(UiAction::SetRightPanel(tab));
+                }
+            }
+            ui.spacer();
+            let toggle_icon = if state.right_sidebar_collapsed {
+                IconName::ChevronLeft
+            } else {
+                IconName::ChevronRight
+            };
+            if ui
+                .button("切换右侧栏")
+                .icon(toggle_icon)
+                .icon_only()
+                .ghost()
+                .small()
+                .tooltip("收起或展开右侧栏")
+                .clicked()
+            {
+                actions.push(UiAction::ToggleRightSidebar);
+            }
+        });
+}
+
+/// 渲染面板 1：文献详情（查看态与行内编辑态）。
+fn render_detail_panel(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(paper) = state.selected_paper().cloned() else {
+        ui.column().fill().center().p(20).gap(6).children(|ui| {
+            ui.icon(IconName::Info).size(24).text_color(palette.accent_text);
+            ui.text("选择一篇文献").font_semibold();
+            ui.text("详细信息、附件、文件夹归属与阅读笔记将显示在这里。").text_sm().muted();
+        });
+        return;
+    };
+    render_detail_header(ui, state, &paper, palette, actions);
+    ui.scroll().fill().p(12).gap(10).children(|ui| {
+        if state.detail_editing {
+            render_inline_edit_form(ui, state, actions);
+        } else {
+            render_detail_readonly(ui, state, &paper, palette, actions);
+        }
+    });
+}
+
+/// 渲染文献详情顶部操作条（状态切换、编辑/保存、引用、删除/恢复）。
+fn render_detail_header(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    paper: &PaperRowView,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let border = ui.theme().border;
+    ui.row()
+        .w_fill()
+        .px(10)
+        .py(8)
+        .gap(5)
+        .items_center()
+        .bg(palette.surface_2)
+        .border(1, border)
+        .children(|ui| {
+            let next_status = if paper.status == "reading" { "unread" } else { "reading" };
+            let status_lbl = if paper.status == "reading" { "● 在读" } else { "○ 未读" };
+            if ui.button(status_lbl).outline().small().tooltip("点击切换阅读状态").clicked() {
+                actions.push(UiAction::SetPaperStatus(paper.id.clone(), next_status.into()));
+            }
+            ui.spacer();
+            if state.detail_editing {
+                if ui.button("保存").icon(IconName::Save).primary().small().clicked() {
+                    actions.push(UiAction::SavePaperEdits(state.edit_draft.clone()));
+                    state.detail_editing = false;
+                }
+                if ui.button("取消").ghost().small().clicked() {
+                    state.detail_editing = false;
+                }
+            } else {
+                if ui.button("编辑").icon(IconName::Edit).ghost().small().clicked() {
+                    state.begin_inline_edit();
+                }
+                if ui.button("引用").icon(IconName::Quote).ghost().small().clicked() {
+                    state.cite_dialog_open = true;
+                }
+                if paper.deleted {
+                    if ui.button("恢复").icon(IconName::Undo).ghost().small().clicked() {
+                        actions.push(UiAction::RestorePaper(paper.id.clone()));
+                    }
+                } else if ui.button("删除").icon(IconName::Trash).icon_only().ghost().small().tooltip("删除文献").clicked() {
+                    ui.open_dialog("confirm-delete");
+                }
+            }
+        });
+}
+
+/// 渲染文献详情只读视图（元数据、星级评分、附件、标签、文件夹、摘要与 Markdown 笔记）。
+fn render_detail_readonly(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    paper: &PaperRowView,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.text(&paper.title).text_size(15).font_bold();
+    let yr = paper.year.map(|y| y.to_string()).unwrap_or_else(|| "年份未知".into());
+    ui.text(format_args!("{} · {} · {}", paper.authors, yr, paper.venue))
+        .text_sm()
+        .text_color(palette.text_secondary);
+    render_rank_and_rating_row(ui, paper, palette, actions);
+    if !paper.doi.is_empty() {
+        ui.row().w_fill().px(8).py(4).rounded(6).bg(palette.surface_2).children(|ui| {
+            ui.text(format_args!("DOI  {}", paper.doi)).text_sm().mono().truncate();
+        });
+    }
+    render_attachments_block(ui, paper, palette, actions);
+    render_tags_and_folders_block(ui, state, paper, palette, actions);
+    render_abstract_and_notes_block(ui, state, paper, palette);
+}
+
+/// 渲染分区徽标与可点击 5 星评分条。
+fn render_rank_and_rating_row(
+    ui: &mut Ui<'_>,
+    paper: &PaperRowView,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
+        if !paper.journal_rank.is_empty() {
+            ui.row().px(6).py(2).rounded(999).bg(palette.amber_soft).children(|ui| {
+                ui.text(&paper.journal_rank).text_sm().text_color(palette.amber_text).font_semibold();
+            });
+        }
+        ui.spacer();
+        ui.row().gap(0).items_center().children(|ui| {
+            for star in 1..=5u8 {
+                let glyph = if star <= paper.rating { "★" } else { "☆" };
+                if ui.button(glyph).ghost().small().tooltip(format!("设为 {star} 星")).clicked() {
+                    let next = if paper.rating == star { 0 } else { star };
+                    actions.push(UiAction::SetPaperRating(paper.id.clone(), next));
+                }
+            }
+        });
+    });
+}
+
+/// 渲染标签胶囊与文件夹归属开关。
+fn render_tags_and_folders_block(
+    ui: &mut Ui<'_>,
+    state: &UiViewState,
+    paper: &PaperRowView,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let is_dark = state.theme_preset.is_dark();
+    if !paper.tags.is_empty() {
+        ui.text("标签").text_sm().font_semibold().muted();
+        ui.flow().w_fill().gap(4).children(|ui| {
+            for tag in &paper.tags {
+                let (bg, fg) = tag_tint(tag, None, is_dark);
+                ui.row().px(7).py(2).rounded(999).bg(bg).children(|ui| {
+                    ui.text(tag).text_sm().text_color(fg);
+                });
+            }
+        });
+    }
+    if !state.folders.is_empty() {
+        ui.text("所在文件夹").text_sm().font_semibold().muted();
+        ui.flow().w_fill().gap(4).children(|ui| {
+            for folder in &state.folders {
+                let inside = paper.folder_ids.contains(&folder.id);
+                let label = if inside { format!("✓ {}", folder.name) } else { format!("+ {}", folder.name) };
+                let btn = if inside { ui.button(&label).primary().small() } else { ui.button(&label).outline().small() };
+                if btn.clicked() {
+                    actions.push(UiAction::TogglePaperFolder(paper.id.clone(), folder.id.clone()));
+                }
+            }
+        });
+    }
+    let _ = palette;
+}
+
+/// 渲染摘要与支持原生 Markdown 渲染的阅读笔记区（编辑/预览切换）。
+fn render_abstract_and_notes_block(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    paper: &PaperRowView,
+    palette: &UiPalette,
+) {
+    let border = ui.theme().border;
+    ui.text("摘要").text_sm().font_semibold().muted();
+    let abs = if paper.abstract_text.is_empty() { "暂无摘要" } else { &paper.abstract_text };
+    ui.text(abs).text_sm();
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text("阅读笔记").text_sm().font_semibold().muted();
+        ui.spacer();
+        let mut mode = usize::from(state.notes_preview_mode);
+        if ui.segmented(&mut mode).small().children(|g| {
+            g.item(0, "编辑");
+            g.item(1, "预览");
+        }) {
+            state.notes_preview_mode = mode == 1;
+            if !state.notes_preview_mode {
+                state.begin_inline_edit();
+            }
+        }
+    });
+    ui.column().w_fill().p(10).rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
+        if paper.notes.is_empty() {
+            ui.text("点击上方「编辑」使用 Markdown 记录研究问题与核心发现…").text_sm().muted();
+        } else {
+            render_markdown(ui, &paper.notes, palette);
+        }
+    });
+}

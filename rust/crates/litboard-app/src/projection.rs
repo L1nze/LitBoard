@@ -1,28 +1,82 @@
-//! 将 `litboard-library` 真实工作区快照投影为 `litboard-ui` 视图行，并支持查询筛选。
+//! 将领域 `WorkspaceSnapshot` 投影为 `litboard-ui` 视图行、统计面板、标签汇总与实体命中。
+//! 统一接入 `litboard-query` 完整查询 AST（`missing:doi`、`tag:`、`year>=`、`ann()` 等）。
 
+use cpui::Sort;
 use litboard_library::WorkspaceService;
-use litboard_model::{FolderSnapshot, PaperSnapshot};
-use litboard_ui::{FolderItemView, PaperRowView};
-use std::collections::HashMap;
+use litboard_model::{FolderSnapshot, PaperSnapshot, WorkspaceSnapshot};
+use litboard_query::{QueryContext, matches_query, parse_query};
+use litboard_ui::{
+    EntityHitView, FolderItemView, LibraryScope, LibraryStatsView, PaperAnnotationView,
+    PaperAttachmentView, PaperNoteView, PaperRowView, ResultViewMode, StatusFilter, TagSummaryView,
+    YearBucketView,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// 将领域模型文献转换为 CPUI 文献表/详情抽屉投影行。
+/// 视图筛选参数包。
+pub struct FilterParams<'a> {
+    /// 左侧顶层范围。
+    pub scope: LibraryScope,
+    /// 中间阅读状态筛选。
+    pub status: StatusFilter,
+    /// 当前目录筛选。
+    pub folder: Option<&'a str>,
+    /// 当前标签筛选。
+    pub tag: Option<&'a str>,
+    /// 当前年份柱筛选。
+    pub year: Option<i64>,
+    /// 原始搜索词（支持 `litboard-query` 语法）。
+    pub query: &'a str,
+    /// 可选全文检索命中论文 ID 集合。
+    pub fulltext_ids: Option<&'a HashSet<String>>,
+    /// 表格排序配置。
+    pub sort: Option<Sort>,
+}
+
+/// 将单篇领域文献快照投影为表格与详情共用视图行。
 pub fn project_paper_row(p: &PaperSnapshot) -> PaperRowView {
+    let rank = p.journal_rank.as_ref().map(format_rank).unwrap_or_default();
+    let has_local_pdf = !p.pdf_path.is_empty()
+        || !p.pdf_file_name.is_empty()
+        || p.attachments.iter().any(|a| a.kind == "pdf" && !a.path.is_empty());
+    let has_online_link = !p.url.is_empty() || !p.oa_url.is_empty() || !p.doi.is_empty();
+    let attachments = p.attachments.iter().map(|a| PaperAttachmentView {
+        id: a.id.as_str().to_owned(),
+        kind: a.kind.clone(),
+        file_name: a.file_name.clone(),
+        path: a.path.clone(),
+        is_local: !a.path.is_empty(),
+    }).collect();
+    let annotations = p.pdf_annotations.iter().map(|a| PaperAnnotationView {
+        id: a.id.clone(),
+        kind: a.kind.clone(),
+        color_hex: parse_hex_color(&a.color).unwrap_or(0xf59e0b),
+        page_label: a.position.page_index.map(|i| format!("第 {} 页", i + 1)).unwrap_or_else(|| "EPUB".into()),
+        text: a.text.clone(),
+        comment: a.comment.clone(),
+    }).collect();
     PaperRowView {
-        id: p.id.clone(),
-        citekey: p.key.clone(),
-        title: p.title.clone(),
-        authors: p.authors.join(", "),
-        year: p.year,
-        venue: p.venue.clone(),
-        status: p.status.clone(),
-        doi: p.doi.clone(),
-        abstract_text: p.abstract_text.clone(),
-        tags: p.tags.clone(),
-        folder_ids: p.folder_ids.clone(),
+        id: p.id.clone(), citekey: p.key.clone(), title: p.title.clone(),
+        authors: p.authors.join(", "), year: p.year, venue: p.venue.clone(),
+        journal_rank: rank, status: p.status.clone(), rating: p.rating.clamp(0, 5) as u8,
+        doi: p.doi.clone(), abstract_text: p.abstract_text.clone(), notes: p.notes.clone(),
+        tags: p.tags.clone(), folder_ids: p.folder_ids.clone(),
+        has_local_pdf, has_online_link, attachments, annotations,
+        deleted: p.deleted_at.is_some(), last_read_at: p.last_read_at,
     }
 }
 
-/// 将领域模型目录与各目录活跃文献数投影为左侧目录树节点。
+/// 投影工作区所有未删除文献行。
+pub fn project_workspace_papers(ws: &WorkspaceSnapshot) -> Vec<PaperRowView> {
+    ws.papers.iter().filter(|p| p.deleted_at.is_none()).map(project_paper_row).collect()
+}
+
+/// 兼容旧入口：从真实 `WorkspaceService` 提取未删除文献与目录树投影。
+pub fn project_from_service(svc: &WorkspaceService) -> (Vec<PaperRowView>, Vec<FolderItemView>) {
+    let ws = svc.workspace();
+    (project_workspace_papers(ws), project_folders(&ws.folders, &ws.papers))
+}
+
+/// 将领域目录与活跃篇数投影为左侧目录树节点。
 pub fn project_folders(folders: &[FolderSnapshot], papers: &[PaperSnapshot]) -> Vec<FolderItemView> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for p in papers.iter().filter(|p| p.deleted_at.is_none()) {
@@ -30,22 +84,224 @@ pub fn project_folders(folders: &[FolderSnapshot], papers: &[PaperSnapshot]) -> 
             *counts.entry(fid.as_str()).or_insert(0) += 1;
         }
     }
-    folders
-        .iter()
-        .filter(|f| f.deleted_at.is_none())
-        .map(|f| FolderItemView {
-            id: f.id.clone(),
-            name: f.name.clone(),
-            parent_id: f.parent_id.clone(),
-            count: counts.get(f.id.as_str()).copied().unwrap_or(0),
-        })
-        .collect()
+    folders.iter().filter(|f| f.deleted_at.is_none()).map(|f| FolderItemView {
+        id: f.id.clone(), name: f.name.clone(), parent_id: f.parent_id.clone(),
+        count: counts.get(f.id.as_str()).copied().unwrap_or(0),
+    }).collect()
 }
 
-/// 从真实 `WorkspaceService` 提取全部未删除文献与目录树投影。
-pub fn project_from_service(svc: &WorkspaceService) -> (Vec<PaperRowView>, Vec<FolderItemView>) {
-    let ws = svc.workspace();
-    let papers = ws.papers.iter().filter(|p| p.deleted_at.is_none()).map(project_paper_row).collect();
-    let folders = project_folders(&ws.folders, &ws.papers);
-    (papers, folders)
+/// 统计活跃文献的常用标签与颜色覆盖。
+pub fn project_tags(ws: &WorkspaceSnapshot) -> Vec<TagSummaryView> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()) {
+        for tag in &p.tags {
+            *counts.entry(tag.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut list: Vec<TagSummaryView> = counts.into_iter().map(|(name, count)| TagSummaryView {
+        name: name.to_owned(),
+        count,
+        color_hex: ws.tag_colors.get(name).and_then(|c| parse_hex_color(c)),
+    }).collect();
+    list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    list
+}
+
+/// 计算学术仪表盘统计卡片与发表年份柱状图数据。
+pub fn compute_stats(ws: &WorkspaceSnapshot) -> LibraryStatsView {
+    let mut stats = LibraryStatsView::default();
+    let mut year_map: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut filled_fields = 0usize;
+    for p in &ws.papers {
+        if p.deleted_at.is_some() {
+            stats.trash_count += 1;
+            continue;
+        }
+        stats.total_active += 1;
+        if p.status == "reading" { stats.reading_count += 1; } else { stats.unread_count += 1; }
+        if p.folder_ids.is_empty() { stats.unfiled_count += 1; }
+        if p.last_read_at.is_some() { stats.recent_count += 1; }
+        if !p.pdf_path.is_empty() || !p.pdf_file_name.is_empty() { stats.local_pdf_count += 1; }
+        if p.doi.trim().is_empty() { stats.missing_doi_count += 1; } else { filled_fields += 1; }
+        if p.abstract_text.trim().is_empty() { stats.missing_abstract_count += 1; } else { filled_fields += 1; }
+        if !p.authors.is_empty() { filled_fields += 1; }
+        if !p.venue.trim().is_empty() { filled_fields += 1; }
+        if let Some(y) = p.year {
+            filled_fields += 1;
+            *year_map.entry(y).or_insert(0) += 1;
+        }
+    }
+    stats.pdf_coverage_pct = (stats.local_pdf_count * 100)
+        .checked_div(stats.total_active)
+        .unwrap_or(0) as u8;
+    stats.metadata_completeness_pct = (filled_fields * 100)
+        .checked_div(stats.total_active * 5)
+        .unwrap_or(0) as u8;
+    stats.year_buckets = year_map.into_iter().map(|(year, count)| YearBucketView { year, count }).collect();
+    stats.peak_year = stats.year_buckets.iter().max_by_key(|b| (b.count, b.year)).map(|b| (b.year, b.count));
+    stats
+}
+
+/// 按全部筛选条件、查询 AST、全文命中与排序条件构建可见文献行。
+pub fn filter_and_sort_papers(ws: &WorkspaceSnapshot, params: &FilterParams<'_>) -> Vec<PaperRowView> {
+    let q = params.query.trim();
+    let parsed = (!q.is_empty() && params.fulltext_ids.is_none()).then(|| parse_query(q).ok()).flatten();
+    let q_lower = q.to_lowercase();
+    let ctx = QueryContext { folders: &ws.folders, notes: &ws.notes };
+    let mut matched: Vec<&PaperSnapshot> = ws.papers.iter().filter(|p| {
+        matches_scope(p, params.scope)
+            && matches_status(p, params.status)
+            && params.folder.is_none_or(|f| p.folder_ids.iter().any(|id| id == f))
+            && params.tag.is_none_or(|t| p.tags.iter().any(|x| x == t))
+            && params.year.is_none_or(|y| p.year == Some(y))
+            && matches_search(p, q, &q_lower, parsed.as_ref(), &ctx, params.fulltext_ids)
+    }).collect();
+    if params.scope == LibraryScope::Recent && params.sort.is_none() {
+        matched.sort_by_key(|a| std::cmp::Reverse(a.last_read_at));
+    }
+    let mut rows: Vec<PaperRowView> = matched.into_iter().map(project_paper_row).collect();
+    if let Some(sort) = params.sort {
+        apply_sort(&mut rows, sort);
+    }
+    rows
+}
+
+/// 为批注/笔记/附件结果视图构建跨文献命中列表。
+pub fn build_entity_hits(ws: &WorkspaceSnapshot, mode: ResultViewMode, query: &str) -> Vec<EntityHitView> {
+    let q = query.trim().to_lowercase();
+    let mut hits = Vec::new();
+    match mode {
+        ResultViewMode::Annotations => collect_annotation_hits(ws, &q, &mut hits),
+        ResultViewMode::Notes => collect_note_hits(ws, &q, &mut hits),
+        ResultViewMode::Attachments => collect_attachment_hits(ws, &q, &mut hits),
+        ResultViewMode::Papers => {}
+    }
+    hits
+}
+
+/// 提取指定文献关联的独立笔记投影。
+pub fn project_paper_notes(ws: &WorkspaceSnapshot, paper_id: &str) -> Vec<PaperNoteView> {
+    ws.notes.iter().filter(|n| n.deleted_at.is_none() && n.paper_id == paper_id).map(|n| PaperNoteView {
+        id: n.id.clone(), paper_id: n.paper_id.clone(), title: n.title.clone(), content: n.content.clone(),
+    }).collect()
+}
+
+/// 收集批注视图命中。
+fn collect_annotation_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitView>) {
+    for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()) {
+        for a in &p.pdf_annotations {
+            if !q.is_empty() && !a.text.to_lowercase().contains(q) && !a.comment.to_lowercase().contains(q) {
+                continue;
+            }
+            let page = a.position.page_index.map(|i| format!("P.{}", i + 1)).unwrap_or_else(|| "EPUB".into());
+            out.push(EntityHitView {
+                paper_id: p.id.clone(), paper_title: p.title.clone(), badge: page,
+                title: a.kind.clone(), snippet: if a.comment.is_empty() { a.text.clone() } else { format!("{} — {}", a.text, a.comment) },
+            });
+        }
+    }
+}
+
+/// 收集独立笔记视图命中。
+fn collect_note_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitView>) {
+    let titles: HashMap<&str, &str> = ws.papers.iter().map(|p| (p.id.as_str(), p.title.as_str())).collect();
+    for n in ws.notes.iter().filter(|n| n.deleted_at.is_none()) {
+        if !q.is_empty() && !n.title.to_lowercase().contains(q) && !n.content.to_lowercase().contains(q) {
+            continue;
+        }
+        let Ok(pid) = litboard_types::PaperId::new(n.paper_id.clone()) else { continue };
+        out.push(EntityHitView {
+            paper_id: pid,
+            paper_title: titles.get(n.paper_id.as_str()).copied().unwrap_or("主题笔记").to_owned(),
+            badge: "笔记".into(), title: n.title.clone(), snippet: n.content.clone(),
+        });
+    }
+}
+
+/// 收集附件视图命中。
+fn collect_attachment_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitView>) {
+    for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()) {
+        for a in &p.attachments {
+            if !q.is_empty() && !a.file_name.to_lowercase().contains(q) && !p.title.to_lowercase().contains(q) {
+                continue;
+            }
+            out.push(EntityHitView {
+                paper_id: p.id.clone(), paper_title: p.title.clone(),
+                badge: a.kind.to_uppercase(), title: a.file_name.clone(), snippet: a.path.clone(),
+            });
+        }
+    }
+}
+
+/// 判断文献是否符合左侧导航范围。
+fn matches_scope(p: &PaperSnapshot, scope: LibraryScope) -> bool {
+    match scope {
+        LibraryScope::All => p.deleted_at.is_none(),
+        LibraryScope::Unfiled => p.deleted_at.is_none() && p.folder_ids.is_empty(),
+        LibraryScope::Recent => p.deleted_at.is_none() && p.last_read_at.is_some(),
+        LibraryScope::Trash => p.deleted_at.is_some(),
+    }
+}
+
+/// 判断文献是否符合阅读状态筛选。
+fn matches_status(p: &PaperSnapshot, status: StatusFilter) -> bool {
+    match status {
+        StatusFilter::All => true,
+        StatusFilter::Unread => p.status != "reading",
+        StatusFilter::Reading => p.status == "reading",
+    }
+}
+
+/// 判断文献是否命中全文检索或 `litboard-query` AST。
+fn matches_search(
+    p: &PaperSnapshot,
+    raw: &str,
+    lower: &str,
+    ast: Option<&litboard_query::QueryAst>,
+    ctx: &QueryContext<'_>,
+    ft_ids: Option<&HashSet<String>>,
+) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    if let Some(ids) = ft_ids {
+        return ids.contains(p.id.as_str());
+    }
+    if let Some(parsed) = ast {
+        return matches_query(parsed, p, ctx);
+    }
+    p.title.to_lowercase().contains(lower)
+        || p.authors.iter().any(|a| a.to_lowercase().contains(lower))
+        || p.venue.to_lowercase().contains(lower)
+}
+
+/// 按 8 列矩阵配置排序可见文献行。
+fn apply_sort(rows: &mut [PaperRowView], sort: Sort) {
+    rows.sort_by(|a, b| {
+        let ord = match sort.column {
+            1 => a.title.cmp(&b.title),
+            2 => a.status.cmp(&b.status),
+            3 => a.authors.cmp(&b.authors),
+            4 => a.year.cmp(&b.year),
+            5 => a.venue.cmp(&b.venue),
+            6 => a.journal_rank.cmp(&b.journal_rank),
+            7 => a.rating.cmp(&b.rating),
+            _ => a.id.cmp(&b.id),
+        };
+        sort.order(ord)
+    });
+}
+
+/// 格式化期刊分区简短胶囊标签。
+fn format_rank(r: &litboard_model::JournalRankSnapshot) -> String {
+    if !r.jcr.is_empty() { r.jcr.clone() }
+    else if !r.cas.is_empty() { r.cas.clone() }
+    else if !r.xr.is_empty() { r.xr.clone() }
+    else { r.beihe.clone() }
+}
+
+/// 将 `#rrggbb` 十六进制色串解析为 `u32`。
+fn parse_hex_color(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    (trimmed.len() == 6).then(|| u32::from_str_radix(trimmed, 16).ok()).flatten()
 }

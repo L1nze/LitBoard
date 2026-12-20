@@ -1417,12 +1417,22 @@ name = "litboard-app"
 version = "0.1.0"
 dependencies = [
  "cpui",
+ "litboard-agent",
+ "litboard-citation",
+ "litboard-import",
  "litboard-library",
  "litboard-model",
  "litboard-platform",
  "litboard-protocol",
+ "litboard-query",
+ "litboard-reader-core",
+ "litboard-reader-epub",
+ "litboard-reader-pdf",
+ "litboard-search",
  "litboard-types",
  "litboard-ui",
+ "png",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

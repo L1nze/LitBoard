@@ -1,11 +1,11 @@
-//! `cpui::App` 实现与平台事件桥接（窗口关闭保护、次实例深链、对话框与剪贴板）。
+//! `cpui::App` 实现与平台事件桥接（主题预设切换、文件导入对话框、剪贴板与退出守卫）。
 
 use crate::state::{AppState, DispatchEffects};
 use cpui::{App, AppControl, FileDialog, Options, Ui, Waker, Window};
 use litboard_platform::{
     ClipboardAction, CloseDecision, DialogRequest, SecondInstanceMessage, WindowConfig,
 };
-use litboard_ui::{litboard_dark_theme, litboard_light_theme, render_workspace};
+use litboard_ui::{litboard_dark_theme, litboard_light_theme, render_workspace, theme_for_preset};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -60,6 +60,9 @@ impl LitBoardApp {
 
     /// 将单次动作产生的副作用桥接到 CPUI 控件接口。
     fn apply_effects(&mut self, ui: &mut Ui<'_>, fx: DispatchEffects) {
+        if let Some(preset) = fx.theme_preset {
+            ui.set_theme(theme_for_preset(preset));
+        }
         if let Some(app) = fx.appearance {
             ui.set_appearance(app.to_cpui());
         }
@@ -70,7 +73,17 @@ impl LitBoardApp {
             ui.copy_text(text);
         }
         if let Some(req) = fx.file_dialog {
-            ui.show_file_dialog("import-files", build_file_dialog(req));
+            let key = match req {
+                DialogRequest::PickFolder => "import-folder",
+                _ => "import-files",
+            };
+            ui.show_file_dialog(key, build_file_dialog(req));
+        }
+        if fx.open_agent_attach_dialog {
+            let dlg = FileDialog::open_files()
+                .title("选择图片、TXT 或参考文档")
+                .filter("多模态附件", &["png", "jpg", "jpeg", "webp", "txt", "md", "pdf", "json", "csv"]);
+            ui.show_file_dialog("agent-attach", dlg);
         }
         if let Some(msg) = fx.toast {
             ui.toast(msg);
@@ -80,19 +93,40 @@ impl LitBoardApp {
         }
     }
 
-    /// 接收原生文件对话框回传并更新顶部状态条。
-    fn poll_file_dialog(&mut self, ui: &mut Ui<'_>) {
+    /// 接收原生文件或文件夹对话框回传并触发真实导入。
+    fn poll_file_dialogs(&mut self, ui: &mut Ui<'_>) {
+        if let Some(paths) = ui.file_dialog_result("agent-attach") {
+            let str_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let fx = self.state.dispatch(litboard_ui::UiAction::AttachAgentPaths(str_paths));
+            self.apply_effects(ui, fx);
+        }
         if let Some(paths) = ui.file_dialog_result("import-files") {
-            let summary = format!("Selected {} file(s) for import", paths.len());
+            let summary = self.state.import_local_files(paths);
             self.state.view.status_banner = Some(summary.clone());
             ui.toast(summary);
+        }
+        if let Some(paths) = ui.file_dialog_result("import-folder")
+            && let Some(dir) = paths.first()
+            && let Some(svc) = &mut self.state.library
+        {
+            let now = crate::actions_library::now_millis();
+            let msg = match svc.import_folder_tree(dir, now) {
+                Ok(stats) => {
+                    let _ = svc.save_incremental();
+                    format!("文件夹导入完成：新增 {} 篇", stats.added)
+                }
+                Err(e) => format!("文件夹导入失败：{e}"),
+            };
+            self.state.rebuild_projection();
+            self.state.view.status_banner = Some(msg.clone());
+            ui.toast(msg);
         }
     }
 }
 
 impl App for LitBoardApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.poll_file_dialog(ui);
+        self.poll_file_dialogs(ui);
         let prev_sort = self.state.view.table_sort;
         let actions = render_workspace(ui, &mut self.state.view);
         if self.state.view.table_sort != prev_sort {
@@ -145,11 +179,11 @@ impl App for LitBoardApp {
 fn build_file_dialog(request: DialogRequest) -> FileDialog {
     match request {
         DialogRequest::OpenPapers => FileDialog::open_files()
-            .title("Import Literature Files")
-            .filter("Documents", &["pdf", "epub", "bib", "ris", "json"]),
-        DialogRequest::PickFolder => FileDialog::open_folder().title("Select Library Folder"),
+            .title("导入文献文件")
+            .filter("文献格式", &["pdf", "epub", "bib", "bibtex", "ris", "json"]),
+        DialogRequest::PickFolder => FileDialog::open_folder().title("选择要导入的文献文件夹"),
         DialogRequest::SaveExport { default_name } => FileDialog::save_file()
-            .title("Export Library")
+            .title("导出文献库")
             .file_name(default_name),
     }
 }

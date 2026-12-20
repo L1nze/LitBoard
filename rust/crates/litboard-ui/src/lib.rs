@@ -1,37 +1,159 @@
 //! LitBoard CPUI 纯界面层：仅消费状态投影并产出 `UiAction`，不触碰数据库与系统 IO。
+//! 支持可拖拽分栏、文献拖拽归类动效、Winc 风格右键菜单与原生 Markdown 渲染。
 
 #![forbid(unsafe_code)]
 
+mod center;
+mod center_views;
 mod dialogs;
-mod layout;
+mod dialogs_extra;
+mod markdown;
+mod markdown_math;
+mod palette;
+mod reader;
+mod right_detail_parts;
+mod right_panel;
+mod right_panels_extra;
+mod sidebar;
 pub mod state;
+pub mod state_types;
+mod stats;
 pub mod theme;
+mod topbar;
 
-use cpui::Ui;
-pub use state::{FolderItemView, LibraryScope, PaperRowView, UiAction, UiViewState};
+use cpui::{IconName, Ui};
+pub use state::{PaperRowView, UiAction, UiViewState};
+pub use state_types::{
+    AddPaperDraft, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
+    AgentSessionSummaryView, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat,
+    FolderItemView, LibraryScope, LibraryStatsView, PaperAnnotationView, PaperAttachmentView,
+    PaperNoteView, ReaderTabView, ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView,
+    YearBucketView,
+};
 pub use theme::{
-    UiAppearance, UiLanguage, install_translations, litboard_dark_theme, litboard_light_theme,
+    ThemePreset, UiAppearance, UiLanguage, UiPalette, install_translations, litboard_dark_theme,
+    litboard_light_theme, theme_for_preset,
 };
 
-/// 声明式绘制 LitBoard 主工作区并收集本帧用户动作。
+/// 跨栏拖拽文献载荷（从表格行拖放到左侧文件夹或回收站）。
+#[derive(Debug, Clone)]
+pub(crate) struct DragPaper {
+    /// 文献标识。
+    pub(crate) paper_id: litboard_types::PaperId,
+    /// 文献标题（供悬浮跟随预览展示）。
+    pub(crate) title: String,
+}
+
+/// 声明式绘制 LitBoard 完整主工作区并收集本帧用户动作。
 pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiAction> {
     let mut actions = Vec::new();
-    ui.column().fill().children(|ui| {
-        layout::render_toolbar(ui, state, &mut actions);
-        if let Some(banner) = state.status_banner.clone() {
-            ui.row().w_fill().px(14).py(6).bg_surface().bordered().children(|ui| {
-                ui.text(banner).muted();
-            });
+    let palette = UiPalette::for_preset(state.theme_preset);
+    ui.column().fill().bg(palette.page_bg).children(|ui| {
+        topbar::render_topbar(ui, state, &palette, &mut actions);
+        topbar::render_tab_strip(ui, state, &palette, &mut actions);
+        render_status_banner(ui, state, &palette);
+        if state.active_tab_id.is_some() {
+            reader::render_reader_view(ui, state, &palette, &mut actions);
+        } else {
+            render_library_workspace(ui, state, &palette, &mut actions);
         }
-        ui.row().fill().children(|ui| {
-            layout::render_sidebar(ui, state, &mut actions);
-            ui.column().fill().p(10).children(|ui| {
-                layout::render_paper_table(ui, state, &mut actions);
+    });
+    render_drag_preview(ui, &palette);
+    dialogs::render_detail_drawer(ui, state, &palette, &mut actions);
+    dialogs::render_dialogs(ui, state, &palette, &mut actions);
+    actions
+}
+
+/// 拖拽文献时在指针旁绘制半透明跟随胶囊预览。
+fn render_drag_preview(ui: &mut Ui<'_>, palette: &UiPalette) {
+    let Some(drag) = ui.drag_payload::<DragPaper>().cloned() else { return };
+    ui.drag_preview(|ui| {
+        ui.row().gap(6).items_center().children(|ui| {
+            ui.icon(IconName::FileText).size(14).text_color(palette.accent_text);
+            ui.column().gap(1).children(|ui| {
+                ui.text(&drag.title).text_sm().font_semibold().truncate();
+                ui.text("松开以归入目标文件夹或回收站").text_sm().muted();
             });
-            layout::render_inspector_pane(ui, state, &mut actions);
         });
     });
-    dialogs::render_detail_drawer(ui, state, &mut actions);
-    dialogs::render_dialogs(ui, state, &mut actions);
-    actions
+}
+
+/// 渲染可选顶部状态或深链提示条。
+fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
+    let Some(banner) = state.status_banner.clone() else { return };
+    let border = ui.theme().border;
+    ui.row()
+        .w_fill()
+        .px(12)
+        .py(4)
+        .gap(8)
+        .items_center()
+        .bg(palette.accent_soft)
+        .border(1, border)
+        .children(|ui| {
+            ui.text(banner).text_sm().text_color(palette.accent_text);
+            ui.spacer();
+            if ui.button("×").ghost().small().clicked() {
+                state.status_banner = None;
+            }
+        });
+}
+
+/// 渲染文献库主三栏（支持左右可拖拽分栏线 + 最右 42px 图标轨）。
+fn render_library_workspace(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.row().fill().children(|ui| {
+        if state.left_sidebar_collapsed {
+            sidebar::render_collapsed_left_rail(ui, palette, actions);
+            render_center_and_right(ui, state, palette, actions);
+        } else {
+            let mut left_w = state.left_sidebar_width;
+            ui.resizable(&mut left_w)
+                .min(168)
+                .max(300)
+                .first(|ui| sidebar::render_left_sidebar_body(ui, state, palette, actions))
+                .second(|ui| render_center_and_right(ui, state, palette, actions));
+            state.left_sidebar_width = left_w;
+        }
+        right_panel::render_right_icon_rail(ui, state, palette, actions);
+    });
+}
+
+/// 渲染中间工作区与右侧可拖拽多面板组合。
+fn render_center_and_right(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    if state.right_sidebar_collapsed {
+        render_center_column(ui, state, palette, actions);
+        return;
+    }
+    let mut right_w = state.right_sidebar_width;
+    ui.resizable(&mut right_w)
+        .size_second()
+        .min(248)
+        .max(420)
+        .first(|ui| render_center_column(ui, state, palette, actions))
+        .second(|ui| right_panel::render_right_panel_body(ui, state, palette, actions));
+    state.right_sidebar_width = right_w;
+}
+
+/// 渲染中间统计面板、筛选栏与文献矩阵卡片列。
+fn render_center_column(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.column().fill().p(10).gap(8).bg(palette.page_bg).children(|ui| {
+        stats::render_stats_row(ui, state, palette, actions);
+        center::render_filter_bar(ui, state, palette, actions);
+        center::render_table_card(ui, state, palette, actions);
+    });
 }

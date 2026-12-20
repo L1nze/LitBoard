@@ -1,12 +1,12 @@
-//! LitBoard 原生桌面应用可执行入口（支持 `--smoke` 无头烟测与单实例启动）。
+//! LitBoard 原生桌面应用可执行入口（支持 `--smoke`、`--screenshot <dir>` 与 `--library-dir <dir>`）。
 
 #![forbid(unsafe_code)]
 
-use litboard_app::{LitBoardApp, run_headless_smoke};
+use litboard_app::{LitBoardApp, export_visual_screenshots, run_headless_smoke};
 use litboard_platform::{AcquireOutcome, WindowConfig, acquire_or_forward, parse_litboard_url};
 use litboard_ui::install_translations;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -37,7 +37,7 @@ fn run_desktop(args: &[String]) -> Result<(), String> {
     };
     install_translations();
     let base_app = match parse_flag_value(args, "--library-dir") {
-        Some(dir) => LitBoardApp::open_library(std::path::Path::new(&dir), std::path::Path::new(&dir))?,
+        Some(dir) => LitBoardApp::open_library(Path::new(&dir), Path::new(&dir))?,
         None => LitBoardApp::with_synthetic_count(36),
     };
     let mut app = base_app.with_second_instance_bridge(rx, waker_slot);
@@ -55,6 +55,20 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if let Some(dir) = parse_flag_value(&args, "--screenshot") {
+        return match export_visual_screenshots(Path::new(&dir)) {
+            Ok(paths) => {
+                for p in paths {
+                    println!("{}", p.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("screenshot failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--smoke") {
         return match run_headless_smoke() {
             Ok(report) => {
