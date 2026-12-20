@@ -1,0 +1,180 @@
+//! 云同步对照弹窗状态 DTO 与设置中心纯意图动作枚举。
+
+/// 远端同步对照弹窗模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncDialogMode {
+    /// 双向对比合并。
+    #[default]
+    Merge,
+    /// 从云端恢复。
+    Restore,
+    /// 以本机为准整理云端。
+    Mirror,
+}
+
+/// 单条同步冲突的 UI 对照行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncConflictItemView {
+    /// 冲突唯一键。
+    pub conflict_id: String,
+    /// 所属集合显示名。
+    pub collection: String,
+    /// 实体 ID。
+    pub entity_id: String,
+    /// 冲突字段（实体级冲突为 `"整条记录"`）。
+    pub field: String,
+    /// 本机值摘要。
+    pub local_preview: String,
+    /// 云端值摘要。
+    pub remote_preview: String,
+    /// 用户决议：`Some(true)` 采用本机，`Some(false)` 采用云端，`None` 未决。
+    pub choice_local: Option<bool>,
+}
+
+/// 云端同步对照与冲突报告双弹窗的纯视图状态。
+#[derive(Debug, Clone, Default)]
+pub struct SyncDialogsState {
+    /// 是否打开远端同步对照弹窗。
+    pub remote_plan_open: bool,
+    /// 当前对照模式。
+    pub mode: SyncDialogMode,
+    /// 弹窗标题。
+    pub title: String,
+    /// 顶部摘要文案。
+    pub summary: String,
+    /// 搜索过滤词。
+    pub filter: String,
+    /// 冲突条目列表。
+    pub conflicts: Vec<SyncConflictItemView>,
+    /// Mirror 模式云端多余文件列表。
+    pub mirror_extras: Vec<String>,
+    /// Mirror 模式缺失附件列表。
+    pub mirror_missing: Vec<String>,
+    /// Mirror 模式用户确认以本机为准。
+    pub mirror_confirm: bool,
+    /// Mirror 模式将多余文件移入云端备份目录。
+    pub mirror_cleanup: bool,
+    /// Mirror 模式服务端是否支持强 ETag 归档。
+    pub mirror_cleanup_supported: bool,
+    /// 批量删除保护提示。
+    pub bulk_delete_warning: Option<String>,
+    /// 用户确认放行批量删除保护。
+    pub allow_bulk_delete: bool,
+    /// 对照弹窗操作状态。
+    pub plan_status: String,
+    /// 是否打开同步冲突报告弹窗。
+    pub conflict_report_open: bool,
+    /// 冲突报告列表。
+    pub report_items: Vec<SyncConflictItemView>,
+    /// 冲突报告状态提示。
+    pub report_status: String,
+}
+
+/// 设置中心与云同步弹窗发出的纯意图动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsAction {
+    /// 即时落盘当前设置视图与非空凭据草稿。
+    SaveNow,
+    /// 请求打开目录或文件选择框（键名如 `config`/`library`/`agent`/`zotero`/`backup`/`bib`）。
+    PickPath(String),
+    /// 校验并应用本地数据目录搬移。
+    ApplyDataDirs,
+    /// 在系统文件管理器中打开指定目录（`agent` / `backup`）。
+    OpenFolder(String),
+    /// 自动检测本机 Zotero 数据目录。
+    DetectZotero,
+    /// 导入 Zotero 本地 SQLite 文献库。
+    ImportZotero,
+    /// 导入 Zotero 云端 PDF。
+    MigrateZoteroCloud,
+    /// 立即创建完整备份。
+    CreateBackup,
+    /// 刷新备份快照列表。
+    RefreshBackups,
+    /// 从指定快照恢复备份。
+    RestoreBackup(String),
+    /// 更新全文索引统计。
+    RefreshFulltextStats,
+    /// 构建全文索引。
+    BuildFulltextIndex,
+    /// 清除全文索引。
+    ClearFulltextIndex,
+    /// 刷新调研库统计。
+    RefreshResearchStats,
+    /// 补全调研库摘要。
+    BackfillResearchAbstracts,
+    /// 文献库关联调研库。
+    RegisterLibraryResearch,
+    /// 测试 WebDAV 登录。
+    TestWebDav,
+    /// 立即双向同步。
+    RunSyncNow,
+    /// 停止同步。
+    StopSync,
+    /// 只读查看云端内容。
+    InspectRemote,
+    /// 打开「从云端恢复」对照计划。
+    PrepareRemoteRestore,
+    /// 打开「对比本机与云端」对照计划。
+    PrepareRemoteMerge,
+    /// 打开「以本机为准整理云端」计划。
+    PrepareRemoteMirror,
+    /// 单条冲突选择本机或云端。
+    SetConflictChoice {
+        /// 冲突唯一键。
+        conflict_id: String,
+        /// `true` 采用本机，`false` 采用云端。
+        use_local: bool,
+    },
+    /// 批量设置未决项为本机或云端。
+    ResolveAllUnresolved {
+        /// `true` 全部采用本机，`false` 全部采用云端。
+        use_local: bool,
+    },
+    /// 应用同步对照选择并提交。
+    ApplyRemotePlan,
+    /// 导出冲突记录 JSON 到剪贴板与报告。
+    ExportConflictsJson,
+    /// 立即导出全库 `.bib`。
+    ExportBibNow,
+    /// 清除 BibTeX 导出路径。
+    ClearBibPath,
+    /// 复制本地只读 MCP JSON 配置。
+    CopyMcpConfig,
+    /// 测试划词翻译连接。
+    TestTranslator,
+    /// 测试期刊分区 API。
+    TestJournalRank,
+    /// 添加一个新 AI 服务商。
+    AddAiProvider,
+    /// 删除指定下标的 AI 服务商。
+    RemoveAiProvider(usize),
+    /// 为当前选中服务商添加模型。
+    AddAiModel(usize),
+    /// 删除指定服务商的指定模型。
+    RemoveAiModel {
+        /// 服务商下标。
+        provider_idx: usize,
+        /// 模型下标。
+        model_idx: usize,
+    },
+    /// 将某服务商与模型设为当前默认。
+    SetActiveAiModel {
+        /// 服务商 ID。
+        provider_id: String,
+        /// 模型名。
+        model: String,
+    },
+    /// 测试全部科研检索服务。
+    TestResearchSources,
+    /// 测试向量嵌入模型。
+    TestEmbedding,
+    /// 构建或更新向量索引。
+    BuildEmbeddingIndex,
+    /// 选择亮暗主题风格 ID。
+    SelectThemeId(String),
+    /// 选择界面语言 ID（`auto` / `zh-CN` / `en`）。
+    SelectLanguageId(String),
+    /// 调整界面字体缩放（85–130）。
+    SetFontScale(u16),
+}

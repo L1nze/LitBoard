@@ -1416,25 +1416,32 @@ dependencies = [
 name = "litboard-app"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "cpui",
  "litboard-agent",
+ "litboard-assets",
  "litboard-citation",
  "litboard-import",
+ "litboard-integrations",
  "litboard-library",
  "litboard-model",
+ "litboard-net",
  "litboard-platform",
  "litboard-protocol",
  "litboard-query",
  "litboard-reader-core",
  "litboard-reader-epub",
  "litboard-reader-pdf",
+ "litboard-research",
  "litboard-search",
+ "litboard-sync",
  "litboard-types",
  "litboard-ui",
  "png",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

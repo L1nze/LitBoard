@@ -1,7 +1,7 @@
 //! `cpui::App` 实现与平台事件桥接（主题预设切换、文件导入对话框、剪贴板与退出守卫）。
 
 use crate::state::{AppState, DispatchEffects};
-use cpui::{App, AppControl, FileDialog, Options, Ui, Waker, Window};
+use cpui::{App, AppControl, FileDialog, Options, TextScale, Ui, Waker, Window};
 use litboard_platform::{
     ClipboardAction, CloseDecision, DialogRequest, SecondInstanceMessage, WindowConfig,
 };
@@ -72,6 +72,17 @@ impl LitBoardApp {
         if let Some(lang) = fx.language {
             ui.set_language(lang.tag());
         }
+        if let Some(pct) = fx.font_scale_pct {
+            ui.set_text_scale(TextScale::Fixed(f32::from(pct) / 100.0));
+        }
+        if let Some(key) = fx.settings_file_dialog {
+            let dlg = if key == "bib" {
+                FileDialog::save_file().title("选择自动同步 .bib 路径").file_name("litboard.bib")
+            } else {
+                FileDialog::open_folder().title("选择目录")
+            };
+            ui.show_file_dialog(format!("settings-pick-{key}"), dlg);
+        }
         if let Some(ClipboardAction::CopyText(text)) = fx.clipboard {
             ui.copy_text(text);
         }
@@ -96,8 +107,16 @@ impl LitBoardApp {
         }
     }
 
-    /// 接收原生文件或文件夹对话框回传并触发真实导入。
+    /// 接收原生文件或文件夹对话框回传并触发真实导入或设置路径更新。
     fn poll_file_dialogs(&mut self, ui: &mut Ui<'_>) {
+        for key in ["config", "library", "agent", "zotero", "backup", "bib"] {
+            if let Some(paths) = ui.file_dialog_result(format!("settings-pick-{key}"))
+                && let Some(path) = paths.first()
+            {
+                let fx = self.state.apply_picked_settings_path(key, path);
+                self.apply_effects(ui, fx);
+            }
+        }
         if let Some(paths) = ui.file_dialog_result("agent-attach") {
             let str_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let fx = self.state.dispatch(litboard_ui::UiAction::AttachAgentPaths(str_paths));

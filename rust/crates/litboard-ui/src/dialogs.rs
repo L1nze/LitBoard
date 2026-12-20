@@ -2,8 +2,10 @@
 //! 所有浮层均经 `ui.key(...)` 隔离独立 ID 作用域，根除 CPUI 0.4.1 Overlay 序号漂移缺陷。
 
 use crate::dialogs_extra::render_tool_dialogs;
+use crate::settings_dialog::render_settings_dialog;
 use crate::state::{PaperRowView, UiAction, UiViewState};
-use crate::theme::{ThemePreset, UiAppearance, UiLanguage, UiPalette};
+use crate::sync_dialogs::render_sync_dialogs;
+use crate::theme::UiPalette;
 use cpui::{IconName, Ui, t};
 
 /// 渲染快速详情抽屉（独立 `ui.key` 作用域，避免淡出帧干扰其它弹窗 Overlay ID）。
@@ -74,114 +76,10 @@ pub(crate) fn render_dialogs(
     actions: &mut Vec<UiAction>,
 ) {
     render_settings_dialog(ui, state, palette, actions);
+    render_sync_dialogs(ui, state, palette, actions);
     render_tool_dialogs(ui, state, palette, actions);
     render_delete_alert(ui, state, actions);
     render_close_alert(ui, state, actions);
-}
-
-/// 渲染设置页弹窗（策展主题预设卡片、外观、语言、凭据与更新状态）。
-fn render_settings_dialog(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.key("overlay-settings-dialog", |ui| {
-        sync_dialog_flag(ui, "settings", state.settings_open);
-        ui.dialog("settings").title(t!("settings-title")).children(|ui| {
-            render_settings_body(ui, state, palette, actions);
-        });
-        if ui.dialog_dismissed("settings") {
-            state.settings_open = false;
-            actions.push(UiAction::CloseSettings);
-        }
-    });
-}
-
-/// 渲染设置弹窗内部主体。
-fn render_settings_body(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.column().gap(12).w(460).children(|ui| {
-        render_theme_preset_grid(ui, state, palette, actions);
-        ui.separator();
-        render_appearance_and_lang(ui, state, actions);
-        ui.separator();
-        ui.text(format_args!("{}: {}", t!("settings-credentials"), state.credential_backend)).text_sm().muted();
-        ui.row().gap(8).items_center().children(|ui| {
-            ui.text(format_args!("{}: {}", t!("settings-update-status"), state.update_status_text)).text_sm().muted();
-            ui.spacer();
-            if ui.button(t!("btn-check-update")).icon(IconName::Refresh).outline().small().clicked() {
-                actions.push(UiAction::CheckUpdates);
-            }
-        });
-        ui.row().w_fill().justify_end().children(|ui| {
-            if ui.button(t!("btn-close")).primary().small().clicked() {
-                ui.close_dialog("settings");
-                state.settings_open = false;
-                actions.push(UiAction::CloseSettings);
-            }
-        });
-    });
-}
-
-/// 渲染四套策展风格预设选择卡片。
-fn render_theme_preset_grid(
-    ui: &mut Ui<'_>,
-    state: &UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.text("策展风格预设").text_sm().font_semibold();
-    ui.flow().w_fill().gap(8).children(|ui| {
-        for preset in ThemePreset::ALL {
-            let active = state.theme_preset == preset;
-            let border = if active { ui.theme().accent } else { ui.theme().border };
-            let bg = if active { palette.accent_soft } else { palette.surface_2 };
-            ui.column().w(220).p(8).gap(4).rounded(8).bg(bg).border(1, border).children(|ui| {
-                ui.row().w_fill().items_center().children(|ui| {
-                    ui.text(preset.label()).font_semibold();
-                    ui.spacer();
-                    if active {
-                        ui.text("当前").text_sm().text_color(palette.accent_text);
-                    } else if ui.button("应用").ghost().small().clicked() {
-                        actions.push(UiAction::SetThemePreset(preset));
-                    }
-                });
-                ui.text(preset.subtitle()).text_sm().muted();
-            });
-        }
-    });
-}
-
-/// 渲染外观模式与界面语言分段开关。
-fn render_appearance_and_lang(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
-    ui.row().w_fill().gap(12).items_center().children(|ui| {
-        ui.column().gap(4).children(|ui| {
-            let mut app_idx = state.appearance.as_index();
-            ui.text(t!("settings-appearance")).text_sm().muted();
-            if ui.segmented(&mut app_idx).small().children(|g| {
-                g.item(0, t!("theme-system"));
-                g.item(1, t!("theme-light"));
-                g.item(2, t!("theme-dark"));
-            }) {
-                actions.push(UiAction::SetAppearance(UiAppearance::from_index(app_idx)));
-            }
-        });
-        ui.column().gap(4).children(|ui| {
-            let mut lang_idx = state.language.as_index();
-            ui.text(t!("settings-language")).text_sm().muted();
-            if ui.segmented(&mut lang_idx).small().children(|g| {
-                g.item(0, "简体中文");
-                g.item(1, "English");
-            }) {
-                actions.push(UiAction::SetLanguage(UiLanguage::from_index(lang_idx)));
-            }
-        });
-    });
 }
 
 /// 渲染删除文献二次确认弹窗（独立 `ui.key` 作用域）。

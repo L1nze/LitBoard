@@ -1,15 +1,11 @@
 //! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
 
-use crate::projection::{
-    FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
-    project_paper_notes, project_tags,
-};
+use crate::app_settings::AppSettings;
+use crate::cred_vault::ProtectedFileCredentialStore;
+use crate::settings_dispatch::SettingsRuntime;
 use crate::state_init::{default_view_state, empty_workspace};
 use crate::synthetic::build_synthetic_workspace;
-use crate::tools_bridge::{
-    LoadedReaderDoc, build_citation_previews, init_fulltext_store, run_fulltext_search,
-    sync_agent_panel,
-};
+use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store, sync_agent_panel};
 use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
@@ -21,9 +17,9 @@ use litboard_protocol::{CommandEnvelope, JsonPayload};
 use litboard_search::FulltextStore;
 use litboard_types::{PaperId, RequestId};
 use litboard_ui::{
-    StatusFilter, ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState,
+    ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// 单次分发产生的平台与界面副作用。
@@ -41,6 +37,10 @@ pub struct DispatchEffects {
     pub file_dialog: Option<DialogRequest>,
     /// 需要打开 AI 多模态附件选择框（图片/txt/md/pdf）。
     pub open_agent_attach_dialog: bool,
+    /// 需要调整界面字体缩放百分比（85–130）。
+    pub font_scale_pct: Option<u16>,
+    /// 需要打开设置中心目录/文件选择对话框（键名）。
+    pub settings_file_dialog: Option<String>,
     /// 需要展示的轻提示文案。
     pub toast: Option<String>,
     /// 是否确认退出应用。
@@ -58,7 +58,7 @@ pub struct AppState {
     /// 合成模式重做栈。
     pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
     /// 全文检索引擎（`litboard-search`）。
-    fulltext: Option<FulltextStore>,
+    pub(crate) fulltext: Option<FulltextStore>,
     /// AI 会话磁盘存储（`litboard-agent`）。
     pub(crate) agent_store: SessionStore,
     /// 当前 AI 权限模式。
@@ -69,10 +69,14 @@ pub struct AppState {
     pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
     /// 投射给 `litboard-ui` 的纯视图状态。
     pub view: UiViewState,
+    /// 持久化应用设置（4 大分组）。
+    pub settings: AppSettings,
+    /// 设置中心运行时与云同步计划缓存。
+    pub(crate) settings_rt: SettingsRuntime,
     /// 窗口生命周期状态机。
     pub lifecycle: WindowLifecycleState,
-    /// 凭据存储后端。
-    pub credentials: MemoryCredentialStore,
+    /// 凭据存储后端（真实模式落盘受保护文件，演示模式内存隔离）。
+    pub credentials: Box<dyn CredentialStore>,
     /// 更新检查服务。
     pub(crate) update_service: OfflineUpdateService,
     /// 当前更新状态。
@@ -89,26 +93,32 @@ impl AppState {
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
         let fulltext = init_fulltext_store(Some(library_dir), svc.workspace());
         let agent_store = SessionStore::at_workspace_root(config_dir);
-        let credentials = MemoryCredentialStore::new();
+        let credentials: Box<dyn CredentialStore> = Box::new(ProtectedFileCredentialStore::open(config_dir));
         let mut view = default_view_state(credentials.backend_name());
         view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
-        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view);
+        let rt = SettingsRuntime::new(config_dir.to_path_buf(), library_dir.to_path_buf());
+        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view, rt);
+        state.hydrate_settings_from_disk();
         state.rebuild_projection();
         Ok(state)
     }
 
     /// 使用指定数量合成文献初始化应用状态（50k 大库基准跳过全文本建索引以保毫秒级启动）。
     pub fn with_synthetic_count(count: usize) -> Self {
-        let credentials = MemoryCredentialStore::new();
+        let credentials: Box<dyn CredentialStore> = Box::new(MemoryCredentialStore::new());
         let ws = build_synthetic_workspace(count);
         let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten();
-        let agent_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}", std::process::id()));
-        let agent_store = SessionStore::at_workspace_root(&agent_root);
+        let demo_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}", std::process::id()));
+        let agent_store = SessionStore::at_workspace_root(&demo_root);
         let mut view = default_view_state(credentials.backend_name());
         if count <= 500 {
             view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
         }
-        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view);
+        let rt = SettingsRuntime::new(demo_root.clone(), demo_root);
+        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view, rt);
+        if count <= 500 {
+            state.hydrate_settings_from_disk();
+        }
         state.rebuild_projection();
         state
     }
@@ -119,14 +129,16 @@ impl AppState {
         memory_ws: WorkspaceSnapshot,
         fulltext: Option<FulltextStore>,
         agent_store: SessionStore,
-        credentials: MemoryCredentialStore,
+        credentials: Box<dyn CredentialStore>,
         view: UiViewState,
+        settings_rt: SettingsRuntime,
     ) -> Self {
         Self {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
             fulltext, agent_store, permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
-            view, lifecycle: WindowLifecycleState::default(), credentials,
+            view, settings: AppSettings::default(), settings_rt,
+            lifecycle: WindowLifecycleState::default(), credentials,
             update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
             next_request_seq: 1, command_log: Vec::new(),
         }
@@ -176,8 +188,9 @@ impl AppState {
             UiAction::CycleThemePreset => self.apply_theme_preset(self.view.theme_preset.next(), &mut fx),
             UiAction::SetAppearance(app) => self.apply_appearance(app, &mut fx),
             UiAction::SetLanguage(lang) => { self.view.language = lang; fx.language = Some(lang); }
-            UiAction::OpenSettings => self.view.settings_open = true,
+            UiAction::OpenSettings => { self.view.settings_open = true; }
             UiAction::CloseSettings => self.view.settings_open = false,
+            UiAction::Settings(act) => self.dispatch_settings_action(act, &mut fx),
             UiAction::ToggleLeftSidebar => self.view.left_sidebar_collapsed = !self.view.left_sidebar_collapsed,
             UiAction::ToggleRightSidebar => self.view.right_sidebar_collapsed = !self.view.right_sidebar_collapsed,
             UiAction::SetRightPanel(tab) => { self.view.right_panel = tab; self.view.right_sidebar_collapsed = false; }
@@ -252,18 +265,6 @@ impl AppState {
         fx.theme_preset = Some(preset);
     }
 
-    /// 清除所有激活筛选并刷新视图。
-    pub(crate) fn clear_filters(&mut self) {
-        self.view.search_query.clear();
-        self.view.status_filter = StatusFilter::All;
-        self.view.selected_folder = None;
-        self.view.selected_tag = None;
-        self.view.selected_year = None;
-        self.view.fulltext_enabled = false;
-        self.view.fulltext_status.clear();
-        self.rebuild_projection();
-    }
-
     /// 处理选中行变更并刷新右侧笔记与引文预览。
     fn handle_select_paper(&mut self, id: Option<PaperId>) {
         self.record_command("ui:select-paper", &format!("{id:?}"));
@@ -273,68 +274,5 @@ impl AppState {
             self.view.selected_row = Some(pos);
         }
         self.sync_selected_paper_extras();
-    }
-
-    /// 按全部筛选条件、全文检索、排序条件重建 UI 投影。
-    pub fn rebuild_projection(&mut self) {
-        let selected_id = self.view.selected_paper().map(|p| p.id.clone());
-        let ft_ids = self.compute_fulltext_ids();
-        let (rows, folders, tags, stats, hits) = {
-            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let params = FilterParams {
-                scope: self.view.scope, status: self.view.status_filter,
-                folder: self.view.selected_folder.as_deref(), tag: self.view.selected_tag.as_deref(),
-                year: self.view.selected_year, query: &self.view.search_query,
-                fulltext_ids: ft_ids.as_ref(), sort: self.view.table_sort,
-            };
-            (
-                filter_and_sort_papers(ws, &params),
-                project_folders(&ws.folders, &ws.papers),
-                project_tags(ws),
-                compute_stats(ws),
-                build_entity_hits(ws, self.view.result_view, &self.view.search_query),
-            )
-        };
-        self.view.folders = folders;
-        self.view.tags = tags;
-        self.view.stats = stats;
-        self.view.entity_hits = hits;
-        self.view.selected_row = selected_id
-            .and_then(|id| rows.iter().position(|p| p.id == id))
-            .or_else(|| (!rows.is_empty()).then_some(0));
-        self.view.visible_papers = rows;
-        self.sync_selected_paper_extras();
-    }
-
-    /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
-    fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
-        if !self.view.fulltext_enabled {
-            self.view.fulltext_status.clear();
-            return None;
-        }
-        let Some(store) = &self.fulltext else {
-            self.view.fulltext_status = "全文索引未就绪".into();
-            return Some(HashSet::new());
-        };
-        let (ids, status) = run_fulltext_search(store, &self.view.search_query);
-        self.view.fulltext_status = status;
-        Some(ids)
-    }
-
-    /// 刷新当前选中文献关联的独立笔记与四类引文预览。
-    pub(crate) fn sync_selected_paper_extras(&mut self) {
-        let Some(pid) = self.view.selected_paper().map(|p| p.id.clone()) else {
-            self.view.selected_paper_notes.clear();
-            self.view.citation_previews.clear();
-            return;
-        };
-        let (notes, cites) = {
-            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let notes = project_paper_notes(ws, pid.as_str());
-            let cites = ws.papers.iter().find(|p| p.id == pid).map(build_citation_previews).unwrap_or_default();
-            (notes, cites)
-        };
-        self.view.selected_paper_notes = notes;
-        self.view.citation_previews = cites;
     }
 }

@@ -4,14 +4,24 @@
 
 mod actions_library;
 mod actions_tools;
+pub mod app_settings;
+pub mod cred_vault;
 pub mod projection;
 pub mod runner;
 pub mod screenshot;
+mod settings_dispatch;
+mod settings_integ_dispatch;
+pub mod settings_ops;
+mod settings_ops_extra;
+pub mod settings_projection;
+mod settings_sync_dispatch;
+pub mod settings_webdav;
 pub mod smoke;
 pub mod state;
 mod state_init;
 pub mod synthetic;
 pub mod tools_bridge;
+mod webdav_client;
 
 pub use runner::LitBoardApp;
 pub use screenshot::export_visual_screenshots;

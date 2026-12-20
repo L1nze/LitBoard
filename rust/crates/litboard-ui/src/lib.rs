@@ -12,18 +12,31 @@ mod markdown_math;
 mod math_parser;
 mod math_symbols;
 mod palette;
+mod paper_row;
 mod reader;
 mod right_detail_parts;
 mod right_panel;
 mod right_panels_extra;
+pub mod settings_actions;
+mod settings_ai_tab;
+mod settings_cloud_prefs_tab;
+mod settings_dialog;
+mod settings_integrations_tab;
+pub mod settings_state;
+mod settings_tabs;
 mod sidebar;
 pub mod state;
 pub mod state_types;
 mod stats;
+mod sync_dialogs;
 pub mod theme;
 mod topbar;
 
 use cpui::{IconName, Ui};
+pub use settings_actions::{
+    SettingsAction, SyncConflictItemView, SyncDialogMode, SyncDialogsState,
+};
+pub use settings_state::{AiProviderView, BackupEntryView, SettingsTab, SettingsViewState};
 pub use state::{PaperRowView, UiAction, UiViewState};
 pub use state_types::{
     AddPaperDraft, AgentAttachmentChipView, AgentMessageView, AgentPanelState,

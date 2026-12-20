@@ -1,13 +1,20 @@
 //! 应用视图初始状态构造与合成模式撤销/持久化辅助函数。
 
+use crate::projection::{
+    FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
+    project_paper_notes, project_tags,
+};
 use crate::state::AppState;
+use crate::tools_bridge::{build_citation_previews, run_fulltext_search};
+use litboard_library::WorkspaceService;
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_paper, normalize_workspace};
 use litboard_platform::DeepLinkTarget;
 use litboard_ui::{
     AddPaperDraft, EditPaperDraft, ExportFormat, LibraryScope, LibraryStatsView, ResultViewMode,
-    RightPanelTab, StatusFilter, ThemePreset, UiAppearance, UiLanguage, UiViewState,
+    RightPanelTab, SettingsViewState, StatusFilter, SyncDialogsState, ThemePreset, UiAppearance,
+    UiLanguage, UiViewState,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// 构造空领域工作区快照。
 pub(crate) fn empty_workspace() -> WorkspaceSnapshot {
@@ -49,6 +56,8 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         theme_preset: ThemePreset::AcademicSlate, appearance: UiAppearance::Light, language: UiLanguage::ZhCn,
         credential_backend: credential_backend.to_owned(), update_status_text: "v0.2.0-rust".to_owned(),
         status_banner: None, dirty: false,
+        settings: SettingsViewState::default(),
+        sync_dialogs: SyncDialogsState::default(),
     }
 }
 
@@ -153,5 +162,80 @@ impl AppState {
                 self.view.status_banner = Some(format!("输出链接：{output_url}"));
             }
         }
+    }
+
+    /// 清除所有激活筛选并刷新视图。
+    pub(crate) fn clear_filters(&mut self) {
+        self.view.search_query.clear();
+        self.view.status_filter = StatusFilter::All;
+        self.view.selected_folder = None;
+        self.view.selected_tag = None;
+        self.view.selected_year = None;
+        self.view.fulltext_enabled = false;
+        self.view.fulltext_status.clear();
+        self.rebuild_projection();
+    }
+
+    /// 按全部筛选条件、全文检索、排序条件重建 UI 投影。
+    pub fn rebuild_projection(&mut self) {
+        let selected_id = self.view.selected_paper().map(|p| p.id.clone());
+        let ft_ids = self.compute_fulltext_ids();
+        let (rows, folders, tags, stats, hits) = {
+            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+            let params = FilterParams {
+                scope: self.view.scope, status: self.view.status_filter,
+                folder: self.view.selected_folder.as_deref(), tag: self.view.selected_tag.as_deref(),
+                year: self.view.selected_year, query: &self.view.search_query,
+                fulltext_ids: ft_ids.as_ref(), sort: self.view.table_sort,
+            };
+            (
+                filter_and_sort_papers(ws, &params),
+                project_folders(&ws.folders, &ws.papers),
+                project_tags(ws),
+                compute_stats(ws),
+                build_entity_hits(ws, self.view.result_view, &self.view.search_query),
+            )
+        };
+        self.view.folders = folders;
+        self.view.tags = tags;
+        self.view.stats = stats;
+        self.view.entity_hits = hits;
+        self.view.selected_row = selected_id
+            .and_then(|id| rows.iter().position(|p| p.id == id))
+            .or_else(|| (!rows.is_empty()).then_some(0));
+        self.view.visible_papers = rows;
+        self.sync_selected_paper_extras();
+    }
+
+    /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
+    fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
+        if !self.view.fulltext_enabled {
+            self.view.fulltext_status.clear();
+            return None;
+        }
+        let Some(store) = &self.fulltext else {
+            self.view.fulltext_status = "全文索引未就绪".into();
+            return Some(HashSet::new());
+        };
+        let (ids, status) = run_fulltext_search(store, &self.view.search_query);
+        self.view.fulltext_status = status;
+        Some(ids)
+    }
+
+    /// 刷新当前选中文献关联的独立笔记与四类引文预览。
+    pub(crate) fn sync_selected_paper_extras(&mut self) {
+        let Some(pid) = self.view.selected_paper().map(|p| p.id.clone()) else {
+            self.view.selected_paper_notes.clear();
+            self.view.citation_previews.clear();
+            return;
+        };
+        let (notes, cites) = {
+            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+            let notes = project_paper_notes(ws, pid.as_str());
+            let cites = ws.papers.iter().find(|p| p.id == pid).map(build_citation_previews).unwrap_or_default();
+            (notes, cites)
+        };
+        self.view.selected_paper_notes = notes;
+        self.view.citation_previews = cites;
     }
 }
