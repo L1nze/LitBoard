@@ -7,10 +7,16 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+image.workspace = true
+litboard-net = { path = "../litboard-net" }
 litboard-reader-core = { path = "../litboard-reader-core" }
 litboard-types = { path = "../litboard-types" }
+ndarray.workspace = true
+ort.workspace = true
 serde.workspace = true
+tar.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

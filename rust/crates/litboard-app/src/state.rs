@@ -92,6 +92,7 @@ impl AppState {
             Some(svc), empty_workspace(), fulltext, research_db, Some(library_dir.to_path_buf()),
             agent_store, credentials, view, rt, integrations,
         );
+        state.ocr_engine = crate::ocr_ort_bridge::create_default_ocr_engine(config_dir);
         state.hydrate_settings_from_disk();
         state.refresh_agent_panel(None);
         state.rebuild_projection();

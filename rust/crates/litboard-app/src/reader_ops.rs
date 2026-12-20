@@ -227,16 +227,13 @@ impl AppState {
         match result {
             Ok((translated, status)) => {
                 if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.translator_provider_label = label;
-                    tab.translate_result = translated;
-                    tab.translate_status = status;
+                    (tab.translator_provider_label, tab.translate_result, tab.translate_status) = (label, translated, status);
                 }
                 fx.toast = Some("划词翻译完成".into());
             }
             Err(err) => {
                 if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.translator_provider_label = label;
-                    tab.translate_status = err.clone();
+                    (tab.translator_provider_label, tab.translate_status) = (label, err.clone());
                 }
                 self.push_issue("warn", err);
             }
@@ -252,26 +249,21 @@ impl AppState {
         let token = OcrCancelToken::new();
         self.ocr_cancel_token = Some(token.clone());
         let att_id = AttachmentId::new(format!("att_ocr_{}", paper_id.as_str())).expect("att id");
-        let identity = OcrAttachmentIdentity::new(paper_id, att_id, "fp_ocr");
         let engine = DynOcrEngine(Arc::clone(&self.ocr_engine));
         let Some(doc) = self.open_docs.get(tab_id) else { return };
         let mut last_pct = 0u8;
-        let batch = run_ocr_batch(identity, &pages, &engine, |i| render_doc_raw_bitmap(doc, i, zoom_pct),
-            |p| { last_pct = ((p.done * 100) / p.total.max(1)) as u8; }, &token);
+        let batch = run_ocr_batch(OcrAttachmentIdentity::new(paper_id, att_id, "fp_ocr"), &pages, &engine,
+            |i| render_doc_raw_bitmap(doc, i, zoom_pct), |p| { last_pct = ((p.done * 100) / p.total.max(1)) as u8; }, &token);
         self.ocr_cancel_token = None;
         if batch.cancelled {
             if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.ocr_running = false; tab.ocr_status = "OCR 已取消".into(); }
             return;
         }
         let payload = OcrFulltextPayload::new(batch.identity, merge_ocr_into_pages(&[], page_count, &batch.pages));
-        if self.fulltext.is_none() {
-            self.fulltext = FulltextStore::open_in_memory().ok().map(|s| Arc::new(SharedFulltextStore::new(s)));
-        }
+        if self.fulltext.is_none() { self.fulltext = FulltextStore::open_in_memory().ok().map(|s| Arc::new(SharedFulltextStore::new(s))); }
         let status = self.commit_ocr_payload(&payload, batch.pages.len());
         if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.ocr_running = false;
-            tab.ocr_progress_pct = last_pct.max(100);
-            tab.ocr_status = status.clone();
+            (tab.ocr_running, tab.ocr_progress_pct, tab.ocr_status) = (false, last_pct.max(100), status.clone());
             if let Some(p) = batch.pages.get(&page_idx) && !p.trim().is_empty() && tab.page_text.trim().is_empty() { tab.page_text = p.clone(); }
         }
         fx.toast = Some(status);
@@ -279,15 +271,11 @@ impl AppState {
 
     /// 将 OCR 结果写入全文检索引擎并返回状态文案。
     fn commit_ocr_payload(&mut self, payload: &OcrFulltextPayload, pages_done: usize) -> String {
-        if let Some(shared) = &self.fulltext {
-            if let Err(err) = shared.with_store(|s| write_ocr_payload_to_store(s, payload, now_millis())) {
-                let msg = format!("OCR 索引回写失败：{err}");
-                self.push_issue("error", msg.clone());
-                return msg;
-            }
-            return format!("OCR 已识别 {pages_done} 页并写入全文检索");
+        let Some(shared) = &self.fulltext else { return format!("OCR 完成（{pages_done} 页）"); };
+        match shared.with_store(|s| write_ocr_payload_to_store(s, payload, now_millis())) {
+            Ok(_) => format!("OCR 已识别 {pages_done} 页并写入全文检索"),
+            Err(err) => { let msg = format!("OCR 索引回写失败：{err}"); self.push_issue("error", msg.clone()); msg }
         }
-        format!("OCR 完成（{pages_done} 页）")
     }
 
     /// 取消正在执行的 OCR 任务。
@@ -302,20 +290,13 @@ impl AppState {
         let ws = self.workspace_ref();
         let anns = project_annotations_for_paper(ws, paper_id);
         let page_idx = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map_or(0, |t| t.page_index);
-        let overlays = ws.papers.iter().find(|p| &p.id == paper_id)
-            .map(|p| project_page_ann_overlays(p, page_idx)).unwrap_or_default();
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.annotations = anns;
-            tab.page_ann_overlays = overlays;
-        }
+        let overlays = ws.papers.iter().find(|p| &p.id == paper_id).map(|p| project_page_ann_overlays(p, page_idx)).unwrap_or_default();
+        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (tab.annotations, tab.page_ann_overlays) = (anns, overlays); }
     }
 }
 
 /// 将 `Arc<dyn OcrEngine>` 适配为满足 `Sized` 约束的 `OcrEngine`。
 struct DynOcrEngine(Arc<dyn OcrEngine>);
-
 impl OcrEngine for DynOcrEngine {
-    fn predict_page(&self, bitmap: &litboard_reader_core::PageBitmap) -> Result<String, litboard_ocr::OcrError> {
-        self.0.predict_page(bitmap)
-    }
+    fn predict_page(&self, bitmap: &litboard_reader_core::PageBitmap) -> Result<String, litboard_ocr::OcrError> { self.0.predict_page(bitmap) }
 }

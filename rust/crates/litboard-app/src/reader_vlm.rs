@@ -271,12 +271,8 @@ impl HttpTransport for UreqIntegrationsTransport {
             return dispatch_free_mymemory(&self.agent, &request.body);
         }
         let mut req = self.agent.request(&request.method, &request.url);
-        for (k, v) in &request.headers {
-            req = req.set(k, v);
-        }
-        let resp = req
-            .send_bytes(&request.body)
-            .map_err(|e| IntegrationError::Http(e.to_string()))?;
+        for (k, v) in &request.headers { req = req.set(k, v); }
+        let resp = req.send_bytes(&request.body).map_err(|e| IntegrationError::Http(e.to_string()))?;
         let status = resp.status();
         let text = resp.into_string().map_err(|e| IntegrationError::Http(e.to_string()))?;
         Ok(HttpResponse { status, headers: BTreeMap::new(), body: text.into_bytes() })
@@ -287,14 +283,9 @@ impl HttpTransport for UreqIntegrationsTransport {
 fn dispatch_free_mymemory(agent: &ureq::Agent, body: &[u8]) -> Result<HttpResponse, IntegrationError> {
     let val: Value = serde_json::from_slice(body).unwrap_or_default();
     let text = val.get("text").and_then(Value::as_str).unwrap_or("");
-    let target = val.get("target").and_then(Value::as_str).unwrap_or("zh");
-    let pair = if target.starts_with("en") { "zh-CN|en" } else { "en|zh-CN" };
-    let resp = agent
-        .get("https://api.mymemory.translated.net/get")
-        .query("q", text)
-        .query("langpair", pair)
-        .call()
-        .map_err(|e| IntegrationError::Http(e.to_string()))?;
+    let pair = if val.get("target").and_then(Value::as_str).unwrap_or("zh").starts_with("en") { "zh-CN|en" } else { "en|zh-CN" };
+    let resp = agent.get("https://api.mymemory.translated.net/get").query("q", text).query("langpair", pair)
+        .call().map_err(|e| IntegrationError::Http(e.to_string()))?;
     let status = resp.status();
     let raw = resp.into_string().map_err(|e| IntegrationError::Http(e.to_string()))?;
     Ok(HttpResponse { status, headers: BTreeMap::new(), body: raw.into_bytes() })

@@ -180,7 +180,7 @@ pub fn run_ocr_batch<E, R, P>(
     token: &OcrCancelToken,
 ) -> OcrBatchResult
 where
-    E: OcrEngine,
+    E: OcrEngine + ?Sized,
     R: FnMut(usize) -> Result<PageBitmap, OcrError>,
     P: FnMut(OcrProgress),
 {
