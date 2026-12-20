@@ -4,6 +4,7 @@ use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
 use crate::cred_vault::ProtectedFileCredentialStore;
 use crate::live_dispatch::IntegrationRuntime;
+use crate::research_bridge::init_research_db;
 use crate::settings_dispatch::SettingsRuntime;
 use crate::state_init::{default_view_state, empty_workspace};
 use crate::synthetic::build_synthetic_workspace;
@@ -16,11 +17,12 @@ use litboard_platform::{
     UpdateStatus, WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
+use litboard_research::SharedResearchDb;
 use litboard_search::SharedFulltextStore;
 use litboard_types::RequestId;
 use litboard_ui::{ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,6 +52,8 @@ pub struct AppState {
     #[doc = "合成模式撤销栈。"] pub(crate) memory_undo: Vec<WorkspaceSnapshot>,
     #[doc = "合成模式重做栈。"] pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
     #[doc = "全文检索引擎（线程安全共享）。"] pub(crate) fulltext: Option<Arc<SharedFulltextStore>>,
+    #[doc = "调研库双库句柄（`research.db`，供 AI 调研发现与纯 Rust 引文图视图共享）。"] pub research_db: Option<Arc<SharedResearchDb>>,
+    #[doc = "本地文献库目录（供下载 OA PDF 附件落盘）。"] pub(crate) library_dir: Option<PathBuf>,
     #[doc = "AI 会话磁盘存储（`litboard-agent`）。"] pub(crate) agent_store: SessionStore,
     #[doc = "后台非阻塞流式 Agent 运行时桥接器。"] pub(crate) agent_bridge: AgentBridge,
     #[doc = "当前 AI 权限模式。"] pub(crate) permission_mode: PermissionMode,
@@ -73,12 +77,16 @@ impl AppState {
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
         let fulltext = init_fulltext_store(Some(library_dir), svc.workspace())
             .map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let research_db = init_research_db(Some(library_dir), svc.workspace());
         let agent_store = SessionStore::at_workspace_root(config_dir);
         let credentials: Box<dyn CredentialStore> = Box::new(ProtectedFileCredentialStore::open(config_dir));
         let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(config_dir.to_path_buf(), library_dir.to_path_buf());
         let integrations = IntegrationRuntime::new(Some(config_dir), Some(library_dir));
-        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view, rt, integrations);
+        let mut state = Self::new_inner(
+            Some(svc), empty_workspace(), fulltext, research_db, Some(library_dir.to_path_buf()),
+            agent_store, credentials, view, rt, integrations,
+        );
         state.hydrate_settings_from_disk();
         state.refresh_agent_panel(None);
         state.rebuild_projection();
@@ -93,13 +101,14 @@ impl AppState {
             .then(|| init_fulltext_store(None, &ws))
             .flatten()
             .map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let research_db = (count <= 500).then(|| init_research_db(None, &ws)).flatten();
         let seq = SYNTH_AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
         let demo_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}-{seq}", std::process::id()));
         let agent_store = SessionStore::at_workspace_root(&demo_root);
         let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(demo_root.clone(), demo_root);
         let integrations = IntegrationRuntime::new(None, None);
-        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view, rt, integrations);
+        let mut state = Self::new_inner(None, ws, fulltext, research_db, None, agent_store, credentials, view, rt, integrations);
         if count <= 500 {
             state.hydrate_settings_from_disk();
             state.refresh_agent_panel(None);
@@ -114,6 +123,8 @@ impl AppState {
         library: Option<WorkspaceService>,
         memory_ws: WorkspaceSnapshot,
         fulltext: Option<Arc<SharedFulltextStore>>,
+        research_db: Option<Arc<SharedResearchDb>>,
+        library_dir: Option<PathBuf>,
         agent_store: SessionStore,
         credentials: Box<dyn CredentialStore>,
         view: UiViewState,
@@ -122,7 +133,7 @@ impl AppState {
     ) -> Self {
         Self {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
-            fulltext, agent_store, agent_bridge: AgentBridge::default(),
+            fulltext, research_db, library_dir, agent_store, agent_bridge: AgentBridge::default(),
             permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(), integrations,
             view, settings: AppSettings::default(), settings_rt,

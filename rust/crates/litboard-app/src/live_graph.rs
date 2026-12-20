@@ -4,7 +4,7 @@ use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_research::{
     AuthorEntry, CitationGraph, GraphBuildOptions, ResearchDb, ResearchWork, build_citation_graph,
 };
-use litboard_ui::{CitationGraphViewState, GraphEdgeView, GraphNodeView};
+use litboard_ui::integration_state::{CitationGraphViewState, GraphEdgeView, GraphNodeView};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::path::Path;

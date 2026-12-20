@@ -1,8 +1,9 @@
 //! 纯 UI 视图子结构与枚举定义（统计投影、标签、批注、笔记与阅读标签）。
 
 pub use crate::ai_state::{
-    AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
-    AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
+    AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentGraphSummaryView,
+    AgentMessageView, AgentPanelState, AgentPlanStepView, AgentPlanView, AgentProviderPresetView,
+    AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
 };
 use litboard_types::PaperId;
 

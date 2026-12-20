@@ -1,6 +1,7 @@
 //! 纯 UI 状态投影根结构与用户意图动作枚举（零数据库、网络与文件系统依赖）。
 
 use crate::governance_types::GovernanceState;
+use crate::graph_types::CitationGraphViewState;
 use crate::integration_state::IntegrationViewState;
 pub use crate::paper_row::PaperRowView;
 use crate::settings_actions::SyncDialogsState;
@@ -55,6 +56,7 @@ pub struct UiViewState {
     #[doc = "已打开的阅读标签页集合。"] pub reader_tabs: Vec<ReaderTabView>,
     #[doc = "当前激活标签页（`None` 为文献库主视图）。"] pub active_tab_id: Option<String>,
     #[doc = "AI 助手面板状态。"] pub agent: AgentPanelState,
+    #[doc = "纯 Rust 引文网络三栏视图状态。"] pub graph_view: CitationGraphViewState,
     #[doc = "是否可撤销。"] pub can_undo: bool,
     #[doc = "是否可重做。"] pub can_redo: bool,
     #[doc = "同步状态文案。"] pub sync_status: String,

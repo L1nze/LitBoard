@@ -6,6 +6,8 @@ pub mod db;
 mod db_ops;
 mod db_write;
 pub mod discovery;
+mod discovery_cn;
+pub mod discovery_live;
 mod discovery_merge;
 pub mod error;
 pub mod favorite_index;
@@ -14,6 +16,7 @@ pub mod graph_metrics;
 pub mod models;
 pub mod normalize;
 pub mod schema;
+pub mod shared_db;
 mod vec_search;
 pub mod vec_store;
 pub mod webfetch;
@@ -23,7 +26,10 @@ pub use discovery::{
     DiscoverySource, MergedCandidate, merge_discovery_results, normalize_chinese_work,
     normalize_crossref_work, normalize_openalex_work, normalize_s2_work,
 };
+pub use discovery_cn::{AutocompleteEntity, contains_cjk};
+pub use discovery_live::{DiscoveryQuery, DiscoveryReport, LiveDiscoveryClient, SourceFetchStatus};
 pub use error::ResearchError;
+pub use shared_db::SharedResearchDb;
 pub use favorite_index::{FavoriteIndexCache, FavoritePaperRef};
 pub use graph::{CitationGraph, GraphBuildOptions, GraphEdge, GraphMeta, GraphNode, build_citation_graph};
 pub use graph_metrics::{

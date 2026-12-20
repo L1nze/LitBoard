@@ -146,7 +146,7 @@ fn three_protocols_stream_live_over_loopback_sse() {
         let mut events = Vec::new();
         let out = rt.run_turn(
             &runtime_cfg(base.clone(), dialect, PermissionMode::Auto),
-            &history, AgentToolSet { registry: &reg, definitions: &defs }, &cancel,
+            &history, AgentToolSet::simple(&reg, &defs), &cancel,
             &mut |e| events.push(e),
             &mut |_, _, _, _| Ok(false),
         ).expect("protocol run ok");
@@ -184,7 +184,7 @@ fn multi_turn_local_read_tools_and_approval_gated_write_command() {
 
     let out = rt.run_turn(
         &runtime_cfg(base, ApiDialect::Chat, PermissionMode::Auto),
-        &history, AgentToolSet { registry: &reg, definitions: &defs }, &CancelToken::new(),
+        &history, AgentToolSet::simple(&reg, &defs), &CancelToken::new(),
         &mut |e| events.push(e),
         &mut |_, tool, _, _| {
             approval_prompts += 1;
@@ -215,7 +215,7 @@ fn eof_truncation_cancel_and_context_compaction_preserve_archive() {
     let mut eof_events = Vec::new();
     let eof_out = rt.run_turn(
         &runtime_cfg(base_eof, ApiDialect::Chat, PermissionMode::Auto),
-        &history, AgentToolSet { registry: &reg, definitions: &defs }, &CancelToken::new(),
+        &history, AgentToolSet::simple(&reg, &defs), &CancelToken::new(),
         &mut |e| eof_events.push(e),
         &mut |_, _, _, _| Ok(false),
     ).expect("eof returns partial outcome");
@@ -236,7 +236,7 @@ fn eof_truncation_cancel_and_context_compaction_preserve_archive() {
     let mut cancel_events = Vec::new();
     let cancel_out = rt.run_turn(
         &runtime_cfg(base_cancel, ApiDialect::Chat, PermissionMode::Auto),
-        &history, AgentToolSet { registry: &reg, definitions: &defs }, &cancel,
+        &history, AgentToolSet::simple(&reg, &defs), &cancel,
         &mut |e| {
             if matches!(e, AgentRunEvent::TextDelta(_)) {
                 cancel_trigger.cancel();

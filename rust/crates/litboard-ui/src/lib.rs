@@ -15,6 +15,10 @@ mod governance_bars;
 mod governance_dialogs;
 mod governance_extra;
 pub mod governance_types;
+mod graph_canvas;
+pub mod graph_layout;
+pub mod graph_types;
+mod graph_view;
 mod integration_dialogs;
 mod integration_graph;
 pub mod integration_state;
@@ -51,9 +55,11 @@ pub use governance_types::{
     GovernanceState, IssueItemView, QueryCondRow, QueryField, QueryJoin, RelatedPaperView,
     build_query_expression,
 };
+pub use graph_layout::compute_graph_layout;
+pub use graph_types::{CitationGraphViewState, GraphColorMode, GraphEdgeView, GraphNodeView};
 pub use integration_state::{
-    BridgeViewState, CitationGraphViewState, EnrichViewState, GraphEdgeView, GraphNodeView,
-    IntegrationAction, IntegrationViewState, WordDocView, WordStyleOption, WordViewState,
+    BridgeViewState, EnrichViewState, IntegrationAction, IntegrationViewState, WordDocView,
+    WordStyleOption, WordViewState,
 };
 pub use settings_actions::{
     SettingsAction, SyncConflictItemView, SyncDialogMode, SyncDialogsState,
@@ -61,11 +67,12 @@ pub use settings_actions::{
 pub use settings_state::{AiProviderView, BackupEntryView, SettingsTab, SettingsViewState};
 pub use state::{PaperRowView, UiAction, UiViewState};
 pub use state_types::{
-    AddPaperDraft, AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView,
-    AgentPanelState, AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView,
-    AgentToolCallView, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat, FolderItemView,
-    LibraryScope, LibraryStatsView, PaperAnnotationView, PaperAttachmentView, PaperNoteView,
-    ReaderTabView, ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView, YearBucketView,
+    AddPaperDraft, AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentGraphSummaryView,
+    AgentMessageView, AgentPanelState, AgentPlanStepView, AgentPlanView, AgentProviderPresetView,
+    AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView, CitationStyle,
+    EditPaperDraft, EntityHitView, ExportFormat, FolderItemView, LibraryScope, LibraryStatsView,
+    PaperAnnotationView, PaperAttachmentView, PaperNoteView, ReaderTabView, ResultViewMode,
+    RightPanelTab, StatusFilter, TagSummaryView, YearBucketView,
 };
 pub use theme::{
     ThemePreset, UiAppearance, UiLanguage, UiPalette, install_translations, litboard_dark_theme,
@@ -97,7 +104,9 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
         topbar::render_topbar(ui, state, &palette, &mut actions);
         topbar::render_tab_strip(ui, state, &palette, &mut actions);
         render_status_banner(ui, state, &palette);
-        if state.active_tab_id.is_some() {
+        if state.graph_view.open {
+            graph_view::render_citation_graph_view(ui, state, &palette, &mut actions);
+        } else if state.active_tab_id.is_some() {
             reader::render_reader_view(ui, state, &palette, &mut actions);
         } else {
             render_library_workspace(ui, state, &palette, &mut actions);

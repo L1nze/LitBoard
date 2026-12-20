@@ -2,6 +2,7 @@
 
 use crate::agent_commands::env_key_for_provider;
 use crate::cred_vault::cred_ai_provider_key;
+use crate::research_bridge::build_view_from_research_db;
 use crate::state::{AppState, DispatchEffects};
 use litboard_agent::{ApiDialect, compact_session_with_archive};
 use litboard_net::{UrlPolicy, validate_url};
@@ -61,6 +62,16 @@ impl AppState {
                 fx.toast = Some(format!("推理强度：{}", next.label()));
             }
             AgentAction::DeleteSessions(ids) => self.delete_agent_sessions(&ids, fx),
+            AgentAction::RenameSession { session_id, new_title } => self.rename_agent_session(&session_id, &new_title, fx),
+            AgentAction::ForkSession(sid) => self.fork_agent_session_full(&sid, fx),
+            AgentAction::ForkSessionAt(idx) => self.fork_agent_session_at(idx, fx),
+            AgentAction::EnqueueSteering(text) => self.enqueue_agent_steering(text, fx),
+            AgentAction::RemoveSteering(idx) => {
+                if idx < self.view.agent.pending_steering.len() { self.view.agent.pending_steering.remove(idx); }
+            }
+            AgentAction::ClearSteering => self.view.agent.pending_steering.clear(),
+            AgentAction::OpenCitationGraph => self.open_citation_graph(fx),
+            AgentAction::CollectGraphWork(wid) => self.collect_single_research_work(&wid, fx),
         }
     }
 
@@ -150,5 +161,83 @@ impl AppState {
             }
             Err(err) => fx.toast = Some(format!("删除会话失败：{err}")),
         }
+    }
+
+    /// 行内重命名指定历史会话标题并刷新列表。
+    fn rename_agent_session(&mut self, sid: &str, new_title: &str, fx: &mut DispatchEffects) {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() { return; }
+        match self.agent_store.rename(sid, trimmed) {
+            Ok(entry) => {
+                let keep = self.view.agent.active_session_id.clone();
+                self.refresh_agent_panel(keep.as_deref());
+                fx.toast = Some(format!("已重命名为「{}」", entry.title));
+            }
+            Err(err) => fx.toast = Some(format!("重命名失败：{err}")),
+        }
+    }
+
+    /// 完整分叉指定历史会话（保留全部工具调用配对）并切换至新分支。
+    fn fork_agent_session_full(&mut self, sid: &str, fx: &mut DispatchEffects) {
+        let title = self.view.agent.sessions.iter().find(|s| s.id == sid)
+            .map(|s| format!("{} (分支)", s.title)).unwrap_or_else(|| "分支会话".into());
+        match self.agent_store.fork(sid, Some(&title), None) {
+            Ok((entry, _)) => {
+                self.refresh_agent_panel(Some(&entry.id));
+                fx.toast = Some(format!("已创建分支会话「{}」", entry.title));
+            }
+            Err(err) => fx.toast = Some(format!("创建分支失败：{err}")),
+        }
+    }
+
+    /// 生成中向 Steering 队列追加补充要求（不打断当前流；若已空闲则直接发送）。
+    fn enqueue_agent_steering(&mut self, text: String, fx: &mut DispatchEffects) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() { return; }
+        if !self.agent_bridge.is_running() {
+            self.start_agent_turn(&trimmed, fx);
+            return;
+        }
+        if self.view.agent.pending_steering.len() >= 8 {
+            fx.toast = Some("排队补充要求已达上限（8 条）".into());
+            return;
+        }
+        self.view.agent.pending_steering.push(trimmed);
+        fx.toast = Some(format!("已加入排队（共 {} 条，当前轮结束后自动接续）", self.view.agent.pending_steering.len()));
+    }
+
+    /// 从当前会话指定消息下标分叉创建独立子会话并切换过去。
+    fn fork_agent_session_at(&mut self, msg_idx: usize, fx: &mut DispatchEffects) {
+        let Some(sid) = self.view.agent.active_session_id.clone() else { return };
+        let title = self.view.agent.sessions.iter().find(|s| s.id == sid)
+            .map(|s| format!("{} (分叉)", s.title)).unwrap_or_else(|| "分叉会话".into());
+        match self.agent_store.fork(&sid, Some(&title), Some(msg_idx)) {
+            Ok((entry, _)) => {
+                self.refresh_agent_panel(Some(&entry.id));
+                fx.toast = Some(format!("已从第 {} 条消息分叉新会话", msg_idx + 1));
+            }
+            Err(err) => fx.toast = Some(format!("会话分叉失败：{err}")),
+        }
+    }
+
+    /// 打开纯 Rust 三栏引文网络视图（若当前尚未构建图则从调研库即时构建）。
+    fn open_citation_graph(&mut self, fx: &mut DispatchEffects) {
+        if self.view.graph_view.nodes.is_empty()
+            && let Some(db) = &self.research_db
+            && let Some(built) = build_view_from_research_db(db, "文献引文网络")
+        {
+            self.view.graph_view = built;
+        }
+        if self.view.graph_view.nodes.is_empty() {
+            fx.toast = Some("调研库暂无可绘图的文献引用关系".into());
+            return;
+        }
+        self.view.graph_view.open = true;
+    }
+
+    /// 将引文网络中选中的单篇调研文献收入正式主文献库。
+    fn collect_single_research_work(&mut self, work_id: &str, fx: &mut DispatchEffects) {
+        let added = self.collect_research_works_into_library(&[work_id.to_owned()], None);
+        fx.toast = Some(if added > 0 { "已将该篇文献收入正式主文献库" } else { "主库中已存在或未找到该文献" }.into());
     }
 }

@@ -1,10 +1,12 @@
 //! 规范化消息模型与三协议请求体转换（OpenAI Chat / Responses / Anthropic Messages）。
 
 pub use crate::messages::{
-    ChatMessage, ChatRequest, TokenUsage, ToolCall, ToolDefinition, ToolFunctionCall,
+    ChatMessage, ChatRequest, MessageMedia, TokenUsage, ToolCall, ToolDefinition, ToolFunctionCall,
 };
+use crate::plan::tool_alias_map;
 use crate::protocol::{ApiDialect, DEFAULT_MAX_TOKENS, model_tail};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 /// 将统一内部请求转换为目标协议形态的 JSON 请求体。
 pub fn convert_request_body(req: &ChatRequest, dialect: ApiDialect) -> Value {
@@ -42,7 +44,8 @@ fn to_chat_body(req: &ChatRequest) -> Value {
     if let Some(effort) = &req.reasoning_effort {
         obj.insert("reasoning_effort".to_string(), json!(effort));
     }
-    let msgs: Vec<Value> = req.messages.iter().map(|m| chat_msg_json(m, req.replay_reasoning)).collect();
+    let (aliases, _) = tool_alias_map(&req.messages);
+    let msgs: Vec<Value> = req.messages.iter().map(|m| chat_msg_json(m, req.replay_reasoning, &aliases)).collect();
     obj.insert("messages".to_string(), Value::Array(msgs));
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
@@ -60,14 +63,23 @@ fn to_chat_body(req: &ChatRequest) -> Value {
     Value::Object(obj)
 }
 
-/// 编码单条 OpenAI Chat 消息，按需回放 `reasoning_content`。
-fn chat_msg_json(msg: &ChatMessage, replay_reasoning: bool) -> Value {
+/// 编码单条 OpenAI Chat 消息（支持多模态图片块、回放思考与 `[cN]` 工具证据前缀）。
+fn chat_msg_json(msg: &ChatMessage, replay_reasoning: bool, aliases: &HashMap<String, String>) -> Value {
     let mut obj = Map::new();
     obj.insert("role".to_string(), json!(msg.role));
-    obj.insert("content".to_string(), json!(msg.content));
-    if replay_reasoning
-        && let Some(r) = &msg.reasoning
-    {
+    if msg.role == "user" && !msg.media.is_empty() {
+        let mut parts = Vec::new();
+        if !msg.content.is_empty() {
+            parts.push(json!({ "type": "text", "text": msg.content }));
+        }
+        for m in &msg.media {
+            parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", m.mime, m.data_base64) } }));
+        }
+        obj.insert("content".to_string(), Value::Array(parts));
+    } else {
+        obj.insert("content".to_string(), json!(tagged_tool_content(msg, aliases)));
+    }
+    if replay_reasoning && let Some(r) = &msg.reasoning {
         obj.insert("reasoning_content".to_string(), json!(r));
     }
     if !msg.tool_calls.is_empty() {
@@ -112,8 +124,9 @@ fn to_responses_body(req: &ChatRequest) -> Value {
     Value::Object(obj)
 }
 
-/// 将系统提示提取到 `instructions`，其余消息转换为 Responses `input` 项。
+/// 将系统提示提取到 `instructions`，其余消息转换为 Responses `input` 项（含多模态图片与 `[cN]`）。
 fn split_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+    let (aliases, _) = tool_alias_map(messages);
     let mut systems = Vec::new();
     let mut input = Vec::new();
     for msg in messages {
@@ -122,7 +135,7 @@ fn split_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
             "tool" => input.push(json!({
                 "type": "function_call_output",
                 "call_id": msg.tool_call_id.as_deref().unwrap_or(""),
-                "output": msg.content
+                "output": tagged_tool_content(msg, &aliases)
             })),
             "assistant" => {
                 if !msg.content.is_empty() {
@@ -130,17 +143,30 @@ fn split_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
                 }
                 for call in &msg.tool_calls {
                     input.push(json!({
-                        "type": "function_call",
-                        "call_id": call.id,
-                        "name": call.function.name,
+                        "type": "function_call", "call_id": call.id, "name": call.function.name,
                         "arguments": if call.function.arguments.is_empty() { "{}" } else { &call.function.arguments }
                     }));
                 }
             }
-            _ => input.push(json!({ "role": "user", "content": msg.content })),
+            _ => input.push(responses_user_item(msg)),
         }
     }
     (systems.join("\n\n"), input)
+}
+
+/// 构造 Responses API 用户输入项（无图片时直接用字符串，有图片时组装 `input_text`/`input_image` 数组）。
+fn responses_user_item(msg: &ChatMessage) -> Value {
+    if msg.media.is_empty() {
+        return json!({ "role": "user", "content": msg.content });
+    }
+    let mut parts = Vec::new();
+    if !msg.content.is_empty() {
+        parts.push(json!({ "type": "input_text", "text": msg.content }));
+    }
+    for m in &msg.media {
+        parts.push(json!({ "type": "input_image", "image_url": format!("data:{};base64,{}", m.mime, m.data_base64) }));
+    }
+    json!({ "role": "user", "content": parts })
 }
 
 /// 转换为 Anthropic Messages 请求体（顶层 `system`、相邻同角色合并与必填 `max_tokens`）。
@@ -172,42 +198,61 @@ fn to_messages_body(req: &ChatRequest) -> Value {
     Value::Object(obj)
 }
 
-/// 构建 Anthropic 交替角色消息数组，将 `tool` 结果并入 `user` 块。
+/// 构建 Anthropic 交替角色消息数组，将 `tool` 结果与图片块并入 `user` 块。
 fn build_anthropic_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+    let (aliases, _) = tool_alias_map(messages);
     let mut systems = Vec::new();
     let mut grouped: Vec<(String, Vec<Value>)> = Vec::new();
     for msg in messages {
         match msg.role.as_str() {
             "system" => systems.push(msg.content.as_str()),
-            "tool" => push_role_blocks(
-                &mut grouped,
-                "user",
-                vec![json!({
-                    "type": "tool_result",
-                    "tool_use_id": msg.tool_call_id.as_deref().unwrap_or(""),
-                    "content": msg.content
-                })],
-            ),
-            "assistant" => {
-                let mut blocks = Vec::new();
-                if !msg.content.is_empty() {
-                    blocks.push(json!({ "type": "text", "text": msg.content }));
-                }
-                for call in &msg.tool_calls {
-                    let parsed: Value = serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}));
-                    blocks.push(json!({ "type": "tool_use", "id": call.id, "name": call.function.name, "input": parsed }));
-                }
-                push_role_blocks(&mut grouped, "assistant", blocks);
-            }
-            _ => {
-                if !msg.content.is_empty() {
-                    push_role_blocks(&mut grouped, "user", vec![json!({ "type": "text", "text": msg.content })]);
-                }
-            }
+            "tool" => push_role_blocks(&mut grouped, "user", vec![json!({
+                "type": "tool_result", "tool_use_id": msg.tool_call_id.as_deref().unwrap_or(""),
+                "content": tagged_tool_content(msg, &aliases)
+            })]),
+            "assistant" => push_role_blocks(&mut grouped, "assistant", anthropic_assistant_blocks(msg)),
+            _ => push_role_blocks(&mut grouped, "user", anthropic_user_blocks(msg)),
         }
     }
     let out = grouped.into_iter().map(|(role, content)| json!({ "role": role, "content": content })).collect();
     (systems.join("\n\n"), out)
+}
+
+/// 组装 Anthropic 助手文本与 `tool_use` 内容块。
+fn anthropic_assistant_blocks(msg: &ChatMessage) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if !msg.content.is_empty() {
+        blocks.push(json!({ "type": "text", "text": msg.content }));
+    }
+    for call in &msg.tool_calls {
+        let parsed: Value = serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}));
+        blocks.push(json!({ "type": "tool_use", "id": call.id, "name": call.function.name, "input": parsed }));
+    }
+    blocks
+}
+
+/// 组装 Anthropic 用户文本与 Base64 `image` 多模态内容块。
+fn anthropic_user_blocks(msg: &ChatMessage) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if !msg.content.is_empty() {
+        blocks.push(json!({ "type": "text", "text": msg.content }));
+    }
+    for m in &msg.media {
+        blocks.push(json!({ "type": "image", "source": { "type": "base64", "media_type": m.mime, "data": m.data_base64 } }));
+    }
+    blocks
+}
+
+/// 为工具返回结果自动加注 `[cN]` 短证据编号前缀（供 `update_research_plan` 准确引用）。
+fn tagged_tool_content(msg: &ChatMessage, aliases: &HashMap<String, String>) -> String {
+    if msg.role == "tool"
+        && let Some(cid) = &msg.tool_call_id
+        && let Some(alias) = aliases.get(cid)
+        && !msg.content.starts_with(&format!("[{alias}]"))
+    {
+        return format!("[{alias}] {}", msg.content);
+    }
+    msg.content.clone()
 }
 
 /// 合并相邻同角色的内容块。

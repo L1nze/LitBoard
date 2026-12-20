@@ -4,15 +4,17 @@ use crate::budget::{RequestBudget, RetryPolicy};
 use crate::convert::{ChatMessage, ChatRequest, TokenUsage, ToolDefinition};
 use crate::error::AgentError;
 use crate::permissions::{ApprovalLedger, PermissionMode};
+use crate::plan::ResearchPlan;
 use crate::protocol::ApiDialect;
 use crate::runner::{ProviderConfig, estimate_fallback_usage};
 use crate::sse::{FinishOutcome, StreamAccumulator, StreamEvent};
 use crate::tools::ToolExecutionContext;
 use litboard_net::CancelToken;
 use litboard_protocol::CommandEnvelope;
+use litboard_research::CitationGraph;
 
 /// 流式 Agent 运行时向宿主/UI 发出的实时增量与控制事件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AgentRunEvent {
     /// 助手正文流式增量。
     TextDelta(String),
@@ -65,6 +67,10 @@ pub enum AgentRunEvent {
         /// 总计 token 数。
         total_tokens: u64,
     },
+    /// 调研任务计划已更新（附带经证据链校验后的计划快照）。
+    PlanUpdated(ResearchPlan),
+    /// 引文网络图已构建完成（直接推送给纯 Rust 引文图画布渲染）。
+    CitationGraphBuilt(CitationGraph),
     /// 本轮多步执行正常结束。
     Finished,
     /// 执行因网络、协议、预算或截断失败。

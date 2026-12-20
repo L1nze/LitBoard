@@ -46,6 +46,19 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// 随用户消息发送的多模态媒体块（如 Base64 编码的 PNG/JPEG/WebP 图片）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageMedia {
+    /// MIME 类型（如 `image/png`、`image/jpeg`）。
+    pub mime: String,
+    /// Base64 编码的原始字节串（不含 `data:` 前缀）。
+    pub data_base64: String,
+    /// 展示标签或文件名。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
 /// 内部统一对话消息（兼容 `docs/rust-migration/fixtures/ai-session.json`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -72,6 +85,9 @@ pub struct ChatMessage {
     /// 可选本条回复的用量。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// 可选多模态图片附件块（用于发往支持视觉的 LLM 接口）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<MessageMedia>,
 }
 
 /// 下发给模型的工具 Schema 定义。

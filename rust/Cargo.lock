@@ -1487,8 +1487,13 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "litboard-agent"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "litboard-net",
+ "litboard-pdf-sys",
  "litboard-protocol",
+ "litboard-reader-core",
+ "litboard-reader-pdf",
+ "litboard-research",
  "litboard-search",
  "litboard-types",
  "serde",

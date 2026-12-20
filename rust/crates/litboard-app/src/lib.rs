@@ -22,6 +22,7 @@ pub mod live_graph;
 pub mod live_word;
 mod live_word_transport;
 pub mod projection;
+pub mod research_bridge;
 pub mod runner;
 pub mod screenshot;
 pub mod settings_bg;
