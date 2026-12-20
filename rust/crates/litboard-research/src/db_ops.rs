@@ -269,7 +269,10 @@ fn append_text_filter(
     for term in like_terms {
         values.push(format!("%{term}%").into());
         let idx = values.len();
-        clauses.push(format!("(works.title LIKE ?{idx} OR works.abstract LIKE ?{idx} OR works.snippet LIKE ?{idx})"));
+        clauses.push(format!(
+            "(works.title LIKE ?{idx} OR works.abstract LIKE ?{idx} OR works.snippet LIKE ?{idx} \
+             OR EXISTS (SELECT 1 FROM works_fulltext wf WHERE wf.work_id = works.id AND wf.content LIKE ?{idx}))"
+        ));
     }
 }
 

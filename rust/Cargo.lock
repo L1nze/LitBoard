@@ -1528,7 +1528,10 @@ dependencies = [
 name = "litboard-mcp"
 version = "0.1.0"
 dependencies = [
+ "litboard-library",
+ "litboard-model",
  "litboard-protocol",
+ "litboard-search",
  "litboard-types",
  "miniz_oxide 0.9.1",
  "rusqlite",
@@ -1638,12 +1641,15 @@ dependencies = [
 name = "litboard-research"
 version = "0.1.0"
 dependencies = [
+ "litboard-library",
+ "litboard-model",
  "litboard-net",
  "litboard-protocol",
  "litboard-types",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

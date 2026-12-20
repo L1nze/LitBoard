@@ -258,14 +258,11 @@ pub fn normalize_ext_value(kind: &str, value: &str) -> String {
     }
 }
 
-/// 大小写无关前缀剥离辅助函数。
+/// 大小写无关前缀剥离辅助函数（使用 UTF-8 边界安全切片，避免多字节中文输入 panic）。
 fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    let bytes = input.as_bytes();
-    if bytes.len() < prefix.len() {
-        return None;
-    }
-    if input[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&input[prefix.len()..])
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        input.get(prefix.len()..)
     } else {
         None
     }

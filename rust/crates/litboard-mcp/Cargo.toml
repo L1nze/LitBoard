@@ -15,6 +15,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+litboard-library = { path = "../litboard-library" }
+litboard-model = { path = "../litboard-model" }
+litboard-search = { path = "../litboard-search" }
 tempfile.workspace = true
 
 [lints]

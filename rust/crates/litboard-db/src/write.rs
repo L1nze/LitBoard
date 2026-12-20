@@ -1,8 +1,10 @@
 //! SQLite 实体写入、硬删除级联与冲突裁决辅助操作。
 
-use litboard_core::entity_sha1_hash;
+use crate::{DbError, SaveConflict, SaveReceipt};
+use litboard_core::{SaveVerdict, WorkspaceSignatures, decide_entity_save, entity_sha1_hash};
 use litboard_model::{
     FolderSnapshot, NoteSnapshot, PaperSnapshot, SavedSearchSnapshot, TagColorRecordSnapshot,
+    WorkspaceSnapshot,
 };
 use rusqlite::{Connection, params};
 
@@ -74,10 +76,20 @@ pub(crate) fn delete_paper_cascade(conn: &Connection, id: &str) -> Result<(), St
     ] {
         conn.prepare_cached(sql).map_err(|e| e.to_string())?.execute([id]).map_err(|e| e.to_string())?;
     }
-    conn.prepare_cached("DELETE FROM settings WHERE key = 'readpos:' || ?1 OR (key LIKE 'readpos:' || ?1 || ':%' AND key NOT LIKE 'readpos:epub:%')")
-        .map_err(|e| e.to_string())?.execute([id]).map_err(|e| e.to_string())?;
-    conn.prepare_cached("DELETE FROM settings WHERE key LIKE 'readpos:epub:' || ?1 || ':%'")
-        .map_err(|e| e.to_string())?.execute([id]).map_err(|e| e.to_string())?;
+    conn.prepare_cached(
+        "DELETE FROM settings WHERE key = 'readpos:' || ?1
+         OR (substr(key, 1, length('readpos:' || ?1 || ':')) = 'readpos:' || ?1 || ':'
+             AND substr(key, 1, 13) <> 'readpos:epub:')",
+    )
+    .map_err(|e| e.to_string())?
+    .execute([id])
+    .map_err(|e| e.to_string())?;
+    conn.prepare_cached(
+        "DELETE FROM settings WHERE substr(key, 1, length('readpos:epub:' || ?1 || ':')) = 'readpos:epub:' || ?1 || ':'",
+    )
+    .map_err(|e| e.to_string())?
+    .execute([id])
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -133,5 +145,89 @@ pub(crate) fn write_tag_color(conn: &Connection, r: &TagColorRecordSnapshot) -> 
          ON CONFLICT(tag) DO UPDATE SET color=excluded.color, updated_at=excluded.updated_at, deleted_at=excluded.deleted_at",
     ).map_err(|e| e.to_string())?.execute(params![&r.tag, &r.color, r.updated_at, r.deleted_at])
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 在事务内逐集合裁决并写入全量快照的差异实体。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_incremental(
+    conn: &Connection,
+    ws: &WorkspaceSnapshot,
+    base: Option<&WorkspaceSignatures>,
+    current: &WorkspaceSignatures,
+    next: &WorkspaceSignatures,
+    result_sigs: &mut WorkspaceSignatures,
+    rcpt: &mut SaveReceipt,
+    now: i64,
+) -> Result<(), DbError> {
+    for p in &ws.papers {
+        let k = p.id.as_str();
+        let sig = &next.papers[k];
+        match decide_entity_save(base.and_then(|b| b.papers.get(k)).map(String::as_str), current.papers.get(k).map(String::as_str), sig) {
+            SaveVerdict::Skip => {}
+            SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "papers", id: k.to_owned() }),
+            SaveVerdict::Write => { write_paper(conn, p, now).map_err(DbError::Io)?; result_sigs.papers.insert(k.to_owned(), sig.clone()); rcpt.papers_written += 1; }
+        }
+    }
+    for n in &ws.notes {
+        let sig = &next.notes[&n.id];
+        match decide_entity_save(base.and_then(|b| b.notes.get(&n.id)).map(String::as_str), current.notes.get(&n.id).map(String::as_str), sig) {
+            SaveVerdict::Skip => {}
+            SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "notes", id: n.id.clone() }),
+            SaveVerdict::Write => { write_note(conn, n).map_err(DbError::Io)?; result_sigs.notes.insert(n.id.clone(), sig.clone()); rcpt.notes_written += 1; }
+        }
+    }
+    apply_incremental_meta(conn, ws, base, current, next, result_sigs, rcpt, now)
+}
+
+/// 裁决并写入目录、智能检索与标签颜色差异。
+#[allow(clippy::too_many_arguments)]
+fn apply_incremental_meta(
+    conn: &Connection,
+    ws: &WorkspaceSnapshot,
+    base: Option<&WorkspaceSignatures>,
+    current: &WorkspaceSignatures,
+    next: &WorkspaceSignatures,
+    result_sigs: &mut WorkspaceSignatures,
+    rcpt: &mut SaveReceipt,
+    now: i64,
+) -> Result<(), DbError> {
+    for f in &ws.folders {
+        let sig = &next.folders[&f.id];
+        match decide_entity_save(base.and_then(|b| b.folders.get(&f.id)).map(String::as_str), current.folders.get(&f.id).map(String::as_str), sig) {
+            SaveVerdict::Skip => {}
+            SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "folders", id: f.id.clone() }),
+            SaveVerdict::Write => { write_folder(conn, f, now).map_err(DbError::Io)?; result_sigs.folders.insert(f.id.clone(), sig.clone()); rcpt.folders_written += 1; }
+        }
+    }
+    apply_incremental_searches_and_tags(conn, ws, base, current, next, result_sigs, rcpt)
+}
+
+/// 裁决并写入智能检索与标签颜色差异。
+fn apply_incremental_searches_and_tags(
+    conn: &Connection,
+    ws: &WorkspaceSnapshot,
+    base: Option<&WorkspaceSignatures>,
+    current: &WorkspaceSignatures,
+    next: &WorkspaceSignatures,
+    result_sigs: &mut WorkspaceSignatures,
+    rcpt: &mut SaveReceipt,
+) -> Result<(), DbError> {
+    for s in &ws.saved_searches {
+        let sig = &next.saved_searches[&s.id];
+        match decide_entity_save(base.and_then(|b| b.saved_searches.get(&s.id)).map(String::as_str), current.saved_searches.get(&s.id).map(String::as_str), sig) {
+            SaveVerdict::Skip => {}
+            SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "savedSearches", id: s.id.clone() }),
+            SaveVerdict::Write => { write_saved_search(conn, s).map_err(DbError::Io)?; result_sigs.saved_searches.insert(s.id.clone(), sig.clone()); rcpt.searches_written += 1; }
+        }
+    }
+    for r in &ws.tag_color_records {
+        let sig = &next.tag_color_records[&r.tag];
+        match decide_entity_save(base.and_then(|b| b.tag_color_records.get(&r.tag)).map(String::as_str), current.tag_color_records.get(&r.tag).map(String::as_str), sig) {
+            SaveVerdict::Skip => {}
+            SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "tagColorRecords", id: r.tag.clone() }),
+            SaveVerdict::Write => { write_tag_color(conn, r).map_err(DbError::Io)?; result_sigs.tag_color_records.insert(r.tag.clone(), sig.clone()); rcpt.tag_colors_written += 1; }
+        }
+    }
     Ok(())
 }

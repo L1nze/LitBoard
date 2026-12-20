@@ -14,5 +14,10 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+litboard-library = { path = "../litboard-library" }
+litboard-model = { path = "../litboard-model" }
+tempfile.workspace = true
+
 [lints]
 workspace = true

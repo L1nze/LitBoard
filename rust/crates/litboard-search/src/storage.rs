@@ -220,37 +220,41 @@ pub(crate) fn get_fulltext(
     Ok(None)
 }
 
-/// 删除指定文献或附件的全文与 FTS 记录。
+/// 删除指定文献或附件的全文与 FTS 记录（单事务原子清理）。
 pub(crate) fn invalidate(
     conn: &Connection,
     paper_id: &str,
     attachment_id: Option<&str>,
 ) -> Result<(), SearchError> {
+    let tx = conn.unchecked_transaction()?;
     if let Some(att) = attachment_id.filter(|s| !s.is_empty()) {
-        conn.execute(
+        tx.execute(
             "DELETE FROM pdf_text WHERE paper_id = ?1 AND attachment_id = ?2",
             params![paper_id, att],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM pdf_fts WHERE paper_id = ?1 AND attachment_id = ?2",
             params![paper_id, att],
         )?;
     } else {
-        conn.execute("DELETE FROM pdf_text WHERE paper_id = ?1", params![paper_id])?;
-        conn.execute("DELETE FROM pdf_fts WHERE paper_id = ?1", params![paper_id])?;
+        tx.execute("DELETE FROM pdf_text WHERE paper_id = ?1", params![paper_id])?;
+        tx.execute("DELETE FROM pdf_fts WHERE paper_id = ?1", params![paper_id])?;
     }
+    tx.commit()?;
     Ok(())
 }
 
-/// 清空全文表并重建 FTS5 虚表。
+/// 清空全文表并重建 FTS5 虚表（单事务原子重建）。
 pub(crate) fn clear(conn: &Connection) -> Result<(), SearchError> {
-    conn.execute("DELETE FROM pdf_text", [])?;
-    conn.execute_batch(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM pdf_text", [])?;
+    tx.execute_batch(
         "DROP TABLE IF EXISTS pdf_fts;
          CREATE VIRTUAL TABLE pdf_fts USING fts5(
            paper_id UNINDEXED, attachment_id UNINDEXED, page UNINDEXED, text, tokenize='trigram'
          );",
     )?;
+    tx.commit()?;
     Ok(())
 }
 

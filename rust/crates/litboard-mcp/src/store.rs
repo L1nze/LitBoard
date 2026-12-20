@@ -10,6 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 /// 单个 `pdf_text.pages` 解压后体积上限（64 MiB）。
 const MAX_DECOMPRESSED_PAGES_BYTES: usize = 64 * 1024 * 1024;
@@ -93,9 +94,11 @@ pub struct SqliteLibraryStore {
 }
 
 impl SqliteLibraryStore {
-    /// 以只读模式打开磁盘 SQLite 数据库文件。
+    /// 以只读模式打开磁盘 SQLite 数据库文件（配置忙等待避免并发读锁冲突）。
     pub fn open(path: &Path) -> Result<Self, McpError> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| McpError::Storage(e.to_string()))?;
+        conn.busy_timeout(Duration::from_millis(5000))
             .map_err(|e| McpError::Storage(e.to_string()))?;
         Ok(Self { conn })
     }

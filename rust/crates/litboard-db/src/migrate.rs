@@ -30,9 +30,38 @@ pub(crate) fn has_table(conn: &Connection, name: &str) -> Result<bool, rusqlite:
     Ok(found.is_some())
 }
 
+/// 若表缺少指定列则执行 `ALTER TABLE ADD COLUMN`。
+fn add_column_if_missing(conn: &Connection, tbl: &str, col: &str, def: &str) -> Result<(), String> {
+    if !has_column(conn, tbl, col).map_err(|e| e.to_string())? {
+        conn.execute_batch(&format!("ALTER TABLE {tbl} ADD COLUMN {col} {def};"))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 在事务内执行迁移步骤，失败时显式回滚并透传错误。
+fn run_tx<F>(conn: &Connection, step: F) -> Result<(), String>
+where
+    F: FnOnce(&Connection) -> Result<(), String>,
+{
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    match step(conn) {
+        Ok(()) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+/// 写入已完成的 `PRAGMA user_version`，确保部分失败重试时跳过已完成阶段。
+fn set_user_version(conn: &Connection, ver: i64) -> Result<(), String> {
+    conn.execute_batch(&format!("PRAGMA user_version = {ver}")).map_err(|e| e.to_string())
+}
+
 /// 在 v4+ 迁移前归档 WAL 并复制一次 `.pre-vN.bak`（若已存在则保留原件）。
-fn backup_before_migration(conn: &Connection, db_path: &Path, version: i64, suffix: &str) -> Result<(), String> {
-    if version < 1 {
+fn backup_before_migration(conn: &Connection, db_path: &Path, initial_ver: i64, suffix: &str) -> Result<(), String> {
+    if initial_ver < 1 {
         return Ok(());
     }
     let bak = Path::new(&format!("{}{}", db_path.display(), suffix)).to_path_buf();
@@ -44,40 +73,50 @@ fn backup_before_migration(conn: &Connection, db_path: &Path, version: i64, suff
     Ok(())
 }
 
-/// 执行 v1 → v8 全量幂等迁移链。
+/// 执行 v1 → v8 全量幂等迁移链，每步完成后递进持久化 `user_version`。
 pub fn migrate_schema(conn: &Connection, db_path: &Path) -> Result<(), String> {
-    let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if ver < 1 {
+    let initial_ver: i64 =
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if initial_ver < 1 {
         create_v1_schema(conn).map_err(|e| e.to_string())?;
+        set_user_version(conn, 1)?;
     }
-    if ver < 3 {
-        migrate_to_v3(conn).map_err(|e| e.to_string())?;
+    if initial_ver < 3 {
+        migrate_to_v3(conn)?;
+        set_user_version(conn, 3)?;
     }
-    if ver < 4 {
-        backup_before_migration(conn, db_path, ver, ".pre-v4.bak")?;
-        migrate_to_v4(conn).map_err(|e| e.to_string())?;
+    if initial_ver < 4 {
+        backup_before_migration(conn, db_path, initial_ver, ".pre-v4.bak")?;
+        migrate_to_v4(conn)?;
+        set_user_version(conn, 4)?;
     }
-    if ver < 5 {
-        backup_before_migration(conn, db_path, ver, ".pre-v5.bak")?;
-        migrate_to_v5(conn).map_err(|e| e.to_string())?;
+    if initial_ver < 5 {
+        backup_before_migration(conn, db_path, initial_ver, ".pre-v5.bak")?;
+        migrate_to_v5(conn)?;
+        set_user_version(conn, 5)?;
     }
-    if ver < 6 {
-        backup_before_migration(conn, db_path, ver, ".pre-v6.bak")?;
+    migrate_v6_to_v8(conn, db_path, initial_ver)
+}
+
+/// 执行 v5 → v8 迁移阶段（压缩全文、清理旧向量表、补充 `has_cjk` 列）。
+fn migrate_v6_to_v8(conn: &Connection, db_path: &Path, initial_ver: i64) -> Result<(), String> {
+    if initial_ver < 6 {
+        backup_before_migration(conn, db_path, initial_ver, ".pre-v6.bak")?;
         migrate_to_v6(conn)?;
+        set_user_version(conn, 6)?;
     }
-    if ver < 7 {
-        backup_before_migration(conn, db_path, ver, ".pre-v7.bak")?;
+    if initial_ver < 7 {
+        backup_before_migration(conn, db_path, initial_ver, ".pre-v7.bak")?;
         if has_table(conn, "paper_vec").map_err(|e| e.to_string())? {
             conn.execute_batch("DROP TABLE paper_vec").map_err(|e| e.to_string())?;
         }
+        set_user_version(conn, 7)?;
     }
-    if ver < 8 {
-        backup_before_migration(conn, db_path, ver, ".pre-v8.bak")?;
-        if !has_column(conn, "pdf_text", "has_cjk").map_err(|e| e.to_string())? {
-            conn.execute_batch("ALTER TABLE pdf_text ADD COLUMN has_cjk INTEGER").map_err(|e| e.to_string())?;
-        }
+    if initial_ver < 8 {
+        backup_before_migration(conn, db_path, initial_ver, ".pre-v8.bak")?;
+        add_column_if_missing(conn, "pdf_text", "has_cjk", "INTEGER")?;
+        set_user_version(conn, DB_VERSION)?;
     }
-    conn.execute_batch(&format!("PRAGMA user_version = {DB_VERSION}")).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -110,95 +149,128 @@ fn create_v1_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     )
 }
 
-/// v1 → v3：联合主键化 `attachments`/`annotations` 并补时间戳列。
-fn migrate_to_v3(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch(
-        "BEGIN;
-        CREATE TABLE attachments_v3(paper_id TEXT NOT NULL, id TEXT NOT NULL, kind TEXT, file_name TEXT, path TEXT, fingerprint TEXT, cloud_name TEXT, sync_signature TEXT, added_at INTEGER, PRIMARY KEY(paper_id, id));
-        INSERT INTO attachments_v3 SELECT paper_id, id, kind, file_name, path, fingerprint, cloud_name, sync_signature, added_at FROM attachments;
-        DROP TABLE attachments; ALTER TABLE attachments_v3 RENAME TO attachments;
-        CREATE INDEX idx_attachments_paper ON attachments(paper_id);
-        CREATE TABLE annotations_v3(paper_id TEXT NOT NULL, id TEXT NOT NULL, type TEXT, color TEXT, page_index INTEGER, created_at INTEGER, updated_at INTEGER, PRIMARY KEY(paper_id, id));
-        INSERT INTO annotations_v3 SELECT paper_id, id, type, color, page_index, created_at, updated_at FROM annotations;
-        DROP TABLE annotations; ALTER TABLE annotations_v3 RENAME TO annotations;
-        CREATE INDEX idx_annotations_paper ON annotations(paper_id);
-        ALTER TABLE saved_searches ADD COLUMN updated_at INTEGER;
-        ALTER TABLE saved_searches ADD COLUMN deleted_at INTEGER;
-        ALTER TABLE tag_colors ADD COLUMN updated_at INTEGER;
-        ALTER TABLE tag_colors ADD COLUMN deleted_at INTEGER;
-        COMMIT;",
-    )
+/// v1/v2 → v3：联合主键化 `attachments`/`annotations` 并幂等补时间戳列。
+fn migrate_to_v3(conn: &Connection) -> Result<(), String> {
+    run_tx(conn, |c| {
+        c.execute_batch(
+            "CREATE TABLE attachments_v3(paper_id TEXT NOT NULL, id TEXT NOT NULL, kind TEXT, file_name TEXT, path TEXT, fingerprint TEXT, cloud_name TEXT, sync_signature TEXT, added_at INTEGER, PRIMARY KEY(paper_id, id));
+            INSERT OR REPLACE INTO attachments_v3 SELECT paper_id, id, kind, file_name, path, fingerprint, cloud_name, sync_signature, added_at FROM attachments;
+            DROP TABLE attachments; ALTER TABLE attachments_v3 RENAME TO attachments;
+            CREATE INDEX idx_attachments_paper ON attachments(paper_id);
+            CREATE TABLE annotations_v3(paper_id TEXT NOT NULL, id TEXT NOT NULL, type TEXT, color TEXT, page_index INTEGER, created_at INTEGER, updated_at INTEGER, PRIMARY KEY(paper_id, id));
+            INSERT OR REPLACE INTO annotations_v3 SELECT paper_id, id, type, color, page_index, created_at, updated_at FROM annotations;
+            DROP TABLE annotations; ALTER TABLE annotations_v3 RENAME TO annotations;
+            CREATE INDEX idx_annotations_paper ON annotations(paper_id);",
+        ).map_err(|e| e.to_string())?;
+        add_column_if_missing(c, "saved_searches", "updated_at", "INTEGER")?;
+        add_column_if_missing(c, "saved_searches", "deleted_at", "INTEGER")?;
+        add_column_if_missing(c, "tag_colors", "updated_at", "INTEGER")?;
+        add_column_if_missing(c, "tag_colors", "deleted_at", "INTEGER")
+    })
 }
 
-/// v3 → v4：新增独立 `notes` 表与 `annotations.attachment_id`。
-fn migrate_to_v4(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch(
-        "BEGIN;
-        CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, paper_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', format TEXT NOT NULL DEFAULT 'markdown', created_at INTEGER, updated_at INTEGER, deleted_at INTEGER, hash TEXT NOT NULL, data TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS idx_notes_paper ON notes(paper_id);
-        CREATE INDEX IF NOT EXISTS idx_notes_deleted ON notes(deleted_at);
-        ALTER TABLE annotations ADD COLUMN attachment_id TEXT NOT NULL DEFAULT '';
-        COMMIT;",
-    )
+/// v3 → v4：新增独立 `notes` 表并幂等补充 `annotations.attachment_id`。
+fn migrate_to_v4(conn: &Connection) -> Result<(), String> {
+    run_tx(conn, |c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notes(id TEXT PRIMARY KEY, paper_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', format TEXT NOT NULL DEFAULT 'markdown', created_at INTEGER, updated_at INTEGER, deleted_at INTEGER, hash TEXT NOT NULL, data TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS idx_notes_paper ON notes(paper_id);
+            CREATE INDEX IF NOT EXISTS idx_notes_deleted ON notes(deleted_at);",
+        ).map_err(|e| e.to_string())?;
+        add_column_if_missing(c, "annotations", "attachment_id", "TEXT NOT NULL DEFAULT ''")
+    })
 }
 
 /// v4 → v5：补来源元数据列并按 `(paper_id, attachment_id)` 隔离全文表。
-fn migrate_to_v5(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch("BEGIN;")?;
-    for (tbl, col, def) in [
-        ("saved_searches", "ast", "TEXT NOT NULL DEFAULT ''"),
-        ("attachments", "source_library_id", "TEXT NOT NULL DEFAULT ''"),
-        ("annotations", "source_library_id", "TEXT NOT NULL DEFAULT ''"),
-        ("annotations", "zotero_key", "TEXT NOT NULL DEFAULT ''"),
-        ("annotations", "source_status", "TEXT NOT NULL DEFAULT ''"),
-        ("notes", "source_library_id", "TEXT NOT NULL DEFAULT ''"),
-        ("notes", "source_html", "TEXT NOT NULL DEFAULT ''"),
-        ("notes", "source_meta", "TEXT NOT NULL DEFAULT '{}'"),
-    ] {
-        if !has_column(conn, tbl, col)? {
-            conn.execute_batch(&format!("ALTER TABLE {tbl} ADD COLUMN {col} {def};"))?;
+fn migrate_to_v5(conn: &Connection) -> Result<(), String> {
+    run_tx(conn, |c| {
+        for (tbl, col, def) in [
+            ("saved_searches", "ast", "TEXT NOT NULL DEFAULT ''"),
+            ("attachments", "source_library_id", "TEXT NOT NULL DEFAULT ''"),
+            ("annotations", "source_library_id", "TEXT NOT NULL DEFAULT ''"),
+            ("annotations", "zotero_key", "TEXT NOT NULL DEFAULT ''"),
+            ("annotations", "source_status", "TEXT NOT NULL DEFAULT ''"),
+            ("notes", "source_library_id", "TEXT NOT NULL DEFAULT ''"),
+            ("notes", "source_html", "TEXT NOT NULL DEFAULT ''"),
+            ("notes", "source_meta", "TEXT NOT NULL DEFAULT '{}'"),
+        ] {
+            add_column_if_missing(c, tbl, col, def)?;
         }
-    }
-    conn.execute_batch(
-        "CREATE TABLE pdf_text_v5(paper_id TEXT NOT NULL, attachment_id TEXT NOT NULL DEFAULT '', fingerprint TEXT, method TEXT, pages TEXT, updated_at INTEGER, PRIMARY KEY(paper_id, attachment_id));
-        INSERT INTO pdf_text_v5 SELECT paper_id, '', fingerprint, method, pages, updated_at FROM pdf_text;
-        DROP TABLE pdf_text; ALTER TABLE pdf_text_v5 RENAME TO pdf_text;
-        CREATE INDEX idx_pdf_text_paper ON pdf_text(paper_id);
-        CREATE VIRTUAL TABLE pdf_fts_v5 USING fts5(paper_id UNINDEXED, attachment_id UNINDEXED, page UNINDEXED, text, tokenize='trigram');
-        INSERT INTO pdf_fts_v5(paper_id, attachment_id, page, text) SELECT paper_id, '', page, text FROM pdf_fts;
-        DROP TABLE pdf_fts; ALTER TABLE pdf_fts_v5 RENAME TO pdf_fts;
-        COMMIT;",
-    )
+        rebuild_pdf_tables_v5(c)
+    })
 }
 
-/// v5 → v6：将 `pdf_text.pages` 压缩为 gzip(level 1) BLOB。
+/// 重建 v5 `pdf_text` 与 `pdf_fts`（若旧表已含 `attachment_id` 则原样保留）。
+fn rebuild_pdf_tables_v5(c: &Connection) -> Result<(), String> {
+    let text_att = if has_column(c, "pdf_text", "attachment_id").map_err(|e| e.to_string())? {
+        "COALESCE(attachment_id, '')"
+    } else {
+        "''"
+    };
+    let fts_att = if has_column(c, "pdf_fts", "attachment_id").map_err(|e| e.to_string())? {
+        "COALESCE(attachment_id, '')"
+    } else {
+        "''"
+    };
+    let sql = format!(
+        "CREATE TABLE pdf_text_v5(paper_id TEXT NOT NULL, attachment_id TEXT NOT NULL DEFAULT '', fingerprint TEXT, method TEXT, pages TEXT, updated_at INTEGER, PRIMARY KEY(paper_id, attachment_id));
+         INSERT OR REPLACE INTO pdf_text_v5 SELECT paper_id, {text_att}, fingerprint, method, pages, updated_at FROM pdf_text;
+         DROP TABLE pdf_text; ALTER TABLE pdf_text_v5 RENAME TO pdf_text;
+         CREATE INDEX idx_pdf_text_paper ON pdf_text(paper_id);
+         CREATE VIRTUAL TABLE pdf_fts_v5 USING fts5(paper_id UNINDEXED, attachment_id UNINDEXED, page UNINDEXED, text, tokenize='trigram');
+         INSERT INTO pdf_fts_v5(paper_id, attachment_id, page, text) SELECT paper_id, {fts_att}, page, text FROM pdf_fts;
+         DROP TABLE pdf_fts; ALTER TABLE pdf_fts_v5 RENAME TO pdf_fts;"
+    );
+    c.execute_batch(&sql).map_err(|e| e.to_string())
+}
+
+/// v5 → v6：将 `pdf_text.pages` 压缩为 gzip(level 1) BLOB（空/NULL 归一为 `[]`）。
 fn migrate_to_v6(conn: &Connection) -> Result<(), String> {
     if !has_table(conn, "pdf_text").map_err(|e| e.to_string())? {
         return Ok(());
     }
-    conn.execute_batch("BEGIN; CREATE TABLE pdf_text_v6(paper_id TEXT NOT NULL, attachment_id TEXT NOT NULL DEFAULT '', fingerprint TEXT, method TEXT, pages BLOB, updated_at INTEGER, PRIMARY KEY(paper_id, attachment_id));")
+    run_tx(conn, |c| {
+        c.execute_batch("CREATE TABLE pdf_text_v6(paper_id TEXT NOT NULL, attachment_id TEXT NOT NULL DEFAULT '', fingerprint TEXT, method TEXT, pages BLOB, updated_at INTEGER, PRIMARY KEY(paper_id, attachment_id));")
+            .map_err(|e| e.to_string())?;
+        let rows = read_pdf_text_v5_rows(c)?;
+        let mut insert = c
+            .prepare("INSERT INTO pdf_text_v6 VALUES(?, ?, ?, ?, ?, ?)")
+            .map_err(|e| e.to_string())?;
+        for (pid, aid, fp, method, pages_val, ts) in rows {
+            let blob = encode_pages_for_v6(pages_val)?;
+            insert.execute(rusqlite::params![pid, aid, fp, method, blob, ts]).map_err(|e| e.to_string())?;
+        }
+        drop(insert);
+        c.execute_batch("DROP TABLE pdf_text; ALTER TABLE pdf_text_v6 RENAME TO pdf_text; CREATE INDEX idx_pdf_text_paper ON pdf_text(paper_id);")
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// v5 `pdf_text` 迁移暂存行类型。
+type PdfTextV5Row = (String, String, String, String, rusqlite::types::Value, Option<i64>);
+
+/// 读取 v5 `pdf_text` 全量行供压缩迁移使用。
+fn read_pdf_text_v5_rows(c: &Connection) -> Result<Vec<PdfTextV5Row>, String> {
+    let mut stmt = c
+        .prepare("SELECT paper_id, attachment_id, fingerprint, method, pages, updated_at FROM pdf_text")
         .map_err(|e| e.to_string())?;
-    let rows: Vec<(String, String, String, String, rusqlite::types::Value, Option<i64>)> = {
-        let mut stmt = conn.prepare("SELECT paper_id, attachment_id, fingerprint, method, pages, updated_at FROM pdf_text").map_err(|e| e.to_string())?;
-        let mapped = stmt.query_map([], |r| Ok((
+    let mapped = stmt
+        .query_map([], |r| Ok((
             r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(),
             r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, Option<String>>(3)?.unwrap_or_default(),
             r.get(4)?, r.get(5)?,
-        ))).map_err(|e| e.to_string())?;
-        mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
-    };
-    let mut insert = conn.prepare("INSERT INTO pdf_text_v6 VALUES(?, ?, ?, ?, ?, ?)").map_err(|e| e.to_string())?;
-    for (pid, aid, fp, method, pages_val, ts) in rows {
-        let blob = match pages_val {
-            rusqlite::types::Value::Blob(b) => b,
-            rusqlite::types::Value::Text(s) => gzip_bytes(s.as_bytes())?,
-            _ => gzip_bytes(b"")?,
-        };
-        insert.execute(rusqlite::params![pid, aid, fp, method, blob, ts]).map_err(|e| e.to_string())?;
+        )))
+        .map_err(|e| e.to_string())?;
+    mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// 将单行 `pages` 值转为 gzip(level 1) 字节串。
+fn encode_pages_for_v6(val: rusqlite::types::Value) -> Result<Vec<u8>, String> {
+    match val {
+        rusqlite::types::Value::Blob(b) if !b.is_empty() => Ok(b),
+        rusqlite::types::Value::Text(s) if !s.trim().is_empty() => gzip_bytes(s.as_bytes()),
+        _ => gzip_bytes(b"[]"),
     }
-    drop(insert);
-    conn.execute_batch("DROP TABLE pdf_text; ALTER TABLE pdf_text_v6 RENAME TO pdf_text; CREATE INDEX idx_pdf_text_paper ON pdf_text(paper_id); COMMIT;")
-        .map_err(|e| e.to_string())
 }
 
 /// 将原始字节用 gzip level 1 压缩。

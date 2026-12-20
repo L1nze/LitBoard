@@ -1,0 +1,225 @@
+//! 工作区脏实体追踪、单实体快路径归一化与目录 ID 碰撞重映射辅助。
+
+use litboard_core::WorkspaceSignatures;
+use litboard_db::{SaveReceipt, WorkspaceDelta};
+use litboard_model::{
+    FolderSnapshot, PaperSnapshot, WorkspaceSnapshot, assign_citation_keys,
+    migrate_legacy_paper_notes, normalize_paper, normalize_workspace, project_paper_notes,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// 追踪自上次落盘以来的脏实体集合，支撑大库 O(|delta|) 增量保存。
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DirtyTracker {
+    pub full_dirty: bool,
+    pub papers: HashSet<String>,
+    pub notes: HashSet<String>,
+    pub folders: HashSet<String>,
+    pub saved_searches: HashSet<String>,
+    pub tag_colors: HashSet<String>,
+}
+
+impl DirtyTracker {
+    /// 标记需要走全量归一化对比保存（用于撤销/重做/批量导入/目录变更）。
+    pub fn mark_full(&mut self) {
+        self.full_dirty = true;
+    }
+
+    /// 清空全部脏标记。
+    pub fn clear_all(&mut self) {
+        self.full_dirty = false;
+        self.papers.clear();
+        self.notes.clear();
+        self.folders.clear();
+        self.saved_searches.clear();
+        self.tag_colors.clear();
+    }
+
+    /// 判断当前是否没有任何待提交变更。
+    pub fn is_clean(&self) -> bool {
+        !self.full_dirty
+            && self.papers.is_empty()
+            && self.notes.is_empty()
+            && self.folders.is_empty()
+            && self.saved_searches.is_empty()
+            && self.tag_colors.is_empty()
+    }
+
+    /// 从当前工作区抽取仅含脏实体的 `WorkspaceDelta`。
+    pub fn build_delta(&self, ws: &WorkspaceSnapshot) -> WorkspaceDelta {
+        WorkspaceDelta {
+            papers: ws.papers.iter().filter(|p| self.papers.contains(p.id.as_str())).cloned().collect(),
+            notes: ws.notes.iter().filter(|n| self.notes.contains(&n.id)).cloned().collect(),
+            folders: ws.folders.iter().filter(|f| self.folders.contains(&f.id)).cloned().collect(),
+            saved_searches: ws
+                .saved_searches
+                .iter()
+                .filter(|s| self.saved_searches.contains(&s.id) && !s.name.trim().is_empty() && !s.query.trim().is_empty())
+                .cloned()
+                .collect(),
+            tag_color_records: ws.tag_color_records.iter().filter(|r| self.tag_colors.contains(&r.tag)).cloned().collect(),
+        }
+    }
+
+    /// 根据保存回执仅清除无冲突实体的脏标记。
+    pub fn clear_committed(&mut self, rcpt: &SaveReceipt) {
+        if rcpt.conflicts.is_empty() {
+            self.clear_all();
+            return;
+        }
+        let conflicted: HashSet<(&str, &str)> = rcpt.conflicts.iter().map(|c| (c.collection, c.id.as_str())).collect();
+        self.papers.retain(|id| conflicted.contains(&("papers", id.as_str())));
+        self.notes.retain(|id| conflicted.contains(&("notes", id.as_str())));
+        self.folders.retain(|id| conflicted.contains(&("folders", id.as_str())));
+        self.saved_searches.retain(|id| conflicted.contains(&("savedSearches", id.as_str())));
+        self.tag_colors.retain(|id| conflicted.contains(&("tagColorRecords", id.as_str())));
+        self.full_dirty = false;
+    }
+}
+
+/// 将保存回执中实际写入的无冲突签名合并进基线，防止后续编辑产生伪自冲突。
+pub(crate) fn merge_receipt_signatures(base: &mut WorkspaceSignatures, rcpt: &SaveReceipt, is_full: bool) {
+    if is_full && rcpt.conflicts.is_empty() {
+        *base = rcpt.signatures.clone();
+        return;
+    }
+    let conflicted: HashSet<(&str, &str)> = rcpt.conflicts.iter().map(|c| (c.collection, c.id.as_str())).collect();
+    merge_map(&mut base.papers, &rcpt.signatures.papers, "papers", &conflicted);
+    merge_map(&mut base.notes, &rcpt.signatures.notes, "notes", &conflicted);
+    merge_map(&mut base.folders, &rcpt.signatures.folders, "folders", &conflicted);
+    merge_map(&mut base.saved_searches, &rcpt.signatures.saved_searches, "savedSearches", &conflicted);
+    merge_map(&mut base.tag_color_records, &rcpt.signatures.tag_color_records, "tagColorRecords", &conflicted);
+}
+
+/// 合并单个集合的无冲突签名。
+fn merge_map(
+    dst: &mut BTreeMap<String, String>,
+    src: &BTreeMap<String, String>,
+    collection: &str,
+    conflicted: &HashSet<(&str, &str)>,
+) {
+    for (k, v) in src {
+        if !conflicted.contains(&(collection, k.as_str())) {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+/// 归一化单篇新增或编辑的文献，仅在引用键冲突或产生迁移笔记时回退全量检查。
+pub(crate) fn normalize_upserted_paper(ws: &mut WorkspaceSnapshot, idx: usize, dirty: &mut DirtyTracker) {
+    let active_folders: HashSet<String> = ws
+        .folders
+        .iter()
+        .filter(|f| f.deleted_at.is_none())
+        .map(|f| f.id.clone())
+        .collect();
+    let paper = &mut ws.papers[idx];
+    let pid = paper.id.as_str().to_owned();
+    let has_legacy_notes = !paper.notes.trim().is_empty();
+    normalize_paper(paper);
+    paper.folder_ids.retain(|fid| active_folders.contains(fid));
+    paper.related_ids.retain(|rid| !rid.trim().is_empty() && rid != pid.as_str());
+    let key_lc = paper.key.trim().to_ascii_lowercase();
+    let key_ok = !key_lc.is_empty()
+        && !ws
+            .papers
+            .iter()
+            .enumerate()
+            .any(|(i, other)| i != idx && other.key.trim().eq_ignore_ascii_case(&key_lc));
+    if !key_ok {
+        assign_citation_keys(&mut ws.papers);
+        dirty.mark_full();
+    }
+    if has_legacy_notes {
+        let prev_notes = ws.notes.len();
+        migrate_legacy_paper_notes(&mut ws.papers[idx..=idx], &mut ws.notes);
+        for added in &ws.notes[prev_notes..] {
+            dirty.notes.insert(added.id.clone());
+        }
+    }
+    project_paper_notes(&mut ws.papers[idx..=idx], &ws.notes);
+    dirty.papers.insert(pid);
+}
+
+/// 更新单条标签颜色后的轻量 `tag_colors` 投影同步。
+pub(crate) fn sync_tag_colors_projection(ws: &mut WorkspaceSnapshot) {
+    let mut map = BTreeMap::new();
+    for rec in &mut ws.tag_color_records {
+        rec.color = rec.color.trim().to_ascii_lowercase();
+        if rec.deleted_at.is_none() && !rec.color.is_empty() {
+            map.insert(rec.tag.clone(), rec.color.clone());
+        }
+    }
+    ws.tag_colors = map;
+}
+
+/// 若新扫描的目录 ID 与工作区已有目录碰撞，重映射目录与文献上的目录引用。
+pub(crate) fn remap_colliding_folders(
+    existing: &[FolderSnapshot],
+    folders: &mut [FolderSnapshot],
+    papers: &mut [PaperSnapshot],
+) {
+    let mut used: HashSet<String> = existing.iter().map(|f| f.id.clone()).collect();
+    let mut remap: HashMap<String, String> = HashMap::new();
+    for f in folders.iter_mut() {
+        if !used.insert(f.id.clone()) {
+            let base = f.id.clone();
+            let mut seq = 2usize;
+            while !used.insert(format!("{base}_{seq}")) {
+                seq += 1;
+            }
+            let next = format!("{base}_{seq}");
+            remap.insert(base, next.clone());
+            f.id = next;
+        }
+    }
+    if remap.is_empty() {
+        return;
+    }
+    for f in folders.iter_mut() {
+        if let Some(mapped) = remap.get(&f.parent_id) {
+            f.parent_id = mapped.clone();
+        }
+    }
+    for p in papers.iter_mut() {
+        for fid in &mut p.folder_ids {
+            if let Some(mapped) = remap.get(fid) {
+                *fid = mapped.clone();
+            }
+        }
+    }
+}
+
+/// 供需要全量重归一的目录变更调用。
+pub(crate) fn renormalize_full(ws: &mut WorkspaceSnapshot, dirty: &mut DirtyTracker) {
+    *ws = normalize_workspace(ws.clone());
+    dirty.mark_full();
+}
+
+/// 比较撤销/重做前后两个工作区差异并仅标脏受影响实体，避免大库回退全量重签。
+pub(crate) fn mark_workspace_diff(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot, dirty: &mut DirtyTracker) {
+    if before.papers.len() != after.papers.len()
+        || before.notes.len() != after.notes.len()
+        || before.folders.len() != after.folders.len()
+        || before.saved_searches.len() != after.saved_searches.len()
+        || before.tag_color_records.len() != after.tag_color_records.len()
+    {
+        dirty.mark_full();
+        return;
+    }
+    for (a, b) in before.papers.iter().zip(&after.papers) {
+        if a != b { dirty.papers.insert(b.id.as_str().to_owned()); }
+    }
+    for (a, b) in before.notes.iter().zip(&after.notes) {
+        if a != b { dirty.notes.insert(b.id.clone()); }
+    }
+    for (a, b) in before.folders.iter().zip(&after.folders) {
+        if a != b { dirty.folders.insert(b.id.clone()); }
+    }
+    for (a, b) in before.saved_searches.iter().zip(&after.saved_searches) {
+        if a != b { dirty.saved_searches.insert(b.id.clone()); }
+    }
+    for (a, b) in before.tag_color_records.iter().zip(&after.tag_color_records) {
+        if a != b { dirty.tag_colors.insert(b.tag.clone()); }
+    }
+}
