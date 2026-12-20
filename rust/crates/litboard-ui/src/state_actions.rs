@@ -2,6 +2,7 @@
 
 use crate::governance_types::GovAction;
 use crate::integration_state::IntegrationAction;
+use crate::reader_types::ReaderAction;
 use crate::settings_actions::SettingsAction;
 use crate::state_types::{
     AddPaperDraft, AgentAction, CitationStyle, EditPaperDraft, ExportFormat, LibraryScope,
@@ -154,6 +155,8 @@ pub enum UiAction {
     Integration(IntegrationAction),
     /// 文献库治理与批量操作子动作。
     Governance(GovAction),
+    /// 交互式阅读器子动作（位图缩放、跳转、批注摘录、翻译与 OCR）。
+    Reader(ReaderAction),
     /// 放弃未保存修改并退出。
     ConfirmQuit,
     /// 取消退出确认。

@@ -4,6 +4,7 @@ use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
 use crate::cred_vault::ProtectedFileCredentialStore;
 use crate::live_dispatch::IntegrationRuntime;
+use crate::reader_services::{FallbackOcrEngine, TranslateClient, UreqTranslateClient};
 use crate::research_bridge::init_research_db;
 use crate::settings_dispatch::SettingsRuntime;
 use crate::state_init::{default_view_state, empty_workspace};
@@ -12,6 +13,7 @@ use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store};
 use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
+use litboard_ocr::{OcrCancelToken, OcrEngine};
 use litboard_platform::{
     ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore, UpdateStatus,
     WindowLifecycleState,
@@ -60,6 +62,9 @@ pub struct AppState {
     #[doc = "当前 AI 权限模式。"] pub(crate) permission_mode: PermissionMode,
     #[doc = "待随下一条 AI 消息发送的多模态本地附件路径。"] pub(crate) pending_agent_files: Vec<std::path::PathBuf>,
     #[doc = "已打开的 PDF/EPUB 阅读器句柄表。"] pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
+    #[doc = "可注入的纯 Rust 划词翻译客户端。"] pub(crate) translate_client: Arc<dyn TranslateClient>,
+    #[doc = "可注入的 OCR 引擎（用于 `litboard-ocr` 批次识别）。"] pub(crate) ocr_engine: Arc<dyn OcrEngine>,
+    #[doc = "当前活跃 OCR 任务的协作取消令牌。"] pub(crate) ocr_cancel_token: Option<OcrCancelToken>,
     #[doc = "外部集成运行时（浏览器扩展桥、Word 写作、在线补全与引文图）。"] pub(crate) integrations: IntegrationRuntime,
     #[doc = "投射给 `litboard-ui` 的纯视图状态。"] pub view: UiViewState,
     #[doc = "持久化应用设置（4 大分组）。"] pub settings: AppSettings,
@@ -135,7 +140,11 @@ impl AppState {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
             fulltext, research_db, library_dir, agent_store, agent_bridge: AgentBridge::default(),
             permission_mode: PermissionMode::Auto,
-            pending_agent_files: Vec::new(), open_docs: HashMap::new(), integrations,
+            pending_agent_files: Vec::new(), open_docs: HashMap::new(),
+            translate_client: Arc::new(UreqTranslateClient::default()),
+            ocr_engine: Arc::new(FallbackOcrEngine),
+            ocr_cancel_token: None,
+            integrations,
             view, settings: AppSettings::default(), settings_rt,
             lifecycle: WindowLifecycleState::default(), credentials,
             update_status: UpdateStatus::Idle, next_request_seq: 1, command_log: Vec::new(),
@@ -238,6 +247,7 @@ impl AppState {
             UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
             UiAction::Agent(cmd) => self.dispatch_agent_action(cmd, fx),
             UiAction::Governance(act) => self.dispatch_governance(act, fx),
+            UiAction::Reader(act) => self.dispatch_reader(act, fx),
             UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}

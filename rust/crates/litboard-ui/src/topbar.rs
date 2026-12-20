@@ -39,23 +39,13 @@ pub(crate) fn render_topbar(
 fn render_brand_group(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
     ui.text("v0.2").text_sm().muted();
     if let Some(url) = &state.integrations.update_release_url {
-        if ui
-            .button(&state.update_status_text)
-            .icon(IconName::ExternalLink)
-            .outline()
-            .small()
-            .tooltip(format!("打开 GitHub Release 下载页：{url}"))
-            .clicked()
+        if ui.button(&state.update_status_text).icon(IconName::ExternalLink).outline().small()
+            .tooltip(format!("打开 GitHub Release 下载页：{url}")).clicked()
         {
             actions.push(UiAction::Integration(IntegrationAction::OpenUpdateReleaseUrl));
         }
-    } else if ui
-        .button("检查更新")
-        .icon(IconName::Refresh)
-        .ghost()
-        .small()
-        .tooltip(&state.update_status_text)
-        .clicked()
+    } else if ui.button("检查更新").icon(IconName::Refresh).ghost().small()
+        .tooltip(&state.update_status_text).clicked()
     {
         actions.push(UiAction::CheckUpdates);
     }
@@ -161,6 +151,10 @@ fn render_export_and_gov_menu(ui: &mut Ui<'_>, state: &mut UiViewState, actions:
             if ui.menu_item("标签管理…").icon(IconName::Tag).clicked() {
                 actions.push(UiAction::Governance(GovAction::OpenTagManager));
             }
+            ui.menu_separator();
+            if ui.menu_item("清空全部数据…").icon(IconName::Trash).danger().clicked() {
+                state.gov.clear_all_open = true;
+            }
         });
     });
 }
@@ -181,6 +175,9 @@ fn render_more_menu(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<
             }
             if ui.menu_item("查询选中文献期刊分区").icon(IconName::Sparkle).clicked() {
                 actions.push(UiAction::Integration(IntegrationAction::QuerySelectedJournalRank));
+            }
+            if ui.menu_item("按 bibkey 检索…").icon(IconName::Key).clicked() {
+                state.gov.bibkey_search_open = true;
             }
             if ui.menu_item("键盘快捷键").icon(IconName::Keyboard).clicked() {
                 state.gov.shortcuts_open = true;
@@ -223,95 +220,49 @@ fn render_window_controls(ui: &mut Ui<'_>, palette: &UiPalette) {
 }
 
 /// 绘制单个 42×44 矢量窗口控制按钮并返回是否被点击。
-fn win_ctrl_btn(
-    ui: &mut Ui<'_>,
-    hover_bg: Color,
-    fg: Color,
-    tip: &str,
-    draw: impl FnOnce(&mut cpui::Painter<'_>, Color),
-) -> bool {
-    let (_, resp) = ui
-        .row()
-        .w(42)
-        .h(44)
-        .center()
-        .hover(|s| s.bg(hover_bg))
-        .children_with_response(|ui| {
-            ui.canvas(11, 11).paint(|p| draw(p, fg));
-        });
+fn win_ctrl_btn(ui: &mut Ui<'_>, hover_bg: Color, fg: Color, tip: &str, draw: impl FnOnce(&mut cpui::Painter<'_>, Color)) -> bool {
+    let (_, resp) = ui.row().w(42).h(44).center().hover(|s| s.bg(hover_bg))
+        .children_with_response(|ui| { ui.canvas(11, 11).paint(|p| draw(p, fg)); });
     ui.tooltip(&resp, tip);
-    if resp.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-    }
+    if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     resp.clicked()
 }
 
 /// 渲染 30px Zotero 式顶层标签页（固定文献库主标签 + 可关闭阅读标签页）。
-pub(crate) fn render_tab_strip(
-    ui: &mut Ui<'_>,
-    state: &UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+pub(crate) fn render_tab_strip(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
-    ui.row()
-        .w_fill()
-        .h(30)
-        .px(10)
-        .gap(4)
-        .items_center()
-        .bg(palette.tabbar_bg)
-        .border(1, border)
-        .children(|ui| {
-            render_tab_item(ui, None, "文献库", IconName::Files, state.active_tab_id.is_none(), false, palette, actions);
-            for tab in &state.reader_tabs {
-                let active = state.active_tab_id.as_deref() == Some(tab.id.as_str());
-                let short = truncate_label(&tab.title, 22);
-                let label = format!("{} · {}", tab.kind, short);
-                render_tab_item(ui, Some(tab.id.clone()), &label, IconName::FileText, active, true, palette, actions);
-            }
-            ui.spacer();
-            if !state.reader_tabs.is_empty() {
-                ui.text(format_args!("已打开 {} 篇阅读标签", state.reader_tabs.len())).text_sm().muted();
-            }
-        });
+    ui.row().w_fill().h(30).px(10).gap(4).items_center().bg(palette.tabbar_bg).border(1, border).children(|ui| {
+        render_tab_item(ui, None, "文献库", IconName::Files, state.active_tab_id.is_none(), false, palette, actions);
+        for tab in &state.reader_tabs {
+            let active = state.active_tab_id.as_deref() == Some(tab.id.as_str());
+            let label = format!("{} · {}", tab.kind, truncate_label(&tab.title, 22));
+            render_tab_item(ui, Some(tab.id.clone()), &label, IconName::FileText, active, true, palette, actions);
+        }
+        ui.spacer();
+        if !state.reader_tabs.is_empty() {
+            ui.text(format_args!("已打开 {} 篇阅读标签", state.reader_tabs.len())).text_sm().muted();
+        }
+    });
 }
 
 /// 渲染单个顶层标签胶囊（支持激活态底色与阅读标签关闭按钮）。
 #[allow(clippy::too_many_arguments)]
 fn render_tab_item(
-    ui: &mut Ui<'_>,
-    tab_id: Option<String>,
-    label: &str,
-    icon: IconName,
-    active: bool,
-    closable: bool,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
+    ui: &mut Ui<'_>, tab_id: Option<String>, label: &str, icon: IconName, active: bool, closable: bool,
+    palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
     let bg = if active { palette.card_bg } else { Color::hex(0).alpha(0.0) };
     let border = if active { ui.theme().border_strong } else { Color::hex(0).alpha(0.0) };
-    ui.row()
-        .h(24)
-        .px(8)
-        .gap(4)
-        .items_center()
-        .rounded(6)
-        .bg(bg)
-        .border(1, border)
-        .children(|ui| {
-            let fg = if active { palette.accent_text } else { palette.text_secondary };
-            ui.icon(icon).size(12).text_color(fg);
-            if ui.button(label).ghost().small().clicked() {
-                actions.push(UiAction::SelectTab(tab_id.clone()));
-            }
-            if closable
-                && let Some(id) = tab_id
-                && ui.button("关闭标签").icon(IconName::Close).icon_only().ghost().small().tooltip("关闭阅读标签").clicked()
-            {
-                actions.push(UiAction::CloseReaderTab(id));
-            }
-        });
+    ui.row().h(24).px(8).gap(4).items_center().rounded(6).bg(bg).border(1, border).children(|ui| {
+        let fg = if active { palette.accent_text } else { palette.text_secondary };
+        ui.icon(icon).size(12).text_color(fg);
+        if ui.button(label).ghost().small().clicked() { actions.push(UiAction::SelectTab(tab_id.clone())); }
+        if closable && let Some(id) = tab_id
+            && ui.button("关闭标签").icon(IconName::Close).icon_only().ghost().small().tooltip("关闭阅读标签").clicked()
+        {
+            actions.push(UiAction::CloseReaderTab(id));
+        }
+    });
 }
 
 /// 按字符数截断过长标签标题以保持顶栏紧凑整洁。

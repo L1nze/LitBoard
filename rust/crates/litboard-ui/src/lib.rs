@@ -14,6 +14,7 @@ mod governance_actions;
 mod governance_bars;
 mod governance_dialogs;
 mod governance_extra;
+mod governance_more;
 pub mod governance_types;
 mod graph_canvas;
 pub mod graph_layout;
@@ -29,6 +30,8 @@ mod math_symbols;
 mod palette;
 mod paper_row;
 mod reader;
+mod reader_panel;
+pub mod reader_types;
 mod right_detail_parts;
 mod right_panel;
 mod right_panels_extra;
@@ -53,7 +56,7 @@ use cpui::{IconName, Ui};
 pub use governance_types::{
     AuthorGroupView, AuthorVariantItem, BulkEditDraft, DedupeGroupView, DedupePaperItem, GovAction,
     GovernanceState, IssueItemView, QueryCondRow, QueryField, QueryJoin, RelatedPaperView,
-    build_query_expression,
+    SavedSearchItemView, build_query_expression,
 };
 pub use graph_layout::compute_graph_layout;
 pub use graph_types::{CitationGraphViewState, GraphColorMode, GraphEdgeView, GraphNodeView};
@@ -61,6 +64,7 @@ pub use integration_state::{
     BridgeViewState, EnrichViewState, IntegrationAction, IntegrationViewState, WordDocView,
     WordStyleOption, WordViewState,
 };
+pub use reader_types::ReaderAction;
 pub use settings_actions::{
     SettingsAction, SyncConflictItemView, SyncDialogMode, SyncDialogsState,
 };

@@ -1,10 +1,12 @@
 //! 应用状态构造器、初始视图投影与合成模式撤销/持久化辅助函数。
 
+use crate::governance_extra_ops::project_saved_searches;
 use crate::governance_scan::project_related_views;
 use crate::projection::{
     FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
     project_paper_notes, project_tags,
 };
+use crate::reader_services::project_annotations_for_paper;
 use crate::state::AppState;
 use crate::tools_bridge::{build_citation_previews, run_fulltext_search};
 use litboard_library::WorkspaceService;
@@ -195,7 +197,7 @@ impl AppState {
     pub fn rebuild_projection(&mut self) {
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
         let ft_ids = self.compute_fulltext_ids();
-        let (rows, folders, tags, stats, hits) = {
+        let (rows, folders, tags, stats, hits, saved) = {
             let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
             let params = FilterParams {
                 scope: self.view.scope, status: self.view.status_filter,
@@ -209,16 +211,22 @@ impl AppState {
                 project_tags(ws),
                 compute_stats(ws),
                 build_entity_hits(ws, self.view.result_view, &self.view.search_query),
+                project_saved_searches(ws),
             )
         };
         self.view.folders = folders;
         self.view.tags = tags;
         self.view.stats = stats;
         self.view.entity_hits = hits;
+        self.view.gov.saved_searches = saved;
         self.view.selected_row = selected_id
             .and_then(|id| rows.iter().position(|p| p.id == id))
             .or_else(|| (!rows.is_empty()).then_some(0));
         self.view.visible_papers = rows;
+        let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+        for tab in &mut self.view.reader_tabs {
+            tab.annotations = project_annotations_for_paper(ws, &tab.paper_id);
+        }
         self.sync_selected_paper_extras();
         self.sync_integrations_projection();
     }

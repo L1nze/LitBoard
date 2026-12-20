@@ -1,10 +1,12 @@
 //! 后端专业能力桥接：引文生成、多格式导出、SQLite 全文检索、AI 会话存储与 PDF/EPUB 阅读器。
 
+use crate::reader_services::{project_paper_annotations, render_doc_cpui_bitmap};
 use litboard_agent::{PermissionMode, SessionDocument, SessionStore};
 use litboard_citation::{export_bibtex, export_csl_json, export_ris, format_gbt7714};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
+use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
 use litboard_reader_core::{ReaderDocument, SearchOptions};
-use litboard_reader_epub::{EpubDocument, SampleEpubChapter, build_sample_epub};
+use litboard_reader_epub::EpubDocument;
 use litboard_reader_pdf::PdfDocument;
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
 use litboard_ui::{
@@ -13,12 +15,12 @@ use litboard_ui::{
 };
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// 已打开的阅读器后端文档句柄（支持真实 PDF 与 EPUB）。
+/// 已打开的阅读器后端文档句柄（支持真实 PDF 位图与 EPUB）。
 pub enum LoadedReaderDoc {
-    /// 纯 Rust PDF 文档句柄。
-    Pdf(PdfDocument),
+    /// 纯 Rust PDF 文档句柄及可选磁盘源文件路径（供批注写回）。
+    Pdf(PdfDocument, Option<PathBuf>),
     /// 纯 Rust EPUB 文档句柄。
     Epub(EpubDocument),
 }
@@ -27,7 +29,7 @@ impl LoadedReaderDoc {
     /// 返回页数或章节数。
     pub fn page_count(&self) -> usize {
         match self {
-            Self::Pdf(d) => d.page_count(),
+            Self::Pdf(d, _) => d.page_count(),
             Self::Epub(d) => d.page_count(),
         }
     }
@@ -35,7 +37,7 @@ impl LoadedReaderDoc {
     /// 提取大纲标题列表。
     pub fn outline_titles(&self) -> Vec<String> {
         let nodes = match self {
-            Self::Pdf(d) => d.outline().unwrap_or_default(),
+            Self::Pdf(d, _) => d.outline().unwrap_or_default(),
             Self::Epub(d) => d.outline().unwrap_or_default(),
         };
         nodes.into_iter().map(|n| n.title).collect()
@@ -44,7 +46,7 @@ impl LoadedReaderDoc {
     /// 读取指定 0 基页的纯文本内容。
     pub fn page_text(&self, page: usize) -> String {
         let res = match self {
-            Self::Pdf(d) => d.page_plain_text(page),
+            Self::Pdf(d, _) => d.page_plain_text(page),
             Self::Epub(d) => d.page_plain_text(page),
         };
         res.unwrap_or_else(|e| format!("无法读取第 {} 页：{e}", page + 1))
@@ -57,54 +59,61 @@ impl LoadedReaderDoc {
         }
         let opts = SearchOptions { case_sensitive: false, whole_word: false, limit: 8 };
         let hits = match self {
-            Self::Pdf(d) => d.search(query, opts).unwrap_or_default(),
+            Self::Pdf(d, _) => d.search(query, opts).unwrap_or_default(),
             Self::Epub(d) => d.search(query, opts).unwrap_or_default(),
         };
         hits.into_iter().map(|h| format!("P.{} · {}", h.page, h.excerpt)).collect()
     }
 }
 
-/// 为指定文献打开真实 PDF / EPUB 后端句柄并生成初始标签页视图。
+/// 为指定文献打开真实 PDF / EPUB 后端句柄并生成含首页位图的初始标签页视图。
 pub fn open_reader_for_paper(paper: &PaperSnapshot, seq: usize) -> (LoadedReaderDoc, ReaderTabView) {
     let local_path = paper.attachments.iter().find(|a| !a.path.is_empty()).map(|a| a.path.as_str())
         .or_else(|| (!paper.pdf_path.is_empty()).then_some(paper.pdf_path.as_str()));
     let (doc, kind) = load_or_synthesize_doc(paper, local_path);
+    let page_bitmap = render_doc_cpui_bitmap(&doc, 0, 100);
+    let annotations = project_paper_annotations(paper);
     let tab = ReaderTabView {
         id: format!("tab_{}_{seq}", paper.id.as_str()),
-        paper_id: paper.id.clone(),
-        title: paper.title.clone(),
-        kind: kind.to_owned(),
-        page_index: 0,
-        page_count: doc.page_count().max(1),
-        page_text: doc.page_text(0),
-        outline: doc.outline_titles(),
-        search_query: String::new(),
-        search_hits: Vec::new(),
+        paper_id: paper.id.clone(), title: paper.title.clone(), kind: kind.to_owned(),
+        page_index: 0, page_count: doc.page_count().max(1), page_text: doc.page_text(0),
+        bitmap_mode: page_bitmap.is_some(), page_bitmap, zoom_pct: 100, page_jump_input: "1".into(),
+        outline: doc.outline_titles(), search_query: String::new(), search_hits: Vec::new(),
+        excerpt_text: String::new(), excerpt_comment: String::new(), annot_kind: "highlight".into(),
+        annot_color_hex: 0xffd400, write_back_pdf: false, translate_target_lang: "zh-CN".into(),
+        translate_api_key: String::new(), translate_result: String::new(), translate_status: String::new(),
+        ocr_running: false, ocr_progress_pct: 0, ocr_status: String::new(), annotations,
     };
     (doc, tab)
 }
 
-/// 优先打开磁盘真实 PDF/EPUB；若路径不存在则用 `litboard-reader-epub` 构建真实多章节预览文档。
+/// 优先打开磁盘真实 PDF/EPUB；若路径不存在则用 `build_sample_pdf` 构建真实多页 PDF 供位图渲染。
 fn load_or_synthesize_doc(paper: &PaperSnapshot, path: Option<&str>) -> (LoadedReaderDoc, &'static str) {
     if let Some(p) = path
         && let Ok(bytes) = std::fs::read(p)
     {
         if p.to_ascii_lowercase().ends_with(".pdf") && let Ok(pdf) = PdfDocument::open(&bytes) {
-            return (LoadedReaderDoc::Pdf(pdf), "PDF");
+            return (LoadedReaderDoc::Pdf(pdf, Some(PathBuf::from(p))), "PDF");
         }
         if p.to_ascii_lowercase().ends_with(".epub") && let Ok(epub) = EpubDocument::open(&bytes) {
             return (LoadedReaderDoc::Epub(epub), "EPUB");
         }
     }
-    let abs = if paper.abstract_text.is_empty() { "该文献暂未录入摘要，可在右侧文献详情面板行内编辑补全。" } else { &paper.abstract_text };
-    let note = if paper.notes.is_empty() { "尚无阅读笔记，点击右侧批注与笔记面板即可记录。" } else { &paper.notes };
-    let chapters = vec![
-        SampleEpubChapter::new("ch1", "1. 文献概览与摘要", &format!("<h1>{}</h1><p>作者：{}</p><p>{abs}</p>", paper.title, paper.authors.join(", ")), ""),
-        SampleEpubChapter::new("ch2", "2. 关联笔记与要点", &format!("<h2>研究笔记</h2><p>{note}</p><p>期刊/会议：{} · DOI：{}</p>", paper.venue, paper.doi), ""),
+    let abs = if paper.abstract_text.is_empty() { "No abstract recorded yet." } else { &paper.abstract_text };
+    let note = if paper.notes.is_empty() { "Add reading notes or highlights on the right panel." } else { &paper.notes };
+    let authors_line = format!("Authors: {}", paper.authors.join(", "));
+    let venue_line = format!("Venue: {}  DOI: {}", paper.venue, paper.doi);
+    let pages = [
+        SamplePageSpec::new(595.0, 842.0, &[&paper.title, &authors_line, &venue_line, abs]),
+        SamplePageSpec::new(595.0, 842.0, &["Reading Notes & Key Excerpts", note, &venue_line]),
     ];
-    let bytes = build_sample_epub(&paper.title, &chapters);
-    let epub = EpubDocument::open(&bytes).expect("sample epub should parse");
-    (LoadedReaderDoc::Epub(epub), "EPUB")
+    let bytes = build_sample_pdf(
+        &paper.title,
+        &pages,
+        &[("1. Overview & Abstract", 0), ("2. Notes & Excerpts", 1)],
+    );
+    let pdf = PdfDocument::open(&bytes).expect("sample pdf should parse");
+    (LoadedReaderDoc::Pdf(pdf, None), "PDF")
 }
 
 /// 生成单篇文献的四套学术引文预览（APA / GB/T 7714 / MLA / BibTeX）。

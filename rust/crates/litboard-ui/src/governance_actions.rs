@@ -90,6 +90,22 @@ pub enum GovAction {
     CopyIssue(String),
     /// 清空通知中心全部记录。
     ClearIssues,
+    /// 将当前搜索表达式保存为命名智能检索（持久化 SQLite `saved_searches`）。
+    SaveCurrentSearch {
+        /// 智能检索名称。
+        name: String,
+        /// 查询表达式。
+        query: String,
+    },
+    /// 删除指定已保存智能检索。
+    DeleteSavedSearch(String),
+    /// 按模板批量重命名选中含本地 PDF 的磁盘文件并同步 SQLite 附件路径。
+    BulkRenamePdfs {
+        /// 重命名模板（默认 `{author} - {year} - {title}`）。
+        template: String,
+    },
+    /// 二次确认后清空当前 SQLite 文献库全部数据。
+    ClearAllData,
 }
 
 /// 将查询构建器多行条件实时编译为合法 `litboard-query` 检索表达式。

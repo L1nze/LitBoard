@@ -5,6 +5,7 @@ pub use crate::ai_state::{
     AgentMessageView, AgentPanelState, AgentPlanStepView, AgentPlanView, AgentProviderPresetView,
     AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
 };
+pub use crate::reader_types::{ReaderAction, ReaderTabView};
 use litboard_types::PaperId;
 
 /// 左侧顶层文献导航范围。
@@ -230,31 +231,6 @@ pub struct EntityHitView {
     pub title: String,
     /// 摘要片段。
     pub snippet: String,
-}
-
-/// 顶层打开的 PDF/EPUB 阅读标签页投影。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReaderTabView {
-    /// 标签唯一标识。
-    pub id: String,
-    /// 关联文献标识。
-    pub paper_id: PaperId,
-    /// 标签显示标题。
-    pub title: String,
-    /// 格式标识（`PDF` / `EPUB`）。
-    pub kind: String,
-    /// 当前 0 基页码或章节索引。
-    pub page_index: usize,
-    /// 总页数或总章节数。
-    pub page_count: usize,
-    /// 当前页抽取的文本内容。
-    pub page_text: String,
-    /// 大纲目录标题列表。
-    pub outline: Vec<String>,
-    /// 文内搜索框内容。
-    pub search_query: String,
-    /// 文内搜索命中摘要。
-    pub search_hits: Vec<String>,
 }
 /// 右侧文献详情行内编辑草稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

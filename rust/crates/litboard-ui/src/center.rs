@@ -36,6 +36,9 @@ pub(crate) fn render_filter_bar(
         if ui.button("条件").icon(IconName::Filter).ghost().small().tooltip("可视化查询构建器").clicked() {
             state.gov.query_builder_open = true;
         }
+        if ui.button("BibKey").icon(IconName::Key).icon_only().ghost().small().tooltip("按 bibkey 检索").clicked() {
+            state.gov.bibkey_search_open = true;
+        }
         if ui.button("语法").icon(IconName::Help).icon_only().ghost().small().tooltip("检索语法速查").clicked() {
             state.search_help_open = true;
         }
@@ -141,7 +144,7 @@ fn render_papers_body(
     if !state.gov.any_dialog_open() {
         handle_table_keyboard(ui, state, actions);
     }
-    let columns = [
+    let mut columns = vec![
         TableColumn::new("PDF").w(50).align(Align::Center),
         TableColumn::new("标题").w_fill().sortable().resizable(),
         TableColumn::new("状态").w(54).sortable(),
@@ -151,6 +154,11 @@ fn render_papers_body(
         TableColumn::new("分区").w(60).sortable(),
         TableColumn::new("评分").w(58).sortable(),
     ];
+    let extra_cols = (state.gov.show_col_tags, state.gov.show_col_added, state.gov.show_col_updated, state.gov.show_col_doi);
+    if extra_cols.0 { columns.push(TableColumn::new("标签").w(100).resizable()); }
+    if extra_cols.1 { columns.push(TableColumn::new("添加时间").w(82)); }
+    if extra_cols.2 { columns.push(TableColumn::new("修改时间").w(82)); }
+    if extra_cols.3 { columns.push(TableColumn::new("DOI").w(116).resizable()); }
     let prev_row = state.selected_row;
     let in_trash = state.scope == LibraryScope::Trash;
     let is_dark = state.theme_preset.is_dark();
@@ -166,7 +174,7 @@ fn render_papers_body(
             let row_resp = row.response();
             let is_alt = idx % 2 == 1 && prev_row != Some(idx);
             let checked = checked_ids.contains(&paper.id);
-            render_table_row(row, paper, palette, &row_resp, (is_alt, in_trash, is_dark, checked), actions);
+            render_table_row(row, paper, palette, &row_resp, (is_alt, in_trash, is_dark, checked), extra_cols, actions);
         });
     if state.selected_row != prev_row {
         state.detail_editing = false;
@@ -179,13 +187,15 @@ fn render_papers_body(
     }
 }
 
-/// 填充单行 8 列文献矩阵单元格（首格集成多选勾选与 PDF 状态，保持 8 列排序索引不变）。
+/// 填充单行文献矩阵单元格（默认 8 列 + 动态可选扩展列，保持前 8 列排序索引不变）。
+#[allow(clippy::too_many_arguments)]
 fn render_table_row(
     row: &mut cpui::TableRow<'_, '_>,
     p: &PaperRowView,
     palette: &UiPalette,
     row_resp: &cpui::Response,
     flags: (bool, bool, bool, bool),
+    extra_cols: (bool, bool, bool, bool),
     actions: &mut Vec<UiAction>,
 ) {
     let (is_alt, in_trash, is_dark, mut checked) = flags;
@@ -212,6 +222,28 @@ fn render_table_row(
         ui.drag_source(row_resp, || DragPaper { paper_id: p.id.clone(), title: p.title.clone() });
         render_row_context_menu(ui, row_resp, p, in_trash, actions);
     });
+    if extra_cols.0 { row.text(p.tags.join(", ")).muted().truncate(); }
+    if extra_cols.1 { row.text(format_ts_date(p.added_at)).muted().tabular_nums(true); }
+    if extra_cols.2 { row.text(format_ts_date(p.updated_at)).muted().tabular_nums(true); }
+    if extra_cols.3 { row.text(&p.doi).muted().truncate(); }
+}
+
+/// 将 Unix 毫秒时间戳格式化为简短 `YYYY-MM-DD` 日期串。
+fn format_ts_date(ms: i64) -> String {
+    if ms <= 0 {
+        return "—".into();
+    }
+    let days = (ms / 86_400_000) + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{m:02}-{d:02}")
 }
 
 /// 渲染 PDF 本地/在线图标状态（严格对齐发布版 `.attachment-state`）。

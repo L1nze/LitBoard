@@ -1,6 +1,7 @@
 //! 左侧文献库导航栏（可拖拽分栏、收起/展开）：顶层导航、文件夹拖放归类、右键菜单与标签胶囊。
 
 use crate::DragPaper;
+use crate::governance_more::render_saved_searches_section;
 use crate::governance_types::GovAction;
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::{FolderItemView, LibraryScope};
@@ -37,6 +38,8 @@ pub(crate) fn render_left_sidebar_body(
             render_scope_nav(ui, state, palette, actions);
             ui.separator();
             render_folders_section(ui, state, palette, actions);
+            ui.separator();
+            render_saved_searches_section(ui, state, palette, actions);
             ui.separator();
             render_tags_section(ui, state, palette, actions);
         });

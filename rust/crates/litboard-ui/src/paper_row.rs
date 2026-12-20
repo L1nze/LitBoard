@@ -47,6 +47,10 @@ pub struct PaperRowView {
     pub deleted: bool,
     /// 最近阅读时间戳。
     pub last_read_at: Option<i64>,
+    /// 添加时间戳（毫秒，供扩展列显示）。
+    pub added_at: i64,
+    /// 修改时间戳（毫秒，供扩展列显示）。
+    pub updated_at: i64,
 }
 
 impl UiViewState {

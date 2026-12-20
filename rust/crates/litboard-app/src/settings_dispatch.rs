@@ -77,6 +77,7 @@ impl AppState {
         self.view.appearance = appearance_from_str(&self.settings.appearance);
         self.view.language = language_from_id(&self.settings.language);
         self.sync_settings_ai_to_agent_bridge();
+        self.sync_settings_integrations_to_runtime();
         self.permission_mode = match self.settings.permission_mode.as_str() {
             "ask" => PermissionMode::Ask,
             "full" => PermissionMode::Full,
@@ -117,6 +118,7 @@ impl AppState {
             Ok(()) => {
                 self.view.settings.save_status = "设置已自动保存".into();
                 self.sync_settings_ai_to_agent_bridge();
+        self.sync_settings_integrations_to_runtime();
                 self.refresh_embed_source_hint();
             }
             Err(err) => {

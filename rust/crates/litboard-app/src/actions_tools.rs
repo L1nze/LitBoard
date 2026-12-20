@@ -1,5 +1,6 @@
 //! 阅读标签页、多格式引文导出、AI 会话入口与离线更新动作分发实现。
 
+use crate::reader_services::render_doc_cpui_bitmap;
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::{
     export_library_text, format_citation, next_permission_mode, open_reader_for_paper,
@@ -68,14 +69,16 @@ impl AppState {
         }
     }
 
-    /// 阅读标签页翻页并刷新页面文本。
+    /// 阅读标签页翻页并刷新页面文本与位图。
     pub(crate) fn step_reader_page(&mut self, tab_id: &str, delta: isize) {
         let Some(doc) = self.open_docs.get(tab_id) else { return };
         let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) else { return };
         let max_idx = doc.page_count().saturating_sub(1) as isize;
         let next = (tab.page_index as isize + delta).clamp(0, max_idx) as usize;
         tab.page_index = next;
+        tab.page_jump_input = (next + 1).to_string();
         tab.page_text = doc.page_text(next);
+        tab.page_bitmap = render_doc_cpui_bitmap(doc, next, tab.zoom_pct);
     }
 
     /// 在当前阅读器句柄内执行文内搜索。

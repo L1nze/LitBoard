@@ -65,10 +65,11 @@ impl AppState {
                 self.handle_link_related(&source_id, &target_id, false, fx);
             }
             GovAction::CopyIssue(msg) => self.copy_text_effect("issues:copy", msg, fx),
-            GovAction::ClearIssues => {
-                self.view.gov.issues.clear();
-                fx.toast = Some("已清空通知中心".into());
-            }
+            GovAction::ClearIssues => { self.view.gov.issues.clear(); fx.toast = Some("已清空通知中心".into()); }
+            GovAction::SaveCurrentSearch { name, query } => self.handle_save_current_search(&name, &query, fx),
+            GovAction::DeleteSavedSearch(id) => self.handle_delete_saved_search(&id, fx),
+            GovAction::BulkRenamePdfs { template } => self.handle_bulk_rename_pdfs(&template, fx),
+            GovAction::ClearAllData => self.handle_clear_all_data(fx),
         }
     }
 

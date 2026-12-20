@@ -19,6 +19,8 @@ litboard-integrations = { path = "../litboard-integrations" }
 litboard-library = { path = "../litboard-library" }
 litboard-model = { path = "../litboard-model" }
 litboard-net = { path = "../litboard-net" }
+litboard-ocr = { path = "../litboard-ocr" }
+litboard-pdf-sys = { path = "../litboard-pdf-sys" }
 litboard-platform = { path = "../litboard-platform" }
 litboard-protocol = { path = "../litboard-protocol" }
 litboard-query = { path = "../litboard-query" }
@@ -35,7 +37,7 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-ureq.workspace = true
+ureq = { workspace = true, features = ["json"] }
 zip.workspace = true
 
 [lints]

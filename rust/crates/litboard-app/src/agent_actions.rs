@@ -1,10 +1,14 @@
 //! AI 助手运行时控制动作：停止生成、审批响应、上下文压缩、服务商/推理切换与历史批量删除。
 
 use crate::agent_commands::env_key_for_provider;
-use crate::cred_vault::cred_ai_provider_key;
+use crate::cred_vault::{
+    CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT, CRED_S2, cred_ai_provider_key,
+};
+use crate::live_enrich::EnrichCredentials;
 use crate::research_bridge::build_view_from_research_db;
 use crate::state::{AppState, DispatchEffects};
 use litboard_agent::{ApiDialect, compact_session_with_archive};
+use litboard_integrations::JournalRankProvider;
 use litboard_net::{UrlPolicy, validate_url};
 use litboard_ui::AgentAction;
 
@@ -42,6 +46,25 @@ impl AppState {
         if !provider.base_url.trim().is_empty() {
             self.configure_agent_provider(provider.base_url, key, model, dialect);
         }
+    }
+
+    /// 将设置中心落盘的学术检索与期刊分区凭据同步至在线补全和 OA PDF 运行时。
+    pub(crate) fn sync_settings_integrations_to_runtime(&mut self) {
+        let is_easy = self.settings.rank_provider.eq_ignore_ascii_case("easyscholar");
+        let journal_provider = if is_easy {
+            JournalRankProvider::EasyScholar
+        } else {
+            JournalRankProvider::SciGreat
+        };
+        let rank_key_name = if is_easy { CRED_RANK_EASYSCHOLAR } else { CRED_RANK_SCIGREAT };
+        let creds = EnrichCredentials {
+            openalex_email: self.settings.openalex_email.clone(),
+            openalex_api_key: self.credentials.get(CRED_OPENALEX).ok().flatten().unwrap_or_default(),
+            s2_api_key: self.credentials.get(CRED_S2).ok().flatten().unwrap_or_default(),
+            journal_provider,
+            journal_api_key: self.credentials.get(rank_key_name).ok().flatten().unwrap_or_default(),
+        };
+        self.set_enrich_credentials(creds);
     }
 
     /// 分发 AI 助手扩展交互动作（停止、审批、压缩、模型/推理切换与历史批量删除）。

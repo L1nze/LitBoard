@@ -4,6 +4,7 @@
 use crate::dialogs::sync_dialog_flag;
 use crate::governance_dialogs::render_governance_dialogs;
 use crate::governance_extra::render_governance_extra_dialogs;
+use crate::governance_more::render_governance_more_dialogs;
 use crate::integration_dialogs::render_integration_dialogs;
 use crate::integration_state::IntegrationAction;
 use crate::state::{UiAction, UiViewState};
@@ -26,6 +27,7 @@ pub(crate) fn render_tool_dialogs(
     render_integration_dialogs(ui, state, palette, actions);
     render_governance_dialogs(ui, state, palette, actions);
     render_governance_extra_dialogs(ui, state, palette, actions);
+    render_governance_more_dialogs(ui, state, palette, actions);
 }
 
 /// 渲染快速/手动添加文献弹窗（支持 DOI / arXiv / 标题在线检索补全自动回填）。
