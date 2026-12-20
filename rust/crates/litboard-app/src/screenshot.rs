@@ -1,9 +1,10 @@
-//! 离屏渲染 1280×820 视觉自检截图导出器（亮色、暗色与 AI/面板切换视图）。
+//! 离屏渲染 1280×820 视觉自检截图导出器（亮色、暗色、右侧栏收起态与治理弹窗视图）。
 
 use crate::runner::LitBoardApp;
 use cpui::{Context, Offscreen};
 use litboard_ui::{
-    RightPanelTab, ThemePreset, UiAction, install_translations, theme_for_preset,
+    GovAction, QueryCondRow, QueryField, QueryJoin, RightPanelTab, ThemePreset, UiAction,
+    install_translations, theme_for_preset,
 };
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -36,10 +37,33 @@ pub fn export_visual_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String>
     })?;
     written.push(panels_path);
 
+    let collapsed_path = out_dir.join("litboard-ui-right-collapsed.png");
+    render_preset_screenshot(&collapsed_path, ThemePreset::AcademicSlate, |app| {
+        app.state.dispatch(UiAction::ToggleRightSidebar);
+        if let Some(p0) = app.state.view.visible_papers.first().map(|p| p.id.clone()) {
+            app.state.dispatch(UiAction::Governance(GovAction::ToggleCheckPaper(p0)));
+        }
+        if let Some(p1) = app.state.view.visible_papers.get(1).map(|p| p.id.clone()) {
+            app.state.dispatch(UiAction::Governance(GovAction::ToggleCheckPaper(p1)));
+        }
+    })?;
+    written.push(collapsed_path);
+
+    let gov_path = out_dir.join("litboard-ui-governance.png");
+    render_preset_screenshot(&gov_path, ThemePreset::AcademicSlate, |app| {
+        app.state.view.gov.query_rows = vec![
+            QueryCondRow { join: QueryJoin::And, field: QueryField::Year, op: ">=".into(), value: "2024".into() },
+            QueryCondRow { join: QueryJoin::And, field: QueryField::Tag, op: "=".into(), value: "Rust".into() },
+            QueryCondRow { join: QueryJoin::Not, field: QueryField::Missing, op: "=".into(), value: "doi".into() },
+        ];
+        app.state.view.gov.query_builder_open = true;
+    })?;
+    written.push(gov_path);
+
     Ok(written)
 }
 
-/// 在 1280×820 离屏画布渲染两帧（确保图表尺寸稳定）并编码写入 PNG。
+/// 在 1280×820 离屏画布推进动画时间渲染稳态帧并编码写入 PNG。
 fn render_preset_screenshot(
     out_path: &Path,
     preset: ThemePreset,
@@ -49,7 +73,12 @@ fn render_preset_screenshot(
     let mut ctx = Context::new(theme_for_preset(preset));
     let mut app = LitBoardApp::with_synthetic_count(36);
     setup(&mut app);
+    let t0 = std::time::Instant::now();
+    ctx.input.time = Some(t0);
     ctx.frame(&mut target, &mut app);
+    ctx.input.time = Some(t0 + std::time::Duration::from_millis(600));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.time = Some(t0 + std::time::Duration::from_millis(1200));
     ctx.frame(&mut target, &mut app);
     let snap = target.snapshot();
     write_argb_png(out_path, snap.width, snap.height, &snap.pixels)

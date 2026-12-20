@@ -1,5 +1,6 @@
 //! 右侧常驻多面板侧栏（可拖拽调宽）、最右 42px 竖向图标轨与面板 1（文献详情+Markdown 预览）。
 
+use crate::governance_bars::render_related_papers_block;
 use crate::markdown::render_markdown;
 use crate::right_detail_parts::{render_attachments_block, render_inline_edit_form};
 use crate::right_panels_extra::{render_ai_panel, render_annotations_notes_panel};
@@ -29,7 +30,7 @@ pub(crate) fn render_right_panel_body(
         });
 }
 
-/// 渲染最右 42px 竖向图标轨（带激活态柔色底框与悬停/按下微动效）。
+/// 渲染最右 42px 竖向图标轨（顶部右抽屉收起/展开开关 + 分割线 + 三项功能面板入口）。
 pub(crate) fn render_right_icon_rail(
     ui: &mut Ui<'_>,
     state: &UiViewState,
@@ -37,56 +38,47 @@ pub(crate) fn render_right_icon_rail(
     actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
-    ui.column()
-        .w(42)
-        .h_fill()
-        .py(8)
-        .gap(6)
-        .items_center()
-        .bg(palette.rail_bg)
-        .border(1, border)
-        .children(|ui| {
-            let tabs = [
-                (RightPanelTab::Detail, IconName::Info, "文献详情"),
-                (RightPanelTab::AiAssistant, IconName::Sparkle, "AI 助手"),
-                (RightPanelTab::AnnotationsNotes, IconName::PenTool, "批注与笔记"),
-            ];
-            for (tab, icon, label) in tabs {
-                let active = !state.right_sidebar_collapsed && state.right_panel == tab;
-                let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
-                let clicked = ui
-                    .row()
-                    .size(32, 32)
-                    .center()
-                    .rounded(7)
-                    .bg(bg)
-                    .hover(|s| s.bg(palette.surface_2))
-                    .active(|s| s.opacity(0.84))
-                    .children(|ui| {
-                        ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked()
-                    });
-                if clicked {
-                    actions.push(UiAction::SetRightPanel(tab));
-                }
+    ui.column().w(42).h_fill().py(8).gap(6).items_center().bg(palette.rail_bg).border(1, border).children(|ui| {
+        render_right_drawer_toggle(ui, state, palette, actions);
+        ui.row().w(22).h(1).bg(border);
+        let tabs = [
+            (RightPanelTab::Detail, IconName::Info, "文献详情"),
+            (RightPanelTab::AiAssistant, IconName::Sparkle, "AI 助手"),
+            (RightPanelTab::AnnotationsNotes, IconName::PenTool, "批注与笔记"),
+        ];
+        for (tab, icon, label) in tabs {
+            let active = !state.right_sidebar_collapsed && state.right_panel == tab;
+            let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
+            let clicked = ui
+                .row().size(32, 32).center().rounded(7).bg(bg)
+                .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
+                .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked());
+            if clicked {
+                actions.push(UiAction::SetRightPanel(tab));
             }
-            ui.spacer();
-            let toggle_icon = if state.right_sidebar_collapsed {
-                IconName::ChevronLeft
-            } else {
-                IconName::ChevronRight
-            };
-            if ui
-                .button("切换右侧栏")
-                .icon(toggle_icon)
-                .icon_only()
-                .ghost()
-                .small()
-                .tooltip("收起或展开右侧栏")
-                .clicked()
-            {
-                actions.push(UiAction::ToggleRightSidebar);
-            }
-        });
+        }
+    });
+}
+
+/// 渲染最右图标轨顶部的右抽屉样式收起/展开按钮（与左侧栏顶部收起按钮对称呼应）。
+fn render_right_drawer_toggle(
+    ui: &mut Ui<'_>,
+    state: &UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let (icon, tip) = if state.right_sidebar_collapsed {
+        (IconName::PanelRightCollapsed, "展开右侧栏")
+    } else {
+        (IconName::PanelRight, "收起右侧栏")
+    };
+    let clicked = ui
+        .row().size(32, 32).center().rounded(7)
+        .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
+        .children(|ui| ui.button(tip).icon(icon).icon_only().ghost().small().tooltip(tip).clicked());
+    if clicked {
+        actions.push(UiAction::ToggleRightSidebar);
+    }
 }
 
 /// 渲染面板 1：文献详情（查看态与行内编辑态）。
@@ -188,6 +180,7 @@ fn render_detail_readonly(
     }
     render_attachments_block(ui, paper, palette, actions);
     render_tags_and_folders_block(ui, state, paper, palette, actions);
+    render_related_papers_block(ui, state, paper, palette, actions);
     render_abstract_and_notes_block(ui, state, paper, palette);
 }
 
@@ -231,7 +224,8 @@ fn render_tags_and_folders_block(
         ui.text("标签").text_sm().font_semibold().muted();
         ui.flow().w_fill().gap(4).children(|ui| {
             for tag in &paper.tags {
-                let (bg, fg) = tag_tint(tag, None, is_dark);
+                let custom = state.tags.iter().find(|t| t.name == *tag).and_then(|t| t.color_hex);
+                let (bg, fg) = tag_tint(tag, custom, is_dark);
                 ui.row().px(7).py(2).rounded(999).bg(bg).children(|ui| {
                     ui.text(tag).text_sm().text_color(fg);
                 });

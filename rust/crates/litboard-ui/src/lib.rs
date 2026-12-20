@@ -7,6 +7,11 @@ mod center;
 mod center_views;
 mod dialogs;
 mod dialogs_extra;
+mod governance_actions;
+mod governance_bars;
+mod governance_dialogs;
+mod governance_extra;
+pub mod governance_types;
 mod markdown;
 mod markdown_math;
 mod math_parser;
@@ -18,12 +23,19 @@ mod right_panel;
 mod right_panels_extra;
 mod sidebar;
 pub mod state;
+mod state_actions;
+mod state_agent;
 pub mod state_types;
 mod stats;
 pub mod theme;
 mod topbar;
 
 use cpui::{IconName, Ui};
+pub use governance_types::{
+    AuthorGroupView, AuthorVariantItem, BulkEditDraft, DedupeGroupView, DedupePaperItem, GovAction,
+    GovernanceState, IssueItemView, QueryCondRow, QueryField, QueryJoin, RelatedPaperView,
+    build_query_expression,
+};
 pub use state::{PaperRowView, UiAction, UiViewState};
 pub use state_types::{
     AddPaperDraft, AgentAttachmentChipView, AgentMessageView, AgentPanelState,

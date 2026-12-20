@@ -4,6 +4,9 @@
 
 mod actions_library;
 mod actions_tools;
+mod governance_merge;
+mod governance_ops;
+pub mod governance_scan;
 pub mod projection;
 pub mod runner;
 pub mod screenshot;

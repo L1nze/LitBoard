@@ -1,7 +1,9 @@
 //! 顶部紧凑工具栏（44px，静谧无框工艺，仅「添加」为实心主按钮）与 Zotero 式 30px 标签条。
 //! 严格对齐 Electron 发布版 `index.html` 与 `css/style.css` 的布局与文案节奏。
 
+use crate::governance_types::GovAction;
 use crate::state::{UiAction, UiViewState};
+use crate::state_types::ExportFormat;
 use crate::theme::UiPalette;
 use cpui::{Color, CursorIcon, IconName, Ui};
 
@@ -70,7 +72,7 @@ fn render_primary_actions(
     }
 }
 
-/// 渲染顶栏右侧工具簇（撤销/重做/导出 | 同步/主题/设置 | 更多）。
+/// 渲染顶栏右侧工具簇（撤销/重做/通知中心/导出与治理菜单 | 同步/主题/设置 | 更多）。
 fn render_right_controls(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -82,10 +84,12 @@ fn render_right_controls(
     if ui.button("重做").icon(IconName::Redo).icon_only().ghost().small().disabled(!state.can_redo).tooltip("重做 (Ctrl+Y)").clicked() {
         actions.push(UiAction::Redo);
     }
-    if ui.button("导出").icon(IconName::Upload).ghost().small().tooltip("导出 BibTeX / RIS / CSL-JSON / JSON").clicked() {
-        state.export_dialog_open = true;
-        actions.push(UiAction::SelectExportFormat(state.export_format));
+    let issue_n = state.gov.issues.len();
+    let bell_tip = if issue_n == 0 { "通知中心（暂无错误或警告）".into() } else { format!("通知中心（{issue_n} 条最近记录）") };
+    if ui.button("通知").icon(IconName::Bell).icon_only().ghost().small().tooltip(bell_tip).clicked() {
+        state.gov.issues_open = true;
     }
+    render_export_and_gov_menu(ui, state, actions);
     ui.vertical_separator();
     if ui.button("同步").icon(IconName::Sync).icon_only().ghost().small().tooltip(&state.sync_status).clicked() {
         actions.push(UiAction::TriggerSyncCheck);
@@ -99,6 +103,39 @@ fn render_right_controls(
         actions.push(UiAction::OpenSettings);
     }
     ui.vertical_separator();
+    render_more_menu(ui, state, actions);
+}
+
+/// 渲染导出与文献库治理下拉菜单（BibTeX/RIS/CSV/JSON 导出 + 查重/作者合并/标签管理）。
+fn render_export_and_gov_menu(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+    let export_btn = ui.button("导出").icon(IconName::Upload).ghost().small().tooltip("导出数据与文献库治理工具").response();
+    ui.key("topbar-export-menu", |ui| {
+        ui.dropdown_menu(&export_btn).children(|ui| {
+            if ui.menu_item("导出 BibTeX / RIS / JSON…").icon(IconName::Upload).clicked() {
+                state.export_dialog_open = true;
+                actions.push(UiAction::SelectExportFormat(state.export_format));
+            }
+            if ui.menu_item("导出 CSV（Excel 兼容）…").icon(IconName::Table).clicked() {
+                state.export_dialog_open = true;
+                state.export_format = ExportFormat::Csv;
+                actions.push(UiAction::SelectExportFormat(ExportFormat::Csv));
+            }
+            ui.menu_separator();
+            if ui.menu_item("库内查重与合并…").icon(IconName::GitMerge).clicked() {
+                actions.push(UiAction::Governance(GovAction::OpenDedupe));
+            }
+            if ui.menu_item("作者合并…").icon(IconName::Users).clicked() {
+                actions.push(UiAction::Governance(GovAction::OpenAuthorMerge));
+            }
+            if ui.menu_item("标签管理…").icon(IconName::Tag).clicked() {
+                actions.push(UiAction::Governance(GovAction::OpenTagManager));
+            }
+        });
+    });
+}
+
+/// 渲染顶栏最右「更多」菜单（粘贴 BibTeX / 导入文件夹 / 快捷键 / 示例数据）。
+fn render_more_menu(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
     let more_btn = ui.button("更多").icon(IconName::More).icon_only().ghost().small().tooltip("更多操作").response();
     ui.key("topbar-more-menu", |ui| {
         ui.dropdown_menu(&more_btn).children(|ui| {
@@ -107,6 +144,9 @@ fn render_right_controls(
             }
             if ui.menu_item("导入文件夹…").icon(IconName::FolderPlus).clicked() {
                 actions.push(UiAction::RequestImportFolderDialog);
+            }
+            if ui.menu_item("键盘快捷键").icon(IconName::Keyboard).clicked() {
+                state.gov.shortcuts_open = true;
             }
             ui.menu_separator();
             if ui.menu_item("载入示例数据").icon(IconName::Sparkle).clicked() {

@@ -5,6 +5,8 @@ use crate::center_views::{
     handle_table_keyboard, render_empty_state, render_entity_hits_body, render_row_context_menu,
     render_table_footer,
 };
+use crate::governance_bars::render_bulk_action_bar;
+use crate::governance_types::GovAction;
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::{LibraryScope, ResultViewMode, StatusFilter};
 use crate::theme::{UiPalette, rank_chip_colors};
@@ -31,8 +33,18 @@ pub(crate) fn render_filter_bar(
         if state.search_query != prev {
             actions.push(UiAction::SearchChanged(state.search_query.clone()));
         }
+        if ui.button("条件").icon(IconName::Filter).ghost().small().tooltip("可视化查询构建器").clicked() {
+            state.gov.query_builder_open = true;
+        }
         if ui.button("语法").icon(IconName::Help).icon_only().ghost().small().tooltip("检索语法速查").clicked() {
             state.search_help_open = true;
+        }
+        if ui.button("快捷键").icon(IconName::Keyboard).icon_only().ghost().small().tooltip("键盘快捷键速查 (?)").clicked() {
+            state.gov.shortcuts_open = true;
+        }
+        let all_checked = !state.visible_papers.is_empty() && state.gov.checked_ids.len() >= state.visible_papers.len();
+        if ui.button("全选").icon(IconName::SquareCheck).icon_only().ghost().small().tooltip(if all_checked { "清空选择" } else { "全选当前筛选文献" }).clicked() {
+            actions.push(UiAction::Governance(if all_checked { GovAction::ClearChecked } else { GovAction::SelectAllVisible }));
         }
         render_fulltext_toggle(ui, state, palette, actions);
         render_status_and_view_segs(ui, state, actions);
@@ -106,7 +118,7 @@ pub(crate) fn render_table_card(
         .border(1, border)
         .overflow_hidden()
         .children(|ui| {
-            render_context_action_bar(ui, state, palette, actions);
+            render_bulk_action_bar(ui, state, palette, actions);
             match state.result_view {
                 ResultViewMode::Papers => render_papers_body(ui, state, palette, actions),
                 _ => render_entity_hits_body(ui, state, palette, actions),
@@ -115,39 +127,7 @@ pub(crate) fn render_table_card(
         });
 }
 
-/// 仅在回收站视图渲染恢复/彻底删除栏；常态选中单篇不插入或覆盖表头上方区域。
-fn render_context_action_bar(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    if state.scope != LibraryScope::Trash {
-        return;
-    }
-    let Some(paper) = state.selected_paper().cloned() else { return };
-    let border = ui.theme().border;
-    ui.row()
-        .w_fill()
-        .px(10)
-        .py(5)
-        .gap(6)
-        .items_center()
-        .bg(palette.surface_2)
-        .border(1, border)
-        .children(|ui| {
-            ui.text(format_args!("回收站已选：{}", truncate_inline(&paper.title, 28))).text_sm().font_medium();
-            ui.spacer();
-            if ui.button("恢复").icon(IconName::Undo).primary().small().clicked() {
-                actions.push(UiAction::RestorePaper(paper.id.clone()));
-            }
-            if ui.button("彻底删除").icon(IconName::Trash).danger().small().clicked() {
-                actions.push(UiAction::PurgePaper(paper.id));
-            }
-        });
-}
-
-/// 渲染虚拟化可排序可调列宽的文献表格（每行支持拖拽到文件夹与右键上下文菜单）。
+/// 渲染虚拟化可排序可调列宽的文献表格（支持多选勾选、拖拽归类与右键上下文菜单）。
 fn render_papers_body(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -158,9 +138,11 @@ fn render_papers_body(
         render_empty_state(ui, state, palette, actions);
         return;
     }
-    handle_table_keyboard(ui, state, actions);
+    if !state.gov.any_dialog_open() {
+        handle_table_keyboard(ui, state, actions);
+    }
     let columns = [
-        TableColumn::new("PDF").w(38).align(Align::Center),
+        TableColumn::new("PDF").w(50).align(Align::Center),
         TableColumn::new("标题").w_fill().sortable().resizable(),
         TableColumn::new("状态").w(54).sortable(),
         TableColumn::new("作者").w(96).sortable().resizable(),
@@ -172,6 +154,7 @@ fn render_papers_body(
     let prev_row = state.selected_row;
     let in_trash = state.scope == LibraryScope::Trash;
     let is_dark = state.theme_preset.is_dark();
+    let checked_ids = state.gov.checked_ids.clone();
     let resp = ui
         .table(&columns, state.visible_papers.len())
         .row_height(30)
@@ -182,7 +165,8 @@ fn render_papers_body(
             let paper = &state.visible_papers[idx];
             let row_resp = row.response();
             let is_alt = idx % 2 == 1 && prev_row != Some(idx);
-            render_table_row(row, paper, palette, &row_resp, (is_alt, in_trash, is_dark), actions);
+            let checked = checked_ids.contains(&paper.id);
+            render_table_row(row, paper, palette, &row_resp, (is_alt, in_trash, is_dark, checked), actions);
         });
     if state.selected_row != prev_row {
         state.detail_editing = false;
@@ -195,21 +179,24 @@ fn render_papers_body(
     }
 }
 
-/// 填充单行 8 列文献矩阵单元格（对齐发布版 30px 紧凑斑马纹、图标状态与语义分区）。
+/// 填充单行 8 列文献矩阵单元格（首格集成多选勾选与 PDF 状态，保持 8 列排序索引不变）。
 fn render_table_row(
     row: &mut cpui::TableRow<'_, '_>,
     p: &PaperRowView,
     palette: &UiPalette,
     row_resp: &cpui::Response,
-    flags: (bool, bool, bool),
+    flags: (bool, bool, bool, bool),
     actions: &mut Vec<UiAction>,
 ) {
-    let (is_alt, in_trash, is_dark) = flags;
+    let (is_alt, in_trash, is_dark, mut checked) = flags;
     let stripe_w = row_resp.rect().w.max(960.0);
     row.cell(|ui| {
-        ui.row().w_fill().h(30).center().children(|ui| {
+        ui.row().w_fill().h(30).gap(0).center().children(|ui| {
             if is_alt {
                 ui.column().absolute().left(-12).top(0).w(stripe_w).h(30).bg(palette.row_alt);
+            }
+            if ui.checkbox(&mut checked, "").changed() {
+                actions.push(UiAction::Governance(GovAction::ToggleCheckPaper(p.id.clone())));
             }
             render_pdf_badge(ui, p, palette);
         });
@@ -267,11 +254,4 @@ fn render_rating_stars(ui: &mut Ui<'_>, rating: u8, palette: &UiPalette) {
     let stars = format!("{}{}", "★".repeat(filled), "☆".repeat(5 - filled));
     let color = if filled > 0 { palette.amber_text } else { ui.theme().muted_foreground };
     ui.text(stars).text_sm().text_color(color);
-}
-
-/// 截断行内标题摘要避免撑宽操作栏。
-fn truncate_inline(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() { format!("{head}…") } else { head }
 }

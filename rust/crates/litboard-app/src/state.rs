@@ -1,30 +1,23 @@
 //! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
 
+use crate::governance_scan::project_related_views;
 use crate::projection::{
     FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
     project_paper_notes, project_tags,
 };
-use crate::state_init::{default_view_state, empty_workspace};
-use crate::synthetic::build_synthetic_workspace;
-use crate::tools_bridge::{
-    LoadedReaderDoc, build_citation_previews, init_fulltext_store, run_fulltext_search,
-    sync_agent_panel,
-};
+use crate::tools_bridge::{LoadedReaderDoc, build_citation_previews, run_fulltext_search};
 use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
 use litboard_platform::{
-    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore,
-    OfflineUpdateService, UpdateStatus, WindowLifecycleState,
+    ClipboardAction, DialogRequest, MemoryCredentialStore, OfflineUpdateService, UpdateStatus,
+    WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
 use litboard_search::FulltextStore;
 use litboard_types::{PaperId, RequestId};
-use litboard_ui::{
-    StatusFilter, ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState,
-};
+use litboard_ui::{StatusFilter, ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
@@ -58,7 +51,7 @@ pub struct AppState {
     /// 合成模式重做栈。
     pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
     /// 全文检索引擎（`litboard-search`）。
-    fulltext: Option<FulltextStore>,
+    pub(crate) fulltext: Option<FulltextStore>,
     /// AI 会话磁盘存储（`litboard-agent`）。
     pub(crate) agent_store: SessionStore,
     /// 当前 AI 权限模式。
@@ -78,60 +71,12 @@ pub struct AppState {
     /// 当前更新状态。
     pub update_status: UpdateStatus,
     /// 递增序号。
-    next_request_seq: u64,
+    pub(crate) next_request_seq: u64,
     /// 已分发命令历史。
     pub command_log: Vec<CommandEnvelope>,
 }
 
 impl AppState {
-    /// 打开真实本地配置目录与 SQLite 文献库目录初始化应用状态。
-    pub fn open_library(config_dir: &Path, library_dir: &Path) -> Result<Self, String> {
-        let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
-        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace());
-        let agent_store = SessionStore::at_workspace_root(config_dir);
-        let credentials = MemoryCredentialStore::new();
-        let mut view = default_view_state(credentials.backend_name());
-        view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
-        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view);
-        state.rebuild_projection();
-        Ok(state)
-    }
-
-    /// 使用指定数量合成文献初始化应用状态（50k 大库基准跳过全文本建索引以保毫秒级启动）。
-    pub fn with_synthetic_count(count: usize) -> Self {
-        let credentials = MemoryCredentialStore::new();
-        let ws = build_synthetic_workspace(count);
-        let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten();
-        let agent_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}", std::process::id()));
-        let agent_store = SessionStore::at_workspace_root(&agent_root);
-        let mut view = default_view_state(credentials.backend_name());
-        if count <= 500 {
-            view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
-        }
-        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view);
-        state.rebuild_projection();
-        state
-    }
-
-    /// 组装内部字段的统一构造器。
-    fn new_inner(
-        library: Option<WorkspaceService>,
-        memory_ws: WorkspaceSnapshot,
-        fulltext: Option<FulltextStore>,
-        agent_store: SessionStore,
-        credentials: MemoryCredentialStore,
-        view: UiViewState,
-    ) -> Self {
-        Self {
-            library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
-            fulltext, agent_store, permission_mode: PermissionMode::Auto,
-            pending_agent_files: Vec::new(), open_docs: HashMap::new(),
-            view, lifecycle: WindowLifecycleState::default(), credentials,
-            update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
-            next_request_seq: 1, command_log: Vec::new(),
-        }
-    }
-
     /// 返回当前生效工作区快照只读引用。
     pub(crate) fn workspace_ref(&self) -> &WorkspaceSnapshot {
         self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace)
@@ -155,7 +100,12 @@ impl AppState {
     pub fn dispatch(&mut self, action: UiAction) -> DispatchEffects {
         let mut fx = DispatchEffects::default();
         match action {
-            UiAction::SelectScope(s) => { self.view.scope = s; self.view.selected_folder = None; self.rebuild_projection(); }
+            UiAction::SelectScope(s) => {
+                self.view.scope = s;
+                self.view.selected_folder = None;
+                self.view.gov.checked_ids.clear();
+                self.rebuild_projection();
+            }
             UiAction::SetStatusFilter(s) => { self.view.status_filter = s; self.rebuild_projection(); }
             UiAction::SetResultView(v) => { self.view.result_view = v; self.rebuild_projection(); }
             UiAction::SelectFolder(f) => { self.view.selected_folder = f; self.rebuild_projection(); }
@@ -226,6 +176,7 @@ impl AppState {
             UiAction::AttachAgentPaths(paths) => self.attach_agent_paths(&paths, fx),
             UiAction::RemovePendingAgentAttachment(idx) => self.remove_pending_agent_attachment(idx),
             UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
+            UiAction::Governance(act) => self.dispatch_governance(act, fx),
             UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}
@@ -321,20 +272,24 @@ impl AppState {
         Some(ids)
     }
 
-    /// 刷新当前选中文献关联的独立笔记与四类引文预览。
+    /// 刷新当前选中文献关联的独立笔记、相关文献互链与四类引文预览。
     pub(crate) fn sync_selected_paper_extras(&mut self) {
-        let Some(pid) = self.view.selected_paper().map(|p| p.id.clone()) else {
-            self.view.selected_paper_notes.clear();
-            self.view.citation_previews.clear();
-            return;
-        };
-        let (notes, cites) = {
+        let selected_id = self.view.selected_paper().map(|p| p.id.clone());
+        let (notes, cites, related, all_refs) = {
             let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let notes = project_paper_notes(ws, pid.as_str());
-            let cites = ws.papers.iter().find(|p| p.id == pid).map(build_citation_previews).unwrap_or_default();
-            (notes, cites)
+            let (related, all_refs) = project_related_views(ws, selected_id.as_ref());
+            let (notes, cites) = match selected_id.as_ref() {
+                Some(pid) => (
+                    project_paper_notes(ws, pid.as_str()),
+                    ws.papers.iter().find(|p| &p.id == pid).map(build_citation_previews).unwrap_or_default(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            (notes, cites, related, all_refs)
         };
         self.view.selected_paper_notes = notes;
         self.view.citation_previews = cites;
+        self.view.gov.selected_related = related;
+        self.view.gov.all_active_refs = all_refs;
     }
 }

@@ -10,6 +10,7 @@ license.workspace = true
 cpui.workspace = true
 litboard-agent = { path = "../litboard-agent" }
 litboard-citation = { path = "../litboard-citation" }
+litboard-core = { path = "../litboard-core" }
 litboard-import = { path = "../litboard-import" }
 litboard-library = { path = "../litboard-library" }
 litboard-model = { path = "../litboard-model" }

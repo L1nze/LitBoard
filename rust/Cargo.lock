@@ -1419,6 +1419,7 @@ dependencies = [
  "cpui",
  "litboard-agent",
  "litboard-citation",
+ "litboard-core",
  "litboard-import",
  "litboard-library",
  "litboard-model",

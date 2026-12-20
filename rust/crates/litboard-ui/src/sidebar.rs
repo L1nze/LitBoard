@@ -1,6 +1,7 @@
 //! 左侧文献库导航栏（可拖拽分栏、收起/展开）：顶层导航、文件夹拖放归类、右键菜单与标签胶囊。
 
 use crate::DragPaper;
+use crate::governance_types::GovAction;
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::{FolderItemView, LibraryScope};
 use crate::theme::{UiPalette, tag_tint};
@@ -247,7 +248,7 @@ fn render_new_folder_form(
     });
 }
 
-/// 渲染底部可折叠「常用标签」色彩胶囊区（带悬停边框与点击动效）。
+/// 渲染底部可折叠「常用标签」色彩胶囊区（右侧提供标签管理弹窗入口）。
 fn render_tags_section(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -261,6 +262,9 @@ fn render_tags_section(
         }
         ui.spacer();
         ui.text(format_args!("{}", state.tags.len())).text_sm().muted().tabular_nums(true);
+        if ui.button("管理").icon(IconName::Tag).icon_only().ghost().small().tooltip("标签管理：重命名/合并/改色").clicked() {
+            actions.push(UiAction::Governance(GovAction::OpenTagManager));
+        }
     });
     if state.tags_collapsed {
         return;
@@ -274,26 +278,14 @@ fn render_tags_section(
                 let border = if active { fg } else { Color::hex(0).alpha(0.0) };
                 let chip_bg = if active { palette.accent_soft } else { bg };
                 let (_, resp) = ui
-                    .row()
-                    .px(7)
-                    .py(3)
-                    .gap(4)
-                    .items_center()
-                    .rounded(999)
-                    .bg(chip_bg)
-                    .border(1, border)
-                    .hover(|s| s.border(1, fg))
-                    .active(|s| s.opacity(0.8))
+                    .row().px(7).py(3).gap(4).items_center().rounded(999).bg(chip_bg).border(1, border)
+                    .hover(|s| s.border(1, fg)).active(|s| s.opacity(0.8))
                     .children_with_response(|ui| {
                         ui.text(&tag.name).text_sm().text_color(fg).font_medium();
                         ui.text(tag.count).text_sm().muted().tabular_nums(true);
                     });
-                if resp.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                if resp.clicked() {
-                    actions.push(UiAction::ToggleTagFilter(tag.name.clone()));
-                }
+                if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                if resp.clicked() { actions.push(UiAction::ToggleTagFilter(tag.name.clone())); }
             }
         });
     });

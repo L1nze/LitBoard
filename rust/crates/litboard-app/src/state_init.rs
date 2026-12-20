@@ -1,13 +1,23 @@
-//! 应用视图初始状态构造与合成模式撤销/持久化辅助函数。
+//! 应用状态构造器、初始视图投影与合成模式撤销/持久化辅助函数。
 
 use crate::state::AppState;
+use crate::synthetic::build_synthetic_workspace;
+use crate::tools_bridge::{init_fulltext_store, sync_agent_panel};
+use litboard_agent::{PermissionMode, SessionStore};
+use litboard_library::WorkspaceService;
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_paper, normalize_workspace};
-use litboard_platform::DeepLinkTarget;
-use litboard_ui::{
-    AddPaperDraft, EditPaperDraft, ExportFormat, LibraryScope, LibraryStatsView, ResultViewMode,
-    RightPanelTab, StatusFilter, ThemePreset, UiAppearance, UiLanguage, UiViewState,
+use litboard_platform::{
+    CredentialStore, DeepLinkTarget, MemoryCredentialStore, OfflineUpdateService, UpdateStatus,
+    WindowLifecycleState,
 };
-use std::collections::BTreeSet;
+use litboard_search::FulltextStore;
+use litboard_ui::{
+    AddPaperDraft, EditPaperDraft, ExportFormat, GovernanceState, LibraryScope, LibraryStatsView,
+    ResultViewMode, RightPanelTab, StatusFilter, ThemePreset, UiAppearance, UiLanguage,
+    UiViewState,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 /// 构造空领域工作区快照。
 pub(crate) fn empty_workspace() -> WorkspaceSnapshot {
@@ -48,11 +58,59 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         search_help_open: false, bridge_dialog_open: false, close_confirm_open: false,
         theme_preset: ThemePreset::AcademicSlate, appearance: UiAppearance::Light, language: UiLanguage::ZhCn,
         credential_backend: credential_backend.to_owned(), update_status_text: "v0.2.0-rust".to_owned(),
-        status_banner: None, dirty: false,
+        status_banner: None, gov: GovernanceState::default(), dirty: false,
     }
 }
 
 impl AppState {
+    /// 打开真实本地配置目录与 SQLite 文献库目录初始化应用状态。
+    pub fn open_library(config_dir: &Path, library_dir: &Path) -> Result<Self, String> {
+        let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
+        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace());
+        let agent_store = SessionStore::at_workspace_root(config_dir);
+        let credentials = MemoryCredentialStore::new();
+        let mut view = default_view_state(credentials.backend_name());
+        view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
+        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view);
+        state.rebuild_projection();
+        Ok(state)
+    }
+
+    /// 使用指定数量合成文献初始化应用状态（50k 大库基准跳过全文本建索引以保毫秒级启动）。
+    pub fn with_synthetic_count(count: usize) -> Self {
+        let credentials = MemoryCredentialStore::new();
+        let ws = build_synthetic_workspace(count);
+        let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten();
+        let agent_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}", std::process::id()));
+        let agent_store = SessionStore::at_workspace_root(&agent_root);
+        let mut view = default_view_state(credentials.backend_name());
+        if count <= 500 {
+            view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
+        }
+        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view);
+        state.rebuild_projection();
+        state
+    }
+
+    /// 组装内部字段的统一构造器。
+    fn new_inner(
+        library: Option<WorkspaceService>,
+        memory_ws: WorkspaceSnapshot,
+        fulltext: Option<FulltextStore>,
+        agent_store: SessionStore,
+        credentials: MemoryCredentialStore,
+        view: UiViewState,
+    ) -> Self {
+        Self {
+            library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
+            fulltext, agent_store, permission_mode: PermissionMode::Auto,
+            pending_agent_files: Vec::new(), open_docs: HashMap::new(),
+            view, lifecycle: WindowLifecycleState::default(), credentials,
+            update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
+            next_request_seq: 1, command_log: Vec::new(),
+        }
+    }
+
     /// 将文献更新写入真实库或内存快照并刷新视图。
     pub(crate) fn upsert_paper_and_persist(&mut self, paper: PaperSnapshot) {
         if let Some(svc) = &mut self.library {
