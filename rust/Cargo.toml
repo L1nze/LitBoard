@@ -3,6 +3,27 @@ resolver = "3"
 members = [
   "crates/litboard-types",
   "crates/litboard-protocol",
+  "crates/litboard-model",
+  "crates/litboard-core",
+  "crates/litboard-query",
+  "crates/litboard-citation",
+  "crates/litboard-db",
+  "crates/litboard-assets",
+  "crates/litboard-import",
+  "crates/litboard-library",
+  "crates/litboard-reader-core",
+  "crates/litboard-pdf-sys",
+  "crates/litboard-reader-pdf",
+  "crates/litboard-reader-epub",
+  "crates/litboard-ocr",
+  "crates/litboard-search",
+  "crates/litboard-net",
+  "crates/litboard-research",
+  "crates/litboard-agent",
+  "crates/litboard-sync",
+  "crates/litboard-integrations",
+  "crates/litboard-mcp",
+  "crates/litboard-bridge",
   "crates/litboard-platform",
   "crates/litboard-ui",
   "crates/litboard-app",
@@ -16,10 +37,21 @@ publish = false
 license = "MIT"
 
 [workspace.dependencies]
+base64 = "0.22"
 cpui = { version = "0.4.1", features = ["i18n"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+miniz_oxide = "0.9"
+png = "0.18"
+quick-xml = "0.42"
+regex = "1"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

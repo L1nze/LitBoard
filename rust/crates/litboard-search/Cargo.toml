@@ -1,0 +1,23 @@
+[package]
+name = "litboard-search"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2.workspace = true
+litboard-ocr = { path = "../litboard-ocr" }
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+litboard-types = { path = "../litboard-types" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

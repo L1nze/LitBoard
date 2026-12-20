@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 cpui.workspace = true
+litboard-library = { path = "../litboard-library" }
+litboard-model = { path = "../litboard-model" }
 litboard-platform = { path = "../litboard-platform" }
 litboard-protocol = { path = "../litboard-protocol" }
 litboard-types = { path = "../litboard-types" }

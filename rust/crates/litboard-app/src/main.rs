@@ -36,12 +36,21 @@ fn run_desktop(args: &[String]) -> Result<(), String> {
         AcquireOutcome::ForwardedToPrimary => return Ok(()),
     };
     install_translations();
-    let mut app = LitBoardApp::with_synthetic_count(36).with_second_instance_bridge(rx, waker_slot);
+    let base_app = match parse_flag_value(args, "--library-dir") {
+        Some(dir) => LitBoardApp::open_library(std::path::Path::new(&dir), std::path::Path::new(&dir))?,
+        None => LitBoardApp::with_synthetic_count(36),
+    };
+    let mut app = base_app.with_second_instance_bridge(rx, waker_slot);
     for target in args.iter().filter_map(|a| parse_litboard_url(a)) {
         app.state.apply_deep_link(&target);
     }
     let options = LitBoardApp::window_options(&WindowConfig::default());
     cpui::run(options, app).map_err(|e| format!("{e:?}"))
+}
+
+/// 读取命令行 `--flag <value>` 对应参数值。
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn main() -> ExitCode {

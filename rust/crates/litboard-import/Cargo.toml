@@ -1,0 +1,19 @@
+[package]
+name = "litboard-import"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+litboard-assets = { path = "../litboard-assets" }
+litboard-citation = { path = "../litboard-citation" }
+litboard-core = { path = "../litboard-core" }
+litboard-model = { path = "../litboard-model" }
+litboard-types = { path = "../litboard-types" }
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

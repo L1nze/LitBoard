@@ -1,7 +1,9 @@
 //! `litboard-app` 应用状态、命令总线与过滤排序投影。
 
+use crate::projection::{project_from_service, project_paper_row};
 use crate::synthetic::{build_synthetic_folders, build_synthetic_papers};
 use cpui::Sort;
+use litboard_library::WorkspaceService;
 use litboard_platform::{
     ClipboardAction, CredentialStore, DeepLinkTarget, DialogRequest, MemoryCredentialStore,
     OfflineUpdateService, UpdateService, UpdateStatus, WindowLifecycleState,
@@ -10,6 +12,8 @@ use litboard_protocol::{CommandEnvelope, JsonPayload};
 use litboard_types::{PaperId, RequestId};
 use litboard_ui::{LibraryScope, PaperRowView, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
@@ -28,9 +32,11 @@ pub struct DispatchEffects {
     pub should_quit: bool,
 }
 
-/// 组合根持有的完整应用状态。
+/// 组合根持有的完整应用状态（支持合成演示模式或真实 SQLite `WorkspaceService`）。
 pub struct AppState {
-    /// 全量合成文献数据（阶段 2 切换为 `litboard-library`）。
+    /// 可选真实文献库服务（阶段 2 起用于正式读写持久化）。
+    library: Option<WorkspaceService>,
+    /// 内存全量文献投影行。
     all_papers: Vec<PaperRowView>,
     /// 投射给 `litboard-ui` 的纯视图状态。
     pub view: UiViewState,
@@ -49,11 +55,29 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 打开真实本地配置目录与 SQLite 文献库目录初始化应用状态。
+    pub fn open_library(config_dir: &Path, library_dir: &Path) -> Result<Self, String> {
+        let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
+        let (all_papers, folders) = project_from_service(&svc);
+        let credentials = MemoryCredentialStore::new();
+        let mut view = default_view_state(all_papers.len(), credentials.backend_name());
+        view.folders = folders;
+        view.update_status_text = "v0.1.0-stage2".to_owned();
+        let mut state = Self {
+            library: Some(svc), all_papers, view, lifecycle: WindowLifecycleState::default(),
+            credentials, update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
+            next_request_seq: 1, command_log: Vec::new(),
+        };
+        state.rebuild_projection();
+        Ok(state)
+    }
+
     /// 使用指定数量合成文献初始化应用状态。
     pub fn with_synthetic_count(count: usize) -> Self {
         let credentials = MemoryCredentialStore::new();
         let view = default_view_state(count, credentials.backend_name());
         let mut state = Self {
+            library: None,
             all_papers: build_synthetic_papers(count),
             view,
             lifecycle: WindowLifecycleState::default(),
@@ -134,12 +158,21 @@ impl AppState {
         fx.toast = Some(self.view.update_status_text.clone());
     }
 
-    /// 从合成列表删除文献并标记未保存脏状态。
+    /// 删除文献：真实库模式走软删除并增量落盘，合成模式标脏供退出保护测试。
     fn delete_paper(&mut self, id: &PaperId, fx: &mut DispatchEffects) {
         self.record_command("library:delete-paper", id.as_str());
-        self.all_papers.retain(|p| &p.id != id);
-        self.lifecycle.dirty = true;
-        self.view.dirty = true;
+        if let Some(svc) = &mut self.library {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_millis() as i64);
+            svc.soft_delete_paper(id.as_str(), now);
+            let _ = svc.save_incremental();
+            let (papers, folders) = project_from_service(svc);
+            self.all_papers = papers;
+            self.view.folders = folders;
+        } else {
+            self.all_papers.retain(|p| &p.id != id);
+            self.lifecycle.dirty = true;
+            self.view.dirty = true;
+        }
         self.rebuild_projection();
         fx.toast = Some(format!("Deleted {}", id.as_str()));
     }
@@ -164,17 +197,20 @@ impl AppState {
         }
     }
 
-    /// 按范围、目录、搜索词与排序条件重建可见文献列表。
+    /// 按范围、目录、查询 AST / 搜索词与排序条件重建可见文献列表。
     pub fn rebuild_projection(&mut self) {
-        let query = self.view.search_query.trim().to_lowercase();
+        let query = self.view.search_query.trim();
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
-        let mut rows: Vec<PaperRowView> = self
-            .all_papers
-            .iter()
+        let base_rows: Vec<PaperRowView> = if let Some(svc) = &self.library && !query.is_empty() {
+            svc.search(query).into_iter().map(project_paper_row).collect()
+        } else {
+            let q_lower = query.to_lowercase();
+            self.all_papers.iter().filter(|p| matches_query(p, &q_lower)).cloned().collect()
+        };
+        let mut rows: Vec<PaperRowView> = base_rows
+            .into_iter()
             .filter(|p| matches_scope(p, self.view.scope))
             .filter(|p| self.view.selected_folder.as_ref().is_none_or(|f| p.folder_ids.contains(f)))
-            .filter(|p| matches_query(p, &query))
-            .cloned()
             .collect();
         if let Some(sort) = self.view.table_sort {
             apply_sort(&mut rows, sort);

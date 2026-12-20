@@ -1,0 +1,42 @@
+//! LitBoard 引文解析、导出与参考文献格式化（BibTeX / RIS / CSL-JSON / GB/T 7714）。
+
+#![forbid(unsafe_code)]
+
+pub mod bibtex;
+pub mod csl;
+pub mod ris;
+
+pub use bibtex::{export_bibtex, parse_bibtex};
+pub use csl::{JsonImportPayload, export_csl_json, format_gbt7714, parse_json_import};
+pub use ris::{export_ris, parse_ris};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bibtex_ris_and_csl_round_trip() {
+        let bib = r#"@article{smith2025, title = {Rust Craft}, author = {Smith, Alice and Chen, Wei}, journal = {JSC}, year = {2025}, pages = {10-20}, doi = {10.1000/a}}"#;
+        let parsed = parse_bibtex(bib);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].authors.len(), 2);
+        assert!(format_gbt7714(&parsed[0]).contains("[J]. JSC, 2025: 10-20."));
+        assert!(!format_gbt7714(&parsed[0]).contains("10.1000/a"));
+
+        let ris = export_ris(&parsed);
+        assert_eq!(parse_ris(&ris)[0].title, "Rust Craft");
+
+        let csl = export_csl_json(&parsed);
+        match parse_json_import(&csl).expect("csl") {
+            JsonImportPayload::AppendPapers(list) => assert_eq!(list[0].title, "Rust Craft"),
+            JsonImportPayload::ReplaceWorkspace(_) => panic!("CSL array must append, not replace"),
+        }
+
+        // UTF-8 中文续行与无尾空格 ER  - 不得 panic 且正确切分记录
+        let utf8_ris = "TY  - JOUR\nTI  - 第一篇\n中文续行测试\nER  -\nTY  - CONF\nTI  - 第二篇\nER  - ";
+        let items = parse_ris(utf8_ris);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "第一篇");
+        assert_eq!(items[1].title, "第二篇");
+    }
+}

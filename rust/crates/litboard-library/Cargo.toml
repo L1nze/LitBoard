@@ -1,0 +1,20 @@
+[package]
+name = "litboard-library"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+litboard-assets = { path = "../litboard-assets" }
+litboard-core = { path = "../litboard-core" }
+litboard-db = { path = "../litboard-db" }
+litboard-import = { path = "../litboard-import" }
+litboard-model = { path = "../litboard-model" }
+litboard-query = { path = "../litboard-query" }
+litboard-types = { path = "../litboard-types" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

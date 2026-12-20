@@ -1,0 +1,19 @@
+[package]
+name = "litboard-ocr"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+litboard-reader-core = { path = "../litboard-reader-core" }
+litboard-types = { path = "../litboard-types" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

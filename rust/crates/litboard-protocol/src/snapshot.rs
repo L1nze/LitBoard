@@ -14,16 +14,22 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceSnapshot {
     /// 文献列表（含墓碑条目）。
+    #[serde(default)]
     pub papers: Vec<PaperSnapshot>,
     /// 顶层独立笔记列表（含墓碑条目）。
+    #[serde(default)]
     pub notes: Vec<NoteSnapshot>,
     /// 文件夹列表（含墓碑条目）。
+    #[serde(default)]
     pub folders: Vec<FolderSnapshot>,
     /// 智能检索列表（含墓碑条目）。
+    #[serde(default)]
     pub saved_searches: Vec<SavedSearchSnapshot>,
     /// 有效标签颜色映射。
+    #[serde(default)]
     pub tag_colors: BTreeMap<String, String>,
     /// 标签颜色完整记录（含墓碑）。
+    #[serde(default)]
     pub tag_color_records: Vec<TagColorRecordSnapshot>,
 }
 

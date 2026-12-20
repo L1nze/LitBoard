@@ -28,6 +28,15 @@ impl LitBoardApp {
         Self { state: AppState::with_synthetic_count(count), second_instance_rx: None, waker_slot: None }
     }
 
+    /// 以真实本地配置与 SQLite 目录创建应用实例。
+    pub fn open_library(config_dir: &std::path::Path, library_dir: &std::path::Path) -> Result<Self, String> {
+        Ok(Self {
+            state: AppState::open_library(config_dir, library_dir)?,
+            second_instance_rx: None,
+            waker_slot: None,
+        })
+    }
+
     /// 绑定单实例监听通道与共享唤醒器以在 `update` 中唤醒并应用深链。
     pub fn with_second_instance_bridge(
         mut self,

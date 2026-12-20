@@ -1,0 +1,16 @@
+[package]
+name = "litboard-model"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+litboard-protocol = { path = "../litboard-protocol" }
+litboard-types = { path = "../litboard-types" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "litboard-mcp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+litboard-types = { path = "../litboard-types" }
+litboard-protocol = { path = "../litboard-protocol" }
+miniz_oxide.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
