@@ -16,7 +16,7 @@ pub use search::{PageSearchIndex, build_page_search_index, fold_search_text, run
 pub use text_selection::{PdfSelection, select_fragments, select_in_rect};
 pub use viewport::{BitmapCacheKey, BitmapLru, PdfViewport};
 
-use litboard_pdf_sys::{BuiltinPdfBackend, PdfBackend, PdfSysError, RawOutlineItem};
+use litboard_pdf_sys::{AutoPdfBackend, BackendInfo, PdfBackend, PdfSysError, RawOutlineItem};
 use litboard_reader_core::{
     DocumentSearchHit, OutlineNode, PageBitmap, ReaderAnnotation, ReaderDocument, ReaderError,
     ReaderKind, RenderOptions, SearchOptions, TextGeometry, compute_pixel_ratio,
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
 /// 已打开的 PDF 文档句柄，封装后端实例、内容指纹与位图 LRU 缓存。
-pub struct PdfDocument<B: PdfBackend = BuiltinPdfBackend> {
+pub struct PdfDocument<B: PdfBackend = AutoPdfBackend> {
     backend: Arc<B>,
     doc_id: u64,
     page_count: usize,
@@ -35,10 +35,15 @@ pub struct PdfDocument<B: PdfBackend = BuiltinPdfBackend> {
     bitmap_cache: Mutex<BitmapLru>,
 }
 
-impl PdfDocument<BuiltinPdfBackend> {
-    /// 使用内置纯 Rust 后端打开 PDF 字节流。
+impl PdfDocument<AutoPdfBackend> {
+    /// 使用默认自适应后端打开 PDF 字节流（优先真 PDFium，无 DLL 时优雅降级）。
     pub fn open(bytes: &[u8]) -> Result<Self, ReaderError> {
-        Self::open_with_backend(bytes, Arc::new(BuiltinPdfBackend::new()))
+        Self::open_with_backend(bytes, Arc::new(AutoPdfBackend::new()))
+    }
+
+    /// 若当前因缺少 `pdfium.dll` 降级运行，返回明确中文提示文案。
+    pub fn missing_pdfium_notice(&self) -> Option<&str> {
+        self.backend.missing_pdfium_notice()
     }
 }
 
@@ -59,45 +64,44 @@ impl<B: PdfBackend> PdfDocument<B> {
         })
     }
 
+    /// 返回底层 PDF 引擎元信息（如 `pdfium-render`）。
+    pub fn backend_info(&self) -> BackendInfo { self.backend.backend_info() }
+
     /// 返回 PDF 原始字节的 SHA-256 十六进制指纹。
-    pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
+    pub fn fingerprint(&self) -> &str { &self.fingerprint }
+
+    /// 在指定 0 基页中执行关键词检索并返回 PDF 坐标命中高亮矩形列表。
+    pub fn search_page_rects(&self, page_index: usize, query: &str) -> Result<Vec<[f64; 4]>, ReaderError> {
+        if query.trim().is_empty() { return Ok(Vec::new()); }
+        let geom = self.page_text_geometry(page_index)?;
+        let idx = build_page_search_index(&geom.items);
+        let hits = run_page_search(&idx, query, SearchOptions::default());
+        let mut rects = Vec::new();
+        for hit in hits {
+            rects.extend(select_fragments(&geom, &hit.fragments).pdf_rects);
+        }
+        Ok(rects)
     }
 
     /// 返回指定 0 基页的逻辑视口。
-    pub fn viewport(
-        &self,
-        page_index: usize,
-        scale: f64,
-        rotation: u16,
-    ) -> Result<PdfViewport, ReaderError> {
-        let info = self
-            .backend
-            .page_info(self.doc_id, page_index)
-            .map_err(map_sys_err)?;
+    pub fn viewport(&self, page_index: usize, scale: f64, rotation: u16) -> Result<PdfViewport, ReaderError> {
+        let info = self.backend.page_info(self.doc_id, page_index).map_err(map_sys_err)?;
         Ok(PdfViewport::from_raw(&info, scale, rotation))
     }
 
     /// 清空页位图 LRU 缓存（缩放、旋转或 DPI 变更时调用）。
     pub fn clear_bitmap_cache(&self) {
-        self.bitmap_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.bitmap_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// 返回当前已缓存的位图条目数。
     pub fn cached_bitmap_count(&self) -> usize {
-        self.bitmap_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.bitmap_cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// 统计指定 0 基页的非空白字符数（扫描件检测轻量接口）。
     pub fn page_non_whitespace_len(&self, page_index: usize) -> Result<usize, ReaderError> {
-        let text = self.page_plain_text(page_index)?;
-        Ok(text.chars().filter(|c| !c.is_whitespace()).count())
+        Ok(self.page_plain_text(page_index)?.chars().filter(|c| !c.is_whitespace()).count())
     }
 
     /// 将批注增量写回当前 PDF 并返回新字节流与统计摘要。
@@ -165,72 +169,35 @@ impl<B: PdfBackend> ReaderDocument for PdfDocument<B> {
         Ok(self.page_text_geometry(page_index)?.plain_text())
     }
 
-    fn render_page(
-        &self,
-        page_index: usize,
-        options: RenderOptions,
-    ) -> Result<PageBitmap, ReaderError> {
-        let info = self
-            .backend
-            .page_info(self.doc_id, page_index)
-            .map_err(map_sys_err)?;
+    fn render_page(&self, page_index: usize, options: RenderOptions) -> Result<PageBitmap, ReaderError> {
+        let info = self.backend.page_info(self.doc_id, page_index).map_err(map_sys_err)?;
         let vp = PdfViewport::from_raw(&info, options.scale, options.rotation);
         let ratio = compute_pixel_ratio(
-            vp.width,
-            vp.height,
-            options.device_pixel_ratio,
-            options.requested_pixel_ratio,
-            options.max_canvas_pixels,
+            vp.width, vp.height, options.device_pixel_ratio, options.requested_pixel_ratio, options.max_canvas_pixels,
         );
-        let target_w = (vp.width * ratio).round().max(1.0) as u32;
-        let target_h = (vp.height * ratio).round().max(1.0) as u32;
-        let key = BitmapCacheKey::new(page_index, target_w, target_h, vp.rotation);
-        if let Some(hit) = self
-            .bitmap_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
+        let key = BitmapCacheKey::new(
+            page_index, (vp.width * ratio).round().max(1.0) as u32, (vp.height * ratio).round().max(1.0) as u32, vp.rotation,
+        );
+        if let Some(hit) = self.bitmap_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(hit);
         }
-        let pix = self
-            .backend
-            .render_page_rgba(self.doc_id, page_index, options.scale * ratio, options.rotation)
-            .map_err(map_sys_err)?;
+        let pix = self.backend.render_page_rgba(self.doc_id, page_index, options.scale * ratio, options.rotation).map_err(map_sys_err)?;
         let bitmap = PageBitmap::new(pix.width, pix.height, pix.rgba, ratio, vp.rotation)?;
-        self.bitmap_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(key, bitmap.clone());
+        self.bitmap_cache.lock().unwrap_or_else(|e| e.into_inner()).put(key, bitmap.clone());
         Ok(bitmap)
     }
 
-    fn search(
-        &self,
-        query: &str,
-        options: SearchOptions,
-    ) -> Result<Vec<DocumentSearchHit>, ReaderError> {
+    fn search(&self, query: &str, options: SearchOptions) -> Result<Vec<DocumentSearchHit>, ReaderError> {
         let mut hits = Vec::new();
         for page_index in 0..self.page_count {
-            if hits.len() >= options.limit {
-                break;
-            }
+            if hits.len() >= options.limit { break; }
             let geom = self.page_text_geometry(page_index)?;
             let idx = build_page_search_index(&geom.items);
-            let matches = run_page_search(&idx, query, options);
-            for m in matches {
-                if hits.len() >= options.limit {
-                    break;
-                }
+            for m in run_page_search(&idx, query, options) {
+                if hits.len() >= options.limit { break; }
                 hits.push(DocumentSearchHit {
-                    page_index,
-                    page: page_index + 1,
-                    count: 1,
-                    excerpt: m.text.clone(),
-                    text: m.text,
-                    fragments: m.fragments,
-                    cfi: None,
-                    text_anchor: None,
+                    page_index, page: page_index + 1, count: 1, excerpt: m.text.clone(),
+                    text: m.text, fragments: m.fragments, cfi: None, text_anchor: None,
                 });
             }
         }

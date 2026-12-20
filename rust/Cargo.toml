@@ -41,6 +41,7 @@ base64 = "0.22"
 cpui = { version = "0.4.1", features = ["i18n"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 miniz_oxide = "0.9"
+pdfium-render = { version = "0.9.8", default-features = false, features = ["pdfium_latest", "thread_safe"] }
 png = "0.18"
 quick-xml = "0.42"
 regex = "1"

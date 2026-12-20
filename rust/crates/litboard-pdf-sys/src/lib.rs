@@ -4,12 +4,17 @@
 
 mod annot_write;
 mod annotations;
+mod auto_backend;
 mod content;
 mod dict;
 mod parser;
+mod pdfium_backend;
+mod pdfium_extract;
 mod raster;
 mod types;
 
+pub use auto_backend::AutoPdfBackend;
+pub use pdfium_backend::{PdfiumBackend, init_pdfium, pdfium_status};
 pub use raster::{SamplePageSpec, build_sample_pdf};
 pub use types::{
     BackendInfo, PdfMetadata, RawOutlineItem, RawPageInfo, RawPdfAnnotation,

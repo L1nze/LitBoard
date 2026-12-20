@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 flate2.workspace = true
+pdfium-render.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

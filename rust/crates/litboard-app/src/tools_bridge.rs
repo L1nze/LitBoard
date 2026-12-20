@@ -1,14 +1,17 @@
 //! 后端专业能力桥接：引文生成、多格式导出、SQLite 全文检索、AI 会话存储与 PDF/EPUB 阅读器。
 
-use crate::reader_services::{project_paper_annotations, render_doc_cpui_bitmap};
+use crate::reader_services::{
+    project_page_ann_overlays, project_paper_annotations, render_doc_cpui_bitmap,
+};
 use litboard_agent::{PermissionMode, SessionDocument, SessionStore};
 use litboard_citation::{export_bibtex, export_csl_json, export_ris, format_gbt7714};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
 use litboard_reader_core::{ReaderDocument, SearchOptions};
 use litboard_reader_epub::EpubDocument;
-use litboard_reader_pdf::PdfDocument;
+use litboard_reader_pdf::{PdfDocument, select_in_rect};
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
+use litboard_ui::reader_types::ReaderToolMode;
 use litboard_ui::{
     AgentAttachmentChipView, AgentMessageView, AgentPanelState, AgentSessionSummaryView,
     AgentToolCallView, CitationStyle, ExportFormat, ReaderTabView,
@@ -17,9 +20,9 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// 已打开的阅读器后端文档句柄（支持真实 PDF 位图与 EPUB）。
+/// 已打开的阅读器后端文档句柄（支持真实 PDFium PDF 与 EPUB）。
 pub enum LoadedReaderDoc {
-    /// 纯 Rust PDF 文档句柄及可选磁盘源文件路径（供批注写回）。
+    /// 纯 Rust / PDFium 文档句柄及可选磁盘源文件路径（供批注写回）。
     Pdf(PdfDocument, Option<PathBuf>),
     /// 纯 Rust EPUB 文档句柄。
     Epub(EpubDocument),
@@ -28,70 +31,101 @@ pub enum LoadedReaderDoc {
 impl LoadedReaderDoc {
     /// 返回页数或章节数。
     pub fn page_count(&self) -> usize {
-        match self {
-            Self::Pdf(d, _) => d.page_count(),
-            Self::Epub(d) => d.page_count(),
-        }
+        match self { Self::Pdf(d, _) => d.page_count(), Self::Epub(d) => d.page_count() }
     }
 
     /// 提取大纲标题列表。
     pub fn outline_titles(&self) -> Vec<String> {
-        let nodes = match self {
-            Self::Pdf(d, _) => d.outline().unwrap_or_default(),
-            Self::Epub(d) => d.outline().unwrap_or_default(),
-        };
+        let nodes = match self { Self::Pdf(d, _) => d.outline(), Self::Epub(d) => d.outline() }.unwrap_or_default();
         nodes.into_iter().map(|n| n.title).collect()
     }
 
     /// 读取指定 0 基页的纯文本内容。
     pub fn page_text(&self, page: usize) -> String {
-        let res = match self {
-            Self::Pdf(d, _) => d.page_plain_text(page),
-            Self::Epub(d) => d.page_plain_text(page),
-        };
-        res.unwrap_or_else(|e| format!("无法读取第 {} 页：{e}", page + 1))
+        match self { Self::Pdf(d, _) => d.page_plain_text(page), Self::Epub(d) => d.page_plain_text(page) }
+            .unwrap_or_else(|e| format!("无法读取第 {} 页：{e}", page + 1))
+    }
+
+    /// 返回指定 0 基页的 PDF 逻辑边界 `[x0, y0, x1, y1]`（点单位）。
+    pub fn page_bounds(&self, page: usize) -> [f64; 4] {
+        match self {
+            Self::Pdf(d, _) => d.page_text_geometry(page).map(|g| g.bounds).unwrap_or([0.0, 0.0, 595.0, 842.0]),
+            Self::Epub(_) => [0.0, 0.0, 595.0, 842.0],
+        }
+    }
+
+    /// 若当前处于缺少 `pdfium.dll` 的降级模式，返回显式中文提示。
+    pub fn missing_pdfium_notice(&self) -> Option<String> {
+        match self { Self::Pdf(d, _) => d.missing_pdfium_notice().map(str::to_owned), Self::Epub(_) => None }
+    }
+
+    /// 将画布归一化拖拽矩形（万分比 `0..=10000`，顶左原点）反算为 PDF 点并命中字符级选区。
+    pub fn select_rect(&self, page: usize, norm_bp: [u16; 4]) -> Option<(String, Vec<[f64; 4]>)> {
+        let Self::Pdf(pdf, _) = self else { return None };
+        let geom = pdf.page_text_geometry(page).ok()?;
+        let pw = (geom.bounds[2] - geom.bounds[0]).max(1.0);
+        let ph = (geom.bounds[3] - geom.bounds[1]).max(1.0);
+        let rect = [
+            f64::from(norm_bp[0]) / 10_000.0 * pw,
+            f64::from(norm_bp[1]) / 10_000.0 * ph,
+            f64::from(norm_bp[2]) / 10_000.0 * pw,
+            f64::from(norm_bp[3]) / 10_000.0 * ph,
+        ];
+        let sel = select_in_rect(&geom, rect);
+        if sel.text.trim().is_empty() {
+            return None;
+        }
+        Some((sel.text, sel.pdf_rects))
+    }
+
+    /// 在指定 0 基页内返回检索词命中的精确 PDF 坐标高亮矩形列表。
+    pub fn search_page_rects(&self, page: usize, query: &str) -> Vec<[f64; 4]> {
+        match self {
+            Self::Pdf(pdf, _) => pdf.search_page_rects(page, query).unwrap_or_default(),
+            Self::Epub(_) => Vec::new(),
+        }
     }
 
     /// 在文档内执行检索并返回摘要片段列表。
     pub fn search_hits(&self, query: &str) -> Vec<String> {
-        if query.trim().is_empty() {
-            return Vec::new();
-        }
+        if query.trim().is_empty() { return Vec::new(); }
         let opts = SearchOptions { case_sensitive: false, whole_word: false, limit: 8 };
-        let hits = match self {
-            Self::Pdf(d, _) => d.search(query, opts).unwrap_or_default(),
-            Self::Epub(d) => d.search(query, opts).unwrap_or_default(),
-        };
+        let hits = match self { Self::Pdf(d, _) => d.search(query, opts), Self::Epub(d) => d.search(query, opts) }.unwrap_or_default();
         hits.into_iter().map(|h| format!("P.{} · {}", h.page, h.excerpt)).collect()
     }
 }
 
-/// 为指定文献打开真实 PDF / EPUB 后端句柄并生成含首页位图的初始标签页视图。
+/// 为指定文献打开真实 PDF / EPUB 后端句柄并生成含首页位图与批注叠加层的标签页视图。
 pub fn open_reader_for_paper(paper: &PaperSnapshot, seq: usize) -> (LoadedReaderDoc, ReaderTabView) {
     let local_path = paper.attachments.iter().find(|a| !a.path.is_empty()).map(|a| a.path.as_str())
         .or_else(|| (!paper.pdf_path.is_empty()).then_some(paper.pdf_path.as_str()));
     let (doc, kind) = load_or_synthesize_doc(paper, local_path);
     let page_bitmap = render_doc_cpui_bitmap(&doc, 0, 100);
-    let annotations = project_paper_annotations(paper);
     let tab = ReaderTabView {
         id: format!("tab_{}_{seq}", paper.id.as_str()),
         paper_id: paper.id.clone(), title: paper.title.clone(), kind: kind.to_owned(),
-        page_index: 0, page_count: doc.page_count().max(1), page_text: doc.page_text(0),
-        bitmap_mode: page_bitmap.is_some(), page_bitmap, zoom_pct: 100, page_jump_input: "1".into(),
-        outline: doc.outline_titles(), search_query: String::new(), search_hits: Vec::new(),
-        excerpt_text: String::new(), excerpt_comment: String::new(), annot_kind: "highlight".into(),
-        annot_color_hex: 0xffd400, write_back_pdf: false, translate_target_lang: "zh-CN".into(),
-        translate_api_key: String::new(), translate_result: String::new(), translate_status: String::new(),
-        ocr_running: false, ocr_progress_pct: 0, ocr_status: String::new(), annotations,
+        page_index: 0, page_count: doc.page_count().max(1), page_bounds: doc.page_bounds(0),
+        page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap,
+        pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100,
+        tool_mode: ReaderToolMode::TextSelect, drag_anchor_norm: None, drag_current_norm: None,
+        selection_rects: Vec::new(), search_hit_rects: Vec::new(),
+        page_ann_overlays: project_page_ann_overlays(paper, 0),
+        page_jump_input: "1".into(), outline: doc.outline_titles(), search_query: String::new(),
+        search_hits: Vec::new(), excerpt_text: String::new(), excerpt_comment: String::new(),
+        annot_kind: "highlight".into(), annot_color_hex: 0xffd400, write_back_pdf: false,
+        vlm_result: String::new(), vlm_status: String::new(),
+        translator_provider_label: String::new(), auto_translate: false, settings_synced: false,
+        translate_target_lang: "zh-CN".into(), translate_api_key: String::new(),
+        translate_result: String::new(), translate_status: String::new(),
+        ocr_running: false, ocr_progress_pct: 0, ocr_status: String::new(),
+        annotations: project_paper_annotations(paper),
     };
     (doc, tab)
 }
 
-/// 优先打开磁盘真实 PDF/EPUB；若路径不存在则用 `build_sample_pdf` 构建真实多页 PDF 供位图渲染。
+/// 优先打开磁盘真实 PDF/EPUB；若路径不存在则用 `build_sample_pdf` 构建真实多页 PDF。
 fn load_or_synthesize_doc(paper: &PaperSnapshot, path: Option<&str>) -> (LoadedReaderDoc, &'static str) {
-    if let Some(p) = path
-        && let Ok(bytes) = std::fs::read(p)
-    {
+    if let Some(p) = path && let Ok(bytes) = std::fs::read(p) {
         if p.to_ascii_lowercase().ends_with(".pdf") && let Ok(pdf) = PdfDocument::open(&bytes) {
             return (LoadedReaderDoc::Pdf(pdf, Some(PathBuf::from(p))), "PDF");
         }
@@ -107,13 +141,8 @@ fn load_or_synthesize_doc(paper: &PaperSnapshot, path: Option<&str>) -> (LoadedR
         SamplePageSpec::new(595.0, 842.0, &[&paper.title, &authors_line, &venue_line, abs]),
         SamplePageSpec::new(595.0, 842.0, &["Reading Notes & Key Excerpts", note, &venue_line]),
     ];
-    let bytes = build_sample_pdf(
-        &paper.title,
-        &pages,
-        &[("1. Overview & Abstract", 0), ("2. Notes & Excerpts", 1)],
-    );
-    let pdf = PdfDocument::open(&bytes).expect("sample pdf should parse");
-    (LoadedReaderDoc::Pdf(pdf, None), "PDF")
+    let bytes = build_sample_pdf(&paper.title, &pages, &[("1. Overview", 0), ("2. Notes", 1)]);
+    (LoadedReaderDoc::Pdf(PdfDocument::open(&bytes).expect("sample pdf"), None), "PDF")
 }
 
 /// 生成单篇文献的四套学术引文预览（APA / GB/T 7714 / MLA / BibTeX）。
@@ -164,35 +193,26 @@ pub fn export_papers_text(papers: &[PaperSnapshot], format: ExportFormat) -> Str
 pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -> Option<FulltextStore> {
     if let Some(dir) = library_dir {
         let sqlite = dir.join("litboard.sqlite");
-        if sqlite.exists()
-            && let Ok(conn) = Connection::open_with_flags(&sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        {
+        if sqlite.exists() && let Ok(conn) = Connection::open_with_flags(&sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             let store = FulltextStore::from_connection(conn, true);
-            if store.stats().is_ok_and(|s| s.entries > 0) {
-                return Some(store);
-            }
+            if store.stats().is_ok_and(|s| s.entries > 0) { return Some(store); }
         }
     }
     let store = FulltextStore::open_in_memory().ok()?;
     for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()).take(200) {
-        let entry = FulltextEntry {
-            paper_id: p.id.as_str().to_owned(),
-            attachment_id: format!("att_{}", p.id.as_str()),
-            fingerprint: p.key.clone(),
-            method: "extract".into(),
+        let _ = store.put(&FulltextEntry {
+            paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()),
+            fingerprint: p.key.clone(), method: "extract".into(),
             pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)],
             updated_at: p.updated_at,
-        };
-        let _ = store.put(&entry);
+        });
     }
     Some(store)
 }
 
 /// 通过 `litboard-search` 执行全文检索，返回命中论文 ID 集合与状态文案。
 pub fn run_fulltext_search(store: &FulltextStore, query: &str) -> (HashSet<String>, String) {
-    if query.trim().is_empty() {
-        return (HashSet::new(), "请输入正文关键词".into());
-    }
+    if query.trim().is_empty() { return (HashSet::new(), "请输入正文关键词".into()); }
     match store.search(query, FulltextSearchOptions::default()) {
         Ok(res) => {
             let ids: HashSet<String> = res.hits.iter().map(|h| h.paper_id.clone()).collect();
@@ -204,18 +224,12 @@ pub fn run_fulltext_search(store: &FulltextStore, query: &str) -> (HashSet<Strin
 }
 
 /// 从真实 `SessionStore` 同步 AI 助手面板的会话列表与消息流。
-pub fn sync_agent_panel(
-    store: &SessionStore,
-    mode: PermissionMode,
-    active_id: Option<&str>,
-) -> AgentPanelState {
+pub fn sync_agent_panel(store: &SessionStore, mode: PermissionMode, active_id: Option<&str>) -> AgentPanelState {
     let mut sessions = store.list().unwrap_or_default();
     if sessions.is_empty() && store.create("学术文献调研会话", "gpt-4o-mini").is_ok() {
         sessions = store.list().unwrap_or_default();
     }
-    let chosen_id = active_id
-        .filter(|id| sessions.iter().any(|s| s.id == *id))
-        .map(str::to_owned)
+    let chosen_id = active_id.filter(|id| sessions.iter().any(|s| s.id == *id)).map(str::to_owned)
         .or_else(|| sessions.first().map(|s| s.id.clone()));
     let doc_opt = chosen_id.as_deref().and_then(|id| store.read(id).ok());
     let saved_attachment_count = doc_opt.as_ref().map_or(0, |d| d.attachments.len());
@@ -224,11 +238,8 @@ pub fn sync_agent_panel(
         sessions: sessions.into_iter().map(|s| AgentSessionSummaryView {
             id: s.id, title: s.title, msg_count: s.msg_count, updated_at: s.updated_at,
         }).collect(),
-        active_session_id: chosen_id,
-        messages,
-        saved_attachment_count,
-        permission_mode: permission_mode_label(mode).to_owned(),
-        ..AgentPanelState::default()
+        active_session_id: chosen_id, messages, saved_attachment_count,
+        permission_mode: permission_mode_label(mode).to_owned(), ..AgentPanelState::default()
     }
 }
 
@@ -296,12 +307,9 @@ pub fn persist_agent_file(store: &SessionStore, session_id: &str, path: &Path) -
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("attachment.bin");
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let (mime, label) = match ext.as_str() {
-        "png" => ("image/png", "图片"),
-        "jpg" | "jpeg" => ("image/jpeg", "图片"),
-        "webp" => ("image/webp", "图片"),
-        "txt" => ("text/plain", "文本"),
-        "md" => ("text/markdown", "Markdown"),
-        "pdf" => ("application/pdf", "PDF"),
+        "png" => ("image/png", "图片"), "jpg" | "jpeg" => ("image/jpeg", "图片"),
+        "webp" => ("image/webp", "图片"), "txt" => ("text/plain", "文本"),
+        "md" => ("text/markdown", "Markdown"), "pdf" => ("application/pdf", "PDF"),
         _ => ("application/octet-stream", "文件"),
     };
     let att = store.save_attachment(session_id, name, &bytes, mime, label).ok()?;

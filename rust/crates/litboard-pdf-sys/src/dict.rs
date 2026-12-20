@@ -146,7 +146,7 @@ fn unescape_literal(b: u8) -> u8 {
     }
 }
 
-/// 解码 PDF 十六进制串（支持 UTF-16BE BOM）。
+/// 解码 PDF 十六进制串（支持 UTF-16BE BOM、无 BOM CIDFont UTF-16BE 与 UTF-8）。
 pub(crate) fn decode_hex_string(hex: &str) -> String {
     let clean: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     let mut bytes = Vec::with_capacity(clean.len().div_ceil(2));
@@ -156,6 +156,10 @@ pub(crate) fn decode_hex_string(hex: &str) -> String {
         if let Ok(b) = u8::from_str_radix(&format!("{hi}{lo}"), 16) {
             bytes.push(b);
         }
+    }
+    if !bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 && bytes.len().is_multiple_of(2) && std::str::from_utf8(&bytes).is_err() {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16_lossy(&units);
     }
     decode_pdf_bytes(&bytes)
 }

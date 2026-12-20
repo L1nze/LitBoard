@@ -1,5 +1,13 @@
 //! 阅读器外部能力服务：纯 Rust `ureq` 翻译客户端（可注入 Mock）、OCR 引擎与 PDF 位图渲染桥接。
 
+#[path = "reader_vlm.rs"]
+pub mod vlm;
+
+pub use vlm::{
+    crop_pdf_region_to_png, recognize_formula_vlm, translate_with_settings,
+    translator_provider_label,
+};
+
 use crate::tools_bridge::LoadedReaderDoc;
 use cpui::Bitmap;
 use litboard_model::{AnnotationSnapshot, PaperSnapshot, WorkspaceSnapshot};
@@ -11,6 +19,7 @@ use litboard_reader_core::{
 use litboard_search::{FulltextEntry, FulltextStore};
 use litboard_types::PaperId;
 use litboard_ui::PaperAnnotationView;
+use litboard_ui::reader_types::ReaderAnnotOverlay;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -27,6 +36,11 @@ pub struct TranslateRequest {
 
 /// 可注入测试替身的纯 Rust 翻译客户端抽象。
 pub trait TranslateClient: Send + Sync {
+    /// 标识是否为默认 `UreqTranslateClient`（用于区分测试注入的自定义桩与设置中心默认链路）。
+    fn is_default_ureq(&self) -> bool {
+        false
+    }
+
     /// 执行文本翻译并返回译文或中文错误说明。
     fn translate(&self, req: &TranslateRequest) -> Result<String, String>;
 }
@@ -39,6 +53,10 @@ pub struct UreqTranslateClient {
 }
 
 impl TranslateClient for UreqTranslateClient {
+    fn is_default_ureq(&self) -> bool {
+        self.api_endpoint.is_none()
+    }
+
     fn translate(&self, req: &TranslateRequest) -> Result<String, String> {
         let text = req.text.trim();
         if text.is_empty() {
@@ -113,10 +131,7 @@ impl OcrEngine for FallbackOcrEngine {
             .iter()
             .filter(|px| px[0] < 220 || px[1] < 220 || px[2] < 220)
             .count();
-        Ok(format!(
-            "[OCR {}×{} 像素 · 墨迹像素 {}]",
-            bitmap.width, bitmap.height, dark_pixels
-        ))
+        Ok(format!("[OCR {}×{} 像素 · 墨迹像素 {}]", bitmap.width, bitmap.height, dark_pixels))
     }
 }
 
@@ -137,7 +152,7 @@ pub fn write_ocr_payload_to_store(
     store.put(&entry).map_err(|e| OcrError::Writeback(e.to_string()))
 }
 
-/// 构造待落盘的领域批注快照。
+/// 构造待落盘的领域批注快照（优先保存 PDFium 真实划词多行矩形坐标）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_annotation_snapshot(
     paper: &PaperSnapshot,
@@ -146,18 +161,20 @@ pub(crate) fn build_annotation_snapshot(
     color_hex: u32,
     text: &str,
     comment: &str,
+    rects: Vec<[f64; 4]>,
     now: i64,
     seq: u64,
 ) -> AnnotationSnapshot {
     let att_id = paper.attachments.first().map(|a| a.id.as_str().to_owned())
         .unwrap_or_else(|| format!("att_{}", paper.id.as_str()));
     let norm_kind = match kind { "underline" | "note" => kind, _ => "highlight" };
+    let final_rects = if rects.is_empty() { vec![[72.0, 120.0, 480.0, 140.0]] } else { rects };
     AnnotationSnapshot {
         id: format!("ann_{now}_{seq}"), attachment_id: att_id, source_library_id: None,
         zotero_key: None, kind: norm_kind.to_owned(), color: format!("#{color_hex:06x}"),
         text: text.to_owned(), comment: comment.trim().to_owned(),
         position: AnnotationPositionSnapshot {
-            page_index: Some(page_index as i64), rects: vec![[72.0, 120.0, 480.0, 140.0]],
+            page_index: Some(page_index as i64), rects: final_rects,
             cfi: None, text_anchor: None, points: None,
         },
         tags: Vec::new(), image_path: None, cloud_name: None, cloud_hash: None,
@@ -195,6 +212,17 @@ pub(crate) fn project_annotations_for_paper(
     project_paper_annotations(p)
 }
 
+/// 投影单篇文献在指定 0 基页上的批注叠加绘制矩形列表。
+pub(crate) fn project_page_ann_overlays(paper: &PaperSnapshot, page_index: usize) -> Vec<ReaderAnnotOverlay> {
+    paper.pdf_annotations.iter()
+        .filter(|a| a.position.page_index == Some(page_index as i64) && !a.position.rects.is_empty())
+        .map(|a| {
+            let hex = u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400);
+            ReaderAnnotOverlay { kind: a.kind.clone(), color_hex: hex, rects: a.position.rects.clone() }
+        })
+        .collect()
+}
+
 /// 投影单篇文献上的全部批注条目。
 pub(crate) fn project_paper_annotations(p: &PaperSnapshot) -> Vec<PaperAnnotationView> {
     p.pdf_annotations.iter().map(|a| {
@@ -207,7 +235,7 @@ pub(crate) fn project_paper_annotations(p: &PaperSnapshot) -> Vec<PaperAnnotatio
     }).collect()
 }
 
-/// 光栅化 PDF 指定页并转换为 `cpui::Bitmap`（供交互式阅读器直接绘制）。
+/// 光栅化 PDF 指定页并转换为 `cpui::Bitmap`（以 1.5× 清晰度光栅供交互式阅读器绘制）。
 pub fn render_doc_cpui_bitmap(
     doc: &LoadedReaderDoc,
     page_index: usize,
@@ -226,7 +254,7 @@ pub fn render_doc_raw_bitmap(
     match doc {
         LoadedReaderDoc::Pdf(pdf, _) => {
             let scale = (f64::from(zoom_pct.clamp(50, 250)) / 100.0).max(0.5);
-            let opts = RenderOptions { scale, device_pixel_ratio: 1.0, ..RenderOptions::default() };
+            let opts = RenderOptions { scale, device_pixel_ratio: 1.5, ..RenderOptions::default() };
             pdf.render_page(page_index, opts).map_err(|e| OcrError::Engine(e.to_string()))
         }
         LoadedReaderDoc::Epub(_) => {
