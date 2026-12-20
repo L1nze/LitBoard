@@ -1,99 +1,19 @@
 //! 纯 UI 状态投影根结构与用户意图动作枚举（零数据库、网络与文件系统依赖）。
 
-use crate::integration_state::{IntegrationAction, IntegrationViewState};
+use crate::governance_types::GovernanceState;
+use crate::integration_state::IntegrationViewState;
 pub use crate::paper_row::PaperRowView;
-use crate::settings_actions::{SettingsAction, SyncDialogsState};
+use crate::settings_actions::SyncDialogsState;
 use crate::settings_state::SettingsViewState;
+pub use crate::state_actions::UiAction;
 use crate::state_types::{
-    AddPaperDraft, AgentAction, AgentPanelState, CitationStyle, EditPaperDraft, EntityHitView,
-    ExportFormat, FolderItemView, LibraryScope, LibraryStatsView, PaperNoteView, ReaderTabView,
-    ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView,
+    AddPaperDraft, AgentPanelState, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat,
+    FolderItemView, LibraryScope, LibraryStatsView, PaperNoteView, ReaderTabView, ResultViewMode,
+    RightPanelTab, StatusFilter, TagSummaryView,
 };
 use crate::theme::{ThemePreset, UiAppearance, UiLanguage};
 use cpui::Sort;
-use litboard_types::PaperId;
 use std::collections::BTreeSet;
-
-/// 界面发出的纯意图动作，由 `litboard-app` 统一分发执行。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UiAction {
-    #[doc = "切换顶层导航范围（全部/未分类/最近阅读/回收站）。"] SelectScope(LibraryScope),
-    #[doc = "切换中间阅读状态分段（全部/未读/在读）。"] SetStatusFilter(StatusFilter),
-    #[doc = "切换结果视图（文献/批注/笔记/附件）。"] SetResultView(ResultViewMode),
-    #[doc = "选中目录树节点。"] SelectFolder(Option<String>),
-    #[doc = "切换按标签筛选。"] ToggleTagFilter(String),
-    #[doc = "切换按年份柱子筛选。"] ToggleYearFilter(i64),
-    #[doc = "清除所有激活筛选条件。"] ClearAllFilters,
-    #[doc = "切换全文检索模式。"] ToggleFulltextSearch,
-    #[doc = "选中表格中的某篇文献。"] SelectPaper(Option<PaperId>),
-    #[doc = "切换右侧快速详情抽屉显隐。"] ToggleDetailDrawer(bool),
-    #[doc = "搜索词更新。"] SearchChanged(String),
-    #[doc = "切换策展视觉主题预设。"] SetThemePreset(ThemePreset),
-    #[doc = "快捷循环切换主题预设。"] CycleThemePreset,
-    #[doc = "切换外观主题。"] SetAppearance(UiAppearance),
-    #[doc = "切换界面语言。"] SetLanguage(UiLanguage),
-    #[doc = "请求打开原生导入文件对话框。"] RequestImportDialog,
-    #[doc = "请求打开导入文件夹对话框。"] RequestImportFolderDialog,
-    #[doc = "触发一键补全元数据。"] QuickEnrichMetadata,
-    #[doc = "提交粘贴 BibTeX 导入。"] SubmitPasteBibtex(String),
-    #[doc = "提交快速/手动新增文献。"] SubmitAddPaper(AddPaperDraft),
-    /// 创建新文件夹。
-    CreateFolder {
-        #[doc = "目录名称。"] name: String,
-        #[doc = "父目录 ID（根为空串）。"] parent_id: String,
-    },
-    #[doc = "撤销最近一次库变更。"] Undo,
-    #[doc = "重做最近一次撤销。"] Redo,
-    #[doc = "切换同步状态检查。"] TriggerSyncCheck,
-    #[doc = "刷新导出预览文本。"] SelectExportFormat(ExportFormat),
-    #[doc = "执行导出并复制/落盘。"] ExecuteExport(ExportFormat),
-    #[doc = "复制当前文献引用键到剪贴板。"] CopyCitation(String),
-    #[doc = "复制指定样式的格式化引文到剪贴板。"] CopyFormattedCitation(PaperId, CitationStyle),
-    #[doc = "请求打开设置弹窗。"] OpenSettings,
-    #[doc = "关闭设置弹窗。"] CloseSettings,
-    #[doc = "触发更新检查入口。"] CheckUpdates,
-    #[doc = "4 分组设置中心与云同步对照弹窗意图动作。"] Settings(SettingsAction),
-    #[doc = "载入演示示例数据。"] LoadDemoData,
-    #[doc = "双击或点击附件打开阅读标签页。"] OpenPaperReader(PaperId),
-    #[doc = "切换顶层标签页（`None` 为文献库，`Some(id)` 为阅读标签）。"] SelectTab(Option<String>),
-    #[doc = "关闭指定阅读标签页。"] CloseReaderTab(String),
-    #[doc = "阅读标签页翻到上一页。"] ReaderPrevPage(String),
-    #[doc = "阅读标签页翻到下一页。"] ReaderNextPage(String),
-    #[doc = "阅读标签页文内搜索。"] ReaderSearch(String, String),
-    #[doc = "切换右侧常驻面板。"] SetRightPanel(RightPanelTab),
-    #[doc = "收起或展开右侧栏。"] ToggleRightSidebar,
-    #[doc = "收起或展开左侧栏。"] ToggleLeftSidebar,
-    #[doc = "修改文献阅读状态。"] SetPaperStatus(PaperId, String),
-    #[doc = "修改文献星级评分。"] SetPaperRating(PaperId, u8),
-    #[doc = "切换文献所属文件夹。"] TogglePaperFolder(PaperId, String),
-    #[doc = "拖拽文献到目标文件夹（幂等加入，不误移出）。"] AssignPaperToFolder(PaperId, String),
-    #[doc = "保存右侧行内编辑的文献元数据与笔记。"] SavePaperEdits(EditPaperDraft),
-    /// 为文献创建独立笔记。
-    CreateNote {
-        #[doc = "关联文献标识。"] paper_id: PaperId,
-        #[doc = "笔记标题。"] title: String,
-        #[doc = "笔记正文。"] content: String,
-    },
-    /// 更新已有独立笔记正文。
-    UpdateNote {
-        #[doc = "笔记标识。"] note_id: String,
-        #[doc = "新正文。"] content: String,
-    },
-    #[doc = "确认软删除指定文献。"] ConfirmDeletePaper(PaperId),
-    #[doc = "从回收站恢复指定文献。"] RestorePaper(PaperId),
-    #[doc = "永久彻底删除回收站文献。"] PurgePaper(PaperId),
-    #[doc = "新建 AI 助手会话。"] CreateAgentSession,
-    #[doc = "切换 AI 助手历史会话。"] SelectAgentSession(String),
-    #[doc = "向 AI 助手发送用户输入。"] SendAgentPrompt(String),
-    #[doc = "打开多模态附件选择对话框（图片 / txt / md / pdf）。"] RequestAgentAttachmentDialog,
-    #[doc = "附加拖入或选中的本地多模态文件路径列表。"] AttachAgentPaths(Vec<String>),
-    #[doc = "移除指定下标的待发送多模态附件。"] RemovePendingAgentAttachment(usize),
-    #[doc = "循环切换 AI 助手权限模式。"] CycleAgentPermissionMode,
-    #[doc = "AI 助手扩展运行时与历史管理动作。"] Agent(AgentAction),
-    #[doc = "外部集成动作（浏览器扩展桥、Word 写作、在线补全与引文网络图）。"] Integration(IntegrationAction),
-    #[doc = "放弃未保存修改并退出。"] ConfirmQuit,
-    #[doc = "取消退出确认。"] CancelQuit,
-}
 
 /// 主界面持有的纯视图投影状态。
 #[derive(Debug, Clone)]
@@ -162,4 +82,5 @@ pub struct UiViewState {
     #[doc = "4 分组设置中心视图状态。"] pub settings: SettingsViewState,
     #[doc = "云同步对照与冲突报告弹窗状态。"] pub sync_dialogs: SyncDialogsState,
     #[doc = "外部集成弹窗与后台任务投影状态。"] pub integrations: IntegrationViewState,
+    #[doc = "文献库治理、多选批量操作、查询构建器、互链与通知中心子状态。"] pub gov: GovernanceState,
 }

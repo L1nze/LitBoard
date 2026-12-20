@@ -132,13 +132,22 @@ pub fn format_citation(p: &PaperSnapshot, style: CitationStyle) -> String {
     }
 }
 
-/// 按指定导出格式序列化当前文献列表或完整工作区。
+/// 按指定导出格式序列化当前文献列表或完整工作区（支持 CSV UTF-8 BOM）。
 pub fn export_library_text(ws: &WorkspaceSnapshot, format: ExportFormat) -> String {
     match format {
-        ExportFormat::Bibtex => export_bibtex(&ws.papers),
-        ExportFormat::Ris => export_ris(&ws.papers),
-        ExportFormat::CslJson => export_csl_json(&ws.papers),
         ExportFormat::JsonBackup => serde_json::to_string_pretty(ws).unwrap_or_else(|_| "{}".into()),
+        _ => export_papers_text(&ws.papers, format),
+    }
+}
+
+/// 按指定格式导出给定文献子集（供全库导出与多选批量导出共用）。
+pub fn export_papers_text(papers: &[PaperSnapshot], format: ExportFormat) -> String {
+    match format {
+        ExportFormat::Bibtex => export_bibtex(papers),
+        ExportFormat::Ris => export_ris(papers),
+        ExportFormat::CslJson => export_csl_json(papers),
+        ExportFormat::Csv => crate::governance_scan::export_csv(papers),
+        ExportFormat::JsonBackup => serde_json::to_string_pretty(papers).unwrap_or_else(|_| "[]".into()),
     }
 }
 

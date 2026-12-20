@@ -13,6 +13,7 @@ litboard-agent = { path = "../litboard-agent" }
 litboard-assets = { path = "../litboard-assets" }
 litboard-bridge = { path = "../litboard-bridge" }
 litboard-citation = { path = "../litboard-citation" }
+litboard-core = { path = "../litboard-core" }
 litboard-import = { path = "../litboard-import" }
 litboard-integrations = { path = "../litboard-integrations" }
 litboard-library = { path = "../litboard-library" }

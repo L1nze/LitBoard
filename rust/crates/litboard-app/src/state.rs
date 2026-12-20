@@ -63,7 +63,7 @@ pub struct AppState {
     #[doc = "凭据存储后端。"] pub credentials: Box<dyn CredentialStore>,
     #[doc = "更新检查服务。"] pub(crate) update_service: OfflineUpdateService,
     #[doc = "当前更新状态。"] pub update_status: UpdateStatus,
-    #[doc = "递增序号。"] next_request_seq: u64,
+    #[doc = "递增序号。"] pub(crate) next_request_seq: u64,
     #[doc = "已分发命令历史。"] pub command_log: Vec<CommandEnvelope>,
 }
 
@@ -131,7 +131,6 @@ impl AppState {
             next_request_seq: 1, command_log: Vec::new(),
         }
     }
-
     /// 返回当前生效工作区快照只读引用。
     pub(crate) fn workspace_ref(&self) -> &WorkspaceSnapshot {
         self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace)
@@ -155,7 +154,12 @@ impl AppState {
     pub fn dispatch(&mut self, action: UiAction) -> DispatchEffects {
         let mut fx = DispatchEffects::default();
         match action {
-            UiAction::SelectScope(s) => { self.view.scope = s; self.view.selected_folder = None; self.rebuild_projection(); }
+            UiAction::SelectScope(s) => {
+                self.view.scope = s;
+                self.view.selected_folder = None;
+                self.view.gov.checked_ids.clear();
+                self.rebuild_projection();
+            }
             UiAction::SetStatusFilter(s) => { self.view.status_filter = s; self.rebuild_projection(); }
             UiAction::SetResultView(v) => { self.view.result_view = v; self.rebuild_projection(); }
             UiAction::SelectFolder(f) => { self.view.selected_folder = f; self.rebuild_projection(); }
@@ -223,6 +227,7 @@ impl AppState {
             UiAction::RemovePendingAgentAttachment(idx) => self.remove_pending_agent_attachment(idx),
             UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
             UiAction::Agent(cmd) => self.dispatch_agent_action(cmd, fx),
+            UiAction::Governance(act) => self.dispatch_governance(act, fx),
             UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}

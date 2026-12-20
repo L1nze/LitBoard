@@ -10,6 +10,11 @@ mod center;
 mod center_views;
 mod dialogs;
 mod dialogs_extra;
+mod governance_actions;
+mod governance_bars;
+mod governance_dialogs;
+mod governance_extra;
+pub mod governance_types;
 mod integration_dialogs;
 mod integration_graph;
 pub mod integration_state;
@@ -32,6 +37,7 @@ pub mod settings_state;
 mod settings_tabs;
 mod sidebar;
 pub mod state;
+mod state_actions;
 pub mod state_types;
 mod stats;
 mod sync_dialogs;
@@ -39,6 +45,11 @@ pub mod theme;
 mod topbar;
 
 use cpui::{IconName, Ui};
+pub use governance_types::{
+    AuthorGroupView, AuthorVariantItem, BulkEditDraft, DedupeGroupView, DedupePaperItem, GovAction,
+    GovernanceState, IssueItemView, QueryCondRow, QueryField, QueryJoin, RelatedPaperView,
+    build_query_expression,
+};
 pub use integration_state::{
     BridgeViewState, CitationGraphViewState, EnrichViewState, GraphEdgeView, GraphNodeView,
     IntegrationAction, IntegrationViewState, WordDocView, WordStyleOption, WordViewState,

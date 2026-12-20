@@ -1,5 +1,6 @@
-//! 应用视图初始状态构造与合成模式撤销/持久化辅助函数。
+//! 应用状态构造器、初始视图投影与合成模式撤销/持久化辅助函数。
 
+use crate::governance_scan::project_related_views;
 use crate::projection::{
     FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
     project_paper_notes, project_tags,
@@ -11,9 +12,9 @@ use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_paper, normaliz
 use litboard_platform::DeepLinkTarget;
 use litboard_types::PaperId;
 use litboard_ui::{
-    AddPaperDraft, EditPaperDraft, ExportFormat, LibraryScope, LibraryStatsView, ResultViewMode,
-    RightPanelTab, SettingsViewState, StatusFilter, SyncDialogsState, ThemePreset, UiAppearance,
-    UiLanguage, UiViewState,
+    AddPaperDraft, EditPaperDraft, ExportFormat, GovernanceState, LibraryScope, LibraryStatsView,
+    ResultViewMode, RightPanelTab, SettingsViewState, StatusFilter, SyncDialogsState, ThemePreset,
+    UiAppearance, UiLanguage, UiViewState,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -60,6 +61,7 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         settings: SettingsViewState::default(),
         sync_dialogs: SyncDialogsState::default(),
         integrations: Default::default(),
+        gov: GovernanceState::default(),
     }
 }
 
@@ -236,20 +238,24 @@ impl AppState {
         Some(ids)
     }
 
-    /// 刷新当前选中文献关联的独立笔记与四类引文预览。
+    /// 刷新当前选中文献关联的独立笔记、相关文献互链与四类引文预览。
     pub(crate) fn sync_selected_paper_extras(&mut self) {
-        let Some(pid) = self.view.selected_paper().map(|p| p.id.clone()) else {
-            self.view.selected_paper_notes.clear();
-            self.view.citation_previews.clear();
-            return;
-        };
-        let (notes, cites) = {
+        let selected_id = self.view.selected_paper().map(|p| p.id.clone());
+        let (notes, cites, related, all_refs) = {
             let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let notes = project_paper_notes(ws, pid.as_str());
-            let cites = ws.papers.iter().find(|p| p.id == pid).map(build_citation_previews).unwrap_or_default();
-            (notes, cites)
+            let (related, all_refs) = project_related_views(ws, selected_id.as_ref());
+            let (notes, cites) = match selected_id.as_ref() {
+                Some(pid) => (
+                    project_paper_notes(ws, pid.as_str()),
+                    ws.papers.iter().find(|p| &p.id == pid).map(build_citation_previews).unwrap_or_default(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
+            (notes, cites, related, all_refs)
         };
         self.view.selected_paper_notes = notes;
         self.view.citation_previews = cites;
+        self.view.gov.selected_related = related;
+        self.view.gov.all_active_refs = all_refs;
     }
 }

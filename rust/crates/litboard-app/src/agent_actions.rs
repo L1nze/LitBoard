@@ -1,12 +1,48 @@
 //! AI 助手运行时控制动作：停止生成、审批响应、上下文压缩、服务商/推理切换与历史批量删除。
 
 use crate::agent_commands::env_key_for_provider;
+use crate::cred_vault::cred_ai_provider_key;
 use crate::state::{AppState, DispatchEffects};
-use litboard_agent::compact_session_with_archive;
+use litboard_agent::{ApiDialect, compact_session_with_archive};
 use litboard_net::{UrlPolicy, validate_url};
 use litboard_ui::AgentAction;
 
 impl AppState {
+    /// 将设置中心落盘的当前 AI 服务商、模型、协议与加密凭据同步至实时流式运行时。
+    pub(crate) fn sync_settings_ai_to_agent_bridge(&mut self) {
+        let Some(provider) = self
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == self.settings.active_provider_id)
+            .or_else(|| self.settings.providers.first())
+            .cloned()
+        else {
+            return;
+        };
+        let model = if !self.settings.active_model.trim().is_empty() {
+            self.settings.active_model.clone()
+        } else {
+            provider.models.first().cloned().unwrap_or_else(|| "gpt-4o-mini".into())
+        };
+        let key = self
+            .credentials
+            .get(&cred_ai_provider_key(&provider.id))
+            .ok()
+            .flatten()
+            .or_else(|| env_key_for_provider(&provider.name))
+            .unwrap_or_default();
+        let dialect = match provider.protocol.as_str() {
+            "anthropic" => Some(ApiDialect::Messages),
+            "openai_responses" => Some(ApiDialect::Responses),
+            "openai_chat" => Some(ApiDialect::Chat),
+            _ => None,
+        };
+        if !provider.base_url.trim().is_empty() {
+            self.configure_agent_provider(provider.base_url, key, model, dialect);
+        }
+    }
+
     /// 分发 AI 助手扩展交互动作（停止、审批、压缩、模型/推理切换与历史批量删除）。
     pub(crate) fn dispatch_agent_action(&mut self, action: AgentAction, fx: &mut DispatchEffects) {
         match action {

@@ -69,9 +69,7 @@ impl AppState {
         self.view.theme_preset = preset_from_theme_id(&self.settings.theme_preset);
         self.view.appearance = appearance_from_str(&self.settings.appearance);
         self.view.language = language_from_id(&self.settings.language);
-        if !self.settings.active_model.is_empty() {
-            self.view.agent.model_name = self.settings.active_model.clone();
-        }
+        self.sync_settings_ai_to_agent_bridge();
         self.permission_mode = match self.settings.permission_mode.as_str() {
             "ask" => PermissionMode::Ask,
             "full" => PermissionMode::Full,
@@ -113,6 +111,7 @@ impl AppState {
         match save_settings_atomic(&self.settings_rt.config_dir, &self.settings) {
             Ok(()) => {
                 self.view.settings.save_status = "设置已自动保存".into();
+                self.sync_settings_ai_to_agent_bridge();
                 self.refresh_embed_source_hint();
             }
             Err(err) => {

@@ -2,6 +2,8 @@
 //! 每个弹窗均置于独立 `ui.key(...)` 作用域中，确保 Overlay ID 稳定不漂移。
 
 use crate::dialogs::sync_dialog_flag;
+use crate::governance_dialogs::render_governance_dialogs;
+use crate::governance_extra::render_governance_extra_dialogs;
 use crate::integration_dialogs::render_integration_dialogs;
 use crate::integration_state::IntegrationAction;
 use crate::state::{UiAction, UiViewState};
@@ -22,6 +24,8 @@ pub(crate) fn render_tool_dialogs(
     render_paste_bibtex_dialog(ui, state, actions);
     render_search_help_dialog(ui, state, palette, actions);
     render_integration_dialogs(ui, state, palette, actions);
+    render_governance_dialogs(ui, state, palette, actions);
+    render_governance_extra_dialogs(ui, state, palette, actions);
 }
 
 /// 渲染快速/手动添加文献弹窗（支持 DOI / arXiv / 标题在线检索补全自动回填）。
@@ -137,6 +141,7 @@ fn render_export_dialog(
                         (ExportFormat::Bibtex, "BibTeX"),
                         (ExportFormat::Ris, "RIS"),
                         (ExportFormat::CslJson, "CSL-JSON"),
+                        (ExportFormat::Csv, "CSV (Excel)"),
                         (ExportFormat::JsonBackup, "JSON 备份"),
                     ] {
                         let btn = if state.export_format == fmt {

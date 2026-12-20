@@ -1,5 +1,9 @@
-//! 纯 UI 视图子结构与枚举定义（统计投影、标签、批注、笔记、阅读标签与 AI 会话）。
+//! 纯 UI 视图子结构与枚举定义（统计投影、标签、批注、笔记与阅读标签）。
 
+pub use crate::ai_state::{
+    AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
+    AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
+};
 use litboard_types::PaperId;
 
 /// 左侧顶层文献导航范围。
@@ -83,6 +87,8 @@ pub enum ExportFormat {
     Ris,
     /// CSL-JSON 格式。
     CslJson,
+    /// CSV 格式（Excel 兼容 UTF-8 BOM）。
+    Csv,
     /// LitBoard JSON 备份。
     JsonBackup,
 }
@@ -249,48 +255,27 @@ pub struct ReaderTabView {
     /// 文内搜索命中摘要。
     pub search_hits: Vec<String>,
 }
-
-pub use crate::ai_state::{
-    AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
-    AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
-};
-
 /// 右侧文献详情行内编辑草稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditPaperDraft {
-    /// 正在编辑的文献 ID。
-    pub paper_id: Option<PaperId>,
-    /// 标题草稿。
-    pub title: String,
-    /// 作者草稿（逗号或分号分隔）。
-    pub authors: String,
-    /// 年份草稿。
-    pub year: String,
-    /// 期刊或会议草稿。
-    pub venue: String,
-    /// DOI 草稿。
-    pub doi: String,
-    /// 标签草稿（逗号分隔）。
-    pub tags: String,
-    /// 阅读笔记草稿。
-    pub notes: String,
+    #[doc = "正在编辑的文献 ID。"] pub paper_id: Option<PaperId>,
+    #[doc = "标题草稿。"] pub title: String,
+    #[doc = "作者草稿（逗号或分号分隔）。"] pub authors: String,
+    #[doc = "年份草稿。"] pub year: String,
+    #[doc = "期刊或会议草稿。"] pub venue: String,
+    #[doc = "DOI 草稿。"] pub doi: String,
+    #[doc = "标签草稿（逗号分隔）。"] pub tags: String,
+    #[doc = "阅读笔记草稿。"] pub notes: String,
 }
 
 /// 快速添加/手动录入文献草稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddPaperDraft {
-    /// DOI / arXiv / 标题快速输入。
-    pub quick_input: String,
-    /// 标题。
-    pub title: String,
-    /// 作者。
-    pub authors: String,
-    /// 年份。
-    pub year: String,
-    /// 期刊或会议。
-    pub venue: String,
-    /// DOI。
-    pub doi: String,
-    /// 是否切为手动完整录入表单。
-    pub manual_mode: bool,
+    #[doc = "DOI / arXiv / 标题快速输入。"] pub quick_input: String,
+    #[doc = "标题。"] pub title: String,
+    #[doc = "作者。"] pub authors: String,
+    #[doc = "年份。"] pub year: String,
+    #[doc = "期刊或会议。"] pub venue: String,
+    #[doc = "DOI。"] pub doi: String,
+    #[doc = "是否切为手动完整录入表单。"] pub manual_mode: bool,
 }
