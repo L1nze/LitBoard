@@ -38,9 +38,10 @@ pub(crate) fn render_right_icon_rail(
     actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
-    ui.column().w(42).h_fill().py(8).gap(6).items_center().bg(palette.rail_bg).border(1, border).children(|ui| {
+    ui.row().w(1).h_fill().bg(border);
+    ui.column().w(42).h_fill().py(6).gap(3).items_center().bg(palette.rail_bg).children(|ui| {
         render_right_drawer_toggle(ui, state, palette, actions);
-        ui.row().w(22).h(1).bg(border);
+        ui.row().w(20).h(1).my(2).bg(border);
         let tabs = [
             (RightPanelTab::Detail, IconName::Info, "文献详情"),
             (RightPanelTab::AiAssistant, IconName::Sparkle, "AI 助手"),
@@ -50,7 +51,7 @@ pub(crate) fn render_right_icon_rail(
             let active = !state.right_sidebar_collapsed && state.right_panel == tab;
             let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
             let clicked = ui
-                .row().size(32, 32).center().rounded(7).bg(bg)
+                .row().size(30, 30).center().rounded(7).bg(bg)
                 .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
                 .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked());
             if clicked {
@@ -60,7 +61,7 @@ pub(crate) fn render_right_icon_rail(
     });
 }
 
-/// 渲染最右图标轨顶部的右抽屉样式收起/展开按钮（与左侧栏顶部收起按钮对称呼应）。
+/// 渲染最右图标轨顶部的右抽屉样式收起/展开按钮（与左侧轨顶部收起按钮对称呼应）。
 fn render_right_drawer_toggle(
     ui: &mut Ui<'_>,
     state: &UiViewState,
@@ -73,7 +74,7 @@ fn render_right_drawer_toggle(
         (IconName::PanelRight, "收起右侧栏")
     };
     let clicked = ui
-        .row().size(32, 32).center().rounded(7)
+        .row().size(30, 30).center().rounded(7)
         .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
         .children(|ui| ui.button(tip).icon(icon).icon_only().ghost().small().tooltip(tip).clicked());
     if clicked {

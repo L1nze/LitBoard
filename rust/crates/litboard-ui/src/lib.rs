@@ -23,6 +23,7 @@ mod graph_view;
 mod integration_dialogs;
 mod integration_graph;
 pub mod integration_state;
+mod left_rail;
 mod markdown;
 mod markdown_math;
 mod math_parser;
@@ -105,16 +106,18 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
     }
     let palette = UiPalette::for_preset(state.theme_preset);
     ui.column().fill().bg(palette.page_bg).children(|ui| {
-        topbar::render_topbar(ui, state, &palette, &mut actions);
-        topbar::render_tab_strip(ui, state, &palette, &mut actions);
+        topbar::render_winc_titlebar(ui, state, &palette, &mut actions);
         render_status_banner(ui, state, &palette);
-        if state.graph_view.open {
-            graph_view::render_citation_graph_view(ui, state, &palette, &mut actions);
-        } else if state.active_tab_id.is_some() {
-            reader::render_reader_view(ui, state, &palette, &mut actions);
-        } else {
-            render_library_workspace(ui, state, &palette, &mut actions);
-        }
+        ui.row().fill().children(|ui| {
+            left_rail::render_left_action_rail(ui, state, &palette, &mut actions);
+            if state.graph_view.open {
+                graph_view::render_citation_graph_view(ui, state, &palette, &mut actions);
+            } else if state.active_tab_id.is_some() {
+                reader::render_reader_view(ui, state, &palette, &mut actions);
+            } else {
+                render_library_workspace(ui, state, &palette, &mut actions);
+            }
+        });
     });
     render_drag_preview(ui, &palette);
     dialogs::render_detail_drawer(ui, state, &palette, &mut actions);
@@ -157,7 +160,7 @@ fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPa
         });
 }
 
-/// 渲染文献库主三栏（支持左右可拖拽分栏线 + 最右 42px 图标轨）。
+/// 渲染文献库主三栏（左侧导航栏 + 中间矩阵 + 右侧多面板 + 最右 42px 面板图标轨）。
 fn render_library_workspace(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -166,7 +169,6 @@ fn render_library_workspace(
 ) {
     ui.row().fill().children(|ui| {
         if state.left_sidebar_collapsed {
-            sidebar::render_collapsed_left_rail(ui, palette, actions);
             render_center_and_right(ui, state, palette, actions);
         } else {
             let mut left_w = state.left_sidebar_width;

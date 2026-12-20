@@ -8,16 +8,6 @@ use crate::state_types::{FolderItemView, LibraryScope};
 use crate::theme::{UiPalette, tag_tint};
 use cpui::{Color, CursorIcon, IconName, Ui};
 
-/// 渲染收起态 28px 边缘展开条。
-pub(crate) fn render_collapsed_left_rail(ui: &mut Ui<'_>, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let border = ui.theme().border;
-    ui.column().w(28).h_fill().py(10).items_center().bg(palette.sidebar_bg).border(1, border).children(|ui| {
-        if ui.button("展开左侧栏").icon(IconName::ChevronRight).icon_only().ghost().small().tooltip("展开左侧文献库").clicked() {
-            actions.push(UiAction::ToggleLeftSidebar);
-        }
-    });
-}
-
 /// 渲染展开态左侧文献库主体（填充 `ui.resizable` 第一栏）。
 pub(crate) fn render_left_sidebar_body(
     ui: &mut Ui<'_>,
@@ -60,14 +50,11 @@ pub(crate) fn render_left_sidebar_body(
     });
 }
 
-/// 渲染左侧顶部标题与收起/新建文件夹按钮。
-fn render_library_header(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+/// 渲染左侧顶部标题与新建文件夹按钮（收起开关已统一归入最左 42px 图标轨）。
+fn render_library_header(ui: &mut Ui<'_>, state: &mut UiViewState, _actions: &mut Vec<UiAction>) {
     ui.row().w_fill().items_center().children(|ui| {
         ui.text("文献库").text_sm().font_semibold().muted();
         ui.spacer();
-        if ui.button("收起左侧栏").icon(IconName::ChevronLeft).icon_only().ghost().small().tooltip("收起左侧栏").clicked() {
-            actions.push(UiAction::ToggleLeftSidebar);
-        }
         if ui.button("新建文件夹").icon(IconName::FolderPlus).icon_only().ghost().small().tooltip("新建文件夹").clicked() {
             state.new_folder_open = !state.new_folder_open;
         }
