@@ -213,10 +213,10 @@ WorkspaceSnapshot + SyncBase
 
 ### 阶段 1  CPUI 应用骨架和平台层
 
-- [ ] 接入 CPUI、winit、主题、国际化和字体。
-- [ ] 完成单实例、窗口生命周期、深链、对话框、剪贴板、凭据和更新入口。
-- [ ] 用合成数据绘制文献表、文件夹树、详情抽屉、设置页和弹窗。
-- [ ] 完成 CPUI 键鼠 smoke 和首屏性能基准。
+- [x] 接入 CPUI、winit、主题、国际化和字体。
+- [x] 完成单实例、窗口生命周期、深链、对话框、剪贴板、凭据和更新入口。
+- [x] 用合成数据绘制文献表、文件夹树、详情抽屉、设置页和弹窗。
+- [x] 完成 CPUI 键鼠 smoke 和首屏性能基准。
 
 ### 阶段 2  文献库、导入、备份和基础 UI
 
@@ -285,5 +285,13 @@ cargo test --manifest-path rust/Cargo.toml
 cargo run -q --manifest-path rust/Cargo.toml -p xtask -- check-fixtures
 ```
 
-基线生成器只读取 `electron/preload.js`、`electron/main.js` 和 `electron/ipc/*.js`，样本生成器仅在隔离临时目录运行，阶段 0 不修改现有 Electron 源码。
+阶段 1 桌面骨架与无头键鼠烟测、首屏基准验证命令如下。
+
+```powershell
+cargo test --manifest-path rust/Cargo.toml
+cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+cargo run --manifest-path rust/Cargo.toml -p litboard-app -- --smoke
+```
+
+基线生成器只读取 `electron/preload.js`、`electron/main.js` 和 `electron/ipc/*.js`，样本生成器仅在隔离临时目录运行，阶段 0–1 不修改现有 Electron 源码。
 
