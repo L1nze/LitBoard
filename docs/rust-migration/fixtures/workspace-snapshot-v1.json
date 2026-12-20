@@ -1,0 +1,171 @@
+{
+  "snapshot": {
+    "papers": [
+      {
+        "id": "p_v1_legacy",
+        "key": "chen2023legacy",
+        "keyPinned": false,
+        "entryType": "article",
+        "sourceType": "",
+        "originalType": "",
+        "bibtexFlavor": "bibtex",
+        "title": "Legacy V1 SQLite Record",
+        "creators": [
+          {
+            "creatorType": "author",
+            "family": "Chen",
+            "given": "Wei",
+            "name": ""
+          },
+          {
+            "creatorType": "author",
+            "family": "",
+            "given": "",
+            "name": "Open Systems Institute"
+          }
+        ],
+        "authors": [
+          "Chen, Wei",
+          "Open Systems Institute"
+        ],
+        "date": "2023",
+        "accessDate": "",
+        "year": 2023,
+        "venue": "Old Venue",
+        "volume": "",
+        "issue": "",
+        "pages": "",
+        "publisher": "",
+        "place": "",
+        "series": "",
+        "journalAbbreviation": "",
+        "issn": "",
+        "isbn": "",
+        "edition": "",
+        "language": "",
+        "bibtexExtra": {},
+        "doi": "",
+        "url": "",
+        "abstract": "",
+        "citations": null,
+        "citationSource": "",
+        "citationUpdatedAt": "",
+        "oaUrl": "",
+        "openalexId": "",
+        "pdfFileName": "legacy.pdf",
+        "pdfPath": "attachments/legacy.pdf",
+        "pdfFingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "pdfCloudName": "",
+        "pdfSyncSignature": "",
+        "attachments": [
+          {
+            "id": "att_migrated_1",
+            "kind": "pdf",
+            "fileName": "legacy.pdf",
+            "path": "attachments/legacy.pdf",
+            "fingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "cloudName": "",
+            "syncSignature": "",
+            "sourceLibraryId": "",
+            "addedAt": 1700000001000
+          }
+        ],
+        "sourceLibraryId": "",
+        "sourceMeta": {},
+        "zoteroKey": "",
+        "zoteroAttachmentKey": "",
+        "folderIds": [
+          "f_v1"
+        ],
+        "relatedIds": [],
+        "researchIds": [],
+        "tags": [
+          "Legacy"
+        ],
+        "status": "reading",
+        "rating": 4,
+        "notes": "这是一段 v1 旧格式纯文本笔记。",
+        "pdfAnnotations": [
+          {
+            "id": "ann_v1_1",
+            "type": "highlight",
+            "color": "#ffd400",
+            "attachmentId": "att_migrated_1",
+            "tags": [],
+            "text": "Legacy quote",
+            "comment": "",
+            "position": {
+              "pageIndex": 0,
+              "rects": [
+                [
+                  10,
+                  20,
+                  200,
+                  34
+                ]
+              ]
+            },
+            "createdAt": 1700000001000,
+            "updatedAt": 1700000001000
+          }
+        ],
+        "journalRank": null,
+        "journalRankCheckedAt": null,
+        "addedAt": 1700000001000,
+        "updatedAt": 1700000002000,
+        "lastReadAt": null,
+        "deletedAt": null
+      }
+    ],
+    "notes": [
+      {
+        "id": "nlegacy_p_v1_legacy",
+        "paperId": "p_v1_legacy",
+        "title": "",
+        "content": "这是一段 v1 旧格式纯文本笔记。",
+        "format": "markdown",
+        "createdAt": 1700000001000,
+        "updatedAt": 1700000002000,
+        "deletedAt": null
+      }
+    ],
+    "folders": [
+      {
+        "id": "f_v1",
+        "name": "旧目录",
+        "parentId": "",
+        "sortIndex": 0,
+        "updatedAt": 1700000001500,
+        "deletedAt": null
+      }
+    ],
+    "savedSearches": [
+      {
+        "id": "ss_v1",
+        "name": "旧收藏检索",
+        "query": "tag:Legacy",
+        "ast": "",
+        "sortIndex": 0,
+        "updatedAt": "<migrated-now>",
+        "deletedAt": null
+      }
+    ],
+    "tagColors": {
+      "Legacy": "#1976d2"
+    },
+    "tagColorRecords": [
+      {
+        "tag": "Legacy",
+        "color": "#1976d2",
+        "updatedAt": "<migrated-now>",
+        "deletedAt": null
+      }
+    ]
+  },
+  "meta": {
+    "userVersion": 8,
+    "hasPaperVec": false,
+    "hasCjkColumn": true,
+    "pdfTextBlob": true
+  }
+}

@@ -1,0 +1,1022 @@
+{
+  "syncVersion": 6,
+  "cloudEnvelope": {
+    "syncVersion": 6,
+    "schemaVersion": 14,
+    "updatedAt": "2026-10-15T08:00:00.000Z",
+    "papers": [
+      {
+        "id": "p_active_1",
+        "key": "zhang2025rust",
+        "keyPinned": true,
+        "entryType": "article",
+        "sourceType": "",
+        "originalType": "journalArticle",
+        "bibtexFlavor": "bibtex",
+        "title": "Local-First Rust Architecture for Literature Workspaces",
+        "creators": [
+          {
+            "creatorType": "author",
+            "family": "张三",
+            "given": "",
+            "name": ""
+          },
+          {
+            "creatorType": "author",
+            "family": "Smith",
+            "given": "Alice",
+            "name": ""
+          },
+          {
+            "creatorType": "editor",
+            "family": "",
+            "given": "",
+            "name": "Open Research Lab"
+          }
+        ],
+        "authors": [
+          "张三",
+          "Smith, Alice"
+        ],
+        "date": "2025-06-15",
+        "accessDate": "2026-09-01",
+        "year": 2025,
+        "venue": "Journal of Systems Craft",
+        "volume": "12",
+        "issue": "3",
+        "pages": "45-68",
+        "publisher": "Academic Press",
+        "place": "Beijing",
+        "series": "Systems Series",
+        "journalAbbreviation": "J. Syst. Craft",
+        "issn": "1234-5678",
+        "isbn": "",
+        "edition": "",
+        "language": "en",
+        "bibtexExtra": {
+          "funding": "NSFC-2025"
+        },
+        "doi": "10.1000/litboard.2025.001",
+        "url": "https://example.org/papers/rust-arch",
+        "abstract": "A deterministic compatibility fixture covering multi-attachments and annotations.",
+        "citations": 42,
+        "citationSource": "openalex",
+        "citationUpdatedAt": "2026-10-15T08:00:00.000Z",
+        "oaUrl": "https://example.org/oa/rust-arch.pdf",
+        "openalexId": "https://openalex.org/W1234567890",
+        "pdfFileName": "rust-arch.pdf",
+        "pdfFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "pdfCloudName": "att_pdf_1.pdf",
+        "attachments": [
+          {
+            "id": "att_pdf_1",
+            "kind": "pdf",
+            "fileName": "rust-arch.pdf",
+            "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "cloudName": "att_pdf_1.pdf",
+            "sourceLibraryId": "zotero:1",
+            "zoteroKey": "ZATT0001",
+            "cloudHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "cloudSize": 1048576,
+            "addedAt": 1700000010000
+          },
+          {
+            "id": "att_epub_1",
+            "kind": "epub",
+            "fileName": "rust-arch.epub",
+            "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cloudName": "att_epub_1.epub",
+            "sourceLibraryId": "zotero:1",
+            "zoteroKey": "ZATT0002",
+            "cloudHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cloudSize": 524288,
+            "addedAt": 1700000011000
+          }
+        ],
+        "sourceLibraryId": "zotero:1",
+        "sourceMeta": {
+          "provider": "openalex",
+          "verified": true,
+          "score": 98
+        },
+        "zoteroKey": "ZPAP0001",
+        "zoteroAttachmentKey": "ZATT0001",
+        "folderIds": [
+          "f_child"
+        ],
+        "relatedIds": [
+          "p_deleted_1"
+        ],
+        "researchIds": [
+          "W1234567890",
+          "local:seed_01"
+        ],
+        "tags": [
+          "Rust",
+          "架构",
+          "重点"
+        ],
+        "status": "reading",
+        "rating": 5,
+        "notes": "## 结论\n\n支持跨语言 SQLite 对拍。",
+        "pdfAnnotations": [
+          {
+            "id": "ann_epub_cfi",
+            "type": "highlight",
+            "color": "#ffd400",
+            "attachmentId": "att_epub_1",
+            "tags": [
+              "EPUB"
+            ],
+            "text": "Cross-chapter anchors survive reflow.",
+            "comment": "验证 CFI 与 textAnchor",
+            "position": {
+              "pageIndex": null,
+              "rects": [],
+              "cfi": "epubcfi(/6/8[chap02]!/4/2/1:0,/4/2/1:38)",
+              "textAnchor": {
+                "exact": "Cross-chapter anchors survive reflow.",
+                "prefix": "In practice, ",
+                "suffix": " Even on mobile."
+              }
+            },
+            "createdAt": 1700000108000,
+            "updatedAt": 1700000109000,
+            "sourceLibraryId": "zotero:1"
+          },
+          {
+            "id": "ann_pdf_hl",
+            "type": "highlight",
+            "color": "#ffd400",
+            "attachmentId": "att_pdf_1",
+            "tags": [
+              "核心结论",
+              "方法"
+            ],
+            "text": "Local-first storage preserves full user control.",
+            "comment": "核对与 WAL 事务一致性",
+            "position": {
+              "pageIndex": 0,
+              "rects": [
+                [
+                  72.5,
+                  120,
+                  412.25,
+                  136.5
+                ]
+              ]
+            },
+            "createdAt": 1700000101000,
+            "updatedAt": 1700000102000,
+            "sourceLibraryId": "zotero:1",
+            "zoteroKey": "ZANN0001"
+          },
+          {
+            "id": "ann_pdf_ul",
+            "type": "underline",
+            "color": "#42a5f5",
+            "attachmentId": "att_pdf_1",
+            "tags": [],
+            "text": "Incremental entity signatures avoid redundant writes.",
+            "comment": "",
+            "position": {
+              "pageIndex": 1,
+              "rects": [
+                [
+                  60,
+                  200,
+                  320,
+                  214
+                ]
+              ]
+            },
+            "createdAt": 1700000103000,
+            "updatedAt": 1700000103000,
+            "sourceLibraryId": "zotero:1"
+          },
+          {
+            "id": "ann_pdf_note",
+            "type": "note",
+            "color": "#66bb6a",
+            "attachmentId": "att_pdf_1",
+            "tags": [
+              "复核"
+            ],
+            "text": "",
+            "comment": "补充表 2 的基线对比参数",
+            "position": {
+              "pageIndex": 2,
+              "rects": [
+                [
+                  100,
+                  300,
+                  124,
+                  324
+                ]
+              ]
+            },
+            "createdAt": 1700000104000,
+            "updatedAt": 1700000105000,
+            "sourceLibraryId": "zotero:1",
+            "sourceStatus": "unresolved"
+          },
+          {
+            "id": "ann_pdf_snap",
+            "type": "snapshot",
+            "color": "#ff7043",
+            "attachmentId": "att_pdf_1",
+            "tags": [
+              "图表"
+            ],
+            "text": "Fig. 1 Architecture",
+            "comment": "主链路结构图",
+            "position": {
+              "pageIndex": 3,
+              "rects": [
+                [
+                  40,
+                  80,
+                  520,
+                  340
+                ]
+              ]
+            },
+            "createdAt": 1700000106000,
+            "updatedAt": 1700000106000,
+            "sourceLibraryId": "zotero:1",
+            "cloudName": "ann_pdf_snap.png",
+            "cloudHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "cloudSize": 48210
+          },
+          {
+            "id": "ann_pdf_ink",
+            "type": "ink",
+            "color": "#ab47bc",
+            "attachmentId": "att_pdf_1",
+            "tags": [],
+            "text": "",
+            "comment": "手写圈注",
+            "position": {
+              "pageIndex": 4,
+              "rects": [
+                [
+                  10,
+                  20,
+                  60,
+                  48
+                ]
+              ],
+              "points": [
+                [
+                  10,
+                  20
+                ],
+                [
+                  35.5,
+                  48
+                ],
+                [
+                  60,
+                  25
+                ]
+              ]
+            },
+            "createdAt": 1700000107000,
+            "updatedAt": 1700000107000,
+            "sourceLibraryId": "zotero:1"
+          }
+        ],
+        "journalRank": {
+          "abbr": "JSC",
+          "jcr": "Q1",
+          "cas": "1区",
+          "casTop": "Top",
+          "xr": "",
+          "xrTop": "",
+          "beihe": "",
+          "imf": 6.4,
+          "jci": 1.8,
+          "updatedAt": 1700000020000
+        },
+        "journalRankCheckedAt": 1700000020000,
+        "addedAt": 1700000001000,
+        "updatedAt": 1700000090000,
+        "lastReadAt": 1700000095000,
+        "deletedAt": null
+      },
+      {
+        "id": "p_deleted_1",
+        "key": "tombstone2024",
+        "keyPinned": false,
+        "entryType": "inproceedings",
+        "sourceType": "",
+        "originalType": "",
+        "bibtexFlavor": "bibtex",
+        "title": "Archived Tombstone Entry",
+        "creators": [
+          {
+            "creatorType": "author",
+            "family": "Li",
+            "given": "Bo",
+            "name": ""
+          }
+        ],
+        "authors": [
+          "Li, Bo"
+        ],
+        "date": "2024",
+        "accessDate": "",
+        "year": 2024,
+        "venue": "ConfProc",
+        "volume": "",
+        "issue": "",
+        "pages": "",
+        "publisher": "",
+        "place": "",
+        "series": "",
+        "journalAbbreviation": "",
+        "issn": "",
+        "isbn": "",
+        "edition": "",
+        "language": "",
+        "bibtexExtra": {},
+        "doi": "",
+        "url": "",
+        "abstract": "",
+        "citations": null,
+        "citationSource": "",
+        "citationUpdatedAt": "",
+        "oaUrl": "",
+        "openalexId": "",
+        "pdfFileName": "",
+        "pdfFingerprint": "",
+        "pdfCloudName": "",
+        "attachments": [],
+        "sourceLibraryId": "",
+        "sourceMeta": {},
+        "zoteroKey": "",
+        "zoteroAttachmentKey": "",
+        "folderIds": [
+          "f_root"
+        ],
+        "relatedIds": [],
+        "researchIds": [],
+        "tags": [
+          "归档"
+        ],
+        "status": "unread",
+        "rating": 2,
+        "notes": "",
+        "pdfAnnotations": [],
+        "journalRank": null,
+        "journalRankCheckedAt": null,
+        "addedAt": 1700000002000,
+        "updatedAt": 1700000050000,
+        "lastReadAt": null,
+        "deletedAt": 1700000080000
+      }
+    ],
+    "notes": [
+      {
+        "id": "n_paper_1",
+        "paperId": "p_active_1",
+        "sourceLibraryId": "zotero:1",
+        "zoteroKey": "ZNOT0001",
+        "title": "精读笔记",
+        "content": "## 结论\n\n支持跨语言 SQLite 对拍。",
+        "format": "markdown",
+        "sourceMarkdown": "",
+        "sourceHtml": "",
+        "sourceMeta": {
+          "kind": "reading"
+        },
+        "assets": [
+          {
+            "fileName": "diagram.png",
+            "cloudName": "note_diagram.png",
+            "cloudHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "cloudSize": 12345,
+            "addedAt": 1700000030000
+          }
+        ],
+        "createdAt": 1700000030000,
+        "updatedAt": 1700000040000,
+        "deletedAt": null
+      },
+      {
+        "id": "n_topic_1",
+        "paperId": "",
+        "sourceLibraryId": "",
+        "zoteroKey": "",
+        "title": "阶段 0 检查单",
+        "content": "<p>验证富文本与主题笔记保留。</p>",
+        "format": "richtext",
+        "sourceMarkdown": "验证富文本与主题笔记保留。",
+        "sourceHtml": "<p>验证富文本与主题笔记保留。</p>",
+        "sourceMeta": {
+          "standalone": true
+        },
+        "assets": [],
+        "createdAt": 1700000035000,
+        "updatedAt": 1700000045000,
+        "deletedAt": null
+      },
+      {
+        "id": "n_deleted_1",
+        "paperId": "p_active_1",
+        "sourceLibraryId": "",
+        "zoteroKey": "",
+        "title": "已删草稿",
+        "content": "旧草稿",
+        "format": "markdown",
+        "sourceMarkdown": "",
+        "sourceHtml": "",
+        "sourceMeta": {},
+        "assets": [],
+        "createdAt": 1700000025000,
+        "updatedAt": 1700000026000,
+        "deletedAt": 1700000060000
+      }
+    ],
+    "folders": [
+      {
+        "id": "f_root",
+        "name": "Rust 迁移",
+        "parentId": "",
+        "sortIndex": 0,
+        "updatedAt": 1700000003000,
+        "deletedAt": null
+      },
+      {
+        "id": "f_child",
+        "name": "阶段 0 基准",
+        "parentId": "f_root",
+        "sortIndex": 1,
+        "updatedAt": 1700000004000,
+        "deletedAt": null
+      },
+      {
+        "id": "f_deleted",
+        "name": "废弃目录",
+        "parentId": "",
+        "sortIndex": 2,
+        "updatedAt": 1700000005000,
+        "deletedAt": 1700000070000
+      }
+    ],
+    "savedSearches": [
+      {
+        "id": "ss_active",
+        "name": "Rust 精读",
+        "query": "tag:Rust status:reading",
+        "ast": "{\"version\":1,\"type\":\"and\",\"children\":[{\"type\":\"field\",\"field\":\"tag\",\"value\":\"Rust\"}]}",
+        "sortIndex": 0,
+        "updatedAt": 1700000006000,
+        "deletedAt": null
+      },
+      {
+        "id": "ss_deleted",
+        "name": "旧检索",
+        "query": "year:2020",
+        "ast": "",
+        "sortIndex": 1,
+        "updatedAt": 1700000007000,
+        "deletedAt": 1700000075000
+      }
+    ],
+    "tagColors": {
+      "Rust": "#e65100"
+    },
+    "tagColorRecords": [
+      {
+        "tag": "Rust",
+        "color": "#e65100",
+        "updatedAt": 1700000008000,
+        "deletedAt": null
+      },
+      {
+        "tag": "旧标签",
+        "color": "#607d8b",
+        "updatedAt": 1700000009000,
+        "deletedAt": 1700000078000
+      }
+    ]
+  },
+  "syncBase": {
+    "version": 6,
+    "savedAt": "2026-10-15T08:00:00.000Z",
+    "etag": "\"etag-v6-fixture-001\"",
+    "workspace": {
+      "papers": [
+        {
+          "id": "p_active_1",
+          "key": "zhang2025rust",
+          "keyPinned": true,
+          "entryType": "article",
+          "sourceType": "",
+          "originalType": "journalArticle",
+          "bibtexFlavor": "bibtex",
+          "title": "Local-First Rust Architecture for Literature Workspaces",
+          "creators": [
+            {
+              "creatorType": "author",
+              "family": "张三",
+              "given": "",
+              "name": ""
+            },
+            {
+              "creatorType": "author",
+              "family": "Smith",
+              "given": "Alice",
+              "name": ""
+            },
+            {
+              "creatorType": "editor",
+              "family": "",
+              "given": "",
+              "name": "Open Research Lab"
+            }
+          ],
+          "authors": [
+            "张三",
+            "Smith, Alice"
+          ],
+          "date": "2025-06-15",
+          "accessDate": "2026-09-01",
+          "year": 2025,
+          "venue": "Journal of Systems Craft",
+          "volume": "12",
+          "issue": "3",
+          "pages": "45-68",
+          "publisher": "Academic Press",
+          "place": "Beijing",
+          "series": "Systems Series",
+          "journalAbbreviation": "J. Syst. Craft",
+          "issn": "1234-5678",
+          "isbn": "",
+          "edition": "",
+          "language": "en",
+          "bibtexExtra": {
+            "funding": "NSFC-2025"
+          },
+          "doi": "10.1000/litboard.2025.001",
+          "url": "https://example.org/papers/rust-arch",
+          "abstract": "A deterministic compatibility fixture covering multi-attachments and annotations.",
+          "citations": 42,
+          "citationSource": "openalex",
+          "citationUpdatedAt": "2026-10-15T08:00:00.000Z",
+          "oaUrl": "https://example.org/oa/rust-arch.pdf",
+          "openalexId": "https://openalex.org/W1234567890",
+          "pdfFileName": "rust-arch.pdf",
+          "pdfFingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "pdfCloudName": "att_pdf_1.pdf",
+          "attachments": [
+            {
+              "id": "att_pdf_1",
+              "kind": "pdf",
+              "fileName": "rust-arch.pdf",
+              "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "cloudName": "att_pdf_1.pdf",
+              "sourceLibraryId": "zotero:1",
+              "zoteroKey": "ZATT0001",
+              "cloudHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "cloudSize": 1048576,
+              "addedAt": 1700000010000
+            },
+            {
+              "id": "att_epub_1",
+              "kind": "epub",
+              "fileName": "rust-arch.epub",
+              "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "cloudName": "att_epub_1.epub",
+              "sourceLibraryId": "zotero:1",
+              "zoteroKey": "ZATT0002",
+              "cloudHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "cloudSize": 524288,
+              "addedAt": 1700000011000
+            }
+          ],
+          "sourceLibraryId": "zotero:1",
+          "sourceMeta": {
+            "provider": "openalex",
+            "verified": true,
+            "score": 98
+          },
+          "zoteroKey": "ZPAP0001",
+          "zoteroAttachmentKey": "ZATT0001",
+          "folderIds": [
+            "f_child"
+          ],
+          "relatedIds": [
+            "p_deleted_1"
+          ],
+          "researchIds": [
+            "W1234567890",
+            "local:seed_01"
+          ],
+          "tags": [
+            "Rust",
+            "架构",
+            "重点"
+          ],
+          "status": "reading",
+          "rating": 5,
+          "notes": "## 结论\n\n支持跨语言 SQLite 对拍。",
+          "pdfAnnotations": [
+            {
+              "id": "ann_epub_cfi",
+              "type": "highlight",
+              "color": "#ffd400",
+              "attachmentId": "att_epub_1",
+              "tags": [
+                "EPUB"
+              ],
+              "text": "Cross-chapter anchors survive reflow.",
+              "comment": "验证 CFI 与 textAnchor",
+              "position": {
+                "pageIndex": null,
+                "rects": [],
+                "cfi": "epubcfi(/6/8[chap02]!/4/2/1:0,/4/2/1:38)",
+                "textAnchor": {
+                  "exact": "Cross-chapter anchors survive reflow.",
+                  "prefix": "In practice, ",
+                  "suffix": " Even on mobile."
+                }
+              },
+              "createdAt": 1700000108000,
+              "updatedAt": 1700000109000,
+              "sourceLibraryId": "zotero:1"
+            },
+            {
+              "id": "ann_pdf_hl",
+              "type": "highlight",
+              "color": "#ffd400",
+              "attachmentId": "att_pdf_1",
+              "tags": [
+                "核心结论",
+                "方法"
+              ],
+              "text": "Local-first storage preserves full user control.",
+              "comment": "核对与 WAL 事务一致性",
+              "position": {
+                "pageIndex": 0,
+                "rects": [
+                  [
+                    72.5,
+                    120,
+                    412.25,
+                    136.5
+                  ]
+                ]
+              },
+              "createdAt": 1700000101000,
+              "updatedAt": 1700000102000,
+              "sourceLibraryId": "zotero:1",
+              "zoteroKey": "ZANN0001"
+            },
+            {
+              "id": "ann_pdf_ul",
+              "type": "underline",
+              "color": "#42a5f5",
+              "attachmentId": "att_pdf_1",
+              "tags": [],
+              "text": "Incremental entity signatures avoid redundant writes.",
+              "comment": "",
+              "position": {
+                "pageIndex": 1,
+                "rects": [
+                  [
+                    60,
+                    200,
+                    320,
+                    214
+                  ]
+                ]
+              },
+              "createdAt": 1700000103000,
+              "updatedAt": 1700000103000,
+              "sourceLibraryId": "zotero:1"
+            },
+            {
+              "id": "ann_pdf_note",
+              "type": "note",
+              "color": "#66bb6a",
+              "attachmentId": "att_pdf_1",
+              "tags": [
+                "复核"
+              ],
+              "text": "",
+              "comment": "补充表 2 的基线对比参数",
+              "position": {
+                "pageIndex": 2,
+                "rects": [
+                  [
+                    100,
+                    300,
+                    124,
+                    324
+                  ]
+                ]
+              },
+              "createdAt": 1700000104000,
+              "updatedAt": 1700000105000,
+              "sourceLibraryId": "zotero:1",
+              "sourceStatus": "unresolved"
+            },
+            {
+              "id": "ann_pdf_snap",
+              "type": "snapshot",
+              "color": "#ff7043",
+              "attachmentId": "att_pdf_1",
+              "tags": [
+                "图表"
+              ],
+              "text": "Fig. 1 Architecture",
+              "comment": "主链路结构图",
+              "position": {
+                "pageIndex": 3,
+                "rects": [
+                  [
+                    40,
+                    80,
+                    520,
+                    340
+                  ]
+                ]
+              },
+              "createdAt": 1700000106000,
+              "updatedAt": 1700000106000,
+              "sourceLibraryId": "zotero:1",
+              "cloudName": "ann_pdf_snap.png",
+              "cloudHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "cloudSize": 48210
+            },
+            {
+              "id": "ann_pdf_ink",
+              "type": "ink",
+              "color": "#ab47bc",
+              "attachmentId": "att_pdf_1",
+              "tags": [],
+              "text": "",
+              "comment": "手写圈注",
+              "position": {
+                "pageIndex": 4,
+                "rects": [
+                  [
+                    10,
+                    20,
+                    60,
+                    48
+                  ]
+                ],
+                "points": [
+                  [
+                    10,
+                    20
+                  ],
+                  [
+                    35.5,
+                    48
+                  ],
+                  [
+                    60,
+                    25
+                  ]
+                ]
+              },
+              "createdAt": 1700000107000,
+              "updatedAt": 1700000107000,
+              "sourceLibraryId": "zotero:1"
+            }
+          ],
+          "journalRank": {
+            "abbr": "JSC",
+            "jcr": "Q1",
+            "cas": "1区",
+            "casTop": "Top",
+            "xr": "",
+            "xrTop": "",
+            "beihe": "",
+            "imf": 6.4,
+            "jci": 1.8,
+            "updatedAt": 1700000020000
+          },
+          "journalRankCheckedAt": 1700000020000,
+          "addedAt": 1700000001000,
+          "updatedAt": 1700000090000,
+          "lastReadAt": 1700000095000,
+          "deletedAt": null
+        },
+        {
+          "id": "p_deleted_1",
+          "key": "tombstone2024",
+          "keyPinned": false,
+          "entryType": "inproceedings",
+          "sourceType": "",
+          "originalType": "",
+          "bibtexFlavor": "bibtex",
+          "title": "Archived Tombstone Entry",
+          "creators": [
+            {
+              "creatorType": "author",
+              "family": "Li",
+              "given": "Bo",
+              "name": ""
+            }
+          ],
+          "authors": [
+            "Li, Bo"
+          ],
+          "date": "2024",
+          "accessDate": "",
+          "year": 2024,
+          "venue": "ConfProc",
+          "volume": "",
+          "issue": "",
+          "pages": "",
+          "publisher": "",
+          "place": "",
+          "series": "",
+          "journalAbbreviation": "",
+          "issn": "",
+          "isbn": "",
+          "edition": "",
+          "language": "",
+          "bibtexExtra": {},
+          "doi": "",
+          "url": "",
+          "abstract": "",
+          "citations": null,
+          "citationSource": "",
+          "citationUpdatedAt": "",
+          "oaUrl": "",
+          "openalexId": "",
+          "pdfFileName": "",
+          "pdfFingerprint": "",
+          "pdfCloudName": "",
+          "attachments": [],
+          "sourceLibraryId": "",
+          "sourceMeta": {},
+          "zoteroKey": "",
+          "zoteroAttachmentKey": "",
+          "folderIds": [
+            "f_root"
+          ],
+          "relatedIds": [],
+          "researchIds": [],
+          "tags": [
+            "归档"
+          ],
+          "status": "unread",
+          "rating": 2,
+          "notes": "",
+          "pdfAnnotations": [],
+          "journalRank": null,
+          "journalRankCheckedAt": null,
+          "addedAt": 1700000002000,
+          "updatedAt": 1700000050000,
+          "lastReadAt": null,
+          "deletedAt": 1700000080000
+        }
+      ],
+      "notes": [
+        {
+          "id": "n_paper_1",
+          "paperId": "p_active_1",
+          "sourceLibraryId": "zotero:1",
+          "zoteroKey": "ZNOT0001",
+          "title": "精读笔记",
+          "content": "## 结论\n\n支持跨语言 SQLite 对拍。",
+          "format": "markdown",
+          "sourceMarkdown": "",
+          "sourceHtml": "",
+          "sourceMeta": {
+            "kind": "reading"
+          },
+          "assets": [
+            {
+              "fileName": "diagram.png",
+              "cloudName": "note_diagram.png",
+              "cloudHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "cloudSize": 12345,
+              "addedAt": 1700000030000
+            }
+          ],
+          "createdAt": 1700000030000,
+          "updatedAt": 1700000040000,
+          "deletedAt": null
+        },
+        {
+          "id": "n_topic_1",
+          "paperId": "",
+          "sourceLibraryId": "",
+          "zoteroKey": "",
+          "title": "阶段 0 检查单",
+          "content": "<p>验证富文本与主题笔记保留。</p>",
+          "format": "richtext",
+          "sourceMarkdown": "验证富文本与主题笔记保留。",
+          "sourceHtml": "<p>验证富文本与主题笔记保留。</p>",
+          "sourceMeta": {
+            "standalone": true
+          },
+          "assets": [],
+          "createdAt": 1700000035000,
+          "updatedAt": 1700000045000,
+          "deletedAt": null
+        },
+        {
+          "id": "n_deleted_1",
+          "paperId": "p_active_1",
+          "sourceLibraryId": "",
+          "zoteroKey": "",
+          "title": "已删草稿",
+          "content": "旧草稿",
+          "format": "markdown",
+          "sourceMarkdown": "",
+          "sourceHtml": "",
+          "sourceMeta": {},
+          "assets": [],
+          "createdAt": 1700000025000,
+          "updatedAt": 1700000026000,
+          "deletedAt": 1700000060000
+        }
+      ],
+      "folders": [
+        {
+          "id": "f_root",
+          "name": "Rust 迁移",
+          "parentId": "",
+          "sortIndex": 0,
+          "updatedAt": 1700000003000,
+          "deletedAt": null
+        },
+        {
+          "id": "f_child",
+          "name": "阶段 0 基准",
+          "parentId": "f_root",
+          "sortIndex": 1,
+          "updatedAt": 1700000004000,
+          "deletedAt": null
+        },
+        {
+          "id": "f_deleted",
+          "name": "废弃目录",
+          "parentId": "",
+          "sortIndex": 2,
+          "updatedAt": 1700000005000,
+          "deletedAt": 1700000070000
+        }
+      ],
+      "savedSearches": [
+        {
+          "id": "ss_active",
+          "name": "Rust 精读",
+          "query": "tag:Rust status:reading",
+          "ast": "{\"version\":1,\"type\":\"and\",\"children\":[{\"type\":\"field\",\"field\":\"tag\",\"value\":\"Rust\"}]}",
+          "sortIndex": 0,
+          "updatedAt": 1700000006000,
+          "deletedAt": null
+        },
+        {
+          "id": "ss_deleted",
+          "name": "旧检索",
+          "query": "year:2020",
+          "ast": "",
+          "sortIndex": 1,
+          "updatedAt": 1700000007000,
+          "deletedAt": 1700000075000
+        }
+      ],
+      "tagColorRecords": [
+        {
+          "tag": "Rust",
+          "color": "#e65100",
+          "updatedAt": 1700000008000,
+          "deletedAt": null
+        },
+        {
+          "tag": "旧标签",
+          "color": "#607d8b",
+          "updatedAt": 1700000009000,
+          "deletedAt": 1700000078000
+        }
+      ]
+    },
+    "pins": {}
+  },
+  "assetLedger": {
+    "version": 1,
+    "pausedUntil": 0,
+    "entries": {
+      "att_pdf_1.pdf": {
+        "kind": "attachment",
+        "paperId": "p_active_1",
+        "attachmentId": "att_pdf_1",
+        "status": "uploaded",
+        "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "size": 1048576,
+        "updatedAt": 1700000090000
+      }
+    }
+  }
+}

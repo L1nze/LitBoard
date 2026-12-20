@@ -112,6 +112,9 @@ docs/assets/gif/*.mp4
 !/test/research-discovery-identity.test.js
 !/test/research-discovery-ipc.test.js
 !/test/research-find.test.js
+!/test/rust-migration-baseline.test.js
+!/test/rust-migration-fixtures.test.js
+/rust/target/
 !/test/workspace-consistency.test.js
 !/test/workspace-changes.test.js
 !/test/app-modules.test.js

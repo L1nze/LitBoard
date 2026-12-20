@@ -1,0 +1,68 @@
+{
+  "index": {
+    "version": 1,
+    "sessions": [
+      {
+        "id": "s1122334455667788",
+        "title": "Rust 架构迁移核对",
+        "dir": "20261015/Rust 架构迁移核对 01",
+        "createdAt": "2026-10-15T08:00:00.000Z",
+        "updatedAt": "2026-10-15T08:05:00.000Z",
+        "msgCount": 4
+      }
+    ]
+  },
+  "session": {
+    "v": 1,
+    "id": "s1122334455667788",
+    "title": "Rust 架构迁移核对",
+    "createdAt": "2026-10-15T08:00:00.000Z",
+    "updatedAt": "2026-10-15T08:05:00.000Z",
+    "model": "gpt-5-mini",
+    "messages": [
+      {
+        "role": "user",
+        "content": "核对 p_active_1 的全文索引覆盖率"
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "reasoning": "先读取文献详情再检查全文页。",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "get_paper",
+              "arguments": "{\"paperId\":\"p_active_1\"}"
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "get_paper",
+        "content": "{\"id\":\"p_active_1\",\"title\":\"Local-First Rust Architecture for Literature Workspaces\"}"
+      },
+      {
+        "role": "assistant",
+        "content": "已完成核对，该条目含 PDF 与 EPUB 双附件。",
+        "usage": {
+          "prompt_tokens": 320,
+          "completion_tokens": 48
+        }
+      }
+    ],
+    "attachments": [
+      {
+        "id": "sa_1",
+        "name": "notes.md",
+        "relPath": "附件/notes.md",
+        "mime": "text/markdown",
+        "size": 128,
+        "addedAt": "2026-10-15T08:00:00.000Z"
+      }
+    ]
+  }
+}
