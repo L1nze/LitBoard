@@ -143,7 +143,7 @@ impl<C: HttpClient> AgentStreamRunner<C> {
 }
 
 /// 组装目标协议的流式 POST 请求。
-fn build_stream_http_request(
+pub(crate) fn build_stream_http_request(
     pin: &TurnPin,
     session_id: &str,
     user_agent: &str,
@@ -220,14 +220,14 @@ fn consume_sse_stream(
 }
 
 /// 计算指数退避与 Retry-After 中的较大值。
-fn compute_retry_delay(base_ms: u64, attempt: usize, retry_after_secs: Option<u64>) -> u64 {
+pub(crate) fn compute_retry_delay(base_ms: u64, attempt: usize, retry_after_secs: Option<u64>) -> u64 {
     let exp = base_ms.saturating_mul(1u64 << attempt.min(6));
     let header_ms = retry_after_secs.unwrap_or(0).saturating_mul(1000);
     exp.max(header_ms)
 }
 
 /// 当上游未提供真实 usage 时按文本粗估输入输出 token。
-fn estimate_fallback_usage(req: &ChatRequest, msg: &ChatMessage) -> TokenUsage {
+pub(crate) fn estimate_fallback_usage(req: &ChatRequest, msg: &ChatMessage) -> TokenUsage {
     let prompt: u64 = req.messages.iter().map(|m| estimate_tokens(&m.content)).sum();
     let completion = estimate_tokens(&msg.content);
     TokenUsage { prompt_tokens: prompt, completion_tokens: completion, estimated: true }

@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+mod ai_panel;
+mod ai_panel_composer;
+pub mod ai_state;
 mod center;
 mod center_views;
 mod dialogs;
@@ -39,11 +42,11 @@ pub use settings_actions::{
 pub use settings_state::{AiProviderView, BackupEntryView, SettingsTab, SettingsViewState};
 pub use state::{PaperRowView, UiAction, UiViewState};
 pub use state_types::{
-    AddPaperDraft, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
-    AgentSessionSummaryView, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat,
-    FolderItemView, LibraryScope, LibraryStatsView, PaperAnnotationView, PaperAttachmentView,
-    PaperNoteView, ReaderTabView, ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView,
-    YearBucketView,
+    AddPaperDraft, AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView,
+    AgentPanelState, AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView,
+    AgentToolCallView, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat, FolderItemView,
+    LibraryScope, LibraryStatsView, PaperAnnotationView, PaperAttachmentView, PaperNoteView,
+    ReaderTabView, ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView, YearBucketView,
 };
 pub use theme::{
     ThemePreset, UiAppearance, UiLanguage, UiPalette, install_translations, litboard_dark_theme,

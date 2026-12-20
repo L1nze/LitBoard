@@ -1,26 +1,29 @@
 //! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
 
+use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
 use crate::cred_vault::ProtectedFileCredentialStore;
 use crate::settings_dispatch::SettingsRuntime;
 use crate::state_init::{default_view_state, empty_workspace};
 use crate::synthetic::build_synthetic_workspace;
-use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store, sync_agent_panel};
+use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store};
 use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
 use litboard_platform::{
-    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore,
-    OfflineUpdateService, UpdateStatus, WindowLifecycleState,
+    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore, OfflineUpdateService,
+    UpdateStatus, WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
-use litboard_search::FulltextStore;
-use litboard_types::{PaperId, RequestId};
-use litboard_ui::{
-    ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState,
-};
+use litboard_search::SharedFulltextStore;
+use litboard_types::RequestId;
+use litboard_ui::{ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SYNTH_AGENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
@@ -57,10 +60,12 @@ pub struct AppState {
     pub(crate) memory_undo: Vec<WorkspaceSnapshot>,
     /// 合成模式重做栈。
     pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
-    /// 全文检索引擎（`litboard-search`）。
-    pub(crate) fulltext: Option<FulltextStore>,
+    /// 全文检索引擎（线程安全共享，供检索与后台 AI 工具并发只读查询）。
+    pub(crate) fulltext: Option<Arc<SharedFulltextStore>>,
     /// AI 会话磁盘存储（`litboard-agent`）。
     pub(crate) agent_store: SessionStore,
+    /// 后台非阻塞流式 Agent 运行时桥接器。
+    pub(crate) agent_bridge: AgentBridge,
     /// 当前 AI 权限模式。
     pub(crate) permission_mode: PermissionMode,
     /// 待随下一条 AI 消息发送的多模态本地附件路径。
@@ -91,14 +96,15 @@ impl AppState {
     /// 打开真实本地配置目录与 SQLite 文献库目录初始化应用状态。
     pub fn open_library(config_dir: &Path, library_dir: &Path) -> Result<Self, String> {
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
-        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace());
+        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace())
+            .map(|s| Arc::new(SharedFulltextStore::new(s)));
         let agent_store = SessionStore::at_workspace_root(config_dir);
         let credentials: Box<dyn CredentialStore> = Box::new(ProtectedFileCredentialStore::open(config_dir));
-        let mut view = default_view_state(credentials.backend_name());
-        view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
+        let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(config_dir.to_path_buf(), library_dir.to_path_buf());
         let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view, rt);
         state.hydrate_settings_from_disk();
+        state.refresh_agent_panel(None);
         state.rebuild_projection();
         Ok(state)
     }
@@ -107,17 +113,19 @@ impl AppState {
     pub fn with_synthetic_count(count: usize) -> Self {
         let credentials: Box<dyn CredentialStore> = Box::new(MemoryCredentialStore::new());
         let ws = build_synthetic_workspace(count);
-        let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten();
-        let demo_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}", std::process::id()));
+        let fulltext = (count <= 500)
+            .then(|| init_fulltext_store(None, &ws))
+            .flatten()
+            .map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let seq = SYNTH_AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let demo_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}-{seq}", std::process::id()));
         let agent_store = SessionStore::at_workspace_root(&demo_root);
-        let mut view = default_view_state(credentials.backend_name());
-        if count <= 500 {
-            view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
-        }
+        let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(demo_root.clone(), demo_root);
         let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view, rt);
         if count <= 500 {
             state.hydrate_settings_from_disk();
+            state.refresh_agent_panel(None);
         }
         state.rebuild_projection();
         state
@@ -127,7 +135,7 @@ impl AppState {
     fn new_inner(
         library: Option<WorkspaceService>,
         memory_ws: WorkspaceSnapshot,
-        fulltext: Option<FulltextStore>,
+        fulltext: Option<Arc<SharedFulltextStore>>,
         agent_store: SessionStore,
         credentials: Box<dyn CredentialStore>,
         view: UiViewState,
@@ -135,7 +143,8 @@ impl AppState {
     ) -> Self {
         Self {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
-            fulltext, agent_store, permission_mode: PermissionMode::Auto,
+            fulltext, agent_store, agent_bridge: AgentBridge::default(),
+            permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
             view, settings: AppSettings::default(), settings_rt,
             lifecycle: WindowLifecycleState::default(), credentials,
@@ -239,6 +248,7 @@ impl AppState {
             UiAction::AttachAgentPaths(paths) => self.attach_agent_paths(&paths, fx),
             UiAction::RemovePendingAgentAttachment(idx) => self.remove_pending_agent_attachment(idx),
             UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
+            UiAction::Agent(cmd) => self.dispatch_agent_action(cmd, fx),
             UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}
@@ -246,14 +256,14 @@ impl AppState {
     }
 
     /// 应用策展主题预设并同步外观标志。
-    fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
+    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
         self.view.theme_preset = preset;
         self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
         fx.theme_preset = Some(preset);
     }
 
     /// 应用亮暗外观并切换对应学术亮色或 Mocha 暗色预设。
-    fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
+    pub(crate) fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
         self.view.appearance = app;
         let preset = match app {
             UiAppearance::Dark => ThemePreset::CatppuccinMocha,
@@ -263,16 +273,5 @@ impl AppState {
         self.view.theme_preset = preset;
         fx.appearance = Some(app);
         fx.theme_preset = Some(preset);
-    }
-
-    /// 处理选中行变更并刷新右侧笔记与引文预览。
-    fn handle_select_paper(&mut self, id: Option<PaperId>) {
-        self.record_command("ui:select-paper", &format!("{id:?}"));
-        if let Some(pid) = id
-            && let Some(pos) = self.view.visible_papers.iter().position(|p| p.id == pid)
-        {
-            self.view.selected_row = Some(pos);
-        }
-        self.sync_selected_paper_extras();
     }
 }

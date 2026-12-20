@@ -99,3 +99,12 @@ pub struct SseStream {
     /// 按序到达的 SSE 文本行。
     pub lines: Vec<String>,
 }
+
+/// 流式 SSE 实时逐行读取的响应元信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseStreamMeta {
+    /// HTTP 状态码。
+    pub status: u16,
+    /// 响应头映射。
+    pub headers: HashMap<String, String>,
+}

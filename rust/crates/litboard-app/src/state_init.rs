@@ -9,6 +9,7 @@ use crate::tools_bridge::{build_citation_previews, run_fulltext_search};
 use litboard_library::WorkspaceService;
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_paper, normalize_workspace};
 use litboard_platform::DeepLinkTarget;
+use litboard_types::PaperId;
 use litboard_ui::{
     AddPaperDraft, EditPaperDraft, ExportFormat, LibraryScope, LibraryStatsView, ResultViewMode,
     RightPanelTab, SettingsViewState, StatusFilter, SyncDialogsState, ThemePreset, UiAppearance,
@@ -176,6 +177,17 @@ impl AppState {
         self.rebuild_projection();
     }
 
+    /// 处理选中行变更并刷新右侧笔记与引文预览。
+    pub(crate) fn handle_select_paper(&mut self, id: Option<PaperId>) {
+        self.record_command("ui:select-paper", &format!("{id:?}"));
+        if let Some(pid) = id
+            && let Some(pos) = self.view.visible_papers.iter().position(|p| p.id == pid)
+        {
+            self.view.selected_row = Some(pos);
+        }
+        self.sync_selected_paper_extras();
+    }
+
     /// 按全部筛选条件、全文检索、排序条件重建 UI 投影。
     pub fn rebuild_projection(&mut self) {
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
@@ -208,7 +220,7 @@ impl AppState {
     }
 
     /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
-    fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
+    pub(crate) fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
         if !self.view.fulltext_enabled {
             self.view.fulltext_status.clear();
             return None;
@@ -217,7 +229,7 @@ impl AppState {
             self.view.fulltext_status = "全文索引未就绪".into();
             return Some(HashSet::new());
         };
-        let (ids, status) = run_fulltext_search(store, &self.view.search_query);
+        let (ids, status) = store.with_store(|s| run_fulltext_search(s, &self.view.search_query));
         self.view.fulltext_status = status;
         Some(ids)
     }

@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 litboard-net = { path = "../litboard-net" }
 litboard-protocol = { path = "../litboard-protocol" }
+litboard-search = { path = "../litboard-search" }
 litboard-types = { path = "../litboard-types" }
 serde.workspace = true
 serde_json.workspace = true

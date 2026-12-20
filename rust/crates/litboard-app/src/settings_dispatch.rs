@@ -53,7 +53,7 @@ impl AppState {
         self.settings = load_settings(&self.settings_rt.config_dir, &self.settings_rt.library_dir);
         self.view.settings = project_settings_view(&self.settings, self.credentials.as_ref(), &self.view.settings);
         self.view.settings.mcp_config_json = generate_mcp_config_json(&self.settings_rt.library_dir);
-        self.view.settings.pdf_index_stats = fulltext_stats_op(self.fulltext.as_ref(), self.workspace_ref());
+        self.view.settings.pdf_index_stats = self.fulltext_stats_text();
         self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir);
         if let Some(svc) = &self.library
             && !self.settings.backup_dir.trim().is_empty()
@@ -239,9 +239,15 @@ impl AppState {
         }
     }
 
+    /// 计算全文索引统计文案。
+    fn fulltext_stats_text(&self) -> String {
+        let ws = self.workspace_ref();
+        self.fulltext.as_ref().map_or_else(|| fulltext_stats_op(None, ws), |s| s.with_store(|f| fulltext_stats_op(Some(f), ws)))
+    }
+
     /// 刷新全文索引统计数字。
     fn handle_refresh_fulltext(&mut self) {
-        self.view.settings.pdf_index_stats = fulltext_stats_op(self.fulltext.as_ref(), self.workspace_ref());
+        self.view.settings.pdf_index_stats = self.fulltext_stats_text();
         self.view.settings.pdf_index_status = "统计已更新".into();
     }
 
@@ -249,15 +255,12 @@ impl AppState {
     fn handle_build_fulltext(&mut self, fx: &mut DispatchEffects) {
         let ws = self.workspace_ref().clone();
         if self.fulltext.is_none() {
-            self.fulltext = litboard_search::FulltextStore::open_in_memory().ok();
+            self.fulltext = litboard_search::FulltextStore::open_in_memory().ok().map(|s| std::sync::Arc::new(litboard_search::SharedFulltextStore::new(s)));
         }
-        let Some(store) = &self.fulltext else {
-            self.view.settings.pdf_index_status = "全文存储初始化失败".into();
-            return;
-        };
-        match build_fulltext_index_op(store, &ws, now_millis()) {
+        let Some(shared) = self.fulltext.clone() else { self.view.settings.pdf_index_status = "全文存储初始化失败".into(); return; };
+        match shared.with_store(|s| build_fulltext_index_op(s, &ws, now_millis())) {
             Ok(n) => {
-                self.view.settings.pdf_index_stats = fulltext_stats_op(Some(store), &ws);
+                self.view.settings.pdf_index_stats = shared.with_store(|s| fulltext_stats_op(Some(s), &ws));
                 let msg = format!("全文索引构建完成：处理 {n} 份附件");
                 self.view.settings.pdf_index_status = msg.clone();
                 fx.toast = Some(msg);
@@ -269,10 +272,10 @@ impl AppState {
     /// 清空全部全文索引并刷新统计。
     fn handle_clear_fulltext(&mut self, fx: &mut DispatchEffects) {
         let ws = self.workspace_ref().clone();
-        if let Some(store) = &self.fulltext {
-            match store.clear() {
+        if let Some(shared) = self.fulltext.clone() {
+            match shared.with_store(|s| s.clear()) {
                 Ok(()) => {
-                    self.view.settings.pdf_index_stats = fulltext_stats_op(Some(store), &ws);
+                    self.view.settings.pdf_index_stats = shared.with_store(|s| fulltext_stats_op(Some(s), &ws));
                     self.view.settings.pdf_index_status = "已清除全部全文索引".into();
                     fx.toast = Some("已清除全部全文索引".into());
                 }

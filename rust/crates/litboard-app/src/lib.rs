@@ -4,6 +4,9 @@
 
 mod actions_library;
 mod actions_tools;
+mod agent_actions;
+mod agent_commands;
+pub mod agent_runtime;
 pub mod app_settings;
 pub mod cred_vault;
 pub mod projection;

@@ -5,6 +5,8 @@
 pub mod cancel;
 pub mod client;
 pub mod error;
+pub mod http_live;
+mod http_live_io;
 pub mod mock;
 pub mod throttle;
 pub mod types;
@@ -14,9 +16,10 @@ pub mod whitelist;
 pub use cancel::{CancelToken, Clock, MockClock, SystemClock, TimeoutGuard};
 pub use client::{
     DnsResolver, HttpClient, HttpMethod, HttpRequest, HttpResponse, SafeHttpClient,
-    SafeHttpConfig, SseStream,
+    SafeHttpConfig, SseStream, SseStreamMeta,
 };
 pub use error::{NetError, TestErrorCode};
+pub use http_live::{LiveHttpClient, SystemDnsResolver};
 pub use mock::{MockDnsResolver, MockHttpClient};
 pub use throttle::{HostThrottle, HostThrottlePolicy, ThrottlePermit, parse_retry_after_secs};
 pub use url::{ParsedUrl, UrlPolicy, is_public_ip, parse_url, resolve_redirect, validate_url};

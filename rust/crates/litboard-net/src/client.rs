@@ -3,7 +3,7 @@
 use crate::cancel::{CancelToken, Clock, TimeoutGuard};
 use crate::error::NetError;
 use crate::throttle::{HostThrottle, parse_retry_after_secs};
-pub use crate::types::{HttpMethod, HttpRequest, HttpResponse, SseStream};
+pub use crate::types::{HttpMethod, HttpRequest, HttpResponse, SseStream, SseStreamMeta};
 use crate::url::{ParsedUrl, UrlPolicy, is_public_ip, resolve_redirect, validate_url};
 use crate::whitelist::HostWhitelist;
 use std::net::IpAddr;
@@ -22,6 +22,24 @@ pub trait HttpClient: Send + Sync {
 
     /// 执行流式 SSE 请求。
     fn send_stream(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<SseStream, NetError>;
+
+    /// 执行流式 SSE 请求并逐行实时回调（默认实现回放 `send_stream` 以兼容内存桩）。
+    fn send_stream_lines(
+        &self,
+        req: &HttpRequest,
+        cancel: &CancelToken,
+        on_line: &mut dyn FnMut(&str) -> Result<(), NetError>,
+    ) -> Result<SseStreamMeta, NetError> {
+        let stream = self.send_stream(req, cancel)?;
+        if !(200..300).contains(&stream.status) {
+            return Ok(SseStreamMeta { status: stream.status, headers: stream.headers });
+        }
+        for line in &stream.lines {
+            cancel.check()?;
+            on_line(line)?;
+        }
+        Ok(SseStreamMeta { status: stream.status, headers: stream.headers })
+    }
 }
 
 /// 安全 HTTP 客户端配置。
@@ -140,6 +158,19 @@ impl<C: HttpClient, D: DnsResolver> SafeHttpClient<C, D> {
         let parsed = self.verify_target(&req.url)?;
         let _permit = self.throttle.acquire(&parsed.host_key(), self.clock.as_ref(), cancel)?;
         self.inner.send_stream(req, cancel)
+    }
+
+    /// 执行流式 SSE 请求并逐行实时回调，发送前完成安全校验与主机节流。
+    pub fn execute_stream_lines(
+        &self,
+        req: &HttpRequest,
+        cancel: &CancelToken,
+        on_line: &mut dyn FnMut(&str) -> Result<(), NetError>,
+    ) -> Result<SseStreamMeta, NetError> {
+        cancel.check()?;
+        let parsed = self.verify_target(&req.url)?;
+        let _permit = self.throttle.acquire(&parsed.host_key(), self.clock.as_ref(), cancel)?;
+        self.inner.send_stream_lines(req, cancel, on_line)
     }
 
     /// 逐跳验证重定向目标并检查响应体积与限流错误。

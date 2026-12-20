@@ -4,9 +4,9 @@ pub use crate::paper_row::PaperRowView;
 use crate::settings_actions::{SettingsAction, SyncDialogsState};
 use crate::settings_state::SettingsViewState;
 use crate::state_types::{
-    AddPaperDraft, AgentPanelState, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat,
-    FolderItemView, LibraryScope, LibraryStatsView, PaperNoteView, ReaderTabView, ResultViewMode,
-    RightPanelTab, StatusFilter, TagSummaryView,
+    AddPaperDraft, AgentAction, AgentPanelState, CitationStyle, EditPaperDraft, EntityHitView,
+    ExportFormat, FolderItemView, LibraryScope, LibraryStatsView, PaperNoteView, ReaderTabView,
+    ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView,
 };
 use crate::theme::{ThemePreset, UiAppearance, UiLanguage};
 use cpui::Sort;
@@ -151,6 +151,8 @@ pub enum UiAction {
     RemovePendingAgentAttachment(usize),
     /// 循环切换 AI 助手权限模式。
     CycleAgentPermissionMode,
+    /// AI 助手扩展运行时与历史管理动作。
+    Agent(AgentAction),
     /// 放弃未保存修改并退出。
     ConfirmQuit,
     /// 取消退出确认。

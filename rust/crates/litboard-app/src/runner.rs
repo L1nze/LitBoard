@@ -25,16 +25,18 @@ pub struct LitBoardApp {
 impl LitBoardApp {
     /// 创建带指定合成文献数的应用实例。
     pub fn with_synthetic_count(count: usize) -> Self {
-        Self { state: AppState::with_synthetic_count(count), second_instance_rx: None, waker_slot: None }
+        let waker_slot: SharedWaker = Arc::new(Mutex::new(None));
+        let mut state = AppState::with_synthetic_count(count);
+        state.agent_bridge.set_waker(Arc::clone(&waker_slot));
+        Self { state, second_instance_rx: None, waker_slot: Some(waker_slot) }
     }
 
     /// 以真实本地配置与 SQLite 目录创建应用实例。
     pub fn open_library(config_dir: &std::path::Path, library_dir: &std::path::Path) -> Result<Self, String> {
-        Ok(Self {
-            state: AppState::open_library(config_dir, library_dir)?,
-            second_instance_rx: None,
-            waker_slot: None,
-        })
+        let waker_slot: SharedWaker = Arc::new(Mutex::new(None));
+        let mut state = AppState::open_library(config_dir, library_dir)?;
+        state.agent_bridge.set_waker(Arc::clone(&waker_slot));
+        Ok(Self { state, second_instance_rx: None, waker_slot: Some(waker_slot) })
     }
 
     /// 绑定单实例监听通道与共享唤醒器以在 `update` 中唤醒并应用深链。
@@ -43,6 +45,7 @@ impl LitBoardApp {
         rx: Receiver<SecondInstanceMessage>,
         waker_slot: SharedWaker,
     ) -> Self {
+        self.state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         self.second_instance_rx = Some(rx);
         self.waker_slot = Some(waker_slot);
         self
@@ -148,6 +151,9 @@ impl LitBoardApp {
 
 impl App for LitBoardApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(toast) = self.state.poll_agent_events() {
+            ui.toast(toast);
+        }
         self.poll_file_dialogs(ui);
         let prev_sort = self.state.view.table_sort;
         let actions = render_workspace(ui, &mut self.state.view);
@@ -174,6 +180,7 @@ impl App for LitBoardApp {
         if let Some(slot) = &self.waker_slot && let Ok(mut guard) = slot.lock() && guard.is_none() {
             *guard = Some(control.waker());
         }
+        let _ = self.state.poll_agent_events();
         let mut received = Vec::new();
         if let Some(rx) = &self.second_instance_rx {
             while let Ok(msg) = rx.try_recv() {
