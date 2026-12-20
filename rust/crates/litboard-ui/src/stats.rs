@@ -16,13 +16,13 @@ pub(crate) fn render_stats_row(
         render_collapsed_strip(ui, state, palette);
         return;
     }
-    let border = ui.theme().border;
     ui.row()
         .w_fill()
         .items_stretch()
-        .rounded(11)
-        .bg(palette.card_bg)
-        .border(1, border)
+        .rounded(12)
+        .bg(palette.glass_panel)
+        .border(1, palette.glass_rim)
+        .shadow(10, 2, palette.glass_shadow)
         .children(|ui| {
             render_total_tile(ui, state, palette);
             ui.vertical_separator();

@@ -1,15 +1,25 @@
-//! LitBoard 全 10 套 Electron 亮/暗主题与策展预设、CPUI `Theme` 构建器及 Fluent 国际化。
+//! LitBoard 精选现代主题（Linear / Cursor / Everforest / Tokyo Night / Rosé Pine）与兼容主题集。
 
 pub use crate::palette::{UiPalette, rank_chip_colors, tag_tint};
 use crate::theme_specs::spec_for;
 use cpui::i18n::Translations;
 use cpui::{Appearance, Color, Theme};
 
-/// 策展视觉主题预设（完整覆盖 Electron 发布版 10 套亮/暗主题及默认学术预设）。
+/// 视觉主题预设（内置 6 套高口碑现代主题作为主推循环，同时完整兼容经典主题）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemePreset {
-    /// 学术经典（默认亮色 Cobalt Slate）。
+    /// Linear Frost（极简浅白，默认浅色）。
     #[default]
+    LinearLight,
+    /// Cursor Obsidian（曜石极简暗，默认深色）。
+    ObsidianDark,
+    /// Everforest Mist（林雾护眼浅色）。
+    EverforestLight,
+    /// Rosé Pine Dawn（晨曦玫瑰浅色）。
+    RosePineDawn,
+    /// Rosé Pine Moon（月影玫瑰深色）。
+    RosePineMoon,
+    /// 学术经典（兼容保留 Cobalt Slate）。
     AcademicSlate,
     /// GitHub Light（经典白）。
     GithubLight,
@@ -21,9 +31,9 @@ pub enum ThemePreset {
     OneLight,
     /// Gruvbox Light（复古羊皮）。
     GruvboxLight,
-    /// 暖纸书房（Warm Editorial 琥珀墨韵）。
+    /// 暖纸书房（兼容保留 Warm Editorial）。
     WarmEditorial,
-    /// Catppuccin Mocha（经典摩卡深色）。
+    /// Catppuccin Mocha（摩卡深色）。
     CatppuccinMocha,
     /// Dracula（德古拉紫）。
     Dracula,
@@ -36,31 +46,27 @@ pub enum ThemePreset {
 }
 
 impl ThemePreset {
-    /// Electron 发布版 10 套独立亮/暗主题列表。
+    /// 兼容 Electron 发布版的 10 套独立亮/暗主题列表。
     pub const ELECTRON_ALL: [ThemePreset; 10] = [
-        Self::GithubLight,
-        Self::CatppuccinLatte,
-        Self::SolarizedLight,
-        Self::OneLight,
-        Self::GruvboxLight,
-        Self::CatppuccinMocha,
-        Self::Dracula,
-        Self::TokyoNight,
-        Self::Nord,
-        Self::OneDark,
+        Self::GithubLight, Self::CatppuccinLatte, Self::SolarizedLight, Self::OneLight,
+        Self::GruvboxLight, Self::CatppuccinMocha, Self::Dracula, Self::TokyoNight,
+        Self::Nord, Self::OneDark,
     ];
 
-    /// 返回顶栏快捷循环使用的 4 套策展主题预设。
-    pub const ALL: [ThemePreset; 4] = [
-        Self::AcademicSlate,
-        Self::CatppuccinLatte,
-        Self::CatppuccinMocha,
-        Self::WarmEditorial,
+    /// 主推 6 套高口碑现代主题（右上角主题按钮快捷循环列表）。
+    pub const ALL: [ThemePreset; 6] = [
+        Self::LinearLight, Self::ObsidianDark, Self::EverforestLight,
+        Self::TokyoNight, Self::RosePineDawn, Self::RosePineMoon,
     ];
 
-    /// 返回对应的 Electron 设置主题 ID。
+    /// 返回对应的设置主题 ID。
     pub const fn theme_id(self) -> &'static str {
         match self {
+            Self::LinearLight => "light-linear",
+            Self::ObsidianDark => "dark-obsidian",
+            Self::EverforestLight => "light-everforest",
+            Self::RosePineDawn => "light-rosepine",
+            Self::RosePineMoon => "dark-rosepine",
             Self::AcademicSlate | Self::GithubLight => "light-github",
             Self::CatppuccinLatte => "light-catppuccin",
             Self::SolarizedLight => "light-solarized",
@@ -78,24 +84,34 @@ impl ThemePreset {
     /// 返回预设中文展示名。
     pub const fn label(self) -> &'static str {
         match self {
+            Self::LinearLight => "极简浅白",
+            Self::ObsidianDark => "曜石极简暗",
+            Self::EverforestLight => "林雾护眼",
+            Self::RosePineDawn => "晨曦玫瑰",
+            Self::RosePineMoon => "月影玫瑰",
             Self::AcademicSlate => "学术经典",
             Self::GithubLight => "GitHub Light",
-            Self::CatppuccinLatte => "静谧奶白",
-            Self::SolarizedLight => "日耀米黄",
-            Self::OneLight => "原子浅灰",
-            Self::GruvboxLight => "复古羊皮",
+            Self::CatppuccinLatte => "Catppuccin Latte",
+            Self::SolarizedLight => "Solarized Light",
+            Self::OneLight => "One Light",
+            Self::GruvboxLight => "Gruvbox Light",
             Self::WarmEditorial => "暖纸书房",
-            Self::CatppuccinMocha => "深邃夜读",
-            Self::Dracula => "德古拉紫",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::Dracula => "Dracula",
             Self::TokyoNight => "东京夜色",
-            Self::Nord => "极光冷灰",
-            Self::OneDark => "原子深灰",
+            Self::Nord => "极光 Nord",
+            Self::OneDark => "One Dark",
         }
     }
 
     /// 返回预设简短风格副标题。
     pub const fn subtitle(self) -> &'static str {
         match self {
+            Self::LinearLight => "Linear Frost · 浅色",
+            Self::ObsidianDark => "Cursor Obsidian · 深色",
+            Self::EverforestLight => "Everforest Mist · 护眼",
+            Self::RosePineDawn => "Rosé Pine Dawn · 浅色",
+            Self::RosePineMoon => "Rosé Pine Moon · 深色",
             Self::AcademicSlate => "Cobalt Slate · 亮色",
             Self::GithubLight => "Primer · 亮色",
             Self::CatppuccinLatte => "Catppuccin Latte · 柔白",
@@ -116,13 +132,17 @@ impl ThemePreset {
         spec_for(self).is_dark
     }
 
-    /// 循环切换到下一个策展预设。
+    /// 在 6 套最受欢迎的现代亮/暗主题间循环切换。
     pub const fn next(self) -> Self {
         match self {
-            Self::AcademicSlate | Self::GithubLight => Self::CatppuccinMocha,
-            Self::CatppuccinMocha | Self::Dracula | Self::TokyoNight | Self::Nord | Self::OneDark => Self::CatppuccinLatte,
-            Self::CatppuccinLatte | Self::SolarizedLight | Self::OneLight => Self::WarmEditorial,
-            Self::WarmEditorial | Self::GruvboxLight => Self::AcademicSlate,
+            Self::LinearLight => Self::ObsidianDark,
+            Self::ObsidianDark => Self::EverforestLight,
+            Self::EverforestLight => Self::TokyoNight,
+            Self::TokyoNight => Self::RosePineDawn,
+            Self::RosePineDawn => Self::RosePineMoon,
+            Self::RosePineMoon => Self::LinearLight,
+            other if other.is_dark() => Self::LinearLight,
+            _ => Self::ObsidianDark,
         }
     }
 }
@@ -142,29 +162,15 @@ pub enum UiAppearance {
 impl UiAppearance {
     /// 转换为 CPUI 外观枚举。
     pub fn to_cpui(self) -> Appearance {
-        match self {
-            Self::System => Appearance::System,
-            Self::Light => Appearance::Light,
-            Self::Dark => Appearance::Dark,
-        }
+        match self { Self::System => Appearance::System, Self::Light => Appearance::Light, Self::Dark => Appearance::Dark }
     }
-
     /// 返回分段控件索引。
     pub fn as_index(self) -> usize {
-        match self {
-            Self::System => 0,
-            Self::Light => 1,
-            Self::Dark => 2,
-        }
+        match self { Self::System => 0, Self::Light => 1, Self::Dark => 2 }
     }
-
     /// 从分段控件索引还原外观模式。
     pub fn from_index(index: usize) -> Self {
-        match index {
-            1 => Self::Light,
-            2 => Self::Dark,
-            _ => Self::System,
-        }
+        match index { 1 => Self::Light, 2 => Self::Dark, _ => Self::System }
     }
 }
 
@@ -180,28 +186,11 @@ pub enum UiLanguage {
 
 impl UiLanguage {
     /// 返回 BCP-47 语言标签。
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::ZhCn => "zh-CN",
-            Self::EnUs => "en-US",
-        }
-    }
-
+    pub fn tag(self) -> &'static str { match self { Self::ZhCn => "zh-CN", Self::EnUs => "en-US" } }
     /// 返回分段控件索引。
-    pub fn as_index(self) -> usize {
-        match self {
-            Self::ZhCn => 0,
-            Self::EnUs => 1,
-        }
-    }
-
+    pub fn as_index(self) -> usize { match self { Self::ZhCn => 0, Self::EnUs => 1 } }
     /// 从分段控件索引还原语言。
-    pub fn from_index(index: usize) -> Self {
-        match index {
-            1 => Self::EnUs,
-            _ => Self::ZhCn,
-        }
-    }
+    pub fn from_index(index: usize) -> Self { match index { 1 => Self::EnUs, _ => Self::ZhCn } }
 }
 
 /// 安装内嵌的中英文 Fluent 翻译资源。
@@ -212,12 +201,12 @@ pub fn install_translations() {
         .install();
 }
 
-/// 构建指定主题预设对应的完整 CPUI `Theme`（全 10 套 Electron 主题独立色值）。
+/// 构建指定主题预设对应的完整 CPUI `Theme`。
 pub fn theme_for_preset(preset: ThemePreset) -> Theme {
     let s = spec_for(preset);
     let base = if s.is_dark { Theme::dark() } else { Theme::light() };
-    let border_a = if s.is_dark { 0.10 } else { 0.12 };
-    let strong_a = if s.is_dark { 0.20 } else { 0.24 };
+    let border_a = if s.is_dark { 0.045 } else { 0.05 };
+    let strong_a = if s.is_dark { 0.10 } else { 0.11 };
     Theme {
         background: Color::hex(s.page),
         foreground: Color::hex(s.fg),
@@ -237,17 +226,17 @@ pub fn theme_for_preset(preset: ThemePreset) -> Theme {
         danger: Color::hex(s.danger),
         danger_foreground: Color::hex(s.on_accent),
         ring: Color::hex(s.accent).alpha(0.25),
-        selection: Color::hex(s.accent).alpha(if s.is_dark { 0.24 } else { 0.16 }),
+        selection: Color::hex(s.accent).alpha(if s.is_dark { 0.24 } else { 0.14 }),
         ..base.with_font_size(13).with_radius(7.0).compact()
     }
 }
 
-/// 构建默认浅色主题（学术经典 Cobalt Slate）。
+/// 构建默认浅色主题（Linear Frost 极简浅白）。
 pub fn litboard_light_theme() -> Theme {
-    theme_for_preset(ThemePreset::AcademicSlate)
+    theme_for_preset(ThemePreset::LinearLight)
 }
 
-/// 构建默认深色主题（Catppuccin Mocha）。
+/// 构建默认深色主题（Cursor Obsidian 曜石极简暗）。
 pub fn litboard_dark_theme() -> Theme {
-    theme_for_preset(ThemePreset::CatppuccinMocha)
+    theme_for_preset(ThemePreset::ObsidianDark)
 }

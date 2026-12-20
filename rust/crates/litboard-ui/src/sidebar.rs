@@ -15,14 +15,14 @@ pub(crate) fn render_left_sidebar_body(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let border = ui.theme().border;
     let (_, sidebar_resp) = ui
         .column()
         .fill()
         .p(10)
         .gap(8)
-        .bg(palette.sidebar_bg)
-        .border(1, border)
+        .rounded(12)
+        .bg(palette.glass_sidebar)
+        .border(1, palette.glass_rim)
         .children_with_response(|ui| {
             render_library_header(ui, state, actions);
             render_scope_nav(ui, state, palette, actions);

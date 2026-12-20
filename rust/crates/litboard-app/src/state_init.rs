@@ -57,7 +57,7 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         export_dialog_open: false, export_format: ExportFormat::Bibtex, export_preview: String::new(),
         paste_dialog_open: false, paste_bibtex_text: String::new(),
         search_help_open: false, bridge_dialog_open: false, close_confirm_open: false,
-        theme_preset: ThemePreset::AcademicSlate, appearance: UiAppearance::Light, language: UiLanguage::ZhCn,
+        theme_preset: ThemePreset::LinearLight, appearance: UiAppearance::Light, language: UiLanguage::ZhCn,
         credential_backend: credential_backend.to_owned(), update_status_text: "v0.2.0-rust".to_owned(),
         status_banner: None, dirty: false,
         settings: SettingsViewState::default(),

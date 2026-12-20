@@ -99,16 +99,16 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
     let cpui_dark = ui.theme().is_dark();
     if state.theme_preset.is_dark() != cpui_dark {
         state.theme_preset = if cpui_dark {
-            ThemePreset::CatppuccinMocha
+            ThemePreset::ObsidianDark
         } else {
-            ThemePreset::AcademicSlate
+            ThemePreset::LinearLight
         };
     }
     let palette = UiPalette::for_preset(state.theme_preset);
-    ui.column().fill().bg(palette.page_bg).children(|ui| {
+    ui.column().fill().bg_gradient(palette.shell_gradient).children(|ui| {
         topbar::render_winc_titlebar(ui, state, &palette, &mut actions);
         render_status_banner(ui, state, &palette);
-        ui.row().fill().children(|ui| {
+        ui.row().fill().pb(8).children(|ui| {
             left_rail::render_left_action_rail(ui, state, &palette, &mut actions);
             if state.graph_view.open {
                 graph_view::render_citation_graph_view(ui, state, &palette, &mut actions);
@@ -204,14 +204,14 @@ fn render_center_and_right(
     state.right_sidebar_width = right_w;
 }
 
-/// 渲染中间统计面板、筛选栏与文献矩阵卡片列。
+/// 渲染中间统计面板、筛选栏与文献矩阵悬浮磨砂卡片列（透明缝隙透出底层大气渐变）。
 fn render_center_column(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.column().fill().p(10).gap(8).bg(palette.page_bg).children(|ui| {
+    ui.column().fill().px(6).gap(8).children(|ui| {
         stats::render_stats_row(ui, state, palette, actions);
         center::render_filter_bar(ui, state, palette, actions);
         center::render_table_card(ui, state, palette, actions);

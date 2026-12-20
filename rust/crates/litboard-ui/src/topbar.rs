@@ -17,18 +17,16 @@ pub(crate) fn render_winc_titlebar(
 ) {
     let border = ui.theme().border;
     let in_library = state.active_tab_id.is_none() && !state.graph_view.open;
-    ui.row().w_fill().h(38).pl(0).pr(0).gap(0).items_end().bg(palette.tabbar_bg).drag_window().children(|ui| {
+    ui.row().w_fill().h(40).pl(0).pr(0).gap(0).items_center().drag_window().children(|ui| {
         render_brand_logo(ui, state, palette, actions);
-        ui.row().w(1).h(38).bg(border);
         if in_library && !state.left_sidebar_collapsed {
-            render_left_sidebar_header_slot(ui, state, palette, border, actions);
+            render_left_sidebar_header_slot(ui, state, palette, actions);
         } else {
-            render_compact_history_nav(ui, state, palette, border, actions);
+            render_compact_history_nav(ui, state, palette, actions);
         }
         render_center_tabs_zone(ui, state, palette, actions);
         render_right_titlebar_zone(ui, state, in_library, palette, border, actions);
     });
-    ui.row().w_fill().h(1).bg(border);
 }
 
 /// 渲染最左 42×38 品牌 Logo 位（与下方 42px 左侧功能轨垂直对齐，点击回文献库主标签）。
@@ -63,10 +61,9 @@ fn render_left_sidebar_header_slot(
     ui: &mut Ui<'_>,
     state: &UiViewState,
     palette: &UiPalette,
-    border: Color,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.row().w(state.left_sidebar_width).h(38).pl(10).pr(6).gap(2).items_center().bg(palette.tabbar_bg).children(|ui| {
+    ui.row().w(state.left_sidebar_width).h(40).pl(10).pr(6).gap(2).items_center().children(|ui| {
         ui.text("LitBoard").text_sm().font_semibold().text_color(palette.text_secondary);
         ui.spacer();
         if bar_icon_btn(ui, "撤销", IconName::Undo, "撤销 (Ctrl+Z)", false, !state.can_undo, palette) {
@@ -79,9 +76,7 @@ fn render_left_sidebar_header_slot(
             actions.push(UiAction::RequestImportDialog);
         }
     });
-    ui.row().w(RESIZABLE_HANDLE_W).h(38).items_center().justify_center().children(|ui| {
-        ui.row().w(1).h(16).bg(border);
-    });
+    ui.row().w(RESIZABLE_HANDLE_W).h(38);
 }
 
 /// 左侧栏收起或处于阅读标签页时，在 Logo 旁紧凑保留撤销/重做按钮，避免常用操作消失。
@@ -89,7 +84,6 @@ fn render_compact_history_nav(
     ui: &mut Ui<'_>,
     state: &UiViewState,
     palette: &UiPalette,
-    border: Color,
     actions: &mut Vec<UiAction>,
 ) {
     ui.row().h(38).px(6).gap(2).items_center().children(|ui| {
@@ -100,7 +94,6 @@ fn render_compact_history_nav(
             actions.push(UiAction::Redo);
         }
     });
-    ui.row().w(1).h(16).mb(11).bg(border);
 }
 
 /// 渲染独占中央工作区正上方的 Winc 标签区（`w_fill()` 弹性占位，不侵占左右侧栏）。
@@ -112,7 +105,7 @@ fn render_center_tabs_zone(
 ) {
     let border = ui.theme().border;
     let lib_active = state.active_tab_id.is_none() && !state.graph_view.open;
-    ui.row().w_fill().h(38).pl(6).pr(6).gap(2).items_end().children(|ui| {
+    ui.row().w_fill().h(40).pl(6).pr(6).gap(4).items_center().children(|ui| {
         if render_winc_tab_item(ui, "文献库", IconName::Files, lib_active, false, palette).0 {
             state.graph_view.open = false;
             actions.push(UiAction::SelectTab(None));
@@ -158,9 +151,8 @@ fn render_right_titlebar_zone(
         render_window_controls(ui, palette);
     };
     if in_library && !state.right_sidebar_collapsed {
-        let right_zone_w = (state.right_sidebar_width + RESIZABLE_HANDLE_W + 43.0).max(232.0);
+        let right_zone_w = (state.right_sidebar_width + RESIZABLE_HANDLE_W + 42.0).max(232.0);
         ui.row().w(right_zone_w).h(38).items_center().children(|ui| {
-            ui.row().w(1).h(16).bg(border);
             ui.spacer();
             inner(ui, state, actions);
         });
@@ -195,28 +187,27 @@ fn render_top_right_quick_tools(
     ui.row().w(1).h(16).bg(border);
 }
 
-/// 渲染单个 Winc 风格标签（返回 `(是否点击切换, 是否点击关闭)`）。
+/// 渲染单个 Winc / Orca 风格悬浮磨砂标签胶囊（激活态半透明磨砂 + 1px 微光边缘 + 轻投影）。
 fn render_winc_tab_item(
     ui: &mut Ui<'_>, label: &str, icon: IconName, active: bool, closable: bool, palette: &UiPalette,
 ) -> (bool, bool) {
-    let fg = if active { palette.accent_text } else { palette.text_secondary };
     let text_fg = if active { ui.theme().foreground } else { palette.text_secondary };
     let mut closed = false;
     if active {
-        let (_, resp) = ui.column().h(32).rounded_t(8).bg(palette.page_bg).children_with_response(|ui| {
-            ui.row().w_fill().h(2).rounded_t(8).bg(palette.accent_text);
-            ui.row().h(30).px(11).gap(6).items_center().children(|ui| {
-                ui.icon(icon).size(13).text_color(fg);
+        let (_, resp) = ui
+            .row().h(28).px(12).gap(6).items_center().rounded(8)
+            .bg(palette.glass_panel).border(1, palette.glass_rim).shadow(6, 1, palette.glass_shadow)
+            .children_with_response(|ui| {
+                ui.icon(icon).size(13).text_color(text_fg);
                 ui.text(label).text_sm().text_color(text_fg).font_semibold();
                 if closable { closed = render_inline_tab_close(ui, palette); }
             });
-        });
         return (resp.clicked() && !closed, closed);
     }
-    let (_, resp) = ui.row().h(28).mb(4).px(10).gap(5).items_center().rounded(6)
-        .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
+    let (_, resp) = ui.row().h(28).px(10).gap(5).items_center().rounded(8)
+        .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
         .children_with_response(|ui| {
-            ui.icon(icon).size(12).text_color(fg);
+            ui.icon(icon).size(12).text_color(text_fg);
             ui.text(label).text_sm().text_color(text_fg);
             if closable { closed = render_inline_tab_close(ui, palette); }
         });
@@ -235,8 +226,8 @@ fn render_inline_tab_close(ui: &mut Ui<'_>, palette: &UiPalette) -> bool {
 
 /// 渲染标签末尾 Winc 式轻量 `+` 快捷按钮（打开快速添加文献弹窗）。
 fn render_quick_add_tab_btn(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
-    let (_, resp) = ui.row().size(26, 26).ml(2).mb(5).center().rounded(6)
-        .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
+    let (_, resp) = ui.row().size(26, 26).ml(2).center().rounded(7)
+        .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
         .children_with_response(|ui| { ui.icon(IconName::Plus).size(13).text_color(palette.text_secondary); });
     ui.tooltip(&resp, "添加文献");
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }

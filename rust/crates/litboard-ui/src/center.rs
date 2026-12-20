@@ -113,12 +113,12 @@ pub(crate) fn render_table_card(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let border = ui.theme().border;
     ui.column()
         .fill()
-        .rounded(11)
-        .bg(palette.card_bg)
-        .border(1, border)
+        .rounded(12)
+        .bg(palette.glass_panel)
+        .border(1, palette.glass_rim)
+        .shadow(10, 2, palette.glass_shadow)
         .overflow_hidden()
         .children(|ui| {
             render_bulk_action_bar(ui, state, palette, actions);

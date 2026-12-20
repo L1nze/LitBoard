@@ -134,7 +134,7 @@ impl Default for AppSettings {
             allow_steering: true, context_tokens: 256_000, max_output_tokens: 12_800,
             openalex_email: String::new(), web_search_enabled: false,
             embed_provider: String::new(), embed_base_url: String::new(), embed_model: String::new(),
-            theme_preset: "light-github".into(), appearance: "light".into(),
+            theme_preset: "light-linear".into(), appearance: "light".into(),
             language: "zh-CN".into(), font_scale_pct: 100,
         }
     }
@@ -168,9 +168,14 @@ pub fn save_settings_atomic(config_dir: &Path, settings: &AppSettings) -> Result
     atomic_write_bytes(&path, &json)
 }
 
-/// 将 10 套 Electron 主题 ID 1 对 1 映射为真实独立的 `ThemePreset`。
+/// 将主题 ID 1 对 1 映射为真实独立的 `ThemePreset`。
 pub fn preset_from_theme_id(id: &str) -> ThemePreset {
     match id {
+        "light-linear" => ThemePreset::LinearLight,
+        "dark-obsidian" => ThemePreset::ObsidianDark,
+        "light-everforest" => ThemePreset::EverforestLight,
+        "light-rosepine" => ThemePreset::RosePineDawn,
+        "dark-rosepine" => ThemePreset::RosePineMoon,
         "light-github" => ThemePreset::GithubLight,
         "light-catppuccin" => ThemePreset::CatppuccinLatte,
         "light-solarized" => ThemePreset::SolarizedLight,
@@ -182,7 +187,7 @@ pub fn preset_from_theme_id(id: &str) -> ThemePreset {
         "dark-tokyonight" => ThemePreset::TokyoNight,
         "dark-nord" => ThemePreset::Nord,
         "dark-onedark" => ThemePreset::OneDark,
-        _ => ThemePreset::AcademicSlate,
+        _ => ThemePreset::LinearLight,
     }
 }
 

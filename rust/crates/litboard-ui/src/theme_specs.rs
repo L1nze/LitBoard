@@ -1,61 +1,43 @@
-//! Electron 发布版 10 套亮/暗主题与策展预设的精确色彩规格表（源自 `css/style.css`）。
+//! 精选现代主题（Linear Frost / Cursor Obsidian / Everforest / Rosé Pine / Tokyo Night）与经典主题色彩规格表。
 
 use crate::theme::ThemePreset;
 
 /// 单套主题的完整十六进制颜色规格（用于统一派生 `cpui::Theme` 与 `UiPalette`）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ThemeColorSpec {
-    /// 是否暗色体系。
-    pub is_dark: bool,
-    /// 画布底色（`--page`）。
-    pub page: u32,
-    /// 卡片/主表面色（`--surface-1`）。
-    pub surface: u32,
-    /// 次级容器底色（`--surface-2`）。
-    pub surface_2: u32,
-    /// 三级容器/二级按钮底色（`--surface-3`）。
-    pub surface_3: u32,
-    /// 侧栏底色（`--sidebar-bg`）。
-    pub sidebar: u32,
-    /// 顶栏底色。
-    pub topbar: u32,
-    /// 标签条底色。
-    pub tabbar: u32,
-    /// 右侧图标轨底色。
-    pub rail: u32,
-    /// 主文字色（`--text-primary`）。
-    pub fg: u32,
-    /// 次级文字色（`--text-secondary`）。
-    pub fg_secondary: u32,
-    /// 弱化文字色（`--text-muted`）。
-    pub fg_muted: u32,
-    /// 边框基色（叠加透明度）。
-    pub border_rgb: u32,
-    /// 强调色（`--accent`）。
-    pub accent: u32,
-    /// 强调悬停色（`--accent-hover`）。
-    pub accent_hover: u32,
-    /// 强调激活色。
-    pub accent_active: u32,
-    /// 强调文字色（`--accent-text`）。
-    pub accent_text: u32,
-    /// 强调色上的前景文字（`--on-accent`）。
-    pub on_accent: u32,
-    /// 语义成功色。
-    pub success: u32,
-    /// 语义警告/琥珀色。
-    pub warning: u32,
-    /// 语义危险色。
-    pub danger: u32,
-    /// 柱状图弱柱色（`--series-1-dim`）。
-    pub bar_dim: u32,
-    /// 图表网格线色（`--gridline`）。
-    pub gridline: u32,
+    #[doc = "是否暗色体系。"] pub is_dark: bool,
+    #[doc = "画布底色。"] pub page: u32,
+    #[doc = "卡片/主表面色。"] pub surface: u32,
+    #[doc = "次级容器底色。"] pub surface_2: u32,
+    #[doc = "三级容器底色。"] pub surface_3: u32,
+    #[doc = "侧栏底色。"] pub sidebar: u32,
+    #[doc = "顶栏底色。"] pub topbar: u32,
+    #[doc = "标签条底色。"] pub tabbar: u32,
+    #[doc = "图标轨底色。"] pub rail: u32,
+    #[doc = "主文字色。"] pub fg: u32,
+    #[doc = "次级文字色。"] pub fg_secondary: u32,
+    #[doc = "弱化文字色。"] pub fg_muted: u32,
+    #[doc = "边框基色。"] pub border_rgb: u32,
+    #[doc = "强调色。"] pub accent: u32,
+    #[doc = "强调悬停色。"] pub accent_hover: u32,
+    #[doc = "强调激活色。"] pub accent_active: u32,
+    #[doc = "强调文字色。"] pub accent_text: u32,
+    #[doc = "强调色前景字色。"] pub on_accent: u32,
+    #[doc = "语义成功色。"] pub success: u32,
+    #[doc = "语义警告色。"] pub warning: u32,
+    #[doc = "语义危险色。"] pub danger: u32,
+    #[doc = "柱状图弱柱色。"] pub bar_dim: u32,
+    #[doc = "图表网格线色。"] pub gridline: u32,
 }
 
 /// 返回指定主题预设对应的完整颜色规格。
 pub(crate) const fn spec_for(preset: ThemePreset) -> ThemeColorSpec {
     match preset {
+        ThemePreset::LinearLight => SPEC_LINEAR_LIGHT,
+        ThemePreset::ObsidianDark => SPEC_OBSIDIAN_DARK,
+        ThemePreset::EverforestLight => SPEC_EVERFOREST_LIGHT,
+        ThemePreset::RosePineDawn => SPEC_ROSE_PINE_DAWN,
+        ThemePreset::RosePineMoon => SPEC_ROSE_PINE_MOON,
         ThemePreset::AcademicSlate => SPEC_ACADEMIC_SLATE,
         ThemePreset::GithubLight => SPEC_GITHUB_LIGHT,
         ThemePreset::CatppuccinLatte => SPEC_CATPPUCCIN_LATTE,
@@ -70,6 +52,56 @@ pub(crate) const fn spec_for(preset: ThemePreset) -> ThemeColorSpec {
         ThemePreset::OneDark => SPEC_ONE_DARK,
     }
 }
+
+/// Linear Frost：极简中性雪白 + 优雅靛蓝，以柔和明度阶梯区分层次，无生硬网格线。
+const SPEC_LINEAR_LIGHT: ThemeColorSpec = ThemeColorSpec {
+    is_dark: false, page: 0xf4f5f8, surface: 0xffffff, surface_2: 0xedeff4, surface_3: 0xe3e6ed,
+    sidebar: 0xecedf2, topbar: 0xffffff, tabbar: 0xe7e9ef, rail: 0xe2e5ec,
+    fg: 0x111318, fg_secondary: 0x525866, fg_muted: 0x7a8191, border_rgb: 0x111318,
+    accent: 0x5e6ad2, accent_hover: 0x4f5bc4, accent_active: 0x424db3, accent_text: 0x4b56c2,
+    on_accent: 0xffffff, success: 0x16a34a, warning: 0xd97706, danger: 0xdc2626,
+    bar_dim: 0xc9cef2, gridline: 0xebedf0,
+};
+
+/// Cursor Obsidian：纯净中性曜石深灰 + 柔和靛蓝，通过表面色阶自然区分区块，告别刺眼格子线。
+const SPEC_OBSIDIAN_DARK: ThemeColorSpec = ThemeColorSpec {
+    is_dark: true, page: 0x13151b, surface: 0x1a1d25, surface_2: 0x222631, surface_3: 0x2c303d,
+    sidebar: 0x0f1116, topbar: 0x1a1d25, tabbar: 0x0c0d12, rail: 0x0a0b0f,
+    fg: 0xedeff3, fg_secondary: 0x9ea4b0, fg_muted: 0x6b7180, border_rgb: 0xe5e7eb,
+    accent: 0x6e7bf2, accent_hover: 0x808cf5, accent_active: 0x5c69e3, accent_text: 0x8d98f7,
+    on_accent: 0xffffff, success: 0x34d399, warning: 0xfbbf24, danger: 0xf87171,
+    bar_dim: 0x303652, gridline: 0x23252c,
+};
+
+/// Everforest Mist：清润林雾鼠尾草浅色，长时间阅读极度护眼。
+const SPEC_EVERFOREST_LIGHT: ThemeColorSpec = ThemeColorSpec {
+    is_dark: false, page: 0xf1f5ef, surface: 0xfcfdfb, surface_2: 0xe8eee5, surface_3: 0xdce4d7,
+    sidebar: 0xe9efe6, topbar: 0xfcfdfb, tabbar: 0xe2e9de, rail: 0xdce4d8,
+    fg: 0x27322d, fg_secondary: 0x55645d, fg_muted: 0x76857d, border_rgb: 0x27322d,
+    accent: 0x3a7d5c, accent_hover: 0x2f6b4e, accent_active: 0x265940, accent_text: 0x2e6b4d,
+    on_accent: 0xffffff, success: 0x3a8559, warning: 0xc28121, danger: 0xc94a4a,
+    bar_dim: 0xb9d7c6, gridline: 0xe4eae0,
+};
+
+/// Rosé Pine Dawn：优雅柔瓷玫瑰浅色，微暖而不发黄，高口碑阅读风格。
+const SPEC_ROSE_PINE_DAWN: ThemeColorSpec = ThemeColorSpec {
+    is_dark: false, page: 0xf7f0e8, surface: 0xfffaf4, surface_2: 0xefe6dc, surface_3: 0xe5d9ce,
+    sidebar: 0xf0e7de, topbar: 0xfffaf4, tabbar: 0xeae0d6, rail: 0xe4d9ce,
+    fg: 0x3a344c, fg_secondary: 0x6b657e, fg_muted: 0x8f89a1, border_rgb: 0x463d5c,
+    accent: 0xb4637a, accent_hover: 0x9e5167, accent_active: 0x894257, accent_text: 0xa14d65,
+    on_accent: 0xfffaf3, success: 0x286983, warning: 0xd7827e, danger: 0xb4637a,
+    bar_dim: 0xe2c1ca, gridline: 0xede4dc,
+};
+
+/// Rosé Pine Moon：天鹅绒紫灰 + 柔粉鸢尾，开发者社区极受欢迎的夜间护眼暗色。
+const SPEC_ROSE_PINE_MOON: ThemeColorSpec = ThemeColorSpec {
+    is_dark: true, page: 0x232136, surface: 0x2b2841, surface_2: 0x35314e, surface_3: 0x403c5c,
+    sidebar: 0x1d1b2d, topbar: 0x2b2841, tabbar: 0x181626, rail: 0x141220,
+    fg: 0xe0def4, fg_secondary: 0xa9a5c4, fg_muted: 0x7c7897, border_rgb: 0xe0def4,
+    accent: 0xc4a7e7, accent_hover: 0xd2baf0, accent_active: 0xea9a97, accent_text: 0xc4a7e7,
+    on_accent: 0x1d1b2d, success: 0x9ccfd8, warning: 0xf6c177, danger: 0xeb6f92,
+    bar_dim: 0x4b436b, gridline: 0x332f4a,
+};
 
 const SPEC_ACADEMIC_SLATE: ThemeColorSpec = ThemeColorSpec {
     is_dark: false, page: 0xf8f9fb, surface: 0xffffff, surface_2: 0xf1f3f7, surface_3: 0xe9edf5,

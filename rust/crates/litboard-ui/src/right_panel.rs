@@ -16,11 +16,13 @@ pub(crate) fn render_right_panel_body(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let border = ui.theme().border;
     ui.column()
         .fill()
-        .bg(palette.card_bg)
-        .border(1, border)
+        .rounded(12)
+        .bg(palette.glass_panel)
+        .border(1, palette.glass_rim)
+        .shadow(10, 2, palette.glass_shadow)
+        .overflow_hidden()
         .children(|ui| match state.right_panel {
             RightPanelTab::Detail => render_detail_panel(ui, state, palette, actions),
             RightPanelTab::AiAssistant => render_ai_panel(ui, state, palette, actions),
@@ -38,8 +40,7 @@ pub(crate) fn render_right_icon_rail(
     actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
-    ui.row().w(1).h_fill().bg(border);
-    ui.column().w(42).h_fill().py(6).gap(3).items_center().bg(palette.rail_bg).children(|ui| {
+    ui.column().w(42).h_fill().py(4).gap(4).items_center().children(|ui| {
         render_right_drawer_toggle(ui, state, palette, actions);
         ui.row().w(20).h(1).my(2).bg(border);
         let tabs = [
@@ -49,10 +50,11 @@ pub(crate) fn render_right_icon_rail(
         ];
         for (tab, icon, label) in tabs {
             let active = !state.right_sidebar_collapsed && state.right_panel == tab;
-            let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
+            let bg = if active { palette.glass_panel } else { Color::hex(0).alpha(0.0) };
+            let rim = if active { palette.glass_rim } else { Color::hex(0).alpha(0.0) };
             let clicked = ui
-                .row().size(30, 30).center().rounded(7).bg(bg)
-                .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
+                .row().size(30, 30).center().rounded(8).bg(bg).border(1, rim)
+                .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
                 .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked());
             if clicked {
                 actions.push(UiAction::SetRightPanel(tab));
@@ -112,18 +114,15 @@ fn render_detail_header(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     paper: &PaperRowView,
-    palette: &UiPalette,
+    _palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let border = ui.theme().border;
     ui.row()
         .w_fill()
         .px(10)
         .py(8)
         .gap(4)
         .items_center()
-        .bg(palette.card_bg)
-        .border(1, border)
         .children(|ui| {
             let next_status = if paper.status == "reading" { "unread" } else { "reading" };
             let status_lbl = if paper.status == "reading" { "◐ 在读" } else { "○ 未读" };

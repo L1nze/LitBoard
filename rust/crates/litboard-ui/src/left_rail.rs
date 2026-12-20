@@ -15,7 +15,7 @@ pub(crate) fn render_left_action_rail(
     actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
-    ui.column().w(42).h_fill().py(8).gap(5).items_center().bg(palette.rail_bg).children(|ui| {
+    ui.column().w(42).h_fill().py(4).gap(5).items_center().children(|ui| {
         render_left_drawer_toggle(ui, state, palette, actions);
         rail_divider(ui, border);
         render_workflow_icons(ui, state, palette, actions);
@@ -23,7 +23,6 @@ pub(crate) fn render_left_action_rail(
         rail_divider(ui, border);
         render_bottom_tools_and_settings(ui, state, palette, actions);
     });
-    ui.row().w(1).h_fill().bg(border);
 }
 
 /// 渲染顶部左侧栏收起/展开开关（与右侧轨顶部 `PanelRight` 按钮左右对称）。
@@ -185,11 +184,12 @@ fn render_more_menu_icon(
     });
 }
 
-/// 绘制统一尺寸（30×30）的侧轨图标按钮，与右侧轨保持一致手感。
+/// 绘制统一尺寸（30×30）的侧轨磨砂图标按钮（激活态呈现半透明玻璃质感 + 微光边缘）。
 fn rail_icon_btn(ui: &mut Ui<'_>, label: &str, icon: IconName, tip: &str, active: bool, palette: &UiPalette) -> bool {
-    let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
-    ui.row().size(30, 30).center().rounded(7).bg(bg)
-        .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
+    let bg = if active { palette.glass_panel } else { Color::hex(0).alpha(0.0) };
+    let rim = if active { palette.glass_rim } else { Color::hex(0).alpha(0.0) };
+    ui.row().size(30, 30).center().rounded(8).bg(bg).border(1, rim)
+        .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
         .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(tip).clicked())
 }
 

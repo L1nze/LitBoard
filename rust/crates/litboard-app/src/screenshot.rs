@@ -17,28 +17,42 @@ pub fn export_visual_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String>
     let mut written = Vec::new();
 
     let light_path = out_dir.join("litboard-ui-light.png");
-    render_preset_screenshot(&light_path, ThemePreset::AcademicSlate, |app| {
+    render_preset_screenshot(&light_path, ThemePreset::LinearLight, |app| {
         app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::Detail));
     })?;
     written.push(light_path);
 
     let dark_path = out_dir.join("litboard-ui-dark.png");
-    render_preset_screenshot(&dark_path, ThemePreset::CatppuccinMocha, |app| {
-        app.state.dispatch(UiAction::SetThemePreset(ThemePreset::CatppuccinMocha));
+    render_preset_screenshot(&dark_path, ThemePreset::ObsidianDark, |app| {
+        app.state.dispatch(UiAction::SetThemePreset(ThemePreset::ObsidianDark));
         app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::Detail));
     })?;
     written.push(dark_path);
 
-    let panels_path = out_dir.join("litboard-ui-panels.png");
-    render_preset_screenshot(&panels_path, ThemePreset::WarmEditorial, |app| {
-        app.state.dispatch(UiAction::SetThemePreset(ThemePreset::WarmEditorial));
+    let everforest_path = out_dir.join("litboard-ui-everforest.png");
+    render_preset_screenshot(&everforest_path, ThemePreset::EverforestLight, |app| {
+        app.state.dispatch(UiAction::SetThemePreset(ThemePreset::EverforestLight));
         app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::AiAssistant));
         app.state.dispatch(UiAction::SendAgentPrompt("请总结当前文献的核心架构优势".into()));
     })?;
-    written.push(panels_path);
+    written.push(everforest_path);
+
+    let rose_dawn_path = out_dir.join("litboard-ui-rosepine-dawn.png");
+    render_preset_screenshot(&rose_dawn_path, ThemePreset::RosePineDawn, |app| {
+        app.state.dispatch(UiAction::SetThemePreset(ThemePreset::RosePineDawn));
+        app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::Detail));
+    })?;
+    written.push(rose_dawn_path);
+
+    let rose_moon_path = out_dir.join("litboard-ui-rosepine-moon.png");
+    render_preset_screenshot(&rose_moon_path, ThemePreset::RosePineMoon, |app| {
+        app.state.dispatch(UiAction::SetThemePreset(ThemePreset::RosePineMoon));
+        app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::AiAssistant));
+    })?;
+    written.push(rose_moon_path);
 
     let collapsed_path = out_dir.join("litboard-ui-right-collapsed.png");
-    render_preset_screenshot(&collapsed_path, ThemePreset::AcademicSlate, |app| {
+    render_preset_screenshot(&collapsed_path, ThemePreset::LinearLight, |app| {
         app.state.dispatch(UiAction::ToggleRightSidebar);
         if let Some(p0) = app.state.view.visible_papers.first().map(|p| p.id.clone()) {
             app.state.dispatch(UiAction::Governance(GovAction::ToggleCheckPaper(p0)));
@@ -50,7 +64,7 @@ pub fn export_visual_screenshots(out_dir: &Path) -> Result<Vec<PathBuf>, String>
     written.push(collapsed_path);
 
     let gov_path = out_dir.join("litboard-ui-governance.png");
-    render_preset_screenshot(&gov_path, ThemePreset::AcademicSlate, |app| {
+    render_preset_screenshot(&gov_path, ThemePreset::LinearLight, |app| {
         app.state.view.gov.query_rows = vec![
             QueryCondRow { join: QueryJoin::And, field: QueryField::Year, op: ">=".into(), value: "2024".into() },
             QueryCondRow { join: QueryJoin::And, field: QueryField::Tag, op: "=".into(), value: "Rust".into() },

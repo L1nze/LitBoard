@@ -261,12 +261,12 @@ impl AppState {
         fx.theme_preset = Some(preset);
     }
 
-    /// 应用亮暗外观并切换对应学术亮色或 Mocha 暗色预设。
+    /// 应用亮暗外观并切换对应 Linear 浅白或 Cursor 曜石暗预设。
     pub(crate) fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
         self.view.appearance = app;
         let preset = match app {
-            UiAppearance::Dark => ThemePreset::CatppuccinMocha,
-            UiAppearance::Light => ThemePreset::AcademicSlate,
+            UiAppearance::Dark => ThemePreset::ObsidianDark,
+            UiAppearance::Light => ThemePreset::LinearLight,
             UiAppearance::System => self.view.theme_preset,
         };
         self.view.theme_preset = preset;

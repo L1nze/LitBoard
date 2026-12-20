@@ -113,16 +113,21 @@ fn render_theme_and_lang_card(
     settings_card(ui, "界面与外观", palette, |ui| {
         let themes = [
             ("auto".to_owned(), "跟随系统 (Auto)"),
+            ("light-linear".to_owned(), "Linear Frost（极简浅白）"),
+            ("dark-obsidian".to_owned(), "Cursor Obsidian（曜石极简暗）"),
+            ("light-everforest".to_owned(), "Everforest Mist（林雾护眼）"),
+            ("dark-tokyonight".to_owned(), "Tokyo Night（东京夜色）"),
+            ("light-rosepine".to_owned(), "Rosé Pine Dawn（晨曦玫瑰）"),
+            ("dark-rosepine".to_owned(), "Rosé Pine Moon（月影玫瑰）"),
             ("light-github".to_owned(), "GitHub Light（经典白）"),
-            ("light-catppuccin".to_owned(), "Catppuccin Latte（柔和浅色）"),
-            ("light-solarized".to_owned(), "Solarized Light（日耀米黄）"),
-            ("light-onelight".to_owned(), "One Light（原子浅灰）"),
-            ("light-gruvbox".to_owned(), "Gruvbox Light（复古羊皮）"),
+            ("dark-nord".to_owned(), "Nord（极光冷灰）"),
             ("dark-catppuccin".to_owned(), "Catppuccin Mocha（摩卡深色）"),
             ("dark-dracula".to_owned(), "Dracula（德古拉紫）"),
-            ("dark-tokyonight".to_owned(), "Tokyo Night（东京夜色）"),
-            ("dark-nord".to_owned(), "Nord（极光冷灰）"),
             ("dark-onedark".to_owned(), "One Dark（原子深灰）"),
+            ("light-catppuccin".to_owned(), "Catppuccin Latte（柔和浅色）"),
+            ("light-onelight".to_owned(), "One Light（原子浅灰）"),
+            ("light-solarized".to_owned(), "Solarized Light（日耀米黄）"),
+            ("light-gruvbox".to_owned(), "Gruvbox Light（复古羊皮）"),
         ];
         aligned_row(ui, "界面主题风格", |ui| {
             if ui.select(&mut state.settings.theme_id, &themes).w(240).small().changed() {

@@ -17,7 +17,7 @@ pub(crate) fn render_reader_view(
     let Some(pos) = state.reader_tabs.iter().position(|t| t.id == active_id) else { return };
     let mut tab = state.reader_tabs[pos].clone();
     let prev_search = tab.search_query.clone();
-    ui.column().fill().p(10).gap(8).bg(palette.page_bg).children(|ui| {
+    ui.column().fill().px(8).gap(8).children(|ui| {
         render_reader_toolbar(ui, &mut tab, palette, actions);
         ui.row().fill().gap(8).children(|ui| {
             render_outline_pane(ui, &mut tab, palette);
