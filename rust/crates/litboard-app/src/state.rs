@@ -1,23 +1,36 @@
-//! `litboard-app` 应用状态、命令总线与过滤排序投影。
+//! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
 
-use crate::projection::{project_from_service, project_paper_row};
-use crate::synthetic::{build_synthetic_folders, build_synthetic_papers};
-use cpui::Sort;
+use crate::projection::{
+    FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
+    project_paper_notes, project_tags,
+};
+use crate::state_init::{default_view_state, empty_workspace};
+use crate::synthetic::build_synthetic_workspace;
+use crate::tools_bridge::{
+    LoadedReaderDoc, build_citation_previews, init_fulltext_store, run_fulltext_search,
+    sync_agent_panel,
+};
+use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
+use litboard_model::WorkspaceSnapshot;
 use litboard_platform::{
-    ClipboardAction, CredentialStore, DeepLinkTarget, DialogRequest, MemoryCredentialStore,
-    OfflineUpdateService, UpdateService, UpdateStatus, WindowLifecycleState,
+    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore,
+    OfflineUpdateService, UpdateStatus, WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
+use litboard_search::FulltextStore;
 use litboard_types::{PaperId, RequestId};
-use litboard_ui::{LibraryScope, PaperRowView, UiAction, UiAppearance, UiLanguage, UiViewState};
-use std::collections::BTreeSet;
+use litboard_ui::{
+    StatusFilter, ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState,
+};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
 pub struct DispatchEffects {
+    /// 需要应用的策展主题预设。
+    pub theme_preset: Option<ThemePreset>,
     /// 需要应用的外观模式变更。
     pub appearance: Option<UiAppearance>,
     /// 需要应用的语言标签变更。
@@ -26,18 +39,34 @@ pub struct DispatchEffects {
     pub clipboard: Option<ClipboardAction>,
     /// 需要弹出的原生文件对话框。
     pub file_dialog: Option<DialogRequest>,
+    /// 需要打开 AI 多模态附件选择框（图片/txt/md/pdf）。
+    pub open_agent_attach_dialog: bool,
     /// 需要展示的轻提示文案。
     pub toast: Option<String>,
     /// 是否确认退出应用。
     pub should_quit: bool,
 }
 
-/// 组合根持有的完整应用状态（支持合成演示模式或真实 SQLite `WorkspaceService`）。
+/// 组合根持有的完整应用状态（支持真实 SQLite `WorkspaceService` 或内存合成工作区）。
 pub struct AppState {
-    /// 可选真实文献库服务（阶段 2 起用于正式读写持久化）。
-    library: Option<WorkspaceService>,
-    /// 内存全量文献投影行。
-    all_papers: Vec<PaperRowView>,
+    /// 真实 SQLite 文献库服务。
+    pub(crate) library: Option<WorkspaceService>,
+    /// 合成模式下的内存领域快照。
+    pub(crate) memory_ws: WorkspaceSnapshot,
+    /// 合成模式撤销栈。
+    pub(crate) memory_undo: Vec<WorkspaceSnapshot>,
+    /// 合成模式重做栈。
+    pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
+    /// 全文检索引擎（`litboard-search`）。
+    fulltext: Option<FulltextStore>,
+    /// AI 会话磁盘存储（`litboard-agent`）。
+    pub(crate) agent_store: SessionStore,
+    /// 当前 AI 权限模式。
+    pub(crate) permission_mode: PermissionMode,
+    /// 待随下一条 AI 消息发送的多模态本地附件路径。
+    pub(crate) pending_agent_files: Vec<std::path::PathBuf>,
+    /// 已打开的 PDF/EPUB 阅读器句柄表。
+    pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
     /// 投射给 `litboard-ui` 的纯视图状态。
     pub view: UiViewState,
     /// 窗口生命周期状态机。
@@ -45,12 +74,12 @@ pub struct AppState {
     /// 凭据存储后端。
     pub credentials: MemoryCredentialStore,
     /// 更新检查服务。
-    update_service: OfflineUpdateService,
+    pub(crate) update_service: OfflineUpdateService,
     /// 当前更新状态。
     pub update_status: UpdateStatus,
-    /// 递增命令序号。
+    /// 递增序号。
     next_request_seq: u64,
-    /// 已分发命令历史（供烟测与审计核对）。
+    /// 已分发命令历史。
     pub command_log: Vec<CommandEnvelope>,
 }
 
@@ -58,216 +87,254 @@ impl AppState {
     /// 打开真实本地配置目录与 SQLite 文献库目录初始化应用状态。
     pub fn open_library(config_dir: &Path, library_dir: &Path) -> Result<Self, String> {
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
-        let (all_papers, folders) = project_from_service(&svc);
+        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace());
+        let agent_store = SessionStore::at_workspace_root(config_dir);
         let credentials = MemoryCredentialStore::new();
-        let mut view = default_view_state(all_papers.len(), credentials.backend_name());
-        view.folders = folders;
-        view.update_status_text = "v0.1.0-stage2".to_owned();
-        let mut state = Self {
-            library: Some(svc), all_papers, view, lifecycle: WindowLifecycleState::default(),
-            credentials, update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
-            next_request_seq: 1, command_log: Vec::new(),
-        };
+        let mut view = default_view_state(credentials.backend_name());
+        view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
+        let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view);
         state.rebuild_projection();
         Ok(state)
     }
 
-    /// 使用指定数量合成文献初始化应用状态。
+    /// 使用指定数量合成文献初始化应用状态（50k 大库基准跳过全文本建索引以保毫秒级启动）。
     pub fn with_synthetic_count(count: usize) -> Self {
         let credentials = MemoryCredentialStore::new();
-        let view = default_view_state(count, credentials.backend_name());
-        let mut state = Self {
-            library: None,
-            all_papers: build_synthetic_papers(count),
-            view,
-            lifecycle: WindowLifecycleState::default(),
-            credentials,
-            update_service: OfflineUpdateService,
-            update_status: UpdateStatus::Idle,
-            next_request_seq: 1,
-            command_log: Vec::new(),
-        };
+        let ws = build_synthetic_workspace(count);
+        let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten();
+        let agent_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}", std::process::id()));
+        let agent_store = SessionStore::at_workspace_root(&agent_root);
+        let mut view = default_view_state(credentials.backend_name());
+        if count <= 500 {
+            view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
+        }
+        let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view);
         state.rebuild_projection();
         state
     }
 
-    /// 记录协议命令信封，保持与阶段 0 契约贯通。
-    fn record_command(&mut self, channel: &str, payload: &str) {
-        let req_id = RequestId::new(format!("req_{}", self.next_request_seq)).expect("req id");
+    /// 组装内部字段的统一构造器。
+    fn new_inner(
+        library: Option<WorkspaceService>,
+        memory_ws: WorkspaceSnapshot,
+        fulltext: Option<FulltextStore>,
+        agent_store: SessionStore,
+        credentials: MemoryCredentialStore,
+        view: UiViewState,
+    ) -> Self {
+        Self {
+            library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
+            fulltext, agent_store, permission_mode: PermissionMode::Auto,
+            pending_agent_files: Vec::new(), open_docs: HashMap::new(),
+            view, lifecycle: WindowLifecycleState::default(), credentials,
+            update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
+            next_request_seq: 1, command_log: Vec::new(),
+        }
+    }
+
+    /// 返回当前生效工作区快照只读引用。
+    pub(crate) fn workspace_ref(&self) -> &WorkspaceSnapshot {
+        self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace)
+    }
+
+    /// 生成递增局部序号。
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        let n = self.next_request_seq;
         self.next_request_seq += 1;
+        n
+    }
+
+    /// 记录协议命令信封。
+    pub(crate) fn record_command(&mut self, channel: &str, payload: &str) {
+        let seq = self.next_seq();
+        let req_id = RequestId::new(format!("req_{seq}")).expect("req id");
         self.command_log.push(CommandEnvelope::new(req_id, channel, JsonPayload::new(payload)));
     }
 
-    /// 消费单条界面动作并更新应用状态与副作用。
+    /// 消费单条界面动作并更新应用状态与平台副作用。
     pub fn dispatch(&mut self, action: UiAction) -> DispatchEffects {
         let mut fx = DispatchEffects::default();
         match action {
-            UiAction::SelectScope(scope) => { self.view.scope = scope; self.rebuild_projection(); }
-            UiAction::SelectFolder(folder) => { self.view.selected_folder = folder; self.rebuild_projection(); }
-            UiAction::SelectPaper(id) => self.record_command("ui:select-paper", &format!("{id:?}")),
+            UiAction::SelectScope(s) => { self.view.scope = s; self.view.selected_folder = None; self.rebuild_projection(); }
+            UiAction::SetStatusFilter(s) => { self.view.status_filter = s; self.rebuild_projection(); }
+            UiAction::SetResultView(v) => { self.view.result_view = v; self.rebuild_projection(); }
+            UiAction::SelectFolder(f) => { self.view.selected_folder = f; self.rebuild_projection(); }
+            UiAction::ToggleTagFilter(tag) => {
+                self.view.selected_tag = (self.view.selected_tag.as_deref() != Some(tag.as_str())).then_some(tag);
+                self.rebuild_projection();
+            }
+            UiAction::ToggleYearFilter(y) => {
+                self.view.selected_year = (self.view.selected_year != Some(y)).then_some(y);
+                self.rebuild_projection();
+            }
+            UiAction::ClearAllFilters => self.clear_filters(),
+            UiAction::ToggleFulltextSearch => { self.view.fulltext_enabled = !self.view.fulltext_enabled; self.rebuild_projection(); }
+            UiAction::SelectPaper(id) => self.handle_select_paper(id),
             UiAction::ToggleDetailDrawer(open) => self.view.detail_drawer_open = open,
             UiAction::SearchChanged(q) => { self.view.search_query = q; self.rebuild_projection(); }
-            UiAction::SetAppearance(app) => { self.view.appearance = app; fx.appearance = Some(app); }
+            UiAction::SetThemePreset(p) => self.apply_theme_preset(p, &mut fx),
+            UiAction::CycleThemePreset => self.apply_theme_preset(self.view.theme_preset.next(), &mut fx),
+            UiAction::SetAppearance(app) => self.apply_appearance(app, &mut fx),
             UiAction::SetLanguage(lang) => { self.view.language = lang; fx.language = Some(lang); }
             UiAction::OpenSettings => self.view.settings_open = true,
             UiAction::CloseSettings => self.view.settings_open = false,
-            other => self.dispatch_platform_or_mutation(other, &mut fx),
+            UiAction::ToggleLeftSidebar => self.view.left_sidebar_collapsed = !self.view.left_sidebar_collapsed,
+            UiAction::ToggleRightSidebar => self.view.right_sidebar_collapsed = !self.view.right_sidebar_collapsed,
+            UiAction::SetRightPanel(tab) => { self.view.right_panel = tab; self.view.right_sidebar_collapsed = false; }
+            other => self.dispatch_extended(other, &mut fx),
         }
         fx
     }
 
-    /// 处理涉及平台对话框、剪贴板、更新、删除与退出确认的动作。
-    fn dispatch_platform_or_mutation(&mut self, action: UiAction, fx: &mut DispatchEffects) {
+    /// 分发文献变更、引文导出、阅读器与 AI 会话动作。
+    fn dispatch_extended(&mut self, action: UiAction, fx: &mut DispatchEffects) {
         match action {
-            UiAction::RequestImportDialog => {
-                self.record_command("files:open-dialog", "{}");
-                fx.file_dialog = Some(DialogRequest::OpenPapers);
-            }
-            UiAction::CopyCitation(citekey) => {
-                self.record_command("clipboard:write-text", &citekey);
-                fx.clipboard = Some(ClipboardAction::CopyText(citekey.clone()));
-                fx.toast = Some(format!("Copied: {citekey}"));
-            }
+            UiAction::RequestImportDialog => { self.record_command("files:open-dialog", "{}"); fx.file_dialog = Some(DialogRequest::OpenPapers); }
+            UiAction::RequestImportFolderDialog => { self.record_command("files:pick-folder", "{}"); fx.file_dialog = Some(DialogRequest::PickFolder); }
+            UiAction::QuickEnrichMetadata => self.handle_quick_enrich(fx),
+            UiAction::SubmitPasteBibtex(txt) => self.handle_paste_bibtex(&txt, fx),
+            UiAction::SubmitAddPaper(draft) => self.handle_add_paper(draft, fx),
+            UiAction::CreateFolder { name, parent_id } => self.handle_create_folder(name, parent_id, fx),
+            UiAction::Undo => self.handle_undo_redo(true, fx),
+            UiAction::Redo => self.handle_undo_redo(false, fx),
+            UiAction::TriggerSyncCheck => { self.view.sync_status = "本地 SQLite WAL 已同步".into(); fx.toast = Some(self.view.sync_status.clone()); }
+            UiAction::SelectExportFormat(fmt) => self.refresh_export_preview(fmt),
+            UiAction::ExecuteExport(fmt) => self.execute_export(fmt, fx),
+            UiAction::CopyCitation(citekey) => self.copy_text_effect("clipboard:write-text", citekey, fx),
+            UiAction::CopyFormattedCitation(pid, style) => self.copy_formatted_citation(&pid, style, fx),
             UiAction::CheckUpdates => self.run_update_check(fx),
-            UiAction::ConfirmDeletePaper(id) => self.delete_paper(&id, fx),
-            UiAction::ConfirmQuit => {
-                self.lifecycle.confirm_discard();
-                self.view.dirty = false;
-                self.view.close_confirm_open = false;
-                fx.should_quit = true;
-            }
-            UiAction::CancelQuit => {
-                self.lifecycle.cancel_close();
-                self.view.close_confirm_open = false;
-            }
+            UiAction::LoadDemoData => self.handle_load_demo(fx),
+            UiAction::OpenPaperReader(pid) => self.open_paper_reader(&pid, fx),
+            UiAction::SelectTab(id) => self.view.active_tab_id = id,
+            UiAction::CloseReaderTab(id) => self.close_reader_tab(&id),
+            UiAction::ReaderPrevPage(id) => self.step_reader_page(&id, -1),
+            UiAction::ReaderNextPage(id) => self.step_reader_page(&id, 1),
+            UiAction::ReaderSearch(id, q) => self.search_in_reader(&id, &q),
+            UiAction::SetPaperStatus(pid, st) => self.handle_set_status(&pid, st, fx),
+            UiAction::SetPaperRating(pid, r) => self.handle_set_rating(&pid, r, fx),
+            UiAction::TogglePaperFolder(pid, fid) => self.handle_toggle_folder(&pid, fid, fx),
+            UiAction::AssignPaperToFolder(pid, fid) => self.handle_assign_folder(&pid, fid, fx),
+            UiAction::SavePaperEdits(draft) => self.handle_save_edits(draft, fx),
+            UiAction::CreateNote { paper_id, title, content } => self.handle_create_note(paper_id, title, content, fx),
+            UiAction::ConfirmDeletePaper(id) => self.handle_soft_delete(&id, fx),
+            UiAction::RestorePaper(id) => self.handle_restore_paper(&id, fx),
+            UiAction::PurgePaper(id) => self.handle_purge_paper(&id, fx),
+            UiAction::CreateAgentSession => self.create_agent_session(fx),
+            UiAction::SelectAgentSession(id) => self.select_agent_session(&id),
+            UiAction::SendAgentPrompt(prompt) => self.send_agent_prompt(&prompt, fx),
+            UiAction::RequestAgentAttachmentDialog => { fx.open_agent_attach_dialog = true; }
+            UiAction::AttachAgentPaths(paths) => self.attach_agent_paths(&paths, fx),
+            UiAction::RemovePendingAgentAttachment(idx) => self.remove_pending_agent_attachment(idx),
+            UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
+            UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
+            UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}
         }
     }
 
-    /// 执行更新检查并刷新界面展示文本。
-    fn run_update_check(&mut self, fx: &mut DispatchEffects) {
-        self.record_command("update:check", "{}");
-        self.update_status = self.update_service.check_now("0.1.0-stage1");
-        self.view.update_status_text = match &self.update_status {
-            UpdateStatus::UpToDate { current_version } => format!("Up to date ({current_version})"),
-            UpdateStatus::Available { version, .. } => format!("Update available: {version}"),
-            UpdateStatus::Error(err) => format!("Error: {err}"),
-            UpdateStatus::Checking => "Checking...".into(),
-            UpdateStatus::Idle => "Idle".into(),
-        };
-        fx.toast = Some(self.view.update_status_text.clone());
+    /// 应用策展主题预设并同步外观标志。
+    fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
+        self.view.theme_preset = preset;
+        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
+        fx.theme_preset = Some(preset);
     }
 
-    /// 删除文献：真实库模式走软删除并增量落盘，合成模式标脏供退出保护测试。
-    fn delete_paper(&mut self, id: &PaperId, fx: &mut DispatchEffects) {
-        self.record_command("library:delete-paper", id.as_str());
-        if let Some(svc) = &mut self.library {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_millis() as i64);
-            svc.soft_delete_paper(id.as_str(), now);
-            let _ = svc.save_incremental();
-            let (papers, folders) = project_from_service(svc);
-            self.all_papers = papers;
-            self.view.folders = folders;
-        } else {
-            self.all_papers.retain(|p| &p.id != id);
-            self.lifecycle.dirty = true;
-            self.view.dirty = true;
-        }
+    /// 应用亮暗外观并切换对应学术亮色或 Mocha 暗色预设。
+    fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
+        self.view.appearance = app;
+        let preset = match app {
+            UiAppearance::Dark => ThemePreset::CatppuccinMocha,
+            UiAppearance::Light => ThemePreset::AcademicSlate,
+            UiAppearance::System => self.view.theme_preset,
+        };
+        self.view.theme_preset = preset;
+        fx.appearance = Some(app);
+        fx.theme_preset = Some(preset);
+    }
+
+    /// 清除所有激活筛选并刷新视图。
+    pub(crate) fn clear_filters(&mut self) {
+        self.view.search_query.clear();
+        self.view.status_filter = StatusFilter::All;
+        self.view.selected_folder = None;
+        self.view.selected_tag = None;
+        self.view.selected_year = None;
+        self.view.fulltext_enabled = false;
+        self.view.fulltext_status.clear();
         self.rebuild_projection();
-        fx.toast = Some(format!("Deleted {}", id.as_str()));
     }
 
-    /// 应用收到的 `litboard://` 深链并选中对应文献。
-    pub fn apply_deep_link(&mut self, target: &DeepLinkTarget) {
-        match target {
-            DeepLinkTarget::Paper { paper_id, page, .. } => {
-                self.view.scope = LibraryScope::All;
-                self.view.selected_folder = None;
-                self.view.search_query.clear();
-                self.rebuild_projection();
-                if let Some(pos) = self.view.visible_papers.iter().position(|p| &p.id == paper_id) {
-                    self.view.selected_row = Some(pos);
-                    self.view.detail_drawer_open = true;
-                }
-                self.view.status_banner = Some(format!("Deep link: {} (page {})", paper_id.as_str(), page));
-            }
-            DeepLinkTarget::AgentOutput { output_url } => {
-                self.view.status_banner = Some(format!("Output link: {output_url}"));
-            }
+    /// 处理选中行变更并刷新右侧笔记与引文预览。
+    fn handle_select_paper(&mut self, id: Option<PaperId>) {
+        self.record_command("ui:select-paper", &format!("{id:?}"));
+        if let Some(pid) = id
+            && let Some(pos) = self.view.visible_papers.iter().position(|p| p.id == pid)
+        {
+            self.view.selected_row = Some(pos);
         }
+        self.sync_selected_paper_extras();
     }
 
-    /// 按范围、目录、查询 AST / 搜索词与排序条件重建可见文献列表。
+    /// 按全部筛选条件、全文检索、排序条件重建 UI 投影。
     pub fn rebuild_projection(&mut self) {
-        let query = self.view.search_query.trim();
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
-        let base_rows: Vec<PaperRowView> = if let Some(svc) = &self.library && !query.is_empty() {
-            svc.search(query).into_iter().map(project_paper_row).collect()
-        } else {
-            let q_lower = query.to_lowercase();
-            self.all_papers.iter().filter(|p| matches_query(p, &q_lower)).cloned().collect()
+        let ft_ids = self.compute_fulltext_ids();
+        let (rows, folders, tags, stats, hits) = {
+            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+            let params = FilterParams {
+                scope: self.view.scope, status: self.view.status_filter,
+                folder: self.view.selected_folder.as_deref(), tag: self.view.selected_tag.as_deref(),
+                year: self.view.selected_year, query: &self.view.search_query,
+                fulltext_ids: ft_ids.as_ref(), sort: self.view.table_sort,
+            };
+            (
+                filter_and_sort_papers(ws, &params),
+                project_folders(&ws.folders, &ws.papers),
+                project_tags(ws),
+                compute_stats(ws),
+                build_entity_hits(ws, self.view.result_view, &self.view.search_query),
+            )
         };
-        let mut rows: Vec<PaperRowView> = base_rows
-            .into_iter()
-            .filter(|p| matches_scope(p, self.view.scope))
-            .filter(|p| self.view.selected_folder.as_ref().is_none_or(|f| p.folder_ids.contains(f)))
-            .collect();
-        if let Some(sort) = self.view.table_sort {
-            apply_sort(&mut rows, sort);
-        }
+        self.view.folders = folders;
+        self.view.tags = tags;
+        self.view.stats = stats;
+        self.view.entity_hits = hits;
         self.view.selected_row = selected_id
             .and_then(|id| rows.iter().position(|p| p.id == id))
             .or_else(|| (!rows.is_empty()).then_some(0));
         self.view.visible_papers = rows;
+        self.sync_selected_paper_extras();
     }
-}
 
-/// 构造默认初始视图状态投影。
-fn default_view_state(count: usize, credential_backend: &str) -> UiViewState {
-    let mut expanded_folders = BTreeSet::new();
-    expanded_folders.insert("f_root".to_owned());
-    expanded_folders.insert("f_ui".to_owned());
-    UiViewState {
-        scope: LibraryScope::All, selected_folder: None, expanded_folders,
-        folders: build_synthetic_folders(count), visible_papers: Vec::new(),
-        selected_row: (count > 0).then_some(0), table_sort: None, search_query: String::new(),
-        search_focused: false, detail_drawer_open: false, settings_open: false, close_confirm_open: false,
-        appearance: UiAppearance::Light, language: UiLanguage::ZhCn,
-        credential_backend: credential_backend.to_owned(),
-        update_status_text: "v0.1.0-stage1".to_owned(), status_banner: None, dirty: false,
-    }
-}
-
-/// 判断文献是否满足当前左侧范围筛选。
-fn matches_scope(paper: &PaperRowView, scope: LibraryScope) -> bool {
-    match scope {
-        LibraryScope::All => true,
-        LibraryScope::Unread => paper.status == "unread",
-        LibraryScope::Reading => paper.status == "reading",
-    }
-}
-
-/// 判断文献是否命中搜索词。
-fn matches_query(paper: &PaperRowView, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    paper.title.to_lowercase().contains(query)
-        || paper.authors.to_lowercase().contains(query)
-        || paper.venue.to_lowercase().contains(query)
-        || paper.tags.iter().any(|t| t.to_lowercase().contains(query))
-}
-
-/// 按 CPUI 表格排序配置对可见文献行排序。
-fn apply_sort(rows: &mut [PaperRowView], sort: Sort) {
-    rows.sort_by(|a, b| {
-        let ord = match sort.column {
-            0 => a.title.cmp(&b.title),
-            1 => a.authors.cmp(&b.authors),
-            2 => a.year.cmp(&b.year),
-            3 => a.venue.cmp(&b.venue),
-            _ => a.id.cmp(&b.id),
+    /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
+    fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
+        if !self.view.fulltext_enabled {
+            self.view.fulltext_status.clear();
+            return None;
+        }
+        let Some(store) = &self.fulltext else {
+            self.view.fulltext_status = "全文索引未就绪".into();
+            return Some(HashSet::new());
         };
-        sort.order(ord)
-    });
+        let (ids, status) = run_fulltext_search(store, &self.view.search_query);
+        self.view.fulltext_status = status;
+        Some(ids)
+    }
+
+    /// 刷新当前选中文献关联的独立笔记与四类引文预览。
+    pub(crate) fn sync_selected_paper_extras(&mut self) {
+        let Some(pid) = self.view.selected_paper().map(|p| p.id.clone()) else {
+            self.view.selected_paper_notes.clear();
+            self.view.citation_previews.clear();
+            return;
+        };
+        let (notes, cites) = {
+            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+            let notes = project_paper_notes(ws, pid.as_str());
+            let cites = ws.papers.iter().find(|p| p.id == pid).map(build_citation_previews).unwrap_or_default();
+            (notes, cites)
+        };
+        self.view.selected_paper_notes = notes;
+        self.view.citation_previews = cites;
+    }
 }

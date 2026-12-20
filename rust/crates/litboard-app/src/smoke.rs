@@ -1,16 +1,16 @@
-//! 阶段 1 无头 CPUI 键鼠烟测、弹窗/焦点回归与首屏 / 50k 文献虚拟表性能基准。
+//! 无头 CPUI 键鼠烟测、CPUI 弹窗 ID 漂移回归与首屏 / 50k 文献虚拟表性能基准。
 
 use crate::runner::LitBoardApp;
 use cpui::{App, Context, Key, Offscreen, Sort, Window};
 use litboard_platform::parse_litboard_url;
 use litboard_ui::{
-    LibraryScope, UiAction, UiAppearance, UiLanguage, install_translations, litboard_dark_theme,
-    litboard_light_theme,
+    RightPanelTab, StatusFilter, ThemePreset, UiAction, UiLanguage, install_translations,
+    litboard_dark_theme, litboard_light_theme,
 };
 use serde::Serialize;
 use std::time::Instant;
 
-/// 阶段 1 无头烟测与首屏性能指标报告。
+/// 无头烟测与首屏性能指标报告。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SmokeReport {
@@ -24,13 +24,13 @@ pub struct SmokeReport {
     pub large_50k_scroll_frame_ms: f64,
     /// 离屏渲染像素数。
     pub rendered_pixels: usize,
-    /// 经过键鼠交互后剩余文献数。
+    /// 经过键鼠交互后剩余活跃文献数。
     pub remaining_papers: usize,
-    /// 深链、设置弹窗、Escape 关闭、排序筛选与退出保护是否全部通过。
+    /// 弹窗 ID 漂移回归、筛选排序、阅读标签、AI/笔记与退出保护是否全部通过。
     pub interactions_ok: bool,
 }
 
-/// 运行完整 CPUI 键鼠烟测与首屏性能基准。
+/// 运行完整 CPUI 无头烟测、弹窗 ID 漂移压力回归与 50k 性能基准。
 pub fn run_headless_smoke() -> Result<SmokeReport, String> {
     install_translations();
     let mut target = Offscreen::new(1280.0, 820.0, 1.0).map_err(|e| format!("{e:?}"))?;
@@ -41,8 +41,8 @@ pub fn run_headless_smoke() -> Result<SmokeReport, String> {
     let t1 = Instant::now();
     ctx.frame(&mut target, &mut app);
     let warm_frame_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    verify_keyboard_drawer_and_escape(&mut ctx, &mut target, &mut app)?;
-    verify_filter_sort_and_settings(&mut ctx, &mut target, &mut app)?;
+    verify_keyboard_drawer_and_drift_fix(&mut ctx, &mut target, &mut app)?;
+    verify_filter_sort_and_panels(&mut ctx, &mut target, &mut app)?;
     verify_dark_theme_pixels(&light_pixels)?;
     verify_deep_link_and_close_guard(&mut ctx, &mut target, &mut app)?;
     let (large_50k_first_frame_ms, large_50k_scroll_frame_ms) = benchmark_50k_table()?;
@@ -73,8 +73,12 @@ fn measure_first_frame(
     Ok((ms, snap.pixels.to_vec()))
 }
 
-/// 验证键盘导航、抽屉屏蔽后台按键以及 Escape 关闭不反弹。
-fn verify_keyboard_drawer_and_escape(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp) -> Result<(), String> {
+/// 验证键盘导航、抽屉屏蔽后台按键以及抽屉淡出瞬间打开设置弹窗的 Escape 稳定关闭。
+fn verify_keyboard_drawer_and_drift_fix(
+    ctx: &mut Context,
+    target: &mut Offscreen,
+    app: &mut LitBoardApp,
+) -> Result<(), String> {
     ctx.input.push_key(Key::Down);
     ctx.frame(target, app);
     if app.state.view.selected_row != Some(1) {
@@ -91,39 +95,53 @@ fn verify_keyboard_drawer_and_escape(ctx: &mut Context, target: &mut Offscreen, 
     if app.state.view.selected_row != Some(1) {
         return Err("Key::Down leaked through open detail drawer".into());
     }
+    // 精确复现极速帧场景：detail 抽屉按 Escape 淡出同时立即打开 settings 弹窗并按 Escape
     ctx.input.push_key(Key::Escape);
     ctx.frame(target, app);
-    ctx.frame(target, app);
-    if app.state.view.detail_drawer_open {
-        return Err("detail drawer re-opened after Key::Escape dismiss".into());
-    }
-    Ok(())
-}
-
-/// 验证目录/范围过滤、年份倒序排序、鼠标点击与设置弹窗 Escape 关闭。
-fn verify_filter_sort_and_settings(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp) -> Result<(), String> {
-    app.state.dispatch(UiAction::SelectFolder(Some("f_reader".into())));
-    if app.state.view.visible_papers.len() != 9 {
-        return Err(format!("expected 9 papers in f_reader, got {}", app.state.view.visible_papers.len()));
-    }
-    app.state.dispatch(UiAction::SelectFolder(None));
-    app.state.dispatch(UiAction::SelectScope(LibraryScope::Reading));
-    app.state.view.table_sort = Some(Sort::descending(2));
-    app.state.rebuild_projection();
-    let years: Vec<i64> = app.state.view.visible_papers.iter().filter_map(|p| p.year).collect();
-    if !years.windows(2).all(|w| w[0] >= w[1]) {
-        return Err("year descending sort order invalid".into());
-    }
-    click_at(ctx, target, app, 640.0, 220.0);
     app.state.dispatch(UiAction::OpenSettings);
     ctx.frame(target, app);
     ctx.frame(target, app);
     ctx.input.push_key(Key::Escape);
     ctx.frame(target, app);
     ctx.frame(target, app);
-    if app.state.view.settings_open {
+    if app.state.view.detail_drawer_open || app.state.view.settings_open {
         return Err("settings dialog re-opened after Key::Escape dismiss".into());
     }
+    Ok(())
+}
+
+/// 验证目录/状态/标签/语法检索、8 列排序、阅读标签页与右侧多面板切换。
+fn verify_filter_sort_and_panels(
+    ctx: &mut Context,
+    target: &mut Offscreen,
+    app: &mut LitBoardApp,
+) -> Result<(), String> {
+    app.state.dispatch(UiAction::SelectFolder(Some("f_reader".into())));
+    if app.state.view.visible_papers.len() != 9 {
+        return Err(format!("expected 9 papers in f_reader, got {}", app.state.view.visible_papers.len()));
+    }
+    app.state.dispatch(UiAction::SelectFolder(None));
+    app.state.dispatch(UiAction::SetStatusFilter(StatusFilter::Reading));
+    app.state.view.table_sort = Some(Sort::descending(4));
+    app.state.rebuild_projection();
+    let years: Vec<i64> = app.state.view.visible_papers.iter().filter_map(|p| p.year).collect();
+    if !years.windows(2).all(|w| w[0] >= w[1]) {
+        return Err("year descending sort order invalid".into());
+    }
+    app.state.dispatch(UiAction::ClearAllFilters);
+    let pid = app.state.view.visible_papers[0].id.clone();
+    app.state.dispatch(UiAction::OpenPaperReader(pid));
+    ctx.frame(target, app);
+    if let Some(tab_id) = app.state.view.active_tab_id.clone() {
+        app.state.dispatch(UiAction::ReaderNextPage(tab_id.clone()));
+        app.state.dispatch(UiAction::CloseReaderTab(tab_id));
+    }
+    app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::AiAssistant));
+    ctx.frame(target, app);
+    app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::AnnotationsNotes));
+    ctx.frame(target, app);
+    app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::Detail));
+    click_at(ctx, target, app, 560.0, 260.0);
     Ok(())
 }
 
@@ -137,12 +155,12 @@ fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp, x:
     ctx.frame(target, app);
 }
 
-/// 验证深色主题与英文语言切换真实改变了渲染输出像素。
+/// 验证深色 Mocha 主题与英文切换真实改变了渲染输出像素。
 fn verify_dark_theme_pixels(light_pixels: &[u32]) -> Result<(), String> {
     let mut target = Offscreen::new(1280.0, 820.0, 1.0).map_err(|e| format!("{e:?}"))?;
     let mut ctx = Context::new(litboard_dark_theme());
     let mut app = LitBoardApp::with_synthetic_count(36);
-    app.state.dispatch(UiAction::SetAppearance(UiAppearance::Dark));
+    app.state.dispatch(UiAction::SetThemePreset(ThemePreset::CatppuccinMocha));
     app.state.dispatch(UiAction::SetLanguage(UiLanguage::EnUs));
     ctx.frame(&mut target, &mut app);
     if target.snapshot().pixels == light_pixels {
@@ -157,7 +175,7 @@ fn verify_deep_link_and_close_guard(
     target: &mut Offscreen,
     app: &mut LitBoardApp,
 ) -> Result<(), String> {
-    let fx_cite = app.state.dispatch(UiAction::CopyCitation("litboard2016_0001".into()));
+    let fx_cite = app.state.dispatch(UiAction::CopyCitation("litboard2024_0001".into()));
     if fx_cite.clipboard.is_none() {
         return Err("clipboard dispatch effect missing".into());
     }
@@ -185,7 +203,7 @@ fn benchmark_50k_table() -> Result<(f64, f64), String> {
     let t0 = Instant::now();
     ctx.frame(&mut target, &mut app);
     let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    ctx.input.pointer = Some((500.0, 300.0));
+    ctx.input.pointer = Some((500.0, 320.0));
     ctx.input.scroll = -240.0;
     let t1 = Instant::now();
     ctx.frame(&mut target, &mut app);

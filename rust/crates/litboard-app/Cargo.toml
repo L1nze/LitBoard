@@ -8,12 +8,22 @@ license.workspace = true
 
 [dependencies]
 cpui.workspace = true
+litboard-agent = { path = "../litboard-agent" }
+litboard-citation = { path = "../litboard-citation" }
+litboard-import = { path = "../litboard-import" }
 litboard-library = { path = "../litboard-library" }
 litboard-model = { path = "../litboard-model" }
 litboard-platform = { path = "../litboard-platform" }
 litboard-protocol = { path = "../litboard-protocol" }
+litboard-query = { path = "../litboard-query" }
+litboard-reader-core = { path = "../litboard-reader-core" }
+litboard-reader-epub = { path = "../litboard-reader-epub" }
+litboard-reader-pdf = { path = "../litboard-reader-pdf" }
+litboard-search = { path = "../litboard-search" }
 litboard-types = { path = "../litboard-types" }
 litboard-ui = { path = "../litboard-ui" }
+png.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

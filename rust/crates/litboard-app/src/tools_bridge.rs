@@ -1,0 +1,282 @@
+//! 后端专业能力桥接：引文生成、多格式导出、SQLite 全文检索、AI 会话存储与 PDF/EPUB 阅读器。
+
+use litboard_agent::{ChatMessage, PermissionMode, SessionDocument, SessionStore};
+use litboard_citation::{export_bibtex, export_csl_json, export_ris, format_gbt7714};
+use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
+use litboard_reader_core::{ReaderDocument, SearchOptions};
+use litboard_reader_epub::{EpubDocument, SampleEpubChapter, build_sample_epub};
+use litboard_reader_pdf::PdfDocument;
+use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
+use litboard_ui::{
+    AgentAttachmentChipView, AgentMessageView, AgentPanelState, AgentSessionSummaryView,
+    CitationStyle, ExportFormat, ReaderTabView,
+};
+use rusqlite::{Connection, OpenFlags};
+use std::collections::HashSet;
+use std::path::Path;
+
+/// 已打开的阅读器后端文档句柄（支持真实 PDF 与 EPUB）。
+pub enum LoadedReaderDoc {
+    /// 纯 Rust PDF 文档句柄。
+    Pdf(PdfDocument),
+    /// 纯 Rust EPUB 文档句柄。
+    Epub(EpubDocument),
+}
+
+impl LoadedReaderDoc {
+    /// 返回页数或章节数。
+    pub fn page_count(&self) -> usize {
+        match self {
+            Self::Pdf(d) => d.page_count(),
+            Self::Epub(d) => d.page_count(),
+        }
+    }
+
+    /// 提取大纲标题列表。
+    pub fn outline_titles(&self) -> Vec<String> {
+        let nodes = match self {
+            Self::Pdf(d) => d.outline().unwrap_or_default(),
+            Self::Epub(d) => d.outline().unwrap_or_default(),
+        };
+        nodes.into_iter().map(|n| n.title).collect()
+    }
+
+    /// 读取指定 0 基页的纯文本内容。
+    pub fn page_text(&self, page: usize) -> String {
+        let res = match self {
+            Self::Pdf(d) => d.page_plain_text(page),
+            Self::Epub(d) => d.page_plain_text(page),
+        };
+        res.unwrap_or_else(|e| format!("无法读取第 {} 页：{e}", page + 1))
+    }
+
+    /// 在文档内执行检索并返回摘要片段列表。
+    pub fn search_hits(&self, query: &str) -> Vec<String> {
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        let opts = SearchOptions { case_sensitive: false, whole_word: false, limit: 8 };
+        let hits = match self {
+            Self::Pdf(d) => d.search(query, opts).unwrap_or_default(),
+            Self::Epub(d) => d.search(query, opts).unwrap_or_default(),
+        };
+        hits.into_iter().map(|h| format!("P.{} · {}", h.page, h.excerpt)).collect()
+    }
+}
+
+/// 为指定文献打开真实 PDF / EPUB 后端句柄并生成初始标签页视图。
+pub fn open_reader_for_paper(paper: &PaperSnapshot, seq: usize) -> (LoadedReaderDoc, ReaderTabView) {
+    let local_path = paper.attachments.iter().find(|a| !a.path.is_empty()).map(|a| a.path.as_str())
+        .or_else(|| (!paper.pdf_path.is_empty()).then_some(paper.pdf_path.as_str()));
+    let (doc, kind) = load_or_synthesize_doc(paper, local_path);
+    let tab = ReaderTabView {
+        id: format!("tab_{}_{seq}", paper.id.as_str()),
+        paper_id: paper.id.clone(),
+        title: paper.title.clone(),
+        kind: kind.to_owned(),
+        page_index: 0,
+        page_count: doc.page_count().max(1),
+        page_text: doc.page_text(0),
+        outline: doc.outline_titles(),
+        search_query: String::new(),
+        search_hits: Vec::new(),
+    };
+    (doc, tab)
+}
+
+/// 优先打开磁盘真实 PDF/EPUB；若路径不存在则用 `litboard-reader-epub` 构建真实多章节预览文档。
+fn load_or_synthesize_doc(paper: &PaperSnapshot, path: Option<&str>) -> (LoadedReaderDoc, &'static str) {
+    if let Some(p) = path
+        && let Ok(bytes) = std::fs::read(p)
+    {
+        if p.to_ascii_lowercase().ends_with(".pdf") && let Ok(pdf) = PdfDocument::open(&bytes) {
+            return (LoadedReaderDoc::Pdf(pdf), "PDF");
+        }
+        if p.to_ascii_lowercase().ends_with(".epub") && let Ok(epub) = EpubDocument::open(&bytes) {
+            return (LoadedReaderDoc::Epub(epub), "EPUB");
+        }
+    }
+    let abs = if paper.abstract_text.is_empty() { "该文献暂未录入摘要，可在右侧文献详情面板行内编辑补全。" } else { &paper.abstract_text };
+    let note = if paper.notes.is_empty() { "尚无阅读笔记，点击右侧批注与笔记面板即可记录。" } else { &paper.notes };
+    let chapters = vec![
+        SampleEpubChapter::new("ch1", "1. 文献概览与摘要", &format!("<h1>{}</h1><p>作者：{}</p><p>{abs}</p>", paper.title, paper.authors.join(", ")), ""),
+        SampleEpubChapter::new("ch2", "2. 关联笔记与要点", &format!("<h2>研究笔记</h2><p>{note}</p><p>期刊/会议：{} · DOI：{}</p>", paper.venue, paper.doi), ""),
+    ];
+    let bytes = build_sample_epub(&paper.title, &chapters);
+    let epub = EpubDocument::open(&bytes).expect("sample epub should parse");
+    (LoadedReaderDoc::Epub(epub), "EPUB")
+}
+
+/// 生成单篇文献的四套学术引文预览（APA / GB/T 7714 / MLA / BibTeX）。
+pub fn build_citation_previews(paper: &PaperSnapshot) -> Vec<(String, CitationStyle, String)> {
+    vec![
+        ("GB/T 7714-2015".into(), CitationStyle::Gbt7714, format_citation(paper, CitationStyle::Gbt7714)),
+        ("APA 7th".into(), CitationStyle::Apa, format_citation(paper, CitationStyle::Apa)),
+        ("MLA 9th".into(), CitationStyle::Mla, format_citation(paper, CitationStyle::Mla)),
+        ("BibTeX".into(), CitationStyle::Bibtex, format_citation(paper, CitationStyle::Bibtex)),
+    ]
+}
+
+/// 按指定引文样式格式化单篇文献。
+pub fn format_citation(p: &PaperSnapshot, style: CitationStyle) -> String {
+    let authors = if p.authors.is_empty() { "Anonymous".to_owned() } else { p.authors.join(", ") };
+    let yr = p.year.map(|y| y.to_string()).unwrap_or_else(|| "n.d.".into());
+    match style {
+        CitationStyle::Gbt7714 => format_gbt7714(p),
+        CitationStyle::Apa => {
+            let doi = if p.doi.is_empty() { String::new() } else { format!(" https://doi.org/{}", p.doi) };
+            format!("{authors} ({yr}). {}. {}.{}", p.title, p.venue, doi)
+        }
+        CitationStyle::Mla => format!("{authors}. \"{}\". {}, {yr}.", p.title, p.venue),
+        CitationStyle::Bibtex => export_bibtex(std::slice::from_ref(p)),
+    }
+}
+
+/// 按指定导出格式序列化当前文献列表或完整工作区。
+pub fn export_library_text(ws: &WorkspaceSnapshot, format: ExportFormat) -> String {
+    match format {
+        ExportFormat::Bibtex => export_bibtex(&ws.papers),
+        ExportFormat::Ris => export_ris(&ws.papers),
+        ExportFormat::CslJson => export_csl_json(&ws.papers),
+        ExportFormat::JsonBackup => serde_json::to_string_pretty(ws).unwrap_or_else(|_| "{}".into()),
+    }
+}
+
+/// 初始化全文检索存储（真实库优先只读直连 `litboard.sqlite`，否则构建内存索引）。
+pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -> Option<FulltextStore> {
+    if let Some(dir) = library_dir {
+        let sqlite = dir.join("litboard.sqlite");
+        if sqlite.exists()
+            && let Ok(conn) = Connection::open_with_flags(&sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            let store = FulltextStore::from_connection(conn, true);
+            if store.stats().is_ok_and(|s| s.entries > 0) {
+                return Some(store);
+            }
+        }
+    }
+    let store = FulltextStore::open_in_memory().ok()?;
+    for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()).take(200) {
+        let entry = FulltextEntry {
+            paper_id: p.id.as_str().to_owned(),
+            attachment_id: format!("att_{}", p.id.as_str()),
+            fingerprint: p.key.clone(),
+            method: "extract".into(),
+            pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)],
+            updated_at: p.updated_at,
+        };
+        let _ = store.put(&entry);
+    }
+    Some(store)
+}
+
+/// 通过 `litboard-search` 执行全文检索，返回命中论文 ID 集合与状态文案。
+pub fn run_fulltext_search(store: &FulltextStore, query: &str) -> (HashSet<String>, String) {
+    if query.trim().is_empty() {
+        return (HashSet::new(), "请输入正文关键词".into());
+    }
+    match store.search(query, FulltextSearchOptions::default()) {
+        Ok(res) => {
+            let ids: HashSet<String> = res.hits.iter().map(|h| h.paper_id.clone()).collect();
+            let status = format!("全文命中 {} 篇", ids.len());
+            (ids, status)
+        }
+        Err(_) => (HashSet::new(), "全文索引未就绪".into()),
+    }
+}
+
+/// 从真实 `SessionStore` 同步 AI 助手面板的会话列表与消息流。
+pub fn sync_agent_panel(
+    store: &SessionStore,
+    mode: PermissionMode,
+    active_id: Option<&str>,
+) -> AgentPanelState {
+    let mut sessions = store.list().unwrap_or_default();
+    if sessions.is_empty()
+        && let Ok((entry, mut doc)) = store.create("学术文献调研会话", "local-rust-agent")
+    {
+        doc.messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: "已连接本地 SessionStore。选中任意文献后可提问方法对比、引文整理或笔记提炼。".into(),
+            ..ChatMessage::default()
+        });
+        let _ = store.commit(&entry.id, doc);
+        sessions = store.list().unwrap_or_default();
+    }
+    let chosen_id = active_id
+        .filter(|id| sessions.iter().any(|s| s.id == *id))
+        .map(str::to_owned)
+        .or_else(|| sessions.first().map(|s| s.id.clone()));
+    let doc_opt = chosen_id.as_deref().and_then(|id| store.read(id).ok());
+    let saved_attachment_count = doc_opt.as_ref().map_or(0, |d| d.attachments.len());
+    let messages = doc_opt.map(project_agent_messages).unwrap_or_default();
+    AgentPanelState {
+        sessions: sessions.into_iter().map(|s| AgentSessionSummaryView {
+            id: s.id, title: s.title, msg_count: s.msg_count, updated_at: s.updated_at,
+        }).collect(),
+        active_session_id: chosen_id,
+        messages,
+        pending_attachments: Vec::new(),
+        saved_attachment_count,
+        draft_input: String::new(),
+        permission_mode: permission_mode_label(mode).to_owned(),
+        model_name: "多模态 · Local".into(),
+        history_open: false,
+    }
+}
+
+/// 将 `SessionDocument` 消息转为 UI 消息气泡列表。
+fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
+    doc.messages.into_iter().map(|m| AgentMessageView { role: m.role, content: m.content }).collect()
+}
+
+/// 返回权限模式中文标签。
+pub fn permission_mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Auto => "权限：自动批准",
+        PermissionMode::Ask => "权限：询问确认",
+        PermissionMode::Full => "权限：完全访问",
+    }
+}
+
+/// 循环切换三档权限模式。
+pub fn next_permission_mode(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::Auto => PermissionMode::Ask,
+        PermissionMode::Ask => PermissionMode::Full,
+        PermissionMode::Full => PermissionMode::Auto,
+    }
+}
+
+/// 生成待发送多模态附件的 UI 展示胶囊（识别图片、文本、PDF 与大小）。
+pub fn describe_agent_attachment(path: &Path) -> AgentAttachmentChipView {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_owned();
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let kind = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片",
+        "txt" | "md" | "json" | "csv" => "文本",
+        "pdf" => "PDF",
+        _ => "文件",
+    }.to_owned();
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let size_label = if bytes >= 1024 { format!("{} KB", bytes / 1024) } else { format!("{bytes} B") };
+    AgentAttachmentChipView { name, kind, size_label }
+}
+
+/// 将图片或 TXT/MD/PDF 多模态附件落盘到 `SessionStore/附件/` 并返回可读摘要行。
+pub fn persist_agent_file(store: &SessionStore, session_id: &str, path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("attachment.bin");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let (mime, label) = match ext.as_str() {
+        "png" => ("image/png", "图片"),
+        "jpg" | "jpeg" => ("image/jpeg", "图片"),
+        "webp" => ("image/webp", "图片"),
+        "txt" => ("text/plain", "文本"),
+        "md" => ("text/markdown", "Markdown"),
+        "pdf" => ("application/pdf", "PDF"),
+        _ => ("application/octet-stream", "文件"),
+    };
+    let att = store.save_attachment(session_id, name, &bytes, mime, label).ok()?;
+    Some(format!("- `[{label}]` **{}** (`{} B`)", att.name, att.size))
+}
