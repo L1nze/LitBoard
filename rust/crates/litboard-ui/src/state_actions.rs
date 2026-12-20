@@ -11,6 +11,19 @@ use crate::state_types::{
 use crate::theme::{ThemePreset, UiAppearance, UiLanguage};
 use litboard_types::PaperId;
 
+/// 文件夹拖放目标位置（严格对齐 Electron `folder-drag.js` 的前插/嵌套/后插/根级四种落点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderDropMode {
+    /// 插在目标文件夹之前（同级排序）。
+    Before,
+    /// 放入目标文件夹内部作为子文件夹。
+    Inside,
+    /// 插在目标文件夹之后（同级排序）。
+    After,
+    /// 移至根目录末尾。
+    RootEnd,
+}
+
 /// 界面发出的纯意图动作，由 `litboard-app` 统一分发执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
@@ -61,6 +74,17 @@ pub enum UiAction {
         /// 父目录 ID（根为空串）。
         parent_id: String,
     },
+    /// 拖动文件夹调整排序、嵌套层级或移回根目录。
+    MoveFolder {
+        /// 被拖动的源文件夹 ID。
+        source_id: String,
+        /// 目标参考文件夹 ID（`RootEnd` 时为 `None`）。
+        target_id: Option<String>,
+        /// 落点模式（前插 / 嵌套 / 后插 / 移至根级）。
+        mode: FolderDropMode,
+    },
+    /// 删除指定文件夹（文献保留不删除）。
+    DeleteFolder(String),
     /// 撤销最近一次库变更。
     Undo,
     /// 重做最近一次撤销。

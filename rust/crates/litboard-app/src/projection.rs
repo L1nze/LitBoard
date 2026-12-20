@@ -77,7 +77,7 @@ pub fn project_from_service(svc: &WorkspaceService) -> (Vec<PaperRowView>, Vec<F
     (project_workspace_papers(ws), project_folders(&ws.folders, &ws.papers))
 }
 
-/// 将领域目录与活跃篇数投影为左侧目录树节点。
+/// 将领域目录与活跃篇数按 `(sort_index, name)` 投影为左侧目录树节点。
 pub fn project_folders(folders: &[FolderSnapshot], papers: &[PaperSnapshot]) -> Vec<FolderItemView> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for p in papers.iter().filter(|p| p.deleted_at.is_none()) {
@@ -85,7 +85,9 @@ pub fn project_folders(folders: &[FolderSnapshot], papers: &[PaperSnapshot]) -> 
             *counts.entry(fid.as_str()).or_insert(0) += 1;
         }
     }
-    folders.iter().filter(|f| f.deleted_at.is_none()).map(|f| FolderItemView {
+    let mut active: Vec<&FolderSnapshot> = folders.iter().filter(|f| f.deleted_at.is_none()).collect();
+    active.sort_by(|a, b| a.sort_index.cmp(&b.sort_index).then_with(|| a.name.cmp(&b.name)));
+    active.into_iter().map(|f| FolderItemView {
         id: f.id.clone(), name: f.name.clone(), parent_id: f.parent_id.clone(),
         count: counts.get(f.id.as_str()).copied().unwrap_or(0),
     }).collect()

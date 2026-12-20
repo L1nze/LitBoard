@@ -9,6 +9,7 @@ mod agent_commands;
 pub mod agent_runtime;
 pub mod app_settings;
 pub mod cred_vault;
+mod folder_ops;
 mod governance_extra_ops;
 mod governance_merge;
 mod governance_ops;

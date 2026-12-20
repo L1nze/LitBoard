@@ -181,9 +181,27 @@ impl AppState {
             }
             UiAction::SetStatusFilter(s) => { self.view.status_filter = s; self.rebuild_projection(); }
             UiAction::SetResultView(v) => { self.view.result_view = v; self.rebuild_projection(); }
-            UiAction::SelectFolder(f) => { self.view.selected_folder = f; self.rebuild_projection(); }
-            UiAction::ToggleTagFilter(t) => { self.view.selected_tag = (self.view.selected_tag.as_deref() != Some(t.as_str())).then_some(t); self.rebuild_projection(); }
-            UiAction::ToggleYearFilter(y) => { self.view.selected_year = (self.view.selected_year != Some(y)).then_some(y); self.rebuild_projection(); }
+            UiAction::SelectFolder(f) => {
+                if f.is_some() && matches!(self.view.scope, litboard_ui::LibraryScope::Trash | litboard_ui::LibraryScope::Unfiled) {
+                    self.view.scope = litboard_ui::LibraryScope::All;
+                }
+                self.view.selected_folder = f;
+                self.rebuild_projection();
+            }
+            UiAction::ToggleTagFilter(t) => {
+                if self.view.scope == litboard_ui::LibraryScope::Trash {
+                    self.view.scope = litboard_ui::LibraryScope::All;
+                }
+                self.view.selected_tag = (self.view.selected_tag.as_deref() != Some(t.as_str())).then_some(t);
+                self.rebuild_projection();
+            }
+            UiAction::ToggleYearFilter(y) => {
+                if self.view.scope == litboard_ui::LibraryScope::Trash {
+                    self.view.scope = litboard_ui::LibraryScope::All;
+                }
+                self.view.selected_year = (self.view.selected_year != Some(y)).then_some(y);
+                self.rebuild_projection();
+            }
             UiAction::ClearAllFilters => self.clear_filters(),
             UiAction::ToggleFulltextSearch => { self.view.fulltext_enabled = !self.view.fulltext_enabled; self.rebuild_projection(); }
             UiAction::SelectPaper(id) => self.handle_select_paper(id),
@@ -214,6 +232,8 @@ impl AppState {
             UiAction::SubmitPasteBibtex(txt) => self.handle_paste_bibtex(&txt, fx),
             UiAction::SubmitAddPaper(draft) => self.submit_add_paper_with_abstract(draft, fx),
             UiAction::CreateFolder { name, parent_id } => self.handle_create_folder(name, parent_id, fx),
+            UiAction::MoveFolder { source_id, target_id, mode } => self.handle_move_folder(&source_id, target_id.as_deref(), mode, fx),
+            UiAction::DeleteFolder(id) => self.handle_delete_folder(&id, fx),
             UiAction::Undo => self.handle_undo_redo(true, fx),
             UiAction::Redo => self.handle_undo_redo(false, fx),
             UiAction::TriggerSyncCheck => { self.view.sync_status = "本地 SQLite WAL 已同步".into(); fx.toast = Some(self.view.sync_status.clone()); }

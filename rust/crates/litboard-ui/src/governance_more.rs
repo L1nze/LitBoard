@@ -5,7 +5,7 @@ use crate::dialogs::sync_dialog_flag;
 use crate::governance_types::GovAction;
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
-use cpui::{Color, CursorIcon, IconName, Ui};
+use cpui::{IconName, Ui};
 
 /// 渲染列设置、批量重命名 PDF、按 bibkey 检索与清空全部数据四项治理弹窗。
 pub(crate) fn render_governance_more_dialogs(
@@ -168,81 +168,5 @@ fn render_clear_all_dialog(
             state.gov.clear_all_open = false;
             state.gov.clear_all_confirm_text.clear();
         }
-    });
-}
-
-/// 渲染左侧栏「已保存检索（Saved Searches）」可折叠区块（支持保存当前检索、一键应用与删除）。
-pub(crate) fn render_saved_searches_section(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    let caret = if state.gov.saved_searches_collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
-    ui.row().w_fill().items_center().gap(4).children(|ui| {
-        if ui.button("已保存检索").icon(caret).ghost().small().clicked() {
-            state.gov.saved_searches_collapsed = !state.gov.saved_searches_collapsed;
-        }
-        ui.spacer();
-        ui.text(format_args!("{}", state.gov.saved_searches.len())).text_sm().muted().tabular_nums(true);
-        if ui.button("保存检索").icon(IconName::Bookmark).icon_only().ghost().small().tooltip("将当前检索条件保存为智能检索").clicked() {
-            state.gov.save_search_open = !state.gov.save_search_open;
-            state.gov.saved_searches_collapsed = false;
-        }
-    });
-    if state.gov.saved_searches_collapsed {
-        return;
-    }
-    if state.gov.save_search_open {
-        render_save_search_inline_form(ui, state, palette, actions);
-    }
-    let items = state.gov.saved_searches.clone();
-    ui.column().w_fill().gap(2).children(|ui| {
-        if items.is_empty() {
-            ui.text("点击书签图标保存当前检索").text_sm().muted();
-            return;
-        }
-        for s in items.iter().take(8) {
-            let active = state.search_query.trim() == s.query.trim();
-            let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
-            let (_, resp) = ui.row().w_fill().h(25).px(6).gap(4).items_center().rounded(6).bg(bg)
-                .hover(|st| st.bg(palette.surface_2)).children_with_response(|ui| {
-                    ui.icon(IconName::Bookmark).size(12).text_color(palette.accent_text);
-                    ui.text(&s.name).text_sm().truncate();
-                    ui.spacer();
-                    if ui.button("删").icon(IconName::Close).icon_only().ghost().small().tooltip("删除此已保存检索").clicked() {
-                        actions.push(UiAction::Governance(GovAction::DeleteSavedSearch(s.id.clone())));
-                    }
-                });
-            if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-            if resp.clicked() { actions.push(UiAction::SearchChanged(s.query.clone())); }
-        }
-    });
-}
-
-/// 渲染行内「保存当前检索」命名表单。
-fn render_save_search_inline_form(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    let border = ui.theme().border_strong;
-    ui.column().w_fill().p(6).gap(5).rounded(7).bg(palette.card_bg).border(1, border).children(|ui| {
-        let resp = ui.text_input(&mut state.gov.save_search_name).placeholder("命名此智能检索…").w_fill().small().response();
-        let can_save = !state.gov.save_search_name.trim().is_empty() && !state.search_query.trim().is_empty();
-        ui.row().w_fill().gap(5).justify_end().children(|ui| {
-            if ui.button("取消").ghost().small().clicked() {
-                state.gov.save_search_open = false;
-            }
-            if ui.button("保存").primary().small().disabled(!can_save).clicked() || (resp.submitted() && can_save) {
-                let name = std::mem::take(&mut state.gov.save_search_name);
-                actions.push(UiAction::Governance(GovAction::SaveCurrentSearch {
-                    name: name.trim().to_owned(),
-                    query: state.search_query.trim().to_owned(),
-                }));
-                state.gov.save_search_open = false;
-            }
-        });
     });
 }

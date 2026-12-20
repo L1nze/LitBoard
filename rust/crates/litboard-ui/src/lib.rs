@@ -71,6 +71,7 @@ pub use settings_actions::{
 };
 pub use settings_state::{AiProviderView, BackupEntryView, SettingsTab, SettingsViewState};
 pub use state::{PaperRowView, UiAction, UiViewState};
+pub use state_actions::FolderDropMode;
 pub use state_types::{
     AddPaperDraft, AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentGraphSummaryView,
     AgentMessageView, AgentPanelState, AgentPlanStepView, AgentPlanView, AgentProviderPresetView,
@@ -91,6 +92,15 @@ pub(crate) struct DragPaper {
     pub(crate) paper_id: litboard_types::PaperId,
     /// 文献标题（供悬浮跟随预览展示）。
     pub(crate) title: String,
+}
+
+/// 侧栏拖拽文件夹载荷（支持同级排序、嵌套子目录与移回根级）。
+#[derive(Debug, Clone)]
+pub(crate) struct DragFolder {
+    /// 文件夹标识。
+    pub(crate) folder_id: String,
+    /// 文件夹名称。
+    pub(crate) name: String,
 }
 
 /// 声明式绘制 LitBoard 完整主工作区并收集本帧用户动作。
@@ -125,18 +135,31 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
     actions
 }
 
-/// 拖拽文献时在指针旁绘制半透明跟随胶囊预览。
+/// 拖拽文献或文件夹时在指针旁绘制半透明跟随胶囊预览。
 fn render_drag_preview(ui: &mut Ui<'_>, palette: &UiPalette) {
-    let Some(drag) = ui.drag_payload::<DragPaper>().cloned() else { return };
-    ui.drag_preview(|ui| {
-        ui.row().gap(6).items_center().children(|ui| {
-            ui.icon(IconName::FileText).size(14).text_color(palette.accent_text);
-            ui.column().gap(1).children(|ui| {
-                ui.text(&drag.title).text_sm().font_semibold().truncate();
-                ui.text("松开以归入目标文件夹或回收站").text_sm().muted();
+    if let Some(drag) = ui.drag_payload::<DragPaper>().cloned() {
+        ui.drag_preview(|ui| {
+            ui.row().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::FileText).size(14).text_color(palette.accent_text);
+                ui.column().gap(1).children(|ui| {
+                    ui.text(&drag.title).text_sm().font_semibold().truncate();
+                    ui.text("松开以归入目标文件夹或回收站").text_sm().muted();
+                });
             });
         });
-    });
+        return;
+    }
+    if let Some(drag) = ui.drag_payload::<DragFolder>().cloned() {
+        ui.drag_preview(|ui| {
+            ui.row().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::Folder).size(14).text_color(palette.accent_text);
+                ui.column().gap(1).children(|ui| {
+                    ui.text(&drag.name).text_sm().font_semibold().truncate();
+                    ui.text("拖动至行上/中/下调整排序或嵌套").text_sm().muted();
+                });
+            });
+        });
+    }
 }
 
 /// 渲染可选顶部状态或深链提示条。

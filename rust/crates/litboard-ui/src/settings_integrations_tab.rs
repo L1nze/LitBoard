@@ -1,4 +1,4 @@
-//! 设置中心「集成与服务」分组：BibTeX、MCP、划词翻译、期刊分区、AI 助手、检索与嵌入。
+//! 设置中心「集成与服务」分组：BibTeX、MCP、划词翻译、期刊分区、AI 助手与检索服务。
 
 use crate::settings_ai_tab::render_ai_assistant_card;
 use crate::settings_dialog::{
@@ -9,7 +9,7 @@ use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::{IconName, Ui};
 
-/// 渲染「集成与服务」分组全部 7 张卡片。
+/// 渲染「集成与服务」分组全部 6 张卡片。
 pub(crate) fn render_integrations_tab(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -22,7 +22,6 @@ pub(crate) fn render_integrations_tab(
     render_journal_rank_card(ui, state, palette, actions);
     render_ai_assistant_card(ui, state, palette, actions);
     render_research_sources_card(ui, state, palette, actions);
-    render_embedding_card(ui, state, palette, actions);
 }
 
 /// 渲染 BibTeX 自动导出与 PDF 重命名模板卡片。
@@ -192,49 +191,6 @@ fn render_research_sources_card(
                 actions.push(UiAction::Settings(SettingsAction::TestResearchSources));
             }
             inline_status(ui, &state.settings.sources_test_status, palette);
-        });
-    });
-}
-
-/// 渲染调研库向量嵌入模型与索引构建卡片。
-fn render_embedding_card(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    settings_card(ui, "向量嵌入（调研库 · 可选）", palette, |ui| {
-        let providers = [
-            (String::new(), "自定义 / 不预设"),
-            ("dashscope".to_owned(), "通义千问（DashScope）"),
-            ("zhipu".to_owned(), "智谱 AI（Zhipu AI）"),
-            ("openai".to_owned(), "OpenAI"),
-            ("ollama".to_owned(), "本地 ollama"),
-        ];
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("向量模型服务商").text_sm().muted();
-            if ui.select(&mut state.settings.embed_provider, &providers).w(220).small().changed() {
-                actions.push(UiAction::Settings(SettingsAction::SaveNow));
-            }
-        });
-        setting_text_field(ui, "Base URL", &mut state.settings.embed_base_url, "留空则沿用 AI 助手端点", actions);
-        ui.row().w_fill().gap(8).children(|ui| {
-            ui.column().w_fill().children(|ui| {
-                setting_secret_field(ui, "API Key", &mut state.settings.embed_key_draft, state.settings.has_embed_key, actions);
-            });
-            ui.column().w_fill().children(|ui| {
-                setting_text_field(ui, "向量模型名", &mut state.settings.embed_model, "如 text-embedding-v3", actions);
-            });
-        });
-        ui.text(format_args!("端点：{} · {}", state.settings.embed_source_hint, state.settings.embed_usage_hint)).text_sm().muted();
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if ui.button("测试向量模型").outline().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::TestEmbedding));
-            }
-            if ui.button("构建 / 更新向量索引").outline().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::BuildEmbeddingIndex));
-            }
-            inline_status(ui, &state.settings.embed_status, palette);
         });
     });
 }

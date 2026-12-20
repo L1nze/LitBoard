@@ -119,7 +119,7 @@ fn render_zotero_card(
     });
 }
 
-/// 渲染完整备份与快照恢复卡片。
+/// 渲染完整备份与快照恢复卡片（路径操作与保留策略分两行整齐排布）。
 fn render_backup_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -127,20 +127,32 @@ fn render_backup_card(
     actions: &mut Vec<UiAction>,
 ) {
     settings_card(ui, "完整备份（自动轮换，含全部附件）", palette, |ui| {
-        path_picker_row(ui, "备份目录（须独立于配置与文献库目录）", &mut state.settings.backup_dir, "backup", actions);
+        ui.column().w_fill().gap(3).children(|ui| {
+            ui.text("备份目录（须独立于配置与文献库目录）").text_sm().muted();
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                if ui.text_input(&mut state.settings.backup_dir).placeholder("选择或输入独立备份目录").w_fill().small().changed() {
+                    actions.push(UiAction::Settings(SettingsAction::SaveNow));
+                }
+                if ui.button("选择…").outline().small().clicked() {
+                    actions.push(UiAction::Settings(SettingsAction::PickPath("backup".into())));
+                }
+                if ui.button("打开目录").outline().small().disabled(state.settings.backup_dir.trim().is_empty()).clicked() {
+                    actions.push(UiAction::Settings(SettingsAction::OpenFolder("backup".into())));
+                }
+            });
+        });
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text("保留份数").text_sm().muted();
-            if ui.text_input(&mut state.settings.backup_keep_limit).placeholder("7").w(68).small().changed() {
+            if ui.text_input(&mut state.settings.backup_keep_limit).placeholder("7").w(60).small().changed() {
                 actions.push(UiAction::Settings(SettingsAction::SaveNow));
             }
-            if ui.button("立即完整备份").primary().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::CreateBackup));
-            }
+            ui.text("份").text_sm().muted();
+            ui.spacer();
             if ui.button("刷新快照").outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::RefreshBackups));
             }
-            if ui.button("打开目录").outline().small().disabled(state.settings.backup_dir.trim().is_empty()).clicked() {
-                actions.push(UiAction::Settings(SettingsAction::OpenFolder("backup".into())));
+            if ui.button("立即完整备份").primary().small().clicked() {
+                actions.push(UiAction::Settings(SettingsAction::CreateBackup));
             }
         });
         ui.text("包含数据库、附件与批注截图；绝不包含 WebDAV / API 凭据及扩展令牌。").text_sm().muted();
