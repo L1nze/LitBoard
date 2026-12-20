@@ -1,4 +1,4 @@
-//! 在线元数据 HTTP 客户端（ureq + rustls）与 Crossref / OpenAlex / Semantic Scholar 检索解析器。
+//! 在线元数据 HTTP 客户端（ureq + rustls）、凭据配置与 Crossref / OpenAlex / Semantic Scholar 检索解析器。
 
 use litboard_integrations::{
     HttpRequest, HttpResponse, HttpTransport, IntegrationError, JournalQuery, JournalRankProvider,
@@ -80,28 +80,73 @@ pub struct EnrichedMetadata {
     #[doc = "命中来源渠道名。"] pub source: String,
 }
 
+/// 在线补全与期刊分区凭据配置（OpenAlex 礼貌池邮箱/Key、Semantic Scholar Key、期刊分区服务商与 Key）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnrichCredentials {
+    #[doc = "OpenAlex polite pool 邮箱（附加 `mailto=` 参数提升配额）。"] pub openalex_email: String,
+    #[doc = "OpenAlex API Key（可选，附加 `api_key=` 参数）。"] pub openalex_api_key: String,
+    #[doc = "Semantic Scholar API Key（可选，写入 `x-api-key` 请求头）。"] pub s2_api_key: String,
+    #[doc = "期刊分区数据源（SciGreat / EasyScholar）。"] pub journal_provider: JournalRankProvider,
+    #[doc = "期刊分区接口 API Key。"] pub journal_api_key: String,
+}
+
+impl EnrichCredentials {
+    /// 为 OpenAlex 请求 URL 追加 `mailto` 与 `api_key` 查询参数。
+    pub fn append_openalex_params(&self, base_url: &str) -> String {
+        let mut url = base_url.to_owned();
+        let mut sep = if url.contains('?') { '&' } else { '?' };
+        if !self.openalex_email.trim().is_empty() {
+            url.push_str(&format!("{sep}mailto={}", percent_encode(self.openalex_email.trim())));
+            sep = '&';
+        }
+        if !self.openalex_api_key.trim().is_empty() {
+            url.push_str(&format!("{sep}api_key={}", percent_encode(self.openalex_api_key.trim())));
+        }
+        url
+    }
+
+    /// 构造 Semantic Scholar 可选 `x-api-key` 请求头切片。
+    pub fn s2_headers(&self) -> Vec<(&str, &str)> {
+        if self.s2_api_key.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![("x-api-key", self.s2_api_key.trim())]
+        }
+    }
+
+    /// 提取期刊分区配置子结构。
+    pub fn journal_config(&self) -> JournalRankConfig {
+        JournalRankConfig {
+            provider: self.journal_provider,
+            api_key: self.journal_api_key.clone(),
+        }
+    }
+}
+
 /// 批量补全使用的可选期刊分区配置。
 #[derive(Debug, Clone, Default)]
 pub struct JournalRankConfig {
-    /// 服务商（SciGreat / EasyScholar）。
-    pub provider: JournalRankProvider,
-    /// 接口 API Key（为空时跳过分区查询）。
-    pub api_key: String,
+    #[doc = "服务商（SciGreat / EasyScholar）。"] pub provider: JournalRankProvider,
+    #[doc = "接口 API Key（为空时跳过分区查询）。"] pub api_key: String,
 }
 
-/// 按 DOI / arXiv ID / 标题自动路由至 Crossref / OpenAlex / Semantic Scholar 并归一结果。
-pub fn lookup_metadata(client: &dyn EnrichHttpClient, raw_query: &str) -> Result<EnrichedMetadata, String> {
+/// 按 DOI / arXiv ID / 标题自动路由至 Crossref / OpenAlex / Semantic Scholar 并携带用户凭据。
+pub fn lookup_metadata(
+    client: &dyn EnrichHttpClient,
+    raw_query: &str,
+    creds: &EnrichCredentials,
+) -> Result<EnrichedMetadata, String> {
     let q = raw_query.trim();
     if q.is_empty() {
         return Err("请输入 DOI、arXiv ID 或论文标题".into());
     }
     if let Some(doi) = detect_doi(q) {
-        return lookup_by_doi(client, &doi);
+        return lookup_by_doi(client, &doi, creds);
     }
     if let Some(arxiv) = detect_arxiv_id(q) {
-        return lookup_by_arxiv(client, &arxiv);
+        return lookup_by_arxiv(client, &arxiv, creds);
     }
-    lookup_by_title(client, q)
+    lookup_by_title(client, q, creds)
 }
 
 /// 查询期刊分区（自动跳过 7 天内已查项，未配置 API Key 时返回 `Ok(None)`）。
@@ -130,43 +175,38 @@ pub fn query_journal_rank_with_cooldown(
     JournalRankService::query(&mut adapter, &q).map(Some).map_err(|e| e.to_string())
 }
 
-/// 按 DOI 依次查询 Crossref、OpenAlex 与 Semantic Scholar。
-fn lookup_by_doi(client: &dyn EnrichHttpClient, doi: &str) -> Result<EnrichedMetadata, String> {
+/// 按 DOI 依次查询 Crossref、OpenAlex（带 polite pool 邮箱/Key）与 Semantic Scholar（带 x-api-key）。
+fn lookup_by_doi(client: &dyn EnrichHttpClient, doi: &str, creds: &EnrichCredentials) -> Result<EnrichedMetadata, String> {
     let enc = percent_encode(doi);
     if let Ok((200, body)) = client.get_text(&format!("https://api.crossref.org/works/{enc}"), &[])
-        && let Ok(val) = serde_json::from_str::<Value>(&body)
-        && let Some(msg) = val.get("message")
+        && let Ok(val) = serde_json::from_str::<Value>(&body) && let Some(msg) = val.get("message")
     {
         return Ok(from_work(normalize_crossref_work(msg), "Crossref"));
     }
-    if let Ok((200, body)) = client.get_text(&format!("https://api.openalex.org/works/https://doi.org/{enc}"), &[])
-        && let Ok(val) = serde_json::from_str::<Value>(&body)
-    {
+    let oa_url = creds.append_openalex_params(&format!("https://api.openalex.org/works/https://doi.org/{enc}"));
+    if let Ok((200, body)) = client.get_text(&oa_url, &[]) && let Ok(val) = serde_json::from_str::<Value>(&body) {
         return Ok(from_work(normalize_openalex_work(&val), "OpenAlex"));
     }
     let s2 = format!("https://api.semanticscholar.org/graph/v1/paper/DOI:{enc}?fields=title,authors,year,venue,abstract,externalIds,citationCount,url");
-    if let Ok((200, body)) = client.get_text(&s2, &[])
-        && let Ok(val) = serde_json::from_str::<Value>(&body)
-    {
+    if let Ok((200, body)) = client.get_text(&s2, &creds.s2_headers()) && let Ok(val) = serde_json::from_str::<Value>(&body) {
         return Ok(from_work(normalize_s2_work(&val), "Semantic Scholar"));
     }
     Err(format!("未能从 Crossref / OpenAlex / Semantic Scholar 检索到 DOI：{doi}"))
 }
 
 /// 按 arXiv 编号查询 Semantic Scholar 与 OpenAlex。
-fn lookup_by_arxiv(client: &dyn EnrichHttpClient, arxiv: &str) -> Result<EnrichedMetadata, String> {
+fn lookup_by_arxiv(client: &dyn EnrichHttpClient, arxiv: &str, creds: &EnrichCredentials) -> Result<EnrichedMetadata, String> {
     let enc = percent_encode(arxiv);
     let s2 = format!("https://api.semanticscholar.org/graph/v1/paper/ARXIV:{enc}?fields=title,authors,year,venue,abstract,externalIds,citationCount,url");
-    if let Ok((200, body)) = client.get_text(&s2, &[])
+    if let Ok((200, body)) = client.get_text(&s2, &creds.s2_headers())
         && let Ok(val) = serde_json::from_str::<Value>(&body)
         && val.get("title").and_then(Value::as_str).is_some_and(|t| !t.is_empty())
     {
         return Ok(from_work(normalize_s2_work(&val), "Semantic Scholar (arXiv)"));
     }
-    let oa = format!("https://api.openalex.org/works?search={enc}&per-page=1");
+    let oa = creds.append_openalex_params(&format!("https://api.openalex.org/works?search={enc}&per-page=1"));
     if let Ok((200, body)) = client.get_text(&oa, &[])
-        && let Ok(val) = serde_json::from_str::<Value>(&body)
-        && let Some(first) = val.pointer("/results/0")
+        && let Ok(val) = serde_json::from_str::<Value>(&body) && let Some(first) = val.pointer("/results/0")
     {
         return Ok(from_work(normalize_openalex_work(first), "OpenAlex (arXiv)"));
     }
@@ -174,19 +214,17 @@ fn lookup_by_arxiv(client: &dyn EnrichHttpClient, arxiv: &str) -> Result<Enriche
 }
 
 /// 按标题依次查询 Crossref 与 OpenAlex。
-fn lookup_by_title(client: &dyn EnrichHttpClient, title: &str) -> Result<EnrichedMetadata, String> {
+fn lookup_by_title(client: &dyn EnrichHttpClient, title: &str, creds: &EnrichCredentials) -> Result<EnrichedMetadata, String> {
     let enc = percent_encode(title);
     let cr = format!("https://api.crossref.org/works?query.title={enc}&rows=1");
     if let Ok((200, body)) = client.get_text(&cr, &[])
-        && let Ok(val) = serde_json::from_str::<Value>(&body)
-        && let Some(first) = val.pointer("/message/items/0")
+        && let Ok(val) = serde_json::from_str::<Value>(&body) && let Some(first) = val.pointer("/message/items/0")
     {
         return Ok(from_work(normalize_crossref_work(first), "Crossref"));
     }
-    let oa = format!("https://api.openalex.org/works?search={enc}&per-page=1");
+    let oa = creds.append_openalex_params(&format!("https://api.openalex.org/works?search={enc}&per-page=1"));
     if let Ok((200, body)) = client.get_text(&oa, &[])
-        && let Ok(val) = serde_json::from_str::<Value>(&body)
-        && let Some(first) = val.pointer("/results/0")
+        && let Ok(val) = serde_json::from_str::<Value>(&body) && let Some(first) = val.pointer("/results/0")
     {
         return Ok(from_work(normalize_openalex_work(first), "OpenAlex"));
     }
@@ -203,13 +241,11 @@ fn from_work(w: ResearchWork, source: &str) -> EnrichedMetadata {
     }
 }
 
-/// 识别并清洗 DOI 输入。
 fn detect_doi(raw: &str) -> Option<String> {
     let cleaned = litboard_bridge::clean_doi(raw);
     cleaned.starts_with("10.").then_some(cleaned)
 }
 
-/// 识别 `arXiv:YYMM.NNNNN` 或裸 arXiv 编号。
 fn detect_arxiv_id(raw: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("arxiv:") {
@@ -227,7 +263,7 @@ fn detect_arxiv_id(raw: &str) -> Option<String> {
 }
 
 /// 对 URL 查询参数执行 RFC 3986 百分号编码。
-fn percent_encode(input: &str) -> String {
+pub(crate) fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -239,7 +275,6 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-/// 桥接 `EnrichHttpClient` 至 `litboard_integrations::HttpTransport` 供期刊分区服务复用。
 struct ClientTransportAdapter<'a>(&'a dyn EnrichHttpClient);
 
 impl HttpTransport for ClientTransportAdapter<'_> {

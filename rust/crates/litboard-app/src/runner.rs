@@ -117,6 +117,13 @@ impl LitBoardApp {
                 .file_name("litboard-citation-graph.html");
             ui.show_file_dialog("graph-export-html", dlg);
         }
+        if fx.open_docx_export_dialog {
+            let dlg = FileDialog::save_file()
+                .title("导出 Word（带可刷新引文）")
+                .file_name("litboard-citations.docx")
+                .filter("Word 文档", &["docx"]);
+            ui.show_file_dialog("export-word-docx", dlg);
+        }
         if let Some(msg) = fx.toast {
             ui.toast(msg);
         }
@@ -155,6 +162,15 @@ impl LitBoardApp {
             let p = first.to_string_lossy().into_owned();
             let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
                 litboard_ui::IntegrationAction::ExportGraphHtmlTo(p),
+            ));
+            self.apply_effects(ui, fx);
+        }
+        if let Some(paths) = ui.file_dialog_result("export-word-docx")
+            && let Some(first) = paths.first()
+        {
+            let p = first.to_string_lossy().into_owned();
+            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
+                litboard_ui::IntegrationAction::ExportWordDocxTo(p),
             ));
             self.apply_effects(ui, fx);
         }

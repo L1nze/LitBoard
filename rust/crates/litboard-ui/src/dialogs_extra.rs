@@ -160,6 +160,10 @@ fn render_export_dialog(
                     ui.text(preview).text_sm().mono();
                 });
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui.button("导出 Word (.docx)").icon(IconName::FileText).outline().small().tooltip("导出带 ADDIN LitBoard.Citation.1 可刷新引文域的 Word 文档").clicked() {
+                        actions.push(UiAction::Integration(IntegrationAction::RequestExportWordDocx));
+                    }
+                    ui.spacer();
                     if ui.button("关闭").ghost().small().clicked() {
                         ui.close_dialog("export-lib");
                         state.export_dialog_open = false;

@@ -93,6 +93,10 @@ pub struct EnrichViewState {
     #[doc = "添加弹窗摘要输入/回填内容。"] pub add_abstract: String,
     #[doc = "期刊分区服务商标识（`scigreat` / `easyscholar`）。"] pub journal_provider: String,
     #[doc = "期刊分区 API Key（用于查询期刊分区）。"] pub journal_api_key: String,
+    #[doc = "OpenAlex polite pool 邮箱。"] pub openalex_email: String,
+    #[doc = "OpenAlex API Key（可选）。"] pub openalex_api_key: String,
+    #[doc = "Semantic Scholar API Key（可选）。"] pub s2_api_key: String,
+    #[doc = "正在后台下载 OA PDF 的文献 ID。"] pub pdf_fetching_id: Option<String>,
 }
 
 impl Default for EnrichViewState {
@@ -102,7 +106,8 @@ impl Default for EnrichViewState {
             add_lookup_busy: false,
             add_lookup_status: "支持 DOI、arXiv 编号或论文标题；检索后可继续编辑。".into(),
             add_abstract: String::new(), journal_provider: "scigreat".into(),
-            journal_api_key: String::new(),
+            journal_api_key: String::new(), openalex_email: String::new(),
+            openalex_api_key: String::new(), s2_api_key: String::new(), pdf_fetching_id: None,
         }
     }
 }
@@ -166,6 +171,7 @@ pub struct IntegrationViewState {
     #[doc = "Word 写作面板状态。"] pub word: WordViewState,
     #[doc = "在线检索与批量补全状态。"] pub enrich: EnrichViewState,
     #[doc = "引文网络图弹窗状态。"] pub graph: CitationGraphViewState,
+    #[doc = "发现新版本时的 GitHub Release 手动下载链接。"] pub update_release_url: Option<String>,
 }
 
 /// 外部集成专属界面意图动作。
@@ -198,4 +204,8 @@ pub enum IntegrationAction {
     #[doc = "选中引文网络中的某个节点。"] SelectGraphNode(Option<String>),
     #[doc = "请求弹出原生保存对话框导出离线 HTML 快照。"] RequestExportGraphHtml,
     #[doc = "将引文网络导出为离线自包含 HTML 文件。"] ExportGraphHtmlTo(String),
+    #[doc = "请求弹出原生保存对话框导出 Word（带可刷新引文 `.docx`）。"] RequestExportWordDocx,
+    #[doc = "将带可刷新引文域的 `.docx` 写入目标路径。"] ExportWordDocxTo(String),
+    #[doc = "为指定文献一键检索并下载开放获取 PDF 附件。"] FetchPaperOaPdf(litboard_types::PaperId),
+    #[doc = "打开或复制最新版本 GitHub Release 手动下载链接。"] OpenUpdateReleaseUrl,
 }

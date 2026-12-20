@@ -5,7 +5,7 @@ use crate::tools_bridge::{
     export_library_text, format_citation, next_permission_mode, open_reader_for_paper,
     permission_mode_label,
 };
-use litboard_platform::{ClipboardAction, UpdateService, UpdateStatus};
+use litboard_platform::ClipboardAction;
 use litboard_types::PaperId;
 use litboard_ui::{CitationStyle, ExportFormat};
 
@@ -153,17 +153,9 @@ impl AppState {
         fx.toast = Some(self.view.agent.permission_mode.clone());
     }
 
-    /// 执行离线更新检查。
+    /// 发起非阻塞 GitHub Releases 在线更新检查。
     pub(crate) fn run_update_check(&mut self, fx: &mut DispatchEffects) {
         self.record_command("update:check", "{}");
-        self.update_status = self.update_service.check_now("0.2.0-rust");
-        self.view.update_status_text = match &self.update_status {
-            UpdateStatus::UpToDate { current_version } => format!("已是最新 ({current_version})"),
-            UpdateStatus::Available { version, .. } => format!("发现新版：{version}"),
-            UpdateStatus::Error(err) => format!("检查失败：{err}"),
-            UpdateStatus::Checking => "检查中…".into(),
-            UpdateStatus::Idle => "就绪".into(),
-        };
-        fx.toast = Some(self.view.update_status_text.clone());
+        self.start_live_update_check(fx);
     }
 }

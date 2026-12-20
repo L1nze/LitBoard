@@ -1,5 +1,6 @@
 //! 右侧文献详情面板辅助块：行内编辑表单与附件快捷列表。
 
+use crate::integration_state::IntegrationAction;
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::{IconName, Ui};
@@ -36,14 +37,27 @@ pub(crate) fn render_inline_edit_form(
     }
 }
 
-/// 渲染附件列表（点击即打开内置阅读标签页，带悬停底色微动效）。
+/// 渲染附件列表与开放获取 PDF 一键下载按钮（点击附件打开内置阅读标签页）。
 pub(crate) fn render_attachments_block(
     ui: &mut Ui<'_>,
     paper: &PaperRowView,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.text("附件与阅读").text_sm().font_semibold().muted();
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text("附件与阅读").text_sm().font_semibold().muted();
+        ui.spacer();
+        if ui
+            .button("获取 PDF")
+            .icon(IconName::Download)
+            .ghost()
+            .small()
+            .tooltip("通过 OpenAlex / Semantic Scholar 获取开放获取 PDF 并挂载")
+            .clicked()
+        {
+            actions.push(UiAction::Integration(IntegrationAction::FetchPaperOaPdf(paper.id.clone())));
+        }
+    });
     if paper.attachments.is_empty() {
         if ui.button("打开文本阅读预览").icon(IconName::FileOpen).outline().small().w_fill().clicked() {
             actions.push(UiAction::OpenPaperReader(paper.id.clone()));

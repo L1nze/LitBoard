@@ -13,8 +13,8 @@ use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
 use litboard_platform::{
-    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore, OfflineUpdateService,
-    UpdateStatus, WindowLifecycleState,
+    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore, UpdateStatus,
+    WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
 use litboard_research::SharedResearchDb;
@@ -41,6 +41,7 @@ pub struct DispatchEffects {
     #[doc = "需要打开设置中心目录/文件选择对话框（键名）。"] pub settings_file_dialog: Option<String>,
     #[doc = "需要打开自定义 CSL 样式文件选择框。"] pub open_csl_dialog: bool,
     #[doc = "需要打开离线引文网络 HTML 快照保存框。"] pub open_graph_export_dialog: bool,
+    #[doc = "需要打开可刷新引文 Word `.docx` 保存框。"] pub open_docx_export_dialog: bool,
     #[doc = "需要展示的轻提示文案。"] pub toast: Option<String>,
     #[doc = "是否确认退出应用。"] pub should_quit: bool,
 }
@@ -65,7 +66,6 @@ pub struct AppState {
     #[doc = "设置中心运行时与云同步计划缓存。"] pub(crate) settings_rt: SettingsRuntime,
     #[doc = "窗口生命周期状态机。"] pub lifecycle: WindowLifecycleState,
     #[doc = "凭据存储后端。"] pub credentials: Box<dyn CredentialStore>,
-    #[doc = "更新检查服务。"] pub(crate) update_service: OfflineUpdateService,
     #[doc = "当前更新状态。"] pub update_status: UpdateStatus,
     #[doc = "递增序号。"] pub(crate) next_request_seq: u64,
     #[doc = "已分发命令历史。"] pub command_log: Vec<CommandEnvelope>,
@@ -138,8 +138,7 @@ impl AppState {
             pending_agent_files: Vec::new(), open_docs: HashMap::new(), integrations,
             view, settings: AppSettings::default(), settings_rt,
             lifecycle: WindowLifecycleState::default(), credentials,
-            update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
-            next_request_seq: 1, command_log: Vec::new(),
+            update_status: UpdateStatus::Idle, next_request_seq: 1, command_log: Vec::new(),
         }
     }
     /// 返回当前生效工作区快照只读引用。
