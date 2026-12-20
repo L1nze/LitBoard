@@ -214,33 +214,29 @@ pub fn sync_agent_panel(
     }
 }
 
-/// 将 `SessionDocument` 消息转为 UI 消息气泡列表（合并工具调用结果摘要并保留思考过程）。
+/// 将 `SessionDocument` 消息转为 UI 消息气泡列表（合并同轮连续工具调用与最终回复）。
 fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
     let mut tool_summaries = std::collections::HashMap::new();
     for m in &doc.messages {
         if m.role == "tool" && let Some(cid) = &m.tool_call_id {
-            let snip: String = m.content.chars().take(160).collect();
-            tool_summaries.insert(cid.clone(), snip);
+            tool_summaries.insert(cid.clone(), m.content.chars().take(160).collect::<String>());
         }
     }
-    doc.messages
-        .into_iter()
-        .filter(|m| m.role != "tool" && m.role != "system")
-        .map(|m| {
-            let tool_calls = m
-                .tool_calls
-                .into_iter()
-                .map(|c| AgentToolCallView {
-                    summary: tool_summaries.remove(&c.id).unwrap_or_else(|| "已完成".into()),
-                    id: c.id,
-                    name: c.function.name,
-                    args: c.function.arguments,
-                    finished: true,
-                })
-                .collect();
-            AgentMessageView { role: m.role, content: m.content, reasoning: m.reasoning, tool_calls }
-        })
-        .collect()
+    let mut out: Vec<AgentMessageView> = Vec::new();
+    for m in doc.messages.into_iter().filter(|m| m.role != "tool" && m.role != "system") {
+        let calls: Vec<AgentToolCallView> = m.tool_calls.into_iter().map(|c| AgentToolCallView {
+            summary: tool_summaries.remove(&c.id).unwrap_or_else(|| "已完成".into()),
+            id: c.id, name: c.function.name, args: c.function.arguments, finished: true,
+        }).collect();
+        if m.role == "assistant" && let Some(prev) = out.last_mut().filter(|p| p.role == "assistant") {
+            prev.tool_calls.extend(calls);
+            if let Some(r) = m.reasoning { prev.reasoning = Some(prev.reasoning.take().map_or(r.clone(), |a| format!("{a}\n{r}"))); }
+            if !m.content.is_empty() { prev.content = if prev.content.is_empty() { m.content } else { format!("{}\n\n{}", prev.content, m.content) }; }
+        } else {
+            out.push(AgentMessageView { role: m.role, content: m.content, reasoning: m.reasoning, tool_calls: calls });
+        }
+    }
+    out
 }
 
 /// 返回权限模式中文标签。

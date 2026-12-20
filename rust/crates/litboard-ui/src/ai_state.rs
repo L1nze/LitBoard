@@ -266,8 +266,8 @@ pub struct AgentPanelState {
     pub expanded_reasoning_ids: BTreeSet<usize>,
     /// 当前会话的调研任务计划进度条（由 `update_research_plan` 驱动）。
     pub plan: Option<AgentPlanView>,
-    /// 调研计划卡片是否折叠。
-    pub plan_collapsed: bool,
-    /// 最近一次构建的引文图摘要（用于一键打开三栏引文图视图）。
+    /// 调研计划清单是否展开（默认折叠为单行进度条以减少底部拥挤）。
+    pub plan_expanded: bool,
+    /// 最近一次构建的引文图摘要（用于顶栏徽标与一键打开三栏引文图视图）。
     pub latest_graph_summary: Option<AgentGraphSummaryView>,
 }

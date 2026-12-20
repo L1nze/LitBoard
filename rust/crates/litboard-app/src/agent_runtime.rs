@@ -84,7 +84,7 @@ impl AppState {
         panel.completion_tokens = self.view.agent.completion_tokens;
         panel.total_tokens = self.view.agent.total_tokens;
         panel.plan = self.view.agent.plan.clone();
-        panel.plan_collapsed = self.view.agent.plan_collapsed;
+        panel.plan_expanded = self.view.agent.plan_expanded;
         panel.latest_graph_summary = self.view.agent.latest_graph_summary.clone();
         self.agent_bridge.provider.sync_to_view(&mut panel);
         self.view.agent = panel;

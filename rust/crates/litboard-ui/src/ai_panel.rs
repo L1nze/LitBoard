@@ -1,7 +1,7 @@
 //! 升级版右侧 AI 助手面板：顶栏、历史会话搜索与批量删除、流式消息与工具/推理折叠卡片。
 
 use crate::ai_panel_composer::{
-    render_ai_composer, render_approval_bar, render_collapsible_reasoning, render_graph_summary_bar,
+    render_ai_composer, render_approval_bar, render_collapsible_reasoning,
     render_plan_progress_bar, render_provider_picker, render_tool_card,
 };
 use crate::ai_state::{
@@ -10,7 +10,7 @@ use crate::ai_state::{
 use crate::markdown::render_markdown;
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
-use cpui::{IconName, Ui};
+use cpui::{CursorIcon, IconName, Ui};
 
 /// 渲染升级版右侧 AI 助手面板（对齐 Electron 发布版全链路交互）。
 pub(crate) fn render_ai_panel(
@@ -24,9 +24,6 @@ pub(crate) fn render_ai_panel(
         render_ai_history_panel(ui, state, palette, actions);
     }
     render_ai_messages(ui, state, palette, actions);
-    if let Some(summary) = state.agent.latest_graph_summary.clone() {
-        render_graph_summary_bar(ui, &summary, palette, actions);
-    }
     if let Some(plan) = state.agent.plan.clone() {
         render_plan_progress_bar(ui, state, &plan, palette);
     }
@@ -61,7 +58,16 @@ fn render_ai_header(
         if state.agent.is_streaming {
             ui.text("生成中").text_sm().text_color(palette.accent_text);
         }
-        if ui.button("引文图").icon(IconName::Sparkle).ghost().small().tooltip("打开纯 Rust 引文网络视图").clicked() {
+        let graph_lbl = match &state.agent.latest_graph_summary {
+            Some(s) => format!("引文图 {}", s.node_count),
+            None => "引文图".into(),
+        };
+        let graph_btn = if state.agent.latest_graph_summary.is_some() {
+            ui.button(&graph_lbl).icon(IconName::Sparkle).outline().small()
+        } else {
+            ui.button(&graph_lbl).icon(IconName::Sparkle).ghost().small()
+        };
+        if graph_btn.tooltip("打开纯 Rust 引文网络视图").clicked() {
             actions.push(UiAction::Agent(AgentAction::OpenCitationGraph));
         }
         if ui.button("历史会话").icon(IconName::History).icon_only().ghost().small().tooltip("历史会话与搜索").clicked() {
@@ -93,18 +99,19 @@ fn render_ai_history_panel(
                 if !state.agent.history_select_mode { state.agent.selected_history_ids.clear(); }
             }
         });
-        render_history_rows(ui, state, &filtered, actions);
+        render_history_rows(ui, state, &filtered, palette, actions);
         if state.agent.history_select_mode {
             render_history_bulk_bar(ui, state, &filtered, actions);
         }
     });
 }
 
-/// 渲染过滤后的历史会话条目列表（支持单击切换或多选勾选）。
+/// 渲染过滤后的历史会话条目列表（左对齐，支持单击切换或多选勾选）。
 fn render_history_rows(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     filtered: &[AgentSessionSummaryView],
+    palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
     if filtered.is_empty() {
@@ -113,16 +120,27 @@ fn render_history_rows(
     }
     for sess in filtered.iter().take(8) {
         let active = state.agent.active_session_id.as_deref() == Some(sess.id.as_str());
-        if state.agent.history_select_mode {
-            let checked = state.agent.selected_history_ids.contains(&sess.id);
-            let label = format!("{} {} ({}条)", if checked { "☑" } else { "☐" }, sess.title, sess.msg_count);
-            if ui.button(&label).ghost().small().w_fill().clicked() {
+        let checked = state.agent.selected_history_ids.contains(&sess.id);
+        let bg = if active && !state.agent.history_select_mode { palette.accent_soft } else { palette.page_bg };
+        let (_, row) = ui.row().w_fill().px(8).py(5).gap(6).items_center().rounded(6)
+            .bg(bg).hover(|s| s.bg(palette.surface_2))
+            .children_with_response(|ui| {
+                if state.agent.history_select_mode {
+                    ui.text(if checked { "☑" } else { "☐" }).text_sm();
+                }
+                if active && !state.agent.history_select_mode {
+                    ui.text(&sess.title).text_sm().font_semibold().text_color(palette.accent_text).truncate();
+                } else {
+                    ui.text(&sess.title).text_sm().truncate();
+                }
+                ui.spacer();
+                ui.text(format_args!("{}条", sess.msg_count)).text_sm().muted();
+            });
+        if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+        if row.clicked() {
+            if state.agent.history_select_mode {
                 if checked { state.agent.selected_history_ids.remove(&sess.id); } else { state.agent.selected_history_ids.insert(sess.id.clone()); }
-            }
-        } else {
-            let label = format!("{} ({}条)", sess.title, sess.msg_count);
-            let btn = if active { ui.button(&label).primary().small() } else { ui.button(&label).ghost().small() };
-            if btn.w_fill().clicked() {
+            } else {
                 actions.push(UiAction::SelectAgentSession(sess.id.clone()));
                 state.agent.history_open = false;
             }
@@ -160,42 +178,20 @@ fn render_history_bulk_bar(
 }
 
 /// 渲染消息流：配置提示卡、空会话引导芯片、历史消息气泡与实时流式输出气泡。
-fn render_ai_messages(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    let messages = state.agent.messages.clone();
-    let streaming = state.agent.is_streaming;
-    let stream_text = state.agent.streaming_text.clone();
-    let stream_reason = state.agent.streaming_reasoning.clone();
-    let stream_tools = state.agent.streaming_tools.clone();
-    let status_text = state.agent.status_text.clone();
+fn render_ai_messages(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let (messages, streaming) = (state.agent.messages.clone(), state.agent.is_streaming);
+    let (stream_text, stream_reason) = (state.agent.streaming_text.clone(), state.agent.streaming_reasoning.clone());
+    let (stream_tools, status_text) = (state.agent.streaming_tools.clone(), state.agent.status_text.clone());
     ui.scroll().fill().p(10).gap(8).children(|ui| {
-        if !state.agent.api_key_configured {
-            render_missing_key_banner(ui, state, palette, actions);
-        }
-        if messages.is_empty() && !streaming {
-            render_empty_suggestions(ui, state, palette, actions);
-            return;
-        }
-        for (idx, msg) in messages.iter().enumerate() {
-            render_message_card(ui, state, idx, msg, palette, actions);
-        }
-        if streaming {
-            render_streaming_card(ui, state, &stream_text, &stream_reason, &stream_tools, &status_text, palette);
-        }
+        if !state.agent.api_key_configured { render_missing_key_banner(ui, state, palette, actions); }
+        if messages.is_empty() && !streaming { render_empty_suggestions(ui, state, palette, actions); return; }
+        for (idx, msg) in messages.iter().enumerate() { render_message_card(ui, state, idx, msg, palette, actions); }
+        if streaming { render_streaming_card(ui, state, &stream_text, &stream_reason, &stream_tools, &status_text, palette); }
     });
 }
 
 /// 渲染未配置服务商 API Key 时的清晰引导卡片（一键打开设置或展开快捷配置）。
-fn render_missing_key_banner(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+fn render_missing_key_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
     ui.column().w_fill().p(9).gap(6).rounded(8).bg(palette.amber_soft).border(1, border).children(|ui| {
         ui.row().gap(6).items_center().children(|ui| {
@@ -204,23 +200,14 @@ fn render_missing_key_banner(
         });
         ui.text("填入 OpenAI / Anthropic / DeepSeek 密钥，或切换本机 Ollama 本地模型即可开始对话。").text_sm();
         ui.row().gap(6).children(|ui| {
-            if ui.button("打开设置").icon(IconName::Settings).primary().small().clicked() {
-                actions.push(UiAction::OpenSettings);
-            }
-            if ui.button("快捷配置").outline().small().clicked() {
-                state.agent.provider_picker_open = true;
-            }
+            if ui.button("打开设置").icon(IconName::Settings).primary().small().clicked() { actions.push(UiAction::OpenSettings); }
+            if ui.button("快捷配置").outline().small().clicked() { state.agent.provider_picker_open = true; }
         });
     });
 }
 
 /// 渲染空会话时的可点击引导建议芯片。
-fn render_empty_suggestions(
-    ui: &mut Ui<'_>,
-    state: &UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+fn render_empty_suggestions(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let focus = state.selected_paper().map(|p| p.title.as_str()).unwrap_or("当前文献库");
     ui.column().w_fill().p(10).gap(6).rounded(8).bg(palette.surface_2).children(|ui| {
         ui.text("AI 文献调研工作台").font_semibold();
@@ -259,7 +246,11 @@ fn render_message_card(
             }
         });
         if let Some(reason) = &msg.reasoning { render_collapsible_reasoning(ui, state, idx, reason, palette); }
-        for tool in &msg.tool_calls { render_tool_card(ui, state, tool, palette); }
+        if !msg.tool_calls.is_empty() {
+            ui.column().w_fill().gap(1).children(|ui| {
+                for tool in &msg.tool_calls { render_tool_card(ui, state, tool, palette); }
+            });
+        }
         if !msg.content.is_empty() { render_markdown(ui, &msg.content, palette); }
     });
 }
@@ -284,8 +275,10 @@ fn render_streaming_card(
         if !reasoning.is_empty() {
             render_collapsible_reasoning(ui, state, usize::MAX, reasoning, palette);
         }
-        for tool in tools {
-            render_tool_card(ui, state, tool, palette);
+        if !tools.is_empty() {
+            ui.column().w_fill().gap(1).children(|ui| {
+                for tool in tools { render_tool_card(ui, state, tool, palette); }
+            });
         }
         let body = if text.is_empty() { "正在思考… ▌".to_owned() } else { format!("{text} ▌") };
         render_markdown(ui, &body, palette);
