@@ -1,30 +1,27 @@
 //! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
 
-use crate::projection::{
-    FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
-    project_paper_notes, project_tags,
-};
+use crate::agent_runtime::AgentBridge;
+use crate::projection::{build_entity_hits, compute_stats, filter_and_sort_papers, project_folders, project_tags, FilterParams};
 use crate::state_init::{default_view_state, empty_workspace};
 use crate::synthetic::build_synthetic_workspace;
-use crate::tools_bridge::{
-    LoadedReaderDoc, build_citation_previews, init_fulltext_store, run_fulltext_search,
-    sync_agent_panel,
-};
+use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store};
 use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
 use litboard_platform::{
-    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore,
-    OfflineUpdateService, UpdateStatus, WindowLifecycleState,
+    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore, OfflineUpdateService,
+    UpdateStatus, WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
-use litboard_search::FulltextStore;
-use litboard_types::{PaperId, RequestId};
-use litboard_ui::{
-    StatusFilter, ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState,
-};
-use std::collections::{HashMap, HashSet};
+use litboard_search::SharedFulltextStore;
+use litboard_types::RequestId;
+use litboard_ui::{ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SYNTH_AGENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
@@ -57,10 +54,12 @@ pub struct AppState {
     pub(crate) memory_undo: Vec<WorkspaceSnapshot>,
     /// 合成模式重做栈。
     pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
-    /// 全文检索引擎（`litboard-search`）。
-    fulltext: Option<FulltextStore>,
+    /// 全文检索引擎（线程安全共享，供检索与后台 AI 工具并发只读查询）。
+    pub(crate) fulltext: Option<Arc<SharedFulltextStore>>,
     /// AI 会话磁盘存储（`litboard-agent`）。
     pub(crate) agent_store: SessionStore,
+    /// 后台非阻塞流式 Agent 运行时桥接器。
+    pub(crate) agent_bridge: AgentBridge,
     /// 当前 AI 权限模式。
     pub(crate) permission_mode: PermissionMode,
     /// 待随下一条 AI 消息发送的多模态本地附件路径。
@@ -87,12 +86,13 @@ impl AppState {
     /// 打开真实本地配置目录与 SQLite 文献库目录初始化应用状态。
     pub fn open_library(config_dir: &Path, library_dir: &Path) -> Result<Self, String> {
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
-        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace());
+        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace())
+            .map(|s| Arc::new(SharedFulltextStore::new(s)));
         let agent_store = SessionStore::at_workspace_root(config_dir);
         let credentials = MemoryCredentialStore::new();
-        let mut view = default_view_state(credentials.backend_name());
-        view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
+        let view = default_view_state(credentials.backend_name());
         let mut state = Self::new_inner(Some(svc), empty_workspace(), fulltext, agent_store, credentials, view);
+        state.refresh_agent_panel(None);
         state.rebuild_projection();
         Ok(state)
     }
@@ -101,14 +101,18 @@ impl AppState {
     pub fn with_synthetic_count(count: usize) -> Self {
         let credentials = MemoryCredentialStore::new();
         let ws = build_synthetic_workspace(count);
-        let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten();
-        let agent_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}", std::process::id()));
+        let fulltext = (count <= 500)
+            .then(|| init_fulltext_store(None, &ws))
+            .flatten()
+            .map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let seq = SYNTH_AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let agent_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}-{seq}", std::process::id()));
         let agent_store = SessionStore::at_workspace_root(&agent_root);
-        let mut view = default_view_state(credentials.backend_name());
-        if count <= 500 {
-            view.agent = sync_agent_panel(&agent_store, PermissionMode::Auto, None);
-        }
+        let view = default_view_state(credentials.backend_name());
         let mut state = Self::new_inner(None, ws, fulltext, agent_store, credentials, view);
+        if count <= 500 {
+            state.refresh_agent_panel(None);
+        }
         state.rebuild_projection();
         state
     }
@@ -117,14 +121,15 @@ impl AppState {
     fn new_inner(
         library: Option<WorkspaceService>,
         memory_ws: WorkspaceSnapshot,
-        fulltext: Option<FulltextStore>,
+        fulltext: Option<Arc<SharedFulltextStore>>,
         agent_store: SessionStore,
         credentials: MemoryCredentialStore,
         view: UiViewState,
     ) -> Self {
         Self {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
-            fulltext, agent_store, permission_mode: PermissionMode::Auto,
+            fulltext, agent_store, agent_bridge: AgentBridge::default(),
+            permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
             view, lifecycle: WindowLifecycleState::default(), credentials,
             update_service: OfflineUpdateService, update_status: UpdateStatus::Idle,
@@ -226,53 +231,11 @@ impl AppState {
             UiAction::AttachAgentPaths(paths) => self.attach_agent_paths(&paths, fx),
             UiAction::RemovePendingAgentAttachment(idx) => self.remove_pending_agent_attachment(idx),
             UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
+            UiAction::Agent(cmd) => self.dispatch_agent_action(cmd, fx),
             UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}
         }
-    }
-
-    /// 应用策展主题预设并同步外观标志。
-    fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
-        self.view.theme_preset = preset;
-        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
-        fx.theme_preset = Some(preset);
-    }
-
-    /// 应用亮暗外观并切换对应学术亮色或 Mocha 暗色预设。
-    fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
-        self.view.appearance = app;
-        let preset = match app {
-            UiAppearance::Dark => ThemePreset::CatppuccinMocha,
-            UiAppearance::Light => ThemePreset::AcademicSlate,
-            UiAppearance::System => self.view.theme_preset,
-        };
-        self.view.theme_preset = preset;
-        fx.appearance = Some(app);
-        fx.theme_preset = Some(preset);
-    }
-
-    /// 清除所有激活筛选并刷新视图。
-    pub(crate) fn clear_filters(&mut self) {
-        self.view.search_query.clear();
-        self.view.status_filter = StatusFilter::All;
-        self.view.selected_folder = None;
-        self.view.selected_tag = None;
-        self.view.selected_year = None;
-        self.view.fulltext_enabled = false;
-        self.view.fulltext_status.clear();
-        self.rebuild_projection();
-    }
-
-    /// 处理选中行变更并刷新右侧笔记与引文预览。
-    fn handle_select_paper(&mut self, id: Option<PaperId>) {
-        self.record_command("ui:select-paper", &format!("{id:?}"));
-        if let Some(pid) = id
-            && let Some(pos) = self.view.visible_papers.iter().position(|p| p.id == pid)
-        {
-            self.view.selected_row = Some(pos);
-        }
-        self.sync_selected_paper_extras();
     }
 
     /// 按全部筛选条件、全文检索、排序条件重建 UI 投影。
@@ -304,37 +267,5 @@ impl AppState {
             .or_else(|| (!rows.is_empty()).then_some(0));
         self.view.visible_papers = rows;
         self.sync_selected_paper_extras();
-    }
-
-    /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
-    fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
-        if !self.view.fulltext_enabled {
-            self.view.fulltext_status.clear();
-            return None;
-        }
-        let Some(store) = &self.fulltext else {
-            self.view.fulltext_status = "全文索引未就绪".into();
-            return Some(HashSet::new());
-        };
-        let (ids, status) = run_fulltext_search(store, &self.view.search_query);
-        self.view.fulltext_status = status;
-        Some(ids)
-    }
-
-    /// 刷新当前选中文献关联的独立笔记与四类引文预览。
-    pub(crate) fn sync_selected_paper_extras(&mut self) {
-        let Some(pid) = self.view.selected_paper().map(|p| p.id.clone()) else {
-            self.view.selected_paper_notes.clear();
-            self.view.citation_previews.clear();
-            return;
-        };
-        let (notes, cites) = {
-            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let notes = project_paper_notes(ws, pid.as_str());
-            let cites = ws.papers.iter().find(|p| p.id == pid).map(build_citation_previews).unwrap_or_default();
-            (notes, cites)
-        };
-        self.view.selected_paper_notes = notes;
-        self.view.citation_previews = cites;
     }
 }

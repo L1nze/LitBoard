@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+mod ai_panel;
+mod ai_panel_composer;
+pub mod ai_state;
 mod center;
 mod center_views;
 mod dialogs;
@@ -12,6 +15,7 @@ mod markdown_math;
 mod math_parser;
 mod math_symbols;
 mod palette;
+mod paper_view;
 mod reader;
 mod right_detail_parts;
 mod right_panel;
@@ -26,11 +30,11 @@ mod topbar;
 use cpui::{IconName, Ui};
 pub use state::{PaperRowView, UiAction, UiViewState};
 pub use state_types::{
-    AddPaperDraft, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
-    AgentSessionSummaryView, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat,
-    FolderItemView, LibraryScope, LibraryStatsView, PaperAnnotationView, PaperAttachmentView,
-    PaperNoteView, ReaderTabView, ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView,
-    YearBucketView,
+    AddPaperDraft, AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView,
+    AgentPanelState, AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView,
+    AgentToolCallView, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat, FolderItemView,
+    LibraryScope, LibraryStatsView, PaperAnnotationView, PaperAttachmentView, PaperNoteView,
+    ReaderTabView, ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView, YearBucketView,
 };
 pub use theme::{
     ThemePreset, UiAppearance, UiLanguage, UiPalette, install_translations, litboard_dark_theme,

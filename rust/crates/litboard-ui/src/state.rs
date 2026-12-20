@@ -1,59 +1,15 @@
 //! 纯 UI 状态投影根结构与用户意图动作枚举（零数据库、网络与文件系统依赖）。
 
+pub use crate::paper_view::PaperRowView;
 use crate::state_types::{
-    AddPaperDraft, AgentPanelState, CitationStyle, EditPaperDraft, EntityHitView, ExportFormat,
-    FolderItemView, LibraryScope, LibraryStatsView, PaperAnnotationView, PaperAttachmentView,
-    PaperNoteView, ReaderTabView, ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView,
+    AddPaperDraft, AgentAction, AgentPanelState, CitationStyle, EditPaperDraft, EntityHitView,
+    ExportFormat, FolderItemView, LibraryScope, LibraryStatsView, PaperNoteView, ReaderTabView,
+    ResultViewMode, RightPanelTab, StatusFilter, TagSummaryView,
 };
 use crate::theme::{ThemePreset, UiAppearance, UiLanguage};
 use cpui::Sort;
 use litboard_types::PaperId;
 use std::collections::BTreeSet;
-
-/// 文献表行与详情面板共用的文献投影。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PaperRowView {
-    /// 文献标识。
-    pub id: PaperId,
-    /// 引用键。
-    pub citekey: String,
-    /// 标题。
-    pub title: String,
-    /// 作者摘要串。
-    pub authors: String,
-    /// 出版年份。
-    pub year: Option<i64>,
-    /// 期刊或会议名。
-    pub venue: String,
-    /// 期刊分区标签（如 `Q1` / `CCF-A`）。
-    pub journal_rank: String,
-    /// 阅读状态（`unread` / `reading`）。
-    pub status: String,
-    /// 评分（0–5）。
-    pub rating: u8,
-    /// DOI。
-    pub doi: String,
-    /// 摘要文本。
-    pub abstract_text: String,
-    /// 首条阅读笔记投影。
-    pub notes: String,
-    /// 标签列表。
-    pub tags: Vec<String>,
-    /// 所属目录列表。
-    pub folder_ids: Vec<String>,
-    /// 是否有本地 PDF 附件。
-    pub has_local_pdf: bool,
-    /// 是否有在线原文链接。
-    pub has_online_link: bool,
-    /// 附件详情列表。
-    pub attachments: Vec<PaperAttachmentView>,
-    /// PDF/EPUB 批注列表。
-    pub annotations: Vec<PaperAnnotationView>,
-    /// 是否在回收站中。
-    pub deleted: bool,
-    /// 最近阅读时间戳。
-    pub last_read_at: Option<i64>,
-}
 
 /// 界面发出的纯意图动作，由 `litboard-app` 统一分发执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +147,8 @@ pub enum UiAction {
     RemovePendingAgentAttachment(usize),
     /// 循环切换 AI 助手权限模式。
     CycleAgentPermissionMode,
+    /// AI 助手扩展运行时与历史管理动作。
+    Agent(AgentAction),
     /// 放弃未保存修改并退出。
     ConfirmQuit,
     /// 取消退出确认。
@@ -322,38 +280,4 @@ pub struct UiViewState {
     pub status_banner: Option<String>,
     /// 是否存在未保存变更。
     pub dirty: bool,
-}
-
-impl UiViewState {
-    /// 返回当前选中的文献投影。
-    pub fn selected_paper(&self) -> Option<&PaperRowView> {
-        self.selected_row.and_then(|idx| self.visible_papers.get(idx))
-    }
-
-    /// 返回当前是否存在任意激活的筛选条件。
-    pub fn has_active_filters(&self) -> bool {
-        !self.search_query.trim().is_empty()
-            || self.status_filter != StatusFilter::All
-            || self.selected_tag.is_some()
-            || self.selected_year.is_some()
-            || self.selected_folder.is_some()
-            || self.fulltext_enabled
-    }
-
-    /// 将当前选中文献填入行内编辑草稿并进入编辑态。
-    pub fn begin_inline_edit(&mut self) {
-        if let Some(p) = self.selected_paper().cloned() {
-            self.edit_draft = EditPaperDraft {
-                paper_id: Some(p.id),
-                title: p.title,
-                authors: p.authors,
-                year: p.year.map(|y| y.to_string()).unwrap_or_default(),
-                venue: p.venue,
-                doi: p.doi,
-                tags: p.tags.join(", "),
-                notes: p.notes,
-            };
-            self.detail_editing = true;
-        }
-    }
 }

@@ -30,22 +30,9 @@ pub enum StatusFilter {
 
 impl StatusFilter {
     /// 返回分段控件索引。
-    pub const fn as_index(self) -> usize {
-        match self {
-            Self::All => 0,
-            Self::Unread => 1,
-            Self::Reading => 2,
-        }
-    }
-
+    pub const fn as_index(self) -> usize { match self { Self::All => 0, Self::Unread => 1, Self::Reading => 2 } }
     /// 从索引还原状态筛选。
-    pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::Unread,
-            2 => Self::Reading,
-            _ => Self::All,
-        }
-    }
+    pub const fn from_index(idx: usize) -> Self { match idx { 1 => Self::Unread, 2 => Self::Reading, _ => Self::All } }
 }
 
 /// 检索结果视图切换（对齐发布版 文献 / 批注 / 笔记 / 附件）。
@@ -65,22 +52,12 @@ pub enum ResultViewMode {
 impl ResultViewMode {
     /// 返回分段控件索引。
     pub const fn as_index(self) -> usize {
-        match self {
-            Self::Papers => 0,
-            Self::Annotations => 1,
-            Self::Notes => 2,
-            Self::Attachments => 3,
-        }
+        match self { Self::Papers => 0, Self::Annotations => 1, Self::Notes => 2, Self::Attachments => 3 }
     }
 
     /// 从索引还原结果视图模式。
     pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            1 => Self::Annotations,
-            2 => Self::Notes,
-            3 => Self::Attachments,
-            _ => Self::Papers,
-        }
+        match idx { 1 => Self::Annotations, 2 => Self::Notes, 3 => Self::Attachments, _ => Self::Papers }
     }
 }
 
@@ -273,61 +250,10 @@ pub struct ReaderTabView {
     pub search_hits: Vec<String>,
 }
 
-/// AI 助手历史会话索引项投影。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentSessionSummaryView {
-    /// 会话 ID。
-    pub id: String,
-    /// 会话标题。
-    pub title: String,
-    /// 消息条数。
-    pub msg_count: usize,
-    /// 最近更新时间展示。
-    pub updated_at: String,
-}
-
-/// AI 助手单条消息投影。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentMessageView {
-    /// 角色（`user` / `assistant` / `system`）。
-    pub role: String,
-    /// 正文内容。
-    pub content: String,
-}
-
-/// AI 助手多模态待发送或已归档附件胶囊投影（图片 / txt / md / pdf）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentAttachmentChipView {
-    /// 文件名。
-    pub name: String,
-    /// 类型徽标（`图片` / `文本` / `PDF` / `文件`）。
-    pub kind: String,
-    /// 可读大小（如 `18 KB`）。
-    pub size_label: String,
-}
-
-/// AI 助手右侧面板状态。
-#[derive(Debug, Clone, Default)]
-pub struct AgentPanelState {
-    /// 磁盘会话索引列表。
-    pub sessions: Vec<AgentSessionSummaryView>,
-    /// 当前激活会话 ID。
-    pub active_session_id: Option<String>,
-    /// 当前会话消息流。
-    pub messages: Vec<AgentMessageView>,
-    /// 待随下一条消息发送的多模态附件（图片 / txt / md / pdf）。
-    pub pending_attachments: Vec<AgentAttachmentChipView>,
-    /// 当前会话已落盘到 `SessionStore` 的附件数量。
-    pub saved_attachment_count: usize,
-    /// 输入框草稿。
-    pub draft_input: String,
-    /// 权限模式显示标签。
-    pub permission_mode: String,
-    /// 当前模型标签。
-    pub model_name: String,
-    /// 是否展开历史会话列表。
-    pub history_open: bool,
-}
+pub use crate::ai_state::{
+    AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentMessageView, AgentPanelState,
+    AgentProviderPresetView, AgentReasoningEffort, AgentSessionSummaryView, AgentToolCallView,
+};
 
 /// 右侧文献详情行内编辑草稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

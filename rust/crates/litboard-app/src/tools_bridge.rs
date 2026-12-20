@@ -1,6 +1,6 @@
 //! 后端专业能力桥接：引文生成、多格式导出、SQLite 全文检索、AI 会话存储与 PDF/EPUB 阅读器。
 
-use litboard_agent::{ChatMessage, PermissionMode, SessionDocument, SessionStore};
+use litboard_agent::{PermissionMode, SessionDocument, SessionStore};
 use litboard_citation::{export_bibtex, export_csl_json, export_ris, format_gbt7714};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_reader_core::{ReaderDocument, SearchOptions};
@@ -9,7 +9,7 @@ use litboard_reader_pdf::PdfDocument;
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
 use litboard_ui::{
     AgentAttachmentChipView, AgentMessageView, AgentPanelState, AgentSessionSummaryView,
-    CitationStyle, ExportFormat, ReaderTabView,
+    AgentToolCallView, CitationStyle, ExportFormat, ReaderTabView,
 };
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashSet;
@@ -192,15 +192,7 @@ pub fn sync_agent_panel(
     active_id: Option<&str>,
 ) -> AgentPanelState {
     let mut sessions = store.list().unwrap_or_default();
-    if sessions.is_empty()
-        && let Ok((entry, mut doc)) = store.create("学术文献调研会话", "local-rust-agent")
-    {
-        doc.messages.push(ChatMessage {
-            role: "assistant".into(),
-            content: "已连接本地 SessionStore。选中任意文献后可提问方法对比、引文整理或笔记提炼。".into(),
-            ..ChatMessage::default()
-        });
-        let _ = store.commit(&entry.id, doc);
+    if sessions.is_empty() && store.create("学术文献调研会话", "gpt-4o-mini").is_ok() {
         sessions = store.list().unwrap_or_default();
     }
     let chosen_id = active_id
@@ -216,18 +208,39 @@ pub fn sync_agent_panel(
         }).collect(),
         active_session_id: chosen_id,
         messages,
-        pending_attachments: Vec::new(),
         saved_attachment_count,
-        draft_input: String::new(),
         permission_mode: permission_mode_label(mode).to_owned(),
-        model_name: "多模态 · Local".into(),
-        history_open: false,
+        ..AgentPanelState::default()
     }
 }
 
-/// 将 `SessionDocument` 消息转为 UI 消息气泡列表。
+/// 将 `SessionDocument` 消息转为 UI 消息气泡列表（合并工具调用结果摘要并保留思考过程）。
 fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
-    doc.messages.into_iter().map(|m| AgentMessageView { role: m.role, content: m.content }).collect()
+    let mut tool_summaries = std::collections::HashMap::new();
+    for m in &doc.messages {
+        if m.role == "tool" && let Some(cid) = &m.tool_call_id {
+            let snip: String = m.content.chars().take(160).collect();
+            tool_summaries.insert(cid.clone(), snip);
+        }
+    }
+    doc.messages
+        .into_iter()
+        .filter(|m| m.role != "tool" && m.role != "system")
+        .map(|m| {
+            let tool_calls = m
+                .tool_calls
+                .into_iter()
+                .map(|c| AgentToolCallView {
+                    summary: tool_summaries.remove(&c.id).unwrap_or_else(|| "已完成".into()),
+                    id: c.id,
+                    name: c.function.name,
+                    args: c.function.arguments,
+                    finished: true,
+                })
+                .collect();
+            AgentMessageView { role: m.role, content: m.content, reasoning: m.reasoning, tool_calls }
+        })
+        .collect()
 }
 
 /// 返回权限模式中文标签。

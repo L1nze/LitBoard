@@ -2,8 +2,8 @@
 
 use crate::error::AgentError;
 use crate::session_fs::{
-    atomic_write_text, read_json_with_backup, reserve_unique_filename, resolve_safe_attachment_path,
-    split_safe_filename,
+    atomic_write_text, prune_sessions_in_index, read_json_with_backup, reserve_unique_filename,
+    resolve_safe_attachment_path, split_safe_filename,
 };
 use crate::session_types::{
     SessionAttachment, SessionDocument, SessionIndex, SessionIndexEntry, generate_session_id,
@@ -125,6 +125,16 @@ impl SessionStore {
         };
         self.upsert_index_entry(updated.clone())?;
         Ok(updated)
+    }
+
+    /// 批量删除指定会话目录并原子更新 `index.json`，返回实际删除条数。
+    pub fn delete_many(&self, session_ids: &[String]) -> Result<usize, AgentError> {
+        let mut index = self.load_or_rebuild_index()?;
+        let deleted = prune_sessions_in_index(&self.sessions_root, &mut index, session_ids)?;
+        if deleted > 0 {
+            self.write_index(&index)?;
+        }
+        Ok(deleted)
     }
 
     /// 唯一合法的会话附件写入与登记入口：消毒文件名、防碰撞落盘 `附件/` 并登记到 `session.json`。

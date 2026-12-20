@@ -111,3 +111,36 @@ pub(crate) fn reserve_unique_filename(att_dir: &Path, stem: &str, ext: &str) -> 
     }
     format!("{stem} 9999{ext}")
 }
+
+/// 校验相对目录不越界后安全删除单个会话目录（拒绝绝对路径或 `..`）。
+pub(crate) fn remove_session_dir_safely(sessions_root: &Path, rel_dir: &str) -> Result<(), AgentError> {
+    let rel = Path::new(rel_dir);
+    if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(AgentError::InvalidInput(format!("非法会话目录路径：{rel_dir}")));
+    }
+    let abs = sessions_root.join(rel);
+    if abs.exists() {
+        fs::remove_dir_all(&abs)?;
+    }
+    Ok(())
+}
+
+/// 从索引中移除匹配会话并删除磁盘目录，返回删除数量。
+pub(crate) fn prune_sessions_in_index(
+    sessions_root: &Path,
+    index: &mut crate::session_types::SessionIndex,
+    session_ids: &[String],
+) -> Result<usize, AgentError> {
+    let mut deleted = 0usize;
+    let mut kept = Vec::with_capacity(index.sessions.len());
+    for entry in std::mem::take(&mut index.sessions) {
+        if session_ids.iter().any(|id| id == &entry.id) {
+            remove_session_dir_safely(sessions_root, &entry.dir)?;
+            deleted += 1;
+        } else {
+            kept.push(entry);
+        }
+    }
+    index.sessions = kept;
+    Ok(deleted)
+}

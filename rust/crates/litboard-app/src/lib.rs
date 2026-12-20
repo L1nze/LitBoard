@@ -4,6 +4,9 @@
 
 mod actions_library;
 mod actions_tools;
+mod agent_actions;
+mod agent_commands;
+pub mod agent_runtime;
 pub mod projection;
 pub mod runner;
 pub mod screenshot;

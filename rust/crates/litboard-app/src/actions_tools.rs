@@ -1,11 +1,10 @@
-//! 阅读标签页、多格式引文导出、AI 会话与离线更新动作分发实现。
+//! 阅读标签页、多格式引文导出、AI 会话入口与离线更新动作分发实现。
 
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::{
     export_library_text, format_citation, next_permission_mode, open_reader_for_paper,
-    permission_mode_label, sync_agent_panel,
+    permission_mode_label,
 };
-use litboard_agent::ChatMessage;
 use litboard_platform::{ClipboardAction, UpdateService, UpdateStatus};
 use litboard_types::PaperId;
 use litboard_ui::{CitationStyle, ExportFormat};
@@ -94,15 +93,16 @@ impl AppState {
             .selected_paper()
             .map(|p| format!("研读：{}", p.title))
             .unwrap_or_else(|| "新调研会话".into());
-        if let Ok((entry, _)) = self.agent_store.create(&title, "local-rust-agent") {
-            self.view.agent = sync_agent_panel(&self.agent_store, self.permission_mode, Some(&entry.id));
+        let model = self.agent_bridge.provider.model.clone();
+        if let Ok((entry, _)) = self.agent_store.create(&title, &model) {
+            self.refresh_agent_panel(Some(&entry.id));
             fx.toast = Some("已创建新 AI 会话".into());
         }
     }
 
     /// 切换历史 AI 会话。
     pub(crate) fn select_agent_session(&mut self, session_id: &str) {
-        self.view.agent = sync_agent_panel(&self.agent_store, self.permission_mode, Some(session_id));
+        self.refresh_agent_panel(Some(session_id));
     }
 
     /// 接收多模态文件路径（图片/TXT/MD/PDF）加入待发送附件队列。
@@ -141,30 +141,9 @@ impl AppState {
             .collect();
     }
 
-    /// 提交用户提问与多模态附件（落盘到 `SessionStore/附件/`），并生成 Markdown+表格+公式响应。
+    /// 提交用户提问与多模态附件，交由真实非阻塞流式运行时执行（严禁伪造本地回复）。
     pub(crate) fn send_agent_prompt(&mut self, prompt: &str, fx: &mut DispatchEffects) {
-        let Some(sid) = self.view.agent.active_session_id.clone() else { return };
-        let mut saved_notes = Vec::new();
-        let pending = std::mem::take(&mut self.pending_agent_files);
-        for path in pending {
-            if let Some(summary) = crate::tools_bridge::persist_agent_file(&self.agent_store, &sid, &path) {
-                saved_notes.push(summary);
-            }
-        }
-        let Ok(mut doc) = self.agent_store.read(&sid) else { return };
-        let mut user_body = prompt.to_owned();
-        if !saved_notes.is_empty() {
-            if !user_body.is_empty() {
-                user_body.push('\n');
-            }
-            user_body.push_str(&saved_notes.join("\n"));
-        }
-        doc.messages.push(ChatMessage { role: "user".into(), content: user_body, ..ChatMessage::default() });
-        let reply = build_structured_agent_reply(&self.view, &saved_notes);
-        doc.messages.push(ChatMessage { role: "assistant".into(), content: reply, ..ChatMessage::default() });
-        let _ = self.agent_store.commit(&sid, doc);
-        self.view.agent = sync_agent_panel(&self.agent_store, self.permission_mode, Some(&sid));
-        fx.toast = Some("多模态会话已保存到 SessionStore".into());
+        self.start_agent_turn(prompt, fx);
     }
 
     /// 循环切换 AI 助手权限档位。
@@ -187,28 +166,4 @@ impl AppState {
         };
         fx.toast = Some(self.view.update_status_text.clone());
     }
-}
-
-/// 生成含标题、Markdown 表格与 LaTeX 公式的结构化本地助手回复。
-fn build_structured_agent_reply(view: &litboard_ui::UiViewState, saved: &[String]) -> String {
-    let title = view.selected_paper().map(|p| p.title.as_str()).unwrap_or("当前文献库");
-    let att_line = if saved.is_empty() {
-        String::new()
-    } else {
-        format!("\n> 已归档 **{}** 个多模态附件至 `SessionStore/附件/`。\n", saved.len())
-    };
-    format!(
-        "### 架构与性能要点\n针对 **{title}** 的核心指标对比：{att_line}\n\
-| 指标 | 纯 Rust CPUI | 传统方案 |\n\
-| --- | --- | --- |\n\
-| 50k 滚动帧 | $T_{{\\text{{rust}}}} < 2\\text{{ms}}$ | `18ms` |\n\
-| 活跃文献 | {} 篇 | $O(\\log n)$ |\n\n\
-加速比与目标函数（支持行内 $\\alpha_1 + \\beta_2$ 与块级二维公式）：\n\
-$$ S = \\frac{{T_{{\\text{{old}}}}}}{{T_{{\\text{{rust}}}}}} \\approx 15\\times $$\n\
-$$\n\
-\\mathcal{{L}}(\\theta) = \\frac{{1}}{{N}} \\sum_{{i=1}}^{{N}} \\sqrt{{(y_i - \\hat{{y}}_i)^2}} + \\lambda \\|\\theta\\|_2^2\n\
-$$\n\
-支持点左下角 `附件` 按钮或拖入 **PNG/JPG 图片** 与 **TXT/MD 文本**。",
-        view.stats.total_active
-    )
 }

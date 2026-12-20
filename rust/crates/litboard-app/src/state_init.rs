@@ -1,13 +1,17 @@
 //! 应用视图初始状态构造与合成模式撤销/持久化辅助函数。
 
-use crate::state::AppState;
+use crate::projection::project_paper_notes;
+use crate::state::{AppState, DispatchEffects};
+use crate::tools_bridge::{build_citation_previews, run_fulltext_search};
+use litboard_library::WorkspaceService;
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_paper, normalize_workspace};
 use litboard_platform::DeepLinkTarget;
+use litboard_types::PaperId;
 use litboard_ui::{
     AddPaperDraft, EditPaperDraft, ExportFormat, LibraryScope, LibraryStatsView, ResultViewMode,
     RightPanelTab, StatusFilter, ThemePreset, UiAppearance, UiLanguage, UiViewState,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// 构造空领域工作区快照。
 pub(crate) fn empty_workspace() -> WorkspaceSnapshot {
@@ -153,5 +157,80 @@ impl AppState {
                 self.view.status_banner = Some(format!("输出链接：{output_url}"));
             }
         }
+    }
+
+    /// 应用策展主题预设并同步外观标志。
+    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
+        self.view.theme_preset = preset;
+        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
+        fx.theme_preset = Some(preset);
+    }
+
+    /// 应用亮暗外观并切换对应学术亮色或 Mocha 暗色预设。
+    pub(crate) fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
+        self.view.appearance = app;
+        let preset = match app {
+            UiAppearance::Dark => ThemePreset::CatppuccinMocha,
+            UiAppearance::Light => ThemePreset::AcademicSlate,
+            UiAppearance::System => self.view.theme_preset,
+        };
+        self.view.theme_preset = preset;
+        fx.appearance = Some(app);
+        fx.theme_preset = Some(preset);
+    }
+
+    /// 清除所有激活筛选并刷新视图。
+    pub(crate) fn clear_filters(&mut self) {
+        self.view.search_query.clear();
+        self.view.status_filter = StatusFilter::All;
+        self.view.selected_folder = None;
+        self.view.selected_tag = None;
+        self.view.selected_year = None;
+        self.view.fulltext_enabled = false;
+        self.view.fulltext_status.clear();
+        self.rebuild_projection();
+    }
+
+    /// 处理选中行变更并刷新右侧笔记与引文预览。
+    pub(crate) fn handle_select_paper(&mut self, id: Option<PaperId>) {
+        self.record_command("ui:select-paper", &format!("{id:?}"));
+        if let Some(pid) = id
+            && let Some(pos) = self.view.visible_papers.iter().position(|p| p.id == pid)
+        {
+            self.view.selected_row = Some(pos);
+        }
+        self.sync_selected_paper_extras();
+    }
+
+    /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
+    pub(crate) fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
+        if !self.view.fulltext_enabled {
+            self.view.fulltext_status.clear();
+            return None;
+        }
+        let Some(store) = &self.fulltext else {
+            self.view.fulltext_status = "全文索引未就绪".into();
+            return Some(HashSet::new());
+        };
+        let (ids, status) = store.with_store(|s| run_fulltext_search(s, &self.view.search_query));
+        self.view.fulltext_status = status;
+        Some(ids)
+    }
+
+    /// 刷新当前选中文献关联的独立笔记与四类引文预览。
+    pub(crate) fn sync_selected_paper_extras(&mut self) {
+        let Some(pid) = self.view.selected_paper().map(|p| p.id.clone()) else {
+            self.view.selected_paper_notes.clear();
+            self.view.citation_previews.clear();
+            return;
+        };
+        let (notes, cites) = {
+            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+            let notes = project_paper_notes(ws, pid.as_str());
+            let cites = ws.papers.iter().find(|p| p.id == pid).map(build_citation_previews).unwrap_or_default();
+            (notes, cites)
+        };
+        self.view.selected_paper_notes = notes;
+        self.view.citation_previews = cites;
     }
 }

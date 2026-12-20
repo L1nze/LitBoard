@@ -13,6 +13,7 @@ litboard-citation = { path = "../litboard-citation" }
 litboard-import = { path = "../litboard-import" }
 litboard-library = { path = "../litboard-library" }
 litboard-model = { path = "../litboard-model" }
+litboard-net = { path = "../litboard-net" }
 litboard-platform = { path = "../litboard-platform" }
 litboard-protocol = { path = "../litboard-protocol" }
 litboard-query = { path = "../litboard-query" }
