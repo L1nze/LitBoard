@@ -24,7 +24,7 @@ pub(crate) fn render_ai_assistant_card(
     });
 }
 
-/// 渲染左侧服务商列表与右侧详情编辑器分栏。
+/// 渲染紧凑横向服务商切换胶囊与下方服务商详情编辑器。
 fn render_provider_split(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -32,28 +32,21 @@ fn render_provider_split(
     actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
-    ui.row().w_fill().gap(10).children(|ui| {
-        ui.column().w(160).p(6).gap(4).rounded(6).bg(palette.surface_2).border(1, border).children(|ui| {
-            ui.text("服务商").text_sm().font_semibold();
-            for (idx, p) in state.settings.providers.iter().enumerate() {
-                let active = state.settings.selected_provider_idx == idx;
-                let label = if p.name.is_empty() { p.id.as_str() } else { p.name.as_str() };
-                let btn = if active {
-                    ui.button(label).primary().small().w_fill()
-                } else {
-                    ui.button(label).ghost().small().w_fill()
-                };
-                if btn.clicked() {
-                    state.settings.selected_provider_idx = idx;
-                }
+    ui.flow().w_fill().gap(5).children(|ui| {
+        for (idx, p) in state.settings.providers.iter().enumerate() {
+            let active = state.settings.selected_provider_idx == idx;
+            let label = if p.name.is_empty() { p.id.as_str() } else { p.name.as_str() };
+            let btn = if active { ui.button(label).primary().small() } else { ui.button(label).outline().small() };
+            if btn.clicked() {
+                state.settings.selected_provider_idx = idx;
             }
-            if ui.button("+ 添加服务商").outline().small().w_fill().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::AddAiProvider));
-            }
-        });
-        ui.column().w_fill().p(8).gap(8).rounded(6).bg(palette.surface_2).border(1, border).children(|ui| {
-            render_selected_provider_editor(ui, state, palette, actions);
-        });
+        }
+        if ui.button("+ 添加服务商").ghost().small().clicked() {
+            actions.push(UiAction::Settings(SettingsAction::AddAiProvider));
+        }
+    });
+    ui.column().w_fill().p(8).gap(7).rounded(6).bg(palette.surface_2).border(1, border).children(|ui| {
+        render_selected_provider_editor(ui, state, palette, actions);
     });
 }
 

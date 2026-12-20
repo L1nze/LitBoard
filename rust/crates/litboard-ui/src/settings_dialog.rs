@@ -1,15 +1,15 @@
-//! 4 分组设置中心主壳（左导航 + 右可滚动卡片区 + 即时保存状态栏）及复用表单组件。
+//! 4 分组设置中心居中紧凑浮层（顶部 4 栏分段导航 + 自适应滚动卡片区 + 固定底栏）。
 
 use crate::dialogs::sync_dialog_flag;
-use crate::settings_integrations_tab::render_integrations_tab;
 use crate::settings_actions::SettingsAction;
+use crate::settings_integrations_tab::render_integrations_tab;
 use crate::settings_state::SettingsTab;
 use crate::settings_tabs::{render_cloud_tab, render_prefs_tab, render_storage_tab};
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
-use cpui::{IconName, Side, Ui};
+use cpui::Ui;
 
-/// 渲染独立 `ui.key` 隔离的 4 分组设置中心弹窗（宽幅现代学术仪表盘布局）。
+/// 渲染独立 `ui.key` 隔离的居中紧凑设置弹窗（自动贴合内容高度，长页独立滚动）。
 pub(crate) fn render_settings_dialog(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -18,10 +18,8 @@ pub(crate) fn render_settings_dialog(
 ) {
     ui.key("overlay-settings-dialog", |ui| {
         sync_dialog_flag(ui, "settings", state.settings_open);
-        ui.sheet("settings")
+        ui.dialog("settings")
             .title("设置")
-            .side(Side::Right)
-            .size(700)
             .children(|ui| render_settings_shell(ui, state, palette, actions));
         if ui.dialog_dismissed("settings") {
             state.settings_open = false;
@@ -31,55 +29,53 @@ pub(crate) fn render_settings_dialog(
     });
 }
 
-/// 渲染设置主壳：左侧 4 分组导航 + 右侧滚动区 + 底部状态与关闭栏。
+/// 渲染设置主体：顶部 4 分组分段切换 + 限高滚动卡片区 + 底部状态与关闭栏。
 fn render_settings_shell(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.column().fill().gap(10).children(|ui| {
-        ui.row().fill().gap(12).items_start().children(|ui| {
-            render_settings_nav(ui, state, palette);
-            render_settings_content(ui, state, palette, actions);
-        });
+    ui.column().w_fill().gap(10).children(|ui| {
+        render_settings_tab_bar(ui, state);
+        render_settings_content(ui, state, palette, actions);
         ui.separator();
         render_settings_footer(ui, state, palette, actions);
     });
 }
 
-/// 渲染左侧 4 大分组导航栏（左对齐图标与文案，紧凑贴合顶部）。
-fn render_settings_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
-    let border = ui.theme().border;
-    ui.column()
-        .w(132)
-        .self_start()
-        .p(6)
-        .gap(2)
-        .rounded(8)
-        .bg(palette.surface_2)
-        .border(1, border)
-        .children(|ui| {
-            for (tab, label, icon) in [
-                (SettingsTab::Storage, "数据与备份", IconName::Folder),
-                (SettingsTab::Cloud, "云同步", IconName::Sync),
-                (SettingsTab::Integrations, "集成与服务", IconName::Package),
-                (SettingsTab::Prefs, "偏好", IconName::Settings),
-            ] {
-                ui.sidebar_item(&mut state.settings.active_tab, tab, label).icon(icon);
-            }
-        });
+/// 渲染顶部全宽 4 分组优雅分段导航条。
+fn render_settings_tab_bar(ui: &mut Ui<'_>, state: &mut UiViewState) {
+    let mut idx = match state.settings.active_tab {
+        SettingsTab::Storage => 0usize,
+        SettingsTab::Cloud => 1,
+        SettingsTab::Integrations => 2,
+        SettingsTab::Prefs => 3,
+    };
+    if ui.segmented(&mut idx).w_fill().small().children(|g| {
+        g.item(0, "数据与备份");
+        g.item(1, "云同步");
+        g.item(2, "集成与服务");
+        g.item(3, "偏好");
+    }) {
+        state.settings.active_tab = match idx {
+            1 => SettingsTab::Cloud,
+            2 => SettingsTab::Integrations,
+            3 => SettingsTab::Prefs,
+            _ => SettingsTab::Storage,
+        };
+    }
 }
 
-/// 渲染右侧可滚动分组内容区域。
+/// 渲染自适应高度的滚动内容区（短页紧凑贴合，长页在 440px 内平滑滚动）。
 fn render_settings_content(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.scroll().fill().children(|ui| {
-        ui.column().w_fill().gap(12).pr(8).children(|ui| match state.settings.active_tab {
+    ui.scroll().w_fill().max_h(440).children(|ui| {
+        ui.column().w_fill().gap(10).pr(4).children(|ui| match state.settings.active_tab {
             SettingsTab::Storage => render_storage_tab(ui, state, palette, actions),
             SettingsTab::Cloud => render_cloud_tab(ui, state, palette, actions),
             SettingsTab::Integrations => render_integrations_tab(ui, state, palette, actions),
@@ -88,7 +84,7 @@ fn render_settings_content(
     });
 }
 
-/// 渲染底部即时保存提示与关闭按钮。
+/// 渲染底部即时保存状态与关闭按钮。
 fn render_settings_footer(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -99,7 +95,7 @@ fn render_settings_footer(
         if !state.settings.save_status.is_empty() {
             ui.text(&state.settings.save_status).text_sm().text_color(palette.green_text);
         } else {
-            ui.text("改动即时保存，关闭窗口也会保存；需要立即同步请到「云同步」。").text_sm().muted();
+            ui.text("改动即时自动保存").text_sm().muted();
         }
         ui.spacer();
         if ui.button("立即保存").outline().small().clicked() {
@@ -114,7 +110,7 @@ fn render_settings_footer(
     });
 }
 
-/// 渲染标准设置分组卡片外壳。
+/// 渲染标准紧凑设置分组卡片外壳。
 pub(crate) fn settings_card(
     ui: &mut Ui<'_>,
     title: &str,
@@ -124,13 +120,13 @@ pub(crate) fn settings_card(
     let border = ui.theme().border;
     ui.column()
         .w_fill()
-        .p(12)
-        .gap(8)
+        .p(10)
+        .gap(7)
         .rounded(8)
         .bg(palette.card_bg)
         .border(1, border)
         .children(|ui| {
-            ui.text(title).font_semibold();
+            ui.text(title).text_sm().font_semibold();
             body(ui);
         });
 }
@@ -201,7 +197,7 @@ pub(crate) fn inline_status(ui: &mut Ui<'_>, text: &str, palette: &UiPalette) {
 /// 渲染定宽左标签 + 右控件的垂直对齐表单行。
 pub(crate) fn aligned_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
     ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.row().w(124).children(|ui| {
+        ui.row().w(122).children(|ui| {
             ui.text(label).text_sm().muted();
         });
         control(ui);

@@ -98,13 +98,13 @@ fn render_translator_card(
             ("deepseek".to_owned(), "DeepSeek"),
         ];
         let targets = [("zh".to_owned(), "简体中文"), ("en".to_owned(), "English")];
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.text("服务商").text_sm().muted();
-            if ui.select(&mut state.settings.translator_provider, &providers).w(210).small().changed() {
+            if ui.select(&mut state.settings.translator_provider, &providers).w(182).small().changed() {
                 actions.push(UiAction::Settings(SettingsAction::SaveNow));
             }
-            ui.text("目标语言").text_sm().muted();
-            if ui.select(&mut state.settings.translator_target, &targets).w(120).small().changed() {
+            ui.text("目标").text_sm().muted();
+            if ui.select(&mut state.settings.translator_target, &targets).w(96).small().changed() {
                 actions.push(UiAction::Settings(SettingsAction::SaveNow));
             }
         });
