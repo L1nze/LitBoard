@@ -8,6 +8,7 @@ pub mod compact;
 pub mod convert;
 pub mod download_tools;
 pub mod error;
+pub mod extra_tools;
 pub mod local_tools;
 mod local_tools_schema;
 pub mod messages;
@@ -42,6 +43,7 @@ pub use convert::{
 };
 pub use download_tools::{DownloadedPdf, fetch_oa_pdf, register_download_tools};
 pub use error::AgentError;
+pub use extra_tools::WebSearchConfig;
 pub use local_tools::{build_local_tool_registry, local_tool_definitions};
 pub use permissions::{
     ApprovalDecision, ApprovalGrant, ApprovalLedger, PermissionMode, ToolSecurityPolicy,

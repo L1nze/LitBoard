@@ -61,13 +61,7 @@ impl AgentBridge {
 
 impl AppState {
     /// 以编程方式设置当前 AI 服务商连接参数（供设置页、快捷配置与端到端测试调用）。
-    pub fn configure_agent_provider(
-        &mut self,
-        base_url: impl Into<String>,
-        api_key: impl Into<String>,
-        model: impl Into<String>,
-        explicit_dialect: Option<ApiDialect>,
-    ) {
+    pub fn configure_agent_provider(&mut self, base_url: impl Into<String>, api_key: impl Into<String>, model: impl Into<String>, explicit_dialect: Option<ApiDialect>) {
         self.agent_bridge.provider.base_url = base_url.into();
         self.agent_bridge.provider.api_key = api_key.into();
         self.agent_bridge.provider.model = model.into();
@@ -75,25 +69,27 @@ impl AppState {
         self.agent_bridge.provider.sync_to_view(&mut self.view.agent);
     }
 
-    /// 同步会话存储与服务商运行时状态到右侧 AI 面板（保留计划条、图摘要与 Token 统计）。
+    /// 同步会话存储与服务商运行时状态到右侧 AI 面板（保留计划条、图摘要、排队与 Token 统计）。
     pub(crate) fn refresh_agent_panel(&mut self, active_id: Option<&str>) {
         let mut panel = sync_agent_panel(&self.agent_store, self.permission_mode, active_id);
-        panel.history_open = self.view.agent.history_open;
-        panel.history_filter = self.view.agent.history_filter.clone();
-        panel.prompt_tokens = self.view.agent.prompt_tokens;
-        panel.completion_tokens = self.view.agent.completion_tokens;
-        panel.total_tokens = self.view.agent.total_tokens;
-        panel.plan = self.view.agent.plan.clone();
-        panel.plan_expanded = self.view.agent.plan_expanded;
-        panel.latest_graph_summary = self.view.agent.latest_graph_summary.clone();
+        let prev = &self.view.agent;
+        panel.history_open = prev.history_open;
+        panel.history_filter = prev.history_filter.clone();
+        (panel.prompt_tokens, panel.completion_tokens, panel.total_tokens) = (prev.prompt_tokens, prev.completion_tokens, prev.total_tokens);
+        (panel.plan, panel.plan_expanded) = (prev.plan.clone(), prev.plan_expanded);
+        (panel.latest_graph_summary, panel.pending_steering) = (prev.latest_graph_summary.clone(), prev.pending_steering.clone());
         self.agent_bridge.provider.sync_to_view(&mut panel);
         self.view.agent = panel;
     }
 
-    /// 持久化用户消息与多模态附件，并启动真实非阻塞后台流式对话（未配密钥时给出清晰引导）。
+    /// 持久化用户消息与多模态附件，并启动真实非阻塞后台流式对话（生成中自动入排队，未配密钥给指引）。
     pub(crate) fn start_agent_turn(&mut self, prompt: &str, fx: &mut DispatchEffects) {
         if self.agent_bridge.active_run.is_some() {
-            fx.toast = Some("AI 正在生成中，请先停止或等待完成".into());
+            let trimmed = prompt.trim().to_owned();
+            if !trimmed.is_empty() && self.view.agent.pending_steering.len() < 8 {
+                self.view.agent.pending_steering.push(trimmed);
+                fx.toast = Some("已加入排队（当前生成结束后自动接续）".into());
+            }
             return;
         }
         let Some(sid) = self.view.agent.active_session_id.clone() else { return };
@@ -214,13 +210,15 @@ impl AppState {
         }
     }
 
-    /// 回收已结束的后台线程并将最终消息序列持久化至 `SessionStore`。
+    /// 回收已结束的后台线程并将最终消息序列持久化至 `SessionStore`；正常结束时自动接续排队要求。
     fn finalize_active_run(&mut self, outcome: Result<AgentTurnOutcome, String>, toast: &mut Option<String>) {
         let Some(run) = self.agent_bridge.active_run.take() else { return };
         let sid = run.session_id;
+        let mut can_drain_steering = false;
         if let Ok(mut doc) = self.agent_store.read(&sid) {
             match outcome {
                 Ok(out) => {
+                    can_drain_steering = !out.aborted && out.error_text.is_none();
                     doc.messages.extend(out.generated_messages);
                     if let Some(err) = out.error_text {
                         doc.messages.push(ChatMessage { role: "error".into(), content: err, ..Default::default() });
@@ -236,6 +234,12 @@ impl AppState {
             }
         }
         self.refresh_agent_panel(Some(&sid));
+        if can_drain_steering && !self.view.agent.pending_steering.is_empty() {
+            let next_prompt = self.view.agent.pending_steering.remove(0);
+            let mut fx = DispatchEffects::default();
+            self.start_agent_turn(&next_prompt, &mut fx);
+            if toast.is_none() { *toast = fx.toast; }
+        }
     }
 
     /// 落盘待发送多模态附件并编码图片为 Base64 `MessageMedia`。
@@ -280,7 +284,9 @@ fn run_worker_turn(cfg: AgentRuntimeConfig, history: Vec<ChatMessage>, ws: Arc<l
         let http: Arc<dyn litboard_net::HttpClient> = Arc::new(LiveHttpClient::for_llm());
         register_research_tools(&mut reg, ResearchToolDeps {
             workspace: ws, fulltext: ft, research_db: db, http: Arc::clone(&http),
-            discovery: LiveDiscoveryClient::new(http), graph_slot: Arc::clone(&graph_slot), cancel: cancel.clone(),
+            discovery: LiveDiscoveryClient::new(http), graph_slot: Arc::clone(&graph_slot),
+            session_store: Some(store.clone()), web_search: litboard_agent::WebSearchConfig::from_env(),
+            cancel: cancel.clone(),
         });
         defs.extend(research_tool_definitions());
     }

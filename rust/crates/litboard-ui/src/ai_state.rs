@@ -28,8 +28,23 @@ pub enum AgentAction {
     CycleReasoningEffort,
     /// 批量删除指定历史会话 ID 列表。
     DeleteSessions(Vec<String>),
+    /// 行内重命名指定历史会话标题。
+    RenameSession {
+        /// 目标会话 ID。
+        session_id: String,
+        /// 新会话标题。
+        new_title: String,
+    },
+    /// 完整分叉指定历史会话（保留全部工具调用配对）。
+    ForkSession(String),
     /// 从当前会话指定消息下标分叉创建新会话。
     ForkSessionAt(usize),
+    /// 生成中向 Steering 队列追加补充要求（当前轮结束后自动接续发送）。
+    EnqueueSteering(String),
+    /// 移除指定下标的排队补充要求。
+    RemoveSteering(usize),
+    /// 清空全部排队补充要求。
+    ClearSteering,
     /// 打开纯 Rust 三栏引文网络视图（若尚无图则基于当前库构建）。
     OpenCitationGraph,
     /// 将引文网络中的指定调研文献一键收入正式主文献库。
@@ -260,6 +275,12 @@ pub struct AgentPanelState {
     pub history_select_mode: bool,
     /// 多选模式下已勾选的会话 ID 集合。
     pub selected_history_ids: BTreeSet<String>,
+    /// 正在行内重命名的历史会话 ID。
+    pub renaming_session_id: Option<String>,
+    /// 行内重命名输入草稿。
+    pub rename_draft: String,
+    /// 生成中排队的补充要求队列（当前生成/工具轮结束后按序自动接续发送）。
+    pub pending_steering: Vec<String>,
     /// 已展开查看详情的工具调用 ID 集合。
     pub expanded_tool_ids: BTreeSet<String>,
     /// 已展开查看推理过程的消息下标集合。

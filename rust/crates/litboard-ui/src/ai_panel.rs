@@ -13,79 +13,37 @@ use crate::theme::UiPalette;
 use cpui::{CursorIcon, IconName, Ui};
 
 /// 渲染升级版右侧 AI 助手面板（对齐 Electron 发布版全链路交互）。
-pub(crate) fn render_ai_panel(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+pub(crate) fn render_ai_panel(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     render_ai_header(ui, state, palette, actions);
-    if state.agent.history_open {
-        render_ai_history_panel(ui, state, palette, actions);
-    }
+    if state.agent.history_open { render_ai_history_panel(ui, state, palette, actions); }
     render_ai_messages(ui, state, palette, actions);
-    if let Some(plan) = state.agent.plan.clone() {
-        render_plan_progress_bar(ui, state, &plan, palette);
-    }
-    if let Some(approval) = state.agent.pending_approval.clone() {
-        render_approval_bar(ui, &approval, palette, actions);
-    }
-    if state.agent.provider_picker_open {
-        render_provider_picker(ui, state, palette, actions);
-    }
+    if let Some(plan) = state.agent.plan.clone() { render_plan_progress_bar(ui, state, &plan, palette); }
+    if let Some(approval) = state.agent.pending_approval.clone() { render_approval_bar(ui, &approval, palette, actions); }
+    if state.agent.provider_picker_open { render_provider_picker(ui, state, palette, actions); }
     render_ai_composer(ui, state, palette, actions);
 }
 
-/// 渲染顶栏：当前会话名、运行态徽标、历史会话开关与新建会话按钮。
-fn render_ai_header(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+/// 渲染顶栏：当前会话名、运行态徽标、引文图徽标、历史会话开关与新建会话按钮。
+fn render_ai_header(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
-    let active_title = state
-        .agent
-        .active_session_id
-        .as_ref()
+    let active_title = state.agent.active_session_id.as_ref()
         .and_then(|id| state.agent.sessions.iter().find(|s| &s.id == id))
-        .map(|s| s.title.as_str())
-        .unwrap_or("AI 调研助手");
+        .map(|s| s.title.as_str()).unwrap_or("AI 调研助手");
     ui.row().w_fill().px(10).py(8).gap(6).items_center().bg(palette.surface_2).border(1, border).children(|ui| {
         ui.icon(IconName::Sparkle).size(14).text_color(palette.accent_text);
         ui.text(active_title).font_semibold().truncate();
+        if state.agent.is_streaming { ui.text("●").text_sm().text_color(palette.accent_text); }
         ui.spacer();
-        if state.agent.is_streaming {
-            ui.text("生成中").text_sm().text_color(palette.accent_text);
-        }
-        let graph_lbl = match &state.agent.latest_graph_summary {
-            Some(s) => format!("引文图 {}", s.node_count),
-            None => "引文图".into(),
-        };
-        let graph_btn = if state.agent.latest_graph_summary.is_some() {
-            ui.button(&graph_lbl).icon(IconName::Sparkle).outline().small()
-        } else {
-            ui.button(&graph_lbl).icon(IconName::Sparkle).ghost().small()
-        };
-        if graph_btn.tooltip("打开纯 Rust 引文网络视图").clicked() {
-            actions.push(UiAction::Agent(AgentAction::OpenCitationGraph));
-        }
-        if ui.button("历史会话").icon(IconName::History).icon_only().ghost().small().tooltip("历史会话与搜索").clicked() {
-            state.agent.history_open = !state.agent.history_open;
-        }
-        if ui.button("新建会话").icon(IconName::Plus).icon_only().ghost().small().tooltip("新建会话").clicked() {
-            actions.push(UiAction::CreateAgentSession);
-        }
+        let graph_lbl = state.agent.latest_graph_summary.as_ref().map_or_else(|| "引文图".into(), |s| format!("引文图 {}", s.node_count));
+        let graph_btn = if state.agent.latest_graph_summary.is_some() { ui.button(&graph_lbl).icon(IconName::Sparkle).outline().small() } else { ui.button(&graph_lbl).icon(IconName::Sparkle).ghost().small() };
+        if graph_btn.tooltip("打开纯 Rust 引文网络视图").clicked() { actions.push(UiAction::Agent(AgentAction::OpenCitationGraph)); }
+        if ui.button("历史会话").icon(IconName::History).icon_only().ghost().small().tooltip("历史会话与搜索").clicked() { state.agent.history_open = !state.agent.history_open; }
+        if ui.button("新建会话").icon(IconName::Plus).icon_only().ghost().small().tooltip("新建会话").clicked() { actions.push(UiAction::CreateAgentSession); }
     });
 }
 
 /// 渲染历史会话面板：按标题过滤、多选模式开关与全选/取消/批量删除条。
-fn render_ai_history_panel(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+fn render_ai_history_panel(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
     let q = state.agent.history_filter.trim().to_ascii_lowercase();
     let filtered: Vec<_> = state.agent.sessions.iter()
@@ -106,28 +64,22 @@ fn render_ai_history_panel(
     });
 }
 
-/// 渲染过滤后的历史会话条目列表（左对齐，支持单击切换或多选勾选）。
-fn render_history_rows(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    filtered: &[AgentSessionSummaryView],
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    if filtered.is_empty() {
-        ui.text("没有匹配的历史会话。").text_sm().muted();
-        return;
-    }
+/// 渲染过滤后的历史会话条目列表（左对齐，支持单击切换、行内重命名、分支与多选勾选）。
+fn render_history_rows(ui: &mut Ui<'_>, state: &mut UiViewState, filtered: &[AgentSessionSummaryView], palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    if filtered.is_empty() { ui.text("没有匹配的历史会话。").text_sm().muted(); return; }
     for sess in filtered.iter().take(8) {
+        if state.agent.renaming_session_id.as_deref() == Some(sess.id.as_str()) {
+            render_history_rename_row(ui, state, &sess.id, actions);
+            continue;
+        }
         let active = state.agent.active_session_id.as_deref() == Some(sess.id.as_str());
         let checked = state.agent.selected_history_ids.contains(&sess.id);
         let bg = if active && !state.agent.history_select_mode { palette.accent_soft } else { palette.page_bg };
-        let (_, row) = ui.row().w_fill().px(8).py(5).gap(6).items_center().rounded(6)
+        let (mut do_rename, mut do_fork) = (false, false);
+        let (_, row) = ui.row().w_fill().px(7).py(4).gap(4).items_center().rounded(6)
             .bg(bg).hover(|s| s.bg(palette.surface_2))
             .children_with_response(|ui| {
-                if state.agent.history_select_mode {
-                    ui.text(if checked { "☑" } else { "☐" }).text_sm();
-                }
+                if state.agent.history_select_mode { ui.text(if checked { "☑" } else { "☐" }).text_sm(); }
                 if active && !state.agent.history_select_mode {
                     ui.text(&sess.title).text_sm().font_semibold().text_color(palette.accent_text).truncate();
                 } else {
@@ -135,17 +87,46 @@ fn render_history_rows(
                 }
                 ui.spacer();
                 ui.text(format_args!("{}条", sess.msg_count)).text_sm().muted();
+                if !state.agent.history_select_mode {
+                    if ui.button("重命名").icon(IconName::Edit).icon_only().ghost().small().tooltip("重命名会话").clicked() { do_rename = true; }
+                    if ui.button("分支").icon(IconName::Copy).icon_only().ghost().small().tooltip("从该会话创建分支").clicked() { do_fork = true; }
+                }
             });
-        if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-        if row.clicked() {
-            if state.agent.history_select_mode {
-                if checked { state.agent.selected_history_ids.remove(&sess.id); } else { state.agent.selected_history_ids.insert(sess.id.clone()); }
-            } else {
-                actions.push(UiAction::SelectAgentSession(sess.id.clone()));
-                state.agent.history_open = false;
+        if do_rename {
+            state.agent.renaming_session_id = Some(sess.id.clone());
+            state.agent.rename_draft = sess.title.clone();
+        } else if do_fork {
+            actions.push(UiAction::Agent(AgentAction::ForkSession(sess.id.clone())));
+            state.agent.history_open = false;
+        } else {
+            if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+            if row.clicked() {
+                if state.agent.history_select_mode {
+                    if checked { state.agent.selected_history_ids.remove(&sess.id); } else { state.agent.selected_history_ids.insert(sess.id.clone()); }
+                } else {
+                    actions.push(UiAction::SelectAgentSession(sess.id.clone()));
+                    state.agent.history_open = false;
+                }
             }
         }
     }
+}
+
+/// 渲染单条历史会话的行内重命名输入框与确认/取消按钮。
+fn render_history_rename_row(ui: &mut Ui<'_>, state: &mut UiViewState, sid: &str, actions: &mut Vec<UiAction>) {
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        let resp = ui.text_input(&mut state.agent.rename_draft).placeholder("输入新会话标题…").w_fill().small().response();
+        let commit = resp.submitted() || ui.button("保存").icon(IconName::Check).icon_only().primary().small().tooltip("确认重命名").clicked();
+        if commit {
+            let next = state.agent.rename_draft.trim().to_owned();
+            if !next.is_empty() {
+                actions.push(UiAction::Agent(AgentAction::RenameSession { session_id: sid.to_owned(), new_title: next }));
+            }
+            state.agent.renaming_session_id = None;
+        } else if ui.button("取消").icon(IconName::Close).icon_only().ghost().small().tooltip("取消").clicked() {
+            state.agent.renaming_session_id = None;
+        }
+    });
 }
 
 /// 渲染历史会话多选批量操作条（全选 / 取消 / 删除所选）。

@@ -10,11 +10,16 @@ license.workspace = true
 base64.workspace = true
 litboard-net = { path = "../litboard-net" }
 litboard-protocol = { path = "../litboard-protocol" }
+litboard-reader-core = { path = "../litboard-reader-core" }
+litboard-reader-pdf = { path = "../litboard-reader-pdf" }
 litboard-research = { path = "../litboard-research" }
 litboard-search = { path = "../litboard-search" }
 litboard-types = { path = "../litboard-types" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+litboard-pdf-sys = { path = "../litboard-pdf-sys" }
 
 [lints]
 workspace = true

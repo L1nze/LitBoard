@@ -3,10 +3,12 @@
 pub use crate::research_tools_schema::research_tool_definitions;
 
 use crate::error::AgentError;
+use crate::extra_tools::{WebSearchConfig, register_extra_research_tools};
 use crate::research_tools_ops::{
     compact_work_json, exec_backfill_abstracts, exec_build_graph, exec_fetch_page,
     exec_find_literature, exec_graph_neighbors,
 };
+use crate::session_store::SessionStore;
 use crate::tools::ToolRegistry;
 use litboard_net::{CancelToken, HttpClient};
 use litboard_protocol::WorkspaceSnapshot;
@@ -26,7 +28,7 @@ pub struct ResearchToolDeps {
     pub workspace: Arc<WorkspaceSnapshot>,
     /// 主库全文检索引擎。
     pub fulltext: Option<Arc<SharedFulltextStore>>,
-    /// 调研双库（`research.db` + `vec.db`）。
+    /// 调研库（`research.db`）。
     pub research_db: Arc<SharedResearchDb>,
     /// 底层安全 HTTP 客户端（供发现与抓网页复用）。
     pub http: Arc<dyn HttpClient>,
@@ -34,15 +36,20 @@ pub struct ResearchToolDeps {
     pub discovery: LiveDiscoveryClient,
     /// 引文图结果输出槽位。
     pub graph_slot: SharedGraphSlot,
+    /// 可选会话磁盘存储（供 PDF 页面截图归档与会话附件渲染）。
+    pub session_store: Option<SessionStore>,
+    /// TinyFish 学术网页检索显式开关与端点配置。
+    pub web_search: WebSearchConfig,
     /// 本轮取消令牌。
     pub cancel: CancelToken,
 }
 
-/// 将 P1 全部调研、全文、批注、联网发现与入库写入工具注册到 `ToolRegistry`。
+/// 将全部调研、全文、批注、联网发现、PDF 视觉渲染与入库写入工具注册到 `ToolRegistry`。
 pub fn register_research_tools(reg: &mut ToolRegistry, deps: ResearchToolDeps) {
     register_library_extra_tools(reg, &deps);
     register_research_db_tools(reg, &deps);
     register_network_tools(reg, &deps);
+    register_extra_research_tools(reg, &deps);
     reg.register_write_command("collect_papers", "将调研库候选文献收入正式主库", "library:collect-papers", true);
 }
 

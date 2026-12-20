@@ -103,12 +103,13 @@ fn plan_evidence_validation_session_files_and_graph_tools_work_end_to_end() {
         }),
         fulltext: None, research_db: Arc::clone(&db), http: Arc::clone(&http),
         discovery: LiveDiscoveryClient::new(Arc::clone(&http)),
-        graph_slot: Arc::clone(&graph_slot), cancel: cancel.clone(),
+        graph_slot: Arc::clone(&graph_slot), session_store: Some(store.clone()),
+        web_search: litboard_agent::WebSearchConfig::from_env(), cancel: cancel.clone(),
     });
     register_plan_tools(&mut reg, Arc::clone(&plan_slot), Arc::clone(&transcript));
     register_session_file_tools(&mut reg, store);
     register_download_tools(&mut reg);
-    assert!(research_tool_definitions().len() >= 20);
+    assert!(research_tool_definitions().len() >= 26);
 
     let mut ledger = ApprovalLedger::default();
     let mut ctx = ToolExecutionContext {

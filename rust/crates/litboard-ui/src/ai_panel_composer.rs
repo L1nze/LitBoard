@@ -8,40 +8,23 @@ use crate::theme::UiPalette;
 use cpui::{CursorIcon, IconName, Ui};
 
 /// 渲染写入类工具待确认审批条（「批准本次」/「拒绝」）。
-pub(crate) fn render_approval_bar(
-    ui: &mut Ui<'_>,
-    approval: &AgentApprovalView,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+pub(crate) fn render_approval_bar(ui: &mut Ui<'_>, approval: &AgentApprovalView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().accent;
     ui.column().w_fill().p(9).gap(6).bg(palette.amber_soft).border(1, border).children(|ui| {
         ui.row().gap(6).items_center().children(|ui| {
             ui.icon(IconName::Shield).size(14).text_color(palette.amber_text);
-            ui.text(format_args!("待审批写入：{}", approval.tool))
-                .text_sm()
-                .font_semibold()
-                .text_color(palette.amber_text);
+            ui.text(format_args!("待审批写入：{}", approval.tool)).text_sm().font_semibold().text_color(palette.amber_text);
         });
         ui.text(&approval.summary).text_sm();
         ui.row().w_fill().gap(6).justify_end().children(|ui| {
-            if ui.button("拒绝").icon(IconName::Close).outline().small().clicked() {
-                actions.push(UiAction::Agent(AgentAction::DenyToolCall(approval.id.clone())));
-            }
-            if ui.button("批准本次").icon(IconName::Check).primary().small().clicked() {
-                actions.push(UiAction::Agent(AgentAction::ApproveToolCall(approval.id.clone())));
-            }
+            if ui.button("拒绝").icon(IconName::Close).outline().small().clicked() { actions.push(UiAction::Agent(AgentAction::DenyToolCall(approval.id.clone()))); }
+            if ui.button("批准本次").icon(IconName::Check).primary().small().clicked() { actions.push(UiAction::Agent(AgentAction::ApproveToolCall(approval.id.clone()))); }
         });
     });
 }
 
 /// 渲染服务商/模型预设快捷切换与自定义端点/密钥配置面板。
-pub(crate) fn render_provider_picker(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+pub(crate) fn render_provider_picker(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
     let presets = state.agent.provider_presets.clone();
     let active_idx = state.agent.active_preset_index;
@@ -99,24 +82,41 @@ fn render_custom_provider_inputs(ui: &mut Ui<'_>, state: &mut UiViewState, actio
     }
 }
 
-/// 渲染底部统一输入卡片（两行极简布局：上方输入框+行内发送/停止，下方精简工具栏）。
-pub(crate) fn render_ai_composer(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+/// 渲染底部统一输入卡片（两行极简布局：上方输入框+行内发送/排队/停止，下方精简工具栏）。
+pub(crate) fn render_ai_composer(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
     let dropped = ui.dropped_files().to_vec();
     if !dropped.is_empty() {
         actions.push(UiAction::AttachAgentPaths(dropped.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()));
     }
     ui.column().w_fill().p(8).gap(4).bg(palette.surface_2).border(1, border).children(|ui| {
+        render_steering_queue_bar(ui, state, actions);
         render_pending_attachment_chips(ui, state, actions);
         ui.column().w_fill().p(6).gap(4).rounded(10).bg(palette.page_bg).border(1, border).children(|ui| {
             render_composer_input_and_submit(ui, state, actions);
             render_composer_controls(ui, state, actions);
         });
+    });
+}
+
+/// 渲染生成中排队的 Steering 补充要求胶囊条（支持单条移除与一键清空）。
+fn render_steering_queue_bar(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
+    if state.agent.pending_steering.is_empty() { return; }
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        ui.text(format_args!("排队 ({})", state.agent.pending_steering.len())).text_sm().muted();
+        ui.spacer();
+        if ui.button("清空").ghost().small().clicked() {
+            actions.push(UiAction::Agent(AgentAction::ClearSteering));
+        }
+    });
+    ui.flow().w_fill().gap(4).children(|ui| {
+        for (idx, item) in state.agent.pending_steering.iter().enumerate() {
+            let short: String = item.chars().take(24).collect();
+            let label = if item.chars().count() > 24 { format!("{short}…") } else { short };
+            if ui.badge(&label).closable().closed() {
+                actions.push(UiAction::Agent(AgentAction::RemoveSteering(idx)));
+            }
+        }
     });
 }
 
@@ -135,19 +135,25 @@ fn render_pending_attachment_chips(ui: &mut Ui<'_>, state: &UiViewState, actions
     });
 }
 
-/// 渲染行内提问输入框与紧凑发送/停止图标按钮。
+/// 渲染行内提问输入框与紧凑发送/排队/停止图标按钮（生成中按回车自动排队）。
 fn render_composer_input_and_submit(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
-    let has_payload = !state.agent.draft_input.trim().is_empty() || !state.agent.pending_attachments.is_empty();
+    let trimmed = state.agent.draft_input.trim().to_owned();
+    let has_payload = !trimmed.is_empty() || !state.agent.pending_attachments.is_empty();
+    let placeholder = if state.agent.is_streaming { "生成中可输入补充要求，回车加入排队…" } else { "向 AI 提问，或拖入图片/PDF…" };
     ui.row().w_fill().gap(4).items_center().children(|ui| {
-        let resp = ui.text_input(&mut state.agent.draft_input).placeholder("向 AI 提问，或拖入图片/PDF…").w_fill().small().response();
+        let resp = ui.text_input(&mut state.agent.draft_input).placeholder(placeholder).w_fill().small().response();
         if state.agent.is_streaming {
+            let queue_click = ui.button("加入队列").icon(IconName::Plus).icon_only().outline().small().tooltip("加入排队（当前轮结束后接续发送）").clicked();
+            if (queue_click || resp.submitted()) && !trimmed.is_empty() {
+                state.agent.draft_input.clear();
+                actions.push(UiAction::Agent(AgentAction::EnqueueSteering(trimmed)));
+            }
             if ui.button("停止").icon(IconName::Stop).icon_only().danger().small().tooltip("停止生成").clicked() {
                 actions.push(UiAction::Agent(AgentAction::StopGeneration));
             }
         } else if (ui.button("发送").icon(IconName::Send).icon_only().primary().small().tooltip("发送消息").clicked() || resp.submitted()) && has_payload {
-            let prompt = state.agent.draft_input.trim().to_owned();
             state.agent.draft_input.clear();
-            actions.push(UiAction::SendAgentPrompt(prompt));
+            actions.push(UiAction::SendAgentPrompt(trimmed));
         }
     });
 }
@@ -187,13 +193,7 @@ fn format_token_count(total: u64) -> String {
 }
 
 /// 渲染可折叠的模型推理过程区块（左对齐紧凑行）。
-pub(crate) fn render_collapsible_reasoning(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    key: usize,
-    reasoning: &str,
-    palette: &UiPalette,
-) {
+pub(crate) fn render_collapsible_reasoning(ui: &mut Ui<'_>, state: &mut UiViewState, key: usize, reasoning: &str, palette: &UiPalette) {
     let open = state.agent.expanded_reasoning_ids.contains(&key);
     let (_, row) = ui.row().w_fill().px(4).py(2).gap(4).items_center().rounded(5)
         .hover(|s| s.bg(palette.page_bg))
@@ -212,12 +212,7 @@ pub(crate) fn render_collapsible_reasoning(
 }
 
 /// 渲染现代 Agent 风格的单行紧凑工具调用条（左对齐、无高大按钮框、点击原地展开详情）。
-pub(crate) fn render_tool_card(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    tool: &AgentToolCallView,
-    palette: &UiPalette,
-) {
+pub(crate) fn render_tool_card(ui: &mut Ui<'_>, state: &mut UiViewState, tool: &AgentToolCallView, palette: &UiPalette) {
     let open = state.agent.expanded_tool_ids.contains(&tool.id);
     let hint = compact_tool_arg_hint(&tool.args);
     let (_, row) = ui.row().w_fill().px(6).py(3).gap(5).items_center().rounded(5)

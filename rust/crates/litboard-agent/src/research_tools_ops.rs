@@ -127,7 +127,7 @@ pub(crate) fn compact_work_json(w: &ResearchWork, found_in: &[DiscoverySource]) 
     })
 }
 
-/// 解析来源字符串数组。
+/// 解析来源字符串数组（支持 OpenAlex / CrossRef / S2 / 中文源 CNKI / 万方 / 维普 / PubScholar）。
 fn parse_sources_arg(val: Option<&Value>, fallback: &[DiscoverySource]) -> Vec<DiscoverySource> {
     let Some(arr) = val.and_then(Value::as_array) else { return fallback.to_vec() };
     let parsed: Vec<DiscoverySource> = arr.iter().filter_map(Value::as_str).filter_map(|s| match s.trim().to_ascii_lowercase().as_str() {
@@ -135,6 +135,9 @@ fn parse_sources_arg(val: Option<&Value>, fallback: &[DiscoverySource]) -> Vec<D
         "crossref" => Some(DiscoverySource::Crossref),
         "semanticscholar" | "s2" => Some(DiscoverySource::SemanticScholar),
         "pubscholar" | "preprints" => Some(DiscoverySource::PubScholar),
+        "cnki" | "知网" => Some(DiscoverySource::Cnki),
+        "wanfang" | "万方" => Some(DiscoverySource::Wanfang),
+        "cqvip" | "维普" => Some(DiscoverySource::Cqvip),
         _ => None,
     }).collect();
     if parsed.is_empty() { fallback.to_vec() } else { parsed }

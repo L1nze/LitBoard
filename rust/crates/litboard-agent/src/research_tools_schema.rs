@@ -45,11 +45,11 @@ fn research_read_schemas() -> Vec<ToolDefinition> {
 /// 返回联网文献发现、回填与学术网页抓取工具 Schema（5 个）。
 fn network_discovery_schemas() -> Vec<ToolDefinition> {
     vec![
-        def("find_literature", "并发检索 OpenAlex / CrossRef / Semantic Scholar / Europe PMC 学术源，去重写入调研库并返回排名候选。", json!({
+        def("find_literature", "并发检索 OpenAlex / CrossRef / Semantic Scholar / 中文源（PubScholar / CNKI / 万方），含汉字自动路由中文源并去重写入调研库。", json!({
             "type": "object", "required": ["query"],
             "properties": {
                 "query": { "type": "string" },
-                "sources": { "type": "array", "items": { "type": "string", "enum": ["openalex", "crossref", "semanticscholar", "pubscholar"] } },
+                "sources": { "type": "array", "items": { "type": "string", "enum": ["openalex", "crossref", "semanticscholar", "pubscholar", "cnki", "wanfang"] } },
                 "perSource": { "type": "integer" }, "yearFrom": { "type": "integer" }, "yearTo": { "type": "integer" }
             }
         })),
@@ -68,6 +68,30 @@ fn network_discovery_schemas() -> Vec<ToolDefinition> {
         def("fetch_page", "经公开学术域白名单安全抓取学术网页正文（拦截私网与非学术越域）。", json!({
             "type": "object", "required": ["url"],
             "properties": { "url": { "type": "string" } }
+        })),
+        def("summarize_paper", "读取文献元数据、摘要、已索引全文（带字符上限）与 PDF 批注，返回结构化精读要点上下文。", json!({
+            "type": "object",
+            "properties": { "paperId": { "type": "string" }, "workId": { "type": "string" }, "maxChars": { "type": "integer" } }
+        })),
+        def("autocomplete_entity", "调用 OpenAlex 自动补全作者 / 机构 / 期刊 / 概念实体的规范 ID 与名称。", json!({
+            "type": "object", "required": ["query"],
+            "properties": { "entityType": { "type": "string", "enum": ["authors", "institutions", "sources", "concepts"] }, "query": { "type": "string" }, "limit": { "type": "integer" } }
+        })),
+        def("search_scopus", "配置 Elsevier API Key 时检索 Scopus 学术库并落入调研库；未配 Key 返回配置指引。", json!({
+            "type": "object", "required": ["query"],
+            "properties": { "query": { "type": "string" }, "limit": { "type": "integer" }, "yearFrom": { "type": "integer" }, "yearTo": { "type": "integer" } }
+        })),
+        def("web_search", "经显式开关与学术域白名单守卫的 TinyFish 科研网页检索（未启用/未配 Key 返回清晰提示）。", json!({
+            "type": "object", "required": ["query"],
+            "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } }
+        })),
+        def("render_pdf_pages", "将主库文献关联的 PDF 指定 1 基页渲染为受像素限幅的 PNG base64 图像块供视觉理解。", json!({
+            "type": "object", "required": ["paperId"],
+            "properties": { "paperId": { "type": "string" }, "pages": { "type": "array", "items": { "type": "integer" } }, "scale": { "type": "number" } }
+        })),
+        def("render_session_pdf_pages", "将当前会话上传的 PDF 附件指定 1 基页渲染为 PNG base64 图像块（含目录穿越防护）。", json!({
+            "type": "object", "required": ["file"],
+            "properties": { "file": { "type": "string" }, "pages": { "type": "array", "items": { "type": "integer" } }, "scale": { "type": "number" } }
         })),
     ]
 }

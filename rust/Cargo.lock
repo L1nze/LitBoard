@@ -1489,7 +1489,10 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "litboard-net",
+ "litboard-pdf-sys",
  "litboard-protocol",
+ "litboard-reader-core",
+ "litboard-reader-pdf",
  "litboard-research",
  "litboard-search",
  "litboard-types",
