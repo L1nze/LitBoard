@@ -21,6 +21,7 @@ pub struct LitBoardApp {
     /// 共享唤醒器句柄。
     waker_slot: Option<SharedWaker>,
     /// 后台线程在 `update` 中产生的待弹出提示。
+    theme_initialized: bool,
     pending_toasts: Vec<String>,
     /// 待接收原生多选文件框回传的目标文献 ID。
     pending_attach_paper_id: Option<litboard_types::PaperId>,
@@ -37,6 +38,7 @@ impl LitBoardApp {
         state.set_settings_waker(Arc::clone(&waker_slot));
         state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
         Self {
+            theme_initialized: false,
             state, second_instance_rx: None, waker_slot: Some(waker_slot),
             pending_toasts: Vec::new(), pending_attach_paper_id: None, pending_note_docx_tab: None,
         }
@@ -59,6 +61,7 @@ impl LitBoardApp {
         state.set_settings_waker(Arc::clone(&waker_slot));
         state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
         Ok(Self {
+            theme_initialized: false,
             state, second_instance_rx: None, waker_slot: Some(waker_slot),
             pending_toasts: Vec::new(), pending_attach_paper_id: None, pending_note_docx_tab: None,
         })
@@ -89,9 +92,12 @@ impl LitBoardApp {
             .themes(litboard_light_theme(), litboard_dark_theme())
     }
 
-    /// 将单次动作产生的副作用桥接到 CPUI 控件接口。
+    /// 桥接单次动作产生的界面副作用。
     fn apply_effects(&mut self, ui: &mut Ui<'_>, mut fx: DispatchEffects) {
-        if let Some(preset) = fx.theme_preset {
+        if fx.appearance == Some(litboard_ui::UiAppearance::System) {
+            ui.set_themes(litboard_light_theme(), litboard_dark_theme());
+            ui.set_appearance(cpui::Appearance::System);
+        } else if let Some(preset) = fx.theme_preset {
             ui.set_appearance(if preset.is_dark() { cpui::Appearance::Dark } else { cpui::Appearance::Light });
             ui.set_theme(theme_for_preset(preset));
         } else if let Some(app) = fx.appearance {
@@ -114,7 +120,11 @@ impl LitBoardApp {
             ui.show_file_dialog(format!("settings-pick-{key}"), dlg);
         }
         if let Some(req) = fx.file_dialog {
-            let key = match req { DialogRequest::PickFolder => "import-folder", _ => "import-files" };
+            let key = match req {
+                DialogRequest::PickFolder => "import-folder",
+                DialogRequest::SaveExport { .. } => "export-library",
+                DialogRequest::OpenPapers => "import-files",
+            };
             ui.show_file_dialog(key, build_file_dialog(req));
         }
         if fx.open_agent_attach_dialog {
@@ -152,6 +162,12 @@ impl LitBoardApp {
                 self.apply_effects(ui, fx);
             }
         }
+        if let Some(paths) = ui.file_dialog_result("export-library")
+            && let Some(fmt) = self.state.integrations.pending_export.take() && let Some(path) = paths.first() {
+            let action = litboard_ui::IntegrationAction::ExportLibraryTo(fmt, path.clone());
+            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(action));
+            self.apply_effects(ui, fx);
+        }
         self.poll_import_dialogs(ui);
     }
 
@@ -185,29 +201,33 @@ impl LitBoardApp {
 }
 
 impl App for LitBoardApp {
+    /// 帧内应用外观及后台结果。
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        if let Some(toast) = self.state.poll_agent_events() {
-            ui.toast(toast);
+        if !self.theme_initialized {
+            self.theme_initialized = true;
+            if self.state.view.settings.theme_id == "auto" {
+                ui.set_themes(litboard_light_theme(), litboard_dark_theme());
+                ui.set_appearance(cpui::Appearance::System);
+            }
         }
+        if let Some(toast) = self.state.poll_agent_events() { ui.toast(toast); }
         self.pending_toasts.extend(self.state.poll_background_integrations());
         if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
-        for msg in self.pending_toasts.drain(..) {
-            ui.toast(msg);
-        }
+        for msg in self.pending_toasts.drain(..) { ui.toast(msg); }
         self.poll_file_dialogs(ui);
         let bg_fx = self.state.poll_background_jobs();
         self.apply_effects(ui, bg_fx);
         self.state.maybe_trigger_auto_sync();
         self.state.run_periodic_housekeeping();
         let prev_sort = self.state.view.table_sort;
+        let was_editing = self.state.view.settings_open;
         let actions = render_workspace(ui, &mut self.state.view);
-        if self.state.view.table_sort != prev_sort {
-            self.state.rebuild_projection();
-        }
+        if self.state.view.table_sort != prev_sort { self.state.rebuild_projection(); }
         for action in actions {
             let fx = self.state.dispatch(action);
             self.apply_effects(ui, fx);
         }
+        if was_editing && !self.state.view.settings_open { self.state.sync_session_root(); }
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -224,12 +244,13 @@ impl App for LitBoardApp {
         }
     }
 
+    /// 汇集后台事件和单实例唤醒。
     fn update(&mut self, control: &mut AppControl<'_>) {
         self.state.set_shared_waker(control.waker());
         if let Some(slot) = &self.waker_slot && let Ok(mut guard) = slot.lock() && guard.is_none() {
             *guard = Some(control.waker());
         }
-        let _ = self.state.poll_agent_events();
+        if let Some(toast) = self.state.poll_agent_events() { self.pending_toasts.push(toast); }
         self.pending_toasts.extend(self.state.poll_background_integrations());
         if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
         let mut received = Vec::new();

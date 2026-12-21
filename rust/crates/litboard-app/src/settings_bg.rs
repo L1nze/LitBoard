@@ -1,7 +1,9 @@
 //! 非阻塞后台同步与探测调度器（`mpsc` + `SharedWaker` + `CancelToken` + 15 分钟自动同步）。
 
 use crate::runner::SharedWaker;
-use crate::settings_ops::research_stats_op;
+#[path = "settings_bg_probes.rs"]
+mod settings_bg_probes;
+use crate::settings_sync_dispatch::Revision;
 use crate::settings_probes::BackfillReport;
 use crate::settings_webdav::{populate_mirror_dialog, populate_plan_dialog};
 use crate::state::{AppState, DispatchEffects};
@@ -60,6 +62,12 @@ pub enum BgJobResult {
     AiModelsFetched { #[doc = "服务商下标。"] provider_idx: usize, #[doc = "拉取结果。"] result: Result<Vec<String>, String> },
     /// 设置中心测试 AI 模型完成。
     AiProviderTested(Result<String, String>),
+    /// 已完成向量条数。
+    EmbeddingProgress(usize),
+    /// 更新包校验及暂存结果。
+    UpdateDownloaded(Result<std::path::PathBuf, String>),
+    /// 向量测试或构建结果。
+    EmbeddingDone(Result<String, String>),
     /// 阅读器后台划词翻译完成。
     ReaderTranslateDone {
         /// 目标阅读标签 ID。
@@ -73,6 +81,10 @@ pub enum BgJobResult {
 
 /// 后台任务通道、取消令牌、唤醒器与 15 分钟自动同步计时器。
 pub struct BgRuntime {
+    pub(crate) sync_revision: Option<Revision>,
+    pub(crate) sync_cancel: Option<CancelToken>,
+    pub(crate) plan_revision: Option<Revision>,
+    pub(crate) embedding_busy: bool,
     tx: Sender<BgJobResult>,
     rx: Receiver<BgJobResult>,
     /// CPUI 唤醒槽（后台完成后立即唤醒空闲窗口）。
@@ -92,14 +104,16 @@ impl BgRuntime {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            sync_revision: None, sync_cancel: None, plan_revision: None, embedding_busy: false,
             tx, rx, waker: None, active_cancel: None, in_flight: 0,
             last_auto_sync: Instant::now(), auto_sync_interval: AUTO_SYNC_INTERVAL,
         }
     }
 
-    /// 触发新取消令牌并在后台线程执行任务，结束后经 `mpsc` + `SharedWaker` 通知主线程。
+    /// 分配独立取消令牌并唤醒主线程。
     pub fn spawn(&mut self, task: impl FnOnce(CancelToken) -> BgJobResult + Send + 'static) {
         let token = CancelToken::new();
+        if self.sync_revision.is_some() && self.sync_cancel.is_none() { self.sync_cancel = Some(token.clone()); }
         self.active_cancel = Some(token.clone());
         self.in_flight += 1;
         let tx = self.tx.clone();
@@ -115,16 +129,26 @@ impl BgRuntime {
 
     /// 主动取消当前进行中的后台任务。
     pub fn cancel_active(&mut self) -> bool {
-        if let Some(tok) = &self.active_cancel {
+        if let Some(tok) = self.sync_cancel.as_ref().or(self.active_cancel.as_ref()) {
             tok.cancel();
             return true;
         }
         false
     }
 
-    /// 非阻塞取出一条已完成的后台结果。
+    /// 创建后台进度通知回调。
+    pub(crate) fn embedding_progress(&self) -> impl Fn(usize) + Send + use<> {
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
+        move |n| {
+            let _ = tx.send(BgJobResult::EmbeddingProgress(n));
+            crate::agent_commands::wake_cpui(&waker);
+        }
+    }
+
+    /// 非阻塞取出后台消息。
     pub fn try_recv(&mut self) -> Option<BgJobResult> {
         let item = self.rx.try_recv().ok()?;
+        if matches!(item, BgJobResult::EmbeddingProgress(_)) { return Some(item); }
         self.in_flight = self.in_flight.saturating_sub(1);
         if self.in_flight == 0 {
             self.active_cancel = None;
@@ -172,15 +196,8 @@ impl AppState {
 
     /// 将单条后台任务结果应用到视图状态与工作区。
     fn apply_bg_result(&mut self, msg: BgJobResult, fx: &mut DispatchEffects) {
+        if !self.accept_sync_result(&msg, fx) { return; }
         match msg {
-            BgJobResult::WebDavTest(res) => match res {
-                Ok(m) => { self.view.settings.webdav_test_status = m.clone(); fx.toast = Some(m); }
-                Err(e) => { self.view.settings.webdav_test_status = format!("登录失败：{e}"); }
-            },
-            BgJobResult::RemoteInspect(res) => match res {
-                Ok(m) => { self.view.settings.remote_status = m.clone(); fx.toast = Some(m); }
-                Err(e) => { self.view.settings.remote_status = format!("查看失败：{e}"); }
-            },
             BgJobResult::RunSyncDone { silent, result } => self.on_run_sync_done(silent, result, fx),
             BgJobResult::SyncPlanReady { mode, result } => match result {
                 Ok(plan) => {
@@ -247,11 +264,14 @@ impl AppState {
     /// 处理云端整理执行完成事件。
     fn on_apply_mirror_done(&mut self, res: Result<MirrorApplyResult, String>, fx: &mut DispatchEffects) {
         self.view.settings.sync_running = false;
+        let res = res.and_then(|r| {
+            litboard_sync::save_sync_base(&self.settings_rt.config_dir, self.workspace_ref())
+                .map_err(|e| format!("基线写入失败：{e}"))?;
+            self.settings_rt.sync_base = Some(self.workspace_ref().clone());
+            Ok(r)
+        });
         match res {
             Ok(r) => {
-                let ws = self.workspace_ref().clone();
-                self.settings_rt.sync_base = Some(ws.clone());
-                let _ = litboard_sync::save_sync_base(&self.settings_rt.config_dir, &ws);
                 self.view.sync_dialogs.remote_plan_open = false;
                 self.settings_rt.active_mirror_plan = None;
                 let msg = format!("云端整理完成：归档多余附件 {} 项（目录：{}）", r.moved, r.archive_path);
@@ -267,41 +287,6 @@ impl AppState {
                 self.push_issue("error", msg.clone());
                 fx.toast = Some(msg);
             }
-        }
-    }
-
-    /// 处理翻译、期刊分区、检索探测与摘要回填后台结果。
-    fn apply_probe_bg_result(&mut self, msg: BgJobResult, fx: &mut DispatchEffects) {
-        match msg {
-            BgJobResult::TranslatorTest(res) => {
-                self.view.settings.translator_test_status = res.unwrap_or_else(|e| format!("翻译连接失败：{e}"));
-            }
-            BgJobResult::JournalRankTest(res) => {
-                self.view.settings.rank_test_status = res.unwrap_or_else(|e| format!("分区测试失败：{e}"));
-            }
-            BgJobResult::ResearchSourcesTest(res) => {
-                self.view.settings.sources_test_status = res.unwrap_or_else(|e| format!("探测失败：{e}"));
-            }
-            BgJobResult::AbstractBackfillDone(res) => match res {
-                Ok(rep) => {
-                    self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir);
-                    let suffix = if rep.rate_limited { "（遇 429 限流已暂停）" } else if rep.cancelled { "（已取消）" } else { "" };
-                    let msg = format!("摘要回填完成：扫描 {} 篇，补全 {} 篇{suffix}", rep.scanned, rep.updated);
-                    self.view.settings.research_status = msg.clone();
-                    fx.toast = Some(msg);
-                }
-                Err(e) => { self.view.settings.research_status = format!("摘要回填失败：{e}"); }
-            },
-            BgJobResult::AiModelsFetched { provider_idx, result } => self.on_ai_models_fetched(provider_idx, result, fx),
-            BgJobResult::AiProviderTested(res) => {
-                let msg = res.unwrap_or_else(|e| format!("模型测试失败：{e}"));
-                self.view.settings.ai_test_status = msg.clone();
-                fx.toast = Some(msg);
-            }
-            BgJobResult::ReaderTranslateDone { tab_id, provider_label, result } => {
-                self.apply_reader_translate_result(&tab_id, &provider_label, result, fx);
-            }
-            _ => {}
         }
     }
 }

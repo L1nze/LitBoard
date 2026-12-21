@@ -4,8 +4,8 @@ use crate::actions_library::now_millis;
 use crate::ai_provider_probe::{fetch_ai_models_real, test_ai_provider_real};
 use crate::app_settings::{AiProviderConfig, language_from_id, preset_from_theme_id};
 use crate::cred_vault::{
-    CRED_ELSEVIER, CRED_EMBED, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT,
-    cred_ai_provider_key, cred_translator_key, has_credential,
+    CRED_ELSEVIER, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT,
+    cred_ai_provider_key, cred_translator_key,
 };
 use crate::settings_bg::BgJobResult;
 use crate::settings_ops::{
@@ -19,7 +19,8 @@ use crate::settings_probes::{
 use crate::settings_projection::{project_settings_view, sync_view_to_settings};
 use crate::state::{AppState, DispatchEffects};
 use litboard_platform::ClipboardAction;
-use litboard_research::{EMBED_RECIPE, ResearchDb};
+#[path = "embedding_job.rs"]
+mod embedding_job;
 use litboard_ui::{SettingsAction, UiAppearance};
 use std::path::PathBuf;
 
@@ -29,7 +30,7 @@ impl AppState {
         self.settings_rt.endpoints = endpoints;
     }
 
-    /// 处理「集成与服务」与「偏好」分组的意图动作，其余转发给云同步分发器。
+    /// 分发集成和偏好设置动作。
     pub(crate) fn dispatch_integ_prefs_action(&mut self, action: SettingsAction, fx: &mut DispatchEffects) {
         match action {
             SettingsAction::BackfillResearchAbstracts => self.handle_backfill_abstracts(fx),
@@ -47,8 +48,8 @@ impl AppState {
             SettingsAction::FetchAiModels(i) => self.handle_fetch_ai_models(i, fx),
             SettingsAction::TestAiProvider(i) => self.handle_test_ai_provider(i, fx),
             SettingsAction::TestResearchSources => self.handle_test_research_sources(fx),
-            SettingsAction::TestEmbedding => self.handle_test_embedding(fx),
-            SettingsAction::BuildEmbeddingIndex => self.handle_build_embedding(fx),
+            SettingsAction::TestEmbedding => self.start_embedding(false, fx),
+            SettingsAction::BuildEmbeddingIndex => self.start_embedding(true, fx),
             SettingsAction::SelectThemeId(id) => self.handle_select_theme_id(id, fx),
             SettingsAction::SelectLanguageId(id) => self.handle_select_language_id(id, fx),
             SettingsAction::SetFontScale(pct) => self.handle_set_font_scale(pct, fx),
@@ -195,35 +196,6 @@ impl AppState {
         });
     }
 
-    /// 如实检查可选向量嵌入配置（未配置时明确说明，不伪报就绪）。
-    fn handle_test_embedding(&mut self, fx: &mut DispatchEffects) {
-        self.save_settings_now(fx);
-        self.refresh_embed_source_hint();
-        let has_key = has_credential(self.credentials.as_ref(), CRED_EMBED) || self.settings.embed_provider == "ollama";
-        if self.settings.embed_model.trim().is_empty() || !has_key {
-            self.view.settings.embed_status = "向量嵌入为可选功能（当前未配置模型与密钥，不影响正常使用）".into();
-            return;
-        }
-        self.view.settings.embed_status = format!("可选向量模型 [{}] 配置完整（端点：{}）", self.settings.embed_model, self.view.settings.embed_source_hint);
-    }
-
-    /// 如实报告调研库可选向量覆盖情况（未配置时不伪报扫描完成）。
-    fn handle_build_embedding(&mut self, fx: &mut DispatchEffects) {
-        self.save_settings_now(fx);
-        if self.settings.embed_model.trim().is_empty() {
-            self.view.settings.embed_status = "未配置向量模型：当前按无向量嵌入模式运行（FTS 全文检索可用）".into();
-            return;
-        }
-        let dir = self.settings_rt.config_dir.join("research");
-        match ResearchDb::open(&dir).and_then(|db| db.pending_embeddings(&self.settings.embed_model, EMBED_RECIPE, 100)) {
-            Ok(pending) => {
-                self.view.settings.embed_usage_hint = format!("待嵌入队列：{} 篇（模型 {}）", pending.len(), self.settings.embed_model);
-                self.view.settings.embed_status = "向量索引需外部嵌入端点在线执行，当前已统计待处理数量".into();
-            }
-            Err(e) => { self.view.settings.embed_status = format!("读取调研库失败：{e}"); }
-        }
-    }
-
     /// 刷新向量嵌入端点解析提示文案。
     pub(crate) fn refresh_embed_source_hint(&mut self) {
         let url = if !self.settings.embed_base_url.is_empty() {
@@ -236,7 +208,7 @@ impl AppState {
         self.view.settings.embed_source_hint = url.to_owned();
     }
 
-    /// 应用 10 套 Electron 亮/暗主题风格 ID 并落盘。
+    /// 应用固定主题或跟随系统并落盘。
     fn handle_select_theme_id(&mut self, id: String, fx: &mut DispatchEffects) {
         self.view.settings.theme_id = id.clone();
         let preset = preset_from_theme_id(&id);
@@ -253,7 +225,7 @@ impl AppState {
             UiAppearance::Light => "light".into(),
             UiAppearance::System => "system".into(),
         };
-        fx.theme_preset = Some(preset);
+        fx.theme_preset = (id != "auto").then_some(preset);
         fx.appearance = Some(self.view.appearance);
         self.save_settings_now(fx);
     }

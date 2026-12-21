@@ -1,6 +1,8 @@
 //! 工具弹窗集合：添加文献、引用生成、多格式导出、粘贴 BibTeX、检索语法速查与扩展桥。
 //! 每个弹窗均置于独立 `ui.key(...)` 作用域中，确保 Overlay ID 稳定不漂移。
 
+#[path = "service_dialogs.rs"]
+mod service_dialogs;
 use crate::dialogs::sync_dialog_flag;
 use crate::governance_dialogs::render_governance_dialogs;
 use crate::governance_extra::render_governance_extra_dialogs;
@@ -19,6 +21,8 @@ pub(crate) fn render_tool_dialogs(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
+    service_dialogs::render_update(ui, state, actions);
+    service_dialogs::render_embedding(ui, state, actions);
     render_add_dialog(ui, state, actions);
     render_cite_dialog(ui, state, palette, actions);
     render_export_dialog(ui, state, palette, actions);
@@ -127,7 +131,7 @@ fn render_cite_dialog(
     });
 }
 
-/// 渲染多格式导出弹窗（BibTeX / RIS / CSL-JSON / JSON 备份）。
+/// 渲染多格式导出弹窗。
 fn render_export_dialog(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -138,46 +142,52 @@ fn render_export_dialog(
         sync_dialog_flag(ui, "export-lib", state.export_dialog_open);
         ui.dialog("export-lib").title("导出文献数据").children(|ui| {
             ui.column().w(480).gap(10).children(|ui| {
-                ui.row().gap(6).children(|ui| {
-                    for (fmt, label) in [
-                        (ExportFormat::Bibtex, "BibTeX"),
-                        (ExportFormat::Ris, "RIS"),
-                        (ExportFormat::CslJson, "CSL-JSON"),
-                        (ExportFormat::Csv, "CSV (Excel)"),
-                        (ExportFormat::JsonBackup, "JSON 备份"),
-                    ] {
-                        let btn = if state.export_format == fmt {
-                            ui.button(label).primary().small()
-                        } else {
-                            ui.button(label).outline().small()
-                        };
-                        if btn.clicked() {
-                            state.export_format = fmt;
-                            actions.push(UiAction::SelectExportFormat(fmt));
-                        }
-                    }
-                });
+                render_export_formats(ui, state, actions);
                 ui.scroll().w_fill().h(170).p(8).rounded(8).bg(palette.surface_2).children(|ui| {
                     let preview = if state.export_preview.is_empty() { "当前筛选范围暂无可导出条目。" } else { &state.export_preview };
                     ui.text(preview).text_sm().mono();
                 });
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("导出 Word (.docx)").icon(IconName::FileText).outline().small().tooltip("导出带 ADDIN LitBoard.Citation.1 可刷新引文域的 Word 文档").clicked() {
-                        actions.push(UiAction::Integration(IntegrationAction::RequestExportWordDocx));
-                    }
-                    ui.spacer();
-                    if ui.button("关闭").ghost().small().clicked() {
-                        ui.close_dialog("export-lib");
-                        state.export_dialog_open = false;
-                    }
-                    if ui.button("复制导出结果").icon(IconName::Copy).primary().small().clicked() {
-                        actions.push(UiAction::ExecuteExport(state.export_format));
-                    }
-                });
+                render_export_buttons(ui, state, actions);
             });
         });
         if ui.dialog_dismissed("export-lib") {
             state.export_dialog_open = false;
+        }
+    });
+}
+
+/// 选择导出格式并刷新预览。
+fn render_export_formats(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+    ui.row().gap(6).children(|ui| {
+        for (fmt, label) in [
+            (ExportFormat::Bibtex, "BibTeX"), (ExportFormat::Ris, "RIS"), (ExportFormat::CslJson, "CSL-JSON"),
+            (ExportFormat::Csv, "CSV (Excel)"), (ExportFormat::JsonBackup, "JSON 备份"),
+        ] {
+            let btn = if state.export_format == fmt { ui.button(label).primary() } else { ui.button(label).outline() };
+            if btn.small().clicked() {
+                state.export_format = fmt;
+                actions.push(UiAction::SelectExportFormat(fmt));
+            }
+        }
+    });
+}
+
+/// 提供独立的保存和复制入口。
+fn render_export_buttons(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+        if ui.button("导出 Word (.docx)").icon(IconName::FileText).outline().small().clicked() {
+            actions.push(UiAction::Integration(IntegrationAction::RequestExportWordDocx));
+        }
+        ui.spacer();
+        if ui.button("关闭").ghost().small().clicked() {
+            ui.close_dialog("export-lib");
+            state.export_dialog_open = false;
+        }
+        if ui.button("复制导出结果").icon(IconName::Copy).outline().small().clicked() {
+            actions.push(UiAction::ExecuteExport(state.export_format));
+        }
+        if ui.button("保存文件").icon(IconName::Download).primary().small().clicked() {
+            actions.push(UiAction::Integration(IntegrationAction::RequestLibraryExport(state.export_format)));
         }
     });
 }

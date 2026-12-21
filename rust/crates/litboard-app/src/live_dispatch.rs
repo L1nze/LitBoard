@@ -3,23 +3,25 @@
 use crate::actions_library::now_millis;
 use crate::app_settings::save_settings_atomic;
 use crate::live_bridge::LiveBridgeManager;
-use crate::live_docx::write_refreshable_docx;
+#[path = "file_dispatch.rs"]
+mod file_dispatch;
 use crate::live_enrich::{EnrichCredentials, EnrichHttpClient, LiveEnrichService};
-use crate::live_graph::{build_workspace_citation_graph, export_citation_graph_html};
-use crate::live_update::{APP_CURRENT_VERSION, LiveUpdateService};
+use crate::live_graph::build_workspace_citation_graph;
+use crate::live_update::LiveUpdateService;
 use crate::live_word::LiveWordService;
 use crate::runner::SharedWaker;
 use crate::state::{AppState, DispatchEffects};
-use litboard_integrations::{CitationStyleKind, JournalRankProvider, WordBridgeTransport};
+use litboard_integrations::{JournalRankProvider, WordBridgeTransport};
 use litboard_net::UrlPolicy;
-use litboard_platform::{ClipboardAction, UpdateStatus, open_external_url};
+use litboard_platform::ClipboardAction;
 use litboard_types::PaperId;
-use litboard_ui::{IntegrationAction, WordStyleOption};
+use litboard_ui::IntegrationAction;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// 挂接于 `AppState` 的外部集成运行时集合。
 pub struct IntegrationRuntime {
+    pub(crate) pending_export: Option<litboard_ui::ExportFormat>,
     #[doc = "浏览器扩展回环服务管理器。"] pub bridge: LiveBridgeManager,
     #[doc = "Word 写作 COM 协议服务。"] pub word: LiveWordService,
     #[doc = "在线元数据检索、批量补全与 OA PDF 下载服务。"] pub enrich: LiveEnrichService,
@@ -29,10 +31,11 @@ pub struct IntegrationRuntime {
 }
 
 impl IntegrationRuntime {
-    /// 初始化外部集成运行时（真实库模式持久化桥接令牌，合成模式纯内存）。
+    /// 初始化外部集成运行时。
     pub fn new(config_dir: Option<&Path>, library_dir: Option<&Path>) -> Self {
         let waker: SharedWaker = Arc::new(Mutex::new(None));
         Self {
+            pending_export: None,
             bridge: LiveBridgeManager::new(config_dir, library_dir, Arc::clone(&waker)),
             word: LiveWordService::new_system(config_dir),
             enrich: LiveEnrichService::new(Arc::clone(&waker)),
@@ -83,14 +86,6 @@ impl AppState {
     /// 覆盖 OA PDF 下载 URL 策略（默认公网 HTTPS；仅集成测试可允许 `127.0.0.1`）。
     pub fn set_oa_url_policy(&mut self, policy: UrlPolicy) { self.integrations.enrich.set_oa_url_policy(policy); }
 
-    /// 启动非阻塞 GitHub Releases 在线更新检查。
-    pub(crate) fn start_live_update_check(&mut self, fx: &mut DispatchEffects) {
-        self.update_status = UpdateStatus::Checking;
-        self.view.update_status_text = "正在检查更新…".into();
-        self.integrations.updater.start_check(APP_CURRENT_VERSION);
-        fx.toast = Some("正在后台检查 GitHub 最新版本…".into());
-    }
-
     /// 同步最新工作区快照与集成子视图到 `UiViewState` 与桥接只读缓存。
     pub(crate) fn sync_integrations_projection(&mut self) {
         let ws = self.workspace_ref();
@@ -112,7 +107,7 @@ impl AppState {
         }
     }
 
-    /// 分发全部 `IntegrationAction` 外部集成意图动作。
+    /// 分发外部集成动作。
     pub(crate) fn dispatch_integration(&mut self, action: IntegrationAction, fx: &mut DispatchEffects) {
         match action {
             IntegrationAction::ToggleBridgeEnabled(en) => self.handle_bridge_toggle(en, fx),
@@ -131,6 +126,16 @@ impl AppState {
             IntegrationAction::WordInsertBibliography => self.handle_word_op(WordOp::Bibliography, fx),
             IntegrationAction::WordUnlinkCopy => self.handle_word_op(WordOp::Unlink, fx),
             IntegrationAction::WordConvertZotero => self.handle_word_op(WordOp::ConvertZotero, fx),
+            other => self.dispatch_online_or_export(other, fx),
+        }
+    }
+
+    /// 分发在线检索、升级和导出动作。
+    fn dispatch_online_or_export(&mut self, action: IntegrationAction, fx: &mut DispatchEffects) {
+        match action {
+            IntegrationAction::RequestLibraryExport(fmt) => self.request_library_export(fmt, fx),
+            IntegrationAction::ExportLibraryTo(fmt, path) => self.export_library_to(fmt, &path, fx),
+            IntegrationAction::DownloadUpdate => self.start_update_download(fx),
             IntegrationAction::LookupAddPaperOnline(q) => self.handle_online_lookup(q, fx),
             IntegrationAction::StartBatchEnrich => self.handle_start_batch_enrich(fx),
             IntegrationAction::CancelBatchEnrich => self.handle_cancel_batch_enrich(fx),
@@ -144,6 +149,7 @@ impl AppState {
             IntegrationAction::ExportWordDocxTo(path) => self.handle_export_word_docx(&path, fx),
             IntegrationAction::FetchPaperOaPdf(pid) => self.handle_fetch_oa_pdf(&pid, fx),
             IntegrationAction::OpenUpdateReleaseUrl => self.handle_open_release_url(fx),
+            _ => unreachable!("Word 及扩展桥动作已分发"),
         }
     }
 
@@ -275,33 +281,10 @@ impl AppState {
         fx.toast = Some("正在后台检索并下载开放获取 PDF…".into());
     }
 
-    /// 导出带可刷新引文域的 `.docx` 文档。
-    fn handle_export_word_docx(&mut self, path: &str, fx: &mut DispatchEffects) {
-        let style = match self.view.integrations.word.style { WordStyleOption::Gbt7714 | WordStyleOption::Ieee => CitationStyleKind::Numeric, _ => CitationStyleKind::AuthorYear };
-        match write_refreshable_docx(Path::new(path), self.workspace_ref(), style) {
-            Ok(n) => fx.toast = Some(format!("已导出 Word（含 {n} 篇可刷新引文域）：{path}")),
-            Err(e) => fx.toast = Some(format!("导出 Word 失败：{e}")),
-        }
-    }
-
-    /// 打开或复制 GitHub Release 更新下载链接。
-    fn handle_open_release_url(&mut self, fx: &mut DispatchEffects) {
-        let Some(url) = self.view.integrations.update_release_url.clone() else { return };
-        if open_external_url(&url).is_ok() { fx.toast = Some(format!("已在浏览器打开下载页：{url}")); } else { self.copy_text_effect("update:copy-url", url, fx); }
-    }
-
     /// 重建引文网络图投影。
     fn rebuild_citation_graph(&mut self, depth: usize, max_nodes: usize) {
         let sel = self.view.selected_paper().map(|p| p.id.as_str().to_owned());
         self.view.integrations.graph = build_workspace_citation_graph(self.workspace_ref(), sel.as_deref(), self.integrations.library_dir.as_deref(), depth, max_nodes);
-    }
-
-    /// 导出引文网络离线 HTML 文件。
-    fn handle_export_graph_html(&mut self, path: &str, fx: &mut DispatchEffects) {
-        match std::fs::write(path, export_citation_graph_html(&self.view.integrations.graph)) {
-            Ok(()) => { let m = format!("已导出离线引文网络 HTML：{path}"); self.view.integrations.graph.status_text = m.clone(); fx.toast = Some(m); }
-            Err(e) => fx.toast = Some(format!("导出 HTML 失败：{e}")),
-        }
     }
 
     /// 组装当前在线补全凭据。
