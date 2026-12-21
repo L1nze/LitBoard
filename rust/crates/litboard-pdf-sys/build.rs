@@ -21,9 +21,14 @@ fn main() {
     }
 }
 
-/// 从 `OUT_DIR` 向上回溯定位 Cargo 的 `target/<profile>` 目录。
+/// 从 `OUT_DIR` 向上定位包含 `build` 子目录的 `target/<profile>` 目录（兼容新旧 Cargo build-dir 布局）。
 fn resolve_profile_dir() -> Option<PathBuf> {
     let out = PathBuf::from(env::var("OUT_DIR").ok()?);
+    for anc in out.ancestors() {
+        if anc.file_name().is_some_and(|n| n == "build") {
+            return anc.parent().map(Path::to_path_buf);
+        }
+    }
     out.ancestors().nth(3).map(Path::to_path_buf)
 }
 
