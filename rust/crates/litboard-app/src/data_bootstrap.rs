@@ -1,5 +1,9 @@
 //! 启动数据目录发现、Electron `data-paths.json` 读写与首次 `.pre-rust.bak` 备份。
 
+#[path = "bootstrap_recovery.rs"]
+mod recovery;
+pub use recovery::{import_legacy_library, open_bootstrapped_library, recover_corrupt_library};
+
 use crate::cred_vault::atomic_write_bytes;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
@@ -89,7 +93,7 @@ pub fn resolve_startup_data_paths(default_dir: &Path) -> StartupDataPaths {
     }
 }
 
-/// 原子更新 `<bootstrap_dir>/data-paths.json` 并保留未知字段。
+/// 保存定位文件并原样保留未知字段。
 pub fn write_locator_file(
     bootstrap_dir: &Path,
     config_dir: &Path,
@@ -98,7 +102,7 @@ pub fn write_locator_file(
     backup_keep: usize,
 ) -> Result<(), String> {
     let locator = bootstrap_dir.join(LOCATOR_FILE);
-    let mut obj = read_locator_object(&locator);
+    let mut obj = read_locator_object(&locator)?;
     obj.insert("version".into(), Value::from(1));
     obj.insert("configDir".into(), Value::from(config_dir.to_string_lossy().into_owned()));
     obj.insert("libraryDir".into(), Value::from(library_dir.to_string_lossy().into_owned()));
@@ -110,7 +114,7 @@ pub fn write_locator_file(
     atomic_write_bytes(&locator, &bytes)
 }
 
-/// 首次 Rust 写入前为既有 `litboard.sqlite` 生成一次性安全快照。
+/// 首次启动前生成一致的安全副本。
 pub fn ensure_pre_rust_backup(library_dir: &Path) -> Result<Option<PathBuf>, String> {
     let db_path = library_dir.join("litboard.sqlite");
     let bak_path = library_dir.join("litboard.sqlite.pre-rust.bak");
@@ -119,9 +123,9 @@ pub fn ensure_pre_rust_backup(library_dir: &Path) -> Result<Option<PathBuf>, Str
     }
     let tmp_path = library_dir.join(format!(".litboard.pre-rust.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
-    if vacuum_readonly_into(&db_path, &tmp_path).is_err() {
+    if let Err(err) = vacuum_readonly_into(&db_path, &tmp_path) {
         let _ = fs::remove_file(&tmp_path);
-        fs::copy(&db_path, &tmp_path).map_err(|e| format!("copy pre-rust backup failed: {e}"))?;
+        return Err(format!("创建首次安全副本失败：{err}"));
     }
     if let Err(err) = fs::rename(&tmp_path, &bak_path) {
         let _ = fs::remove_file(&tmp_path);
@@ -147,13 +151,11 @@ fn read_raw_locator(default_dir: &Path) -> RawLocator {
         .unwrap_or_default()
 }
 
-/// 读取现有定位 JSON 对象以保留 Electron 附加字段。
-fn read_locator_object(path: &Path) -> Map<String, Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+/// 定位文件损坏时禁止覆盖。
+fn read_locator_object(path: &Path) -> Result<Map<String, Value>, String> {
+    if !path.try_exists().map_err(|e| e.to_string())? { return Ok(Map::new()); }
+    let bytes = fs::read(path).map_err(|e| format!("读取定位文件失败：{e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("定位文件损坏：{e}"))
 }
 
 /// 校验非空字符串为绝对路径并展开 Windows 环境变量。

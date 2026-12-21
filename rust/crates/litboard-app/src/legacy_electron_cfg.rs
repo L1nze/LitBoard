@@ -14,16 +14,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-/// 当 `settings.json` 不存在时，单向迁移 Electron 配置与凭据。
+/// 仅在凭据全部写入后标记迁移成功。
 pub fn migrate_electron_config_if_needed(
     config_dir: &Path,
     library_dir: &Path,
     bootstrap_dir: Option<&Path>,
     credentials: &dyn CredentialStore,
 ) -> Result<bool, String> {
-    if config_dir.join("settings.json").exists() {
-        return Ok(false);
-    }
+    let pending = config_dir.join(".credentials-migration-pending");
+    let configured = config_dir.join("settings.json").is_file();
+    if configured && !pending.exists() { return Ok(false); }
     let integ = load_integrations_json(config_dir);
     let locator_root = bootstrap_dir.filter(|d| d.join(LOCATOR_FILE).is_file())
         .or_else(|| config_dir.join(LOCATOR_FILE).is_file().then_some(config_dir));
@@ -32,11 +32,30 @@ pub fn migrate_electron_config_if_needed(
         return Ok(false);
     }
     let (cfg, encrypted) = build_migrated_settings(config_dir, library_dir, locator_root, integ.as_ref(), &db_prefs);
-    for (slot, secret) in decrypt_electron_secrets(&encrypted, config_dir, bootstrap_dir) {
-        if !secret.is_empty() { let _ = credentials.set(&slot, &secret); }
+    if !encrypted.is_empty() {
+        fs::write(&pending, []).map_err(|e| e.to_string())?;
+        migrate_secrets(credentials, &encrypted, config_dir, bootstrap_dir)?;
     }
-    save_settings_atomic(config_dir, &cfg)?;
+    if !configured { save_settings_atomic(config_dir, &cfg)?; }
+    if pending.exists() { fs::remove_file(pending).map_err(|e| e.to_string())?; }
     Ok(true)
+}
+
+/// 解封或保存失败时保留待重试标记。
+fn migrate_secrets(credentials: &dyn CredentialStore, encrypted: &BTreeMap<String, String>,
+    config: &Path, bootstrap: Option<&Path>) -> Result<(), String> {
+    let secrets = decrypt_electron_secrets(encrypted, config, bootstrap);
+    #[cfg(windows)]
+    for (slot, raw) in encrypted {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if STANDARD.decode(raw).is_ok() && !secrets.contains_key(slot) {
+            return Err(format!("解封凭据失败：{slot}，下次启动将重试"));
+        }
+    }
+    for (slot, secret) in secrets {
+        if !secret.is_empty() { credentials.set(&slot, &secret).map_err(|e| format!("迁移凭据失败：{e}"))?; }
+    }
+    Ok(())
 }
 
 /// 合并定位文件、`integrations.json` 与库表偏好为设置与密文表。

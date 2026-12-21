@@ -1,4 +1,4 @@
-//! 内容寻址快照备份、校验与恢复（对齐 `electron/backup.js` manifest v2 与 v1 读取兼容）。
+//! 内容寻址快照、严格清单加载与安全回收。
 
 use crate::backup_io::{gunzip_file, gzip_file, store_content_object};
 use litboard_db::{LibraryDb, quick_check_healthy};
@@ -8,12 +8,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use crate::backup_io::sha256_file;
+#[path = "manifest_time.rs"]
+mod manifest_time;
+#[path = "archive.rs"]
+mod archive;
+#[path = "restore.rs"]
+mod restore;
 
-const MANIFEST_VERSION: u32 = 2;
+pub use crate::backup_io::sha256_file;
+pub use restore::{install_database, restore_snapshot, verify_snapshot};
+
 const DB_GZ_NAME: &str = "library.sqlite.gz";
 
-/// 快照清单中记录的数据库摘要。
+/// 快照中的数据库摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotDbMeta {
@@ -21,33 +28,49 @@ pub struct SnapshotDbMeta {
     pub file: String,
     /// 压缩文件字节数。
     pub size: u64,
-    /// 压缩文件 SHA-256。
+    /// 压缩文件摘要。
     pub sha256: String,
-    /// 解压后 SQLite 字节数。
+    /// 原库字节数。
     pub db_size: u64,
-    /// 解压后 SQLite SHA-256。
+    /// 原库摘要。
+    #[serde(default)]
     pub db_sha256: String,
 }
 
-/// 快照清单中的单条受管资产记录。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 快照中的单个文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotAssetEntry {
-    /// 所属文献 ID。
+    /// 所属文献。
     pub paper_id: String,
-    /// 资产项 ID。
+    /// 资产标识。
     pub item_id: String,
-    /// 资产文件名。
+    /// 原始文件名。
     pub name: String,
-    /// SHA-256 哈希。
+    /// 内容摘要。
     pub hash: String,
-    /// 文件字节数。
+    /// 文件长度。
     pub size: u64,
-    /// 对象仓相对路径（`objects/<hh>/<sha256>`）。
+    /// 归档路径，不作为对象仓读取地址。
     pub archive_path: String,
+    /// 资产所属实体类型。
+    #[serde(default)]
+    pub kind: String,
+    /// 具体附件类型。
+    #[serde(default)]
+    pub sub_kind: String,
+    /// 网页快照目录内的相对文件名。
+    #[serde(default)]
+    pub rel_path: String,
+    /// 所属笔记。
+    #[serde(default)]
+    pub note_id: String,
+    /// 笔记图片下标。
+    #[serde(default)]
+    pub asset_index: Option<usize>,
 }
 
-/// 快照清单 `manifest.json`（兼容 v1/v2）。
+/// 可兼容两代备份的清单。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotManifest {
@@ -55,255 +78,102 @@ pub struct SnapshotManifest {
     pub version: u32,
     /// 快照唯一标识。
     pub snapshot_id: String,
-    /// 创建时间戳（毫秒）。
+    /// 创建时间，序列化统一使用毫秒。
+    #[serde(deserialize_with = "manifest_time::deserialize")]
     pub created_at: i64,
     /// 数据库摘要。
     pub database: SnapshotDbMeta,
-    /// 引用的资产清单。
-    #[serde(default)]
+    /// 引用清单，缺失时禁止回收。
     pub assets: Vec<SnapshotAssetEntry>,
 }
 
-/// 生成同毫秒内不碰撞的唯一快照 ID。
-fn unique_snapshot_id(snap_dir: &Path, stamp: i64) -> String {
-    let base = format!("snap-{stamp}");
-    if !snap_dir.join(&base).exists() && !snap_dir.join(format!(".staging-{base}")).exists() {
-        return base;
+/// 统一转换读写错误。
+fn error(e: impl ToString) -> String { e.to_string() }
+
+/// 拒绝含路径分隔符和特殊目录名的标识。
+fn component(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.ends_with(['.', ' ']) || id.contains(['/', '\\', ':', '\0']) || id.contains("..") {
+        return Err(format!("无效的快照路径：{id}"));
     }
-    let mut seq = 1usize;
-    loop {
-        let candidate = format!("{base}-{seq:03}");
-        if !snap_dir.join(&candidate).exists() && !snap_dir.join(format!(".staging-{candidate}")).exists() {
-            return candidate;
-        }
-        seq += 1;
-    }
+    Ok(())
 }
 
-/// 创建完整快照（staging 临时目录校验 → 原子改名发布 → 按 `keep_limit` 轮换与对象回收）。
-pub fn create_snapshot(
-    db: &LibraryDb,
-    backup_root: &Path,
-    keep_limit: usize,
-) -> Result<SnapshotManifest, String> {
-    db.checkpoint_wal().map_err(|e| e.to_string())?;
-    let keep = keep_limit.clamp(1, 30);
-    let snap_dir = backup_root.join("snapshots");
-    let obj_root = backup_root.join("objects");
-    fs::create_dir_all(&snap_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&obj_root).map_err(|e| e.to_string())?;
-
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let snap_id = unique_snapshot_id(&snap_dir, stamp);
-    let staging = snap_dir.join(format!(".staging-{snap_id}"));
-    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-
-    let manifest = match build_staging_snapshot(db, &staging, &obj_root, &snap_id, stamp) {
-        Ok(m) => m,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(err);
-        }
-    };
-    let final_dir = snap_dir.join(&snap_id);
-    fs::rename(&staging, &final_dir).map_err(|e| e.to_string())?;
-    prune_snapshots(backup_root, keep)?;
-    Ok(manifest)
+/// 校验对象哈希，禁止用任意路径读取文件。
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-/// 在临时 staging 目录内压缩数据库、归档资产并写入 manifest。
-fn build_staging_snapshot(
-    db: &LibraryDb,
-    staging: &Path,
-    obj_root: &Path,
-    snap_id: &str,
-    created_at: i64,
-) -> Result<SnapshotManifest, String> {
-    let (db_sha256, db_size) = sha256_file(db.path())?;
-    let gz_path = staging.join(DB_GZ_NAME);
-    gzip_file(db.path(), &gz_path)?;
-    let (sha256, size) = sha256_file(&gz_path)?;
-    let ws = db.load_state().map_err(|e| e.to_string())?;
-    let mut assets = Vec::new();
-    for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()) {
-        for att in &p.attachments {
-            if att.path.is_empty() || !Path::new(&att.path).is_file() {
-                continue;
-            }
-            let (hash, fsize) = sha256_file(Path::new(&att.path))?;
-            let rel = format!("objects/{}/{hash}", &hash[..2]);
-            store_content_object(Path::new(&att.path), &obj_root.join(&hash[..2]).join(&hash))?;
-            assets.push(SnapshotAssetEntry {
-                paper_id: p.id.as_str().to_owned(), item_id: att.id.as_str().to_owned(),
-                name: att.file_name.clone(), hash, size: fsize, archive_path: rel,
-            });
-        }
+/// 对象仓按内容寻址，与清单归档路径无关。
+fn object(root: &Path, hash: &str) -> PathBuf { root.join("objects").join(&hash[..2]).join(hash) }
+
+/// 读取并验证一份清单，错误带完整路径。
+fn load_manifest(dir: &Path, id: &str) -> Result<SnapshotManifest, String> {
+    component(id)?;
+    let file = dir.join("manifest.json");
+    let failure = |reason: String| format!("读取 {} 失败：{reason}，已停止快照清理", file.display());
+    let raw = fs::read(&file).map_err(|e| failure(error(e)))?;
+    let m: SnapshotManifest = serde_json::from_slice(&raw).map_err(|e| failure(error(e)))?;
+    if !matches!(m.version, 1 | 2) || m.snapshot_id != id || m.database.file != DB_GZ_NAME
+        || !valid_digest(&m.database.sha256) || !(valid_digest(&m.database.db_sha256)
+            || (m.version == 1 && m.database.db_sha256.is_empty()))
+        || m.assets.iter().any(|a| !valid_digest(&a.hash)) {
+        return Err(failure("版本、标识或摘要无效".into()));
     }
-    let manifest = SnapshotManifest {
-        version: MANIFEST_VERSION, snapshot_id: snap_id.to_owned(), created_at,
-        database: SnapshotDbMeta { file: DB_GZ_NAME.into(), size, sha256, db_size, db_sha256 },
-        assets,
-    };
-    let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    fs::write(staging.join("manifest.json"), text).map_err(|e| e.to_string())?;
-    Ok(manifest)
+    Ok(m)
 }
 
-/// 仅读 manifest 列出已有快照（按时间与快照 ID 稳定降序，避免同毫秒乱序）。
-pub fn list_snapshots(backup_root: &Path) -> Result<Vec<SnapshotManifest>, String> {
-    let snap_dir = backup_root.join("snapshots");
-    if !snap_dir.exists() {
-        return Ok(Vec::new());
-    }
+/// 任一清单不完整时拒绝返回部分列表。
+pub fn list_snapshots(root: &Path) -> Result<Vec<SnapshotManifest>, String> {
+    let dir = root.join("snapshots");
+    if !dir.try_exists().map_err(error)? { return Ok(Vec::new()); }
     let mut list = Vec::new();
-    for entry in fs::read_dir(&snap_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".staging-") || !entry.path().is_dir() {
-            continue;
-        }
-        let manifest_path = entry.path().join("manifest.json");
-        if let Ok(text) = fs::read_to_string(&manifest_path)
-            && let Ok(m) = serde_json::from_str::<SnapshotManifest>(&text)
-        {
-            list.push(m);
-        }
+    for entry in fs::read_dir(dir).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let kind = entry.file_type().map_err(error)?;
+        if kind.is_symlink() { return Err("备份目录含链接，已停止快照清理".into()); }
+        if !kind.is_dir() { continue; }
+        let name = entry.file_name().into_string().map_err(|_| "快照目录编码无效")?;
+        list.push(load_manifest(&entry.path(), &name)?);
     }
     list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.snapshot_id.cmp(&a.snapshot_id)));
     Ok(list)
 }
 
-/// 校验快照 ID 为单段安全文件名，防路径穿越。
-fn validate_snapshot_id(snapshot_id: &str) -> Result<(), String> {
-    if snapshot_id.is_empty()
-        || snapshot_id.contains('/')
-        || snapshot_id.contains('\\')
-        || snapshot_id.contains("..")
-    {
-        return Err(format!("invalid snapshot id: {snapshot_id}"));
-    }
-    Ok(())
-}
-
-/// 深度校验指定快照的压缩包、解压后 SQLite 完整性及全部引用资产哈希。
-pub fn verify_snapshot(backup_root: &Path, snapshot_id: &str) -> Result<SnapshotManifest, String> {
-    validate_snapshot_id(snapshot_id)?;
-    let dir = backup_root.join("snapshots").join(snapshot_id);
-    let manifest: SnapshotManifest = serde_json::from_str(
-        &fs::read_to_string(dir.join("manifest.json")).map_err(|e| e.to_string())?,
-    ).map_err(|e| e.to_string())?;
-    let gz_path = dir.join(&manifest.database.file);
-    let (gz_hash, _) = sha256_file(&gz_path)?;
-    if gz_hash != manifest.database.sha256 {
-        return Err("snapshot gzip sha256 mismatch".into());
-    }
-    let probe_db = dir.join(".verify-probe.sqlite");
-    gunzip_file(&gz_path, &probe_db)?;
-    let (raw_hash, _) = sha256_file(&probe_db)?;
-    let healthy = quick_check_healthy(&probe_db);
-    let _ = fs::remove_file(&probe_db);
-    if raw_hash != manifest.database.db_sha256 || !healthy {
-        return Err("snapshot sqlite integrity check failed".into());
-    }
-    for asset in &manifest.assets {
-        let obj = backup_root.join(&asset.archive_path);
-        let (h, _) = sha256_file(&obj)?;
-        if h != asset.hash {
-            return Err(format!("snapshot asset hash mismatch: {}", asset.name));
-        }
-    }
+/// 串行创建快照并在完整预检后回收对象。
+pub fn create_snapshot(db: &LibraryDb, root: &Path, keep_limit: usize) -> Result<SnapshotManifest, String> {
+    let dir = root.join("snapshots");
+    fs::create_dir_all(&dir).map_err(error)?;
+    let lock = fs::File::options().write(true).create(true).truncate(false).open(root.join(".backup.lock")).map_err(error)?;
+    lock.try_lock().map_err(|e| format!("备份正在运行：{e}"))?;
+    list_snapshots(root)?;
+    fs::create_dir_all(root.join("objects")).map_err(error)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(error)?;
+    let id = format!("snap-{}", stamp.as_nanos());
+    let tmp = root.join(format!(".staging-{id}"));
+    fs::create_dir(&tmp).map_err(error)?;
+    let result = archive::build(db, root, &tmp, &id, stamp.as_millis() as i64)
+        .and_then(|m| fs::rename(&tmp, dir.join(&id)).map(|_| m).map_err(error));
+    if result.is_err() { let _ = fs::remove_dir_all(&tmp); }
+    let manifest = result?;
+    prune_snapshots(root, keep_limit.clamp(1, 100))?;
     Ok(manifest)
 }
 
-/// 为 `.corrupt-*` 归档生成不碰撞的时间戳标记，避免同毫秒恢复冲突。
-fn unique_corrupt_tag(target_library_dir: &Path) -> String {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let mut seq = 0usize;
-    loop {
-        let tag = if seq == 0 { stamp.to_string() } else { format!("{stamp}-{seq}") };
-        let collision = ["", "-wal", "-shm"]
-            .iter()
-            .any(|s| target_library_dir.join(format!("litboard.sqlite.corrupt-{tag}{s}")).exists());
-        if !collision {
-            return tag;
-        }
-        seq += 1;
+/// 清理前读取全部清单，删除后重新确认引用。
+fn prune_snapshots(root: &Path, keep: usize) -> Result<(), String> {
+    let snapshots = list_snapshots(root)?;
+    for stale in snapshots.iter().skip(keep) {
+        fs::remove_dir_all(root.join("snapshots").join(&stale.snapshot_id)).map_err(error)?;
     }
-}
-
-/// 恢复指定快照：深度校验 → 临时解压核验 → 原库及 WAL/SHM 改名 `*.corrupt-*` → 原子切换与资产还原。
-pub fn restore_snapshot(
-    backup_root: &Path,
-    snapshot_id: &str,
-    target_library_dir: &Path,
-    target_config_dir: &Path,
-) -> Result<PathBuf, String> {
-    let manifest = verify_snapshot(backup_root, snapshot_id)?;
-    fs::create_dir_all(target_library_dir).map_err(|e| e.to_string())?;
-    let db_file = target_library_dir.join("litboard.sqlite");
-    let gz_path = backup_root.join("snapshots").join(snapshot_id).join(&manifest.database.file);
-    let tmp_db = target_library_dir.join(".restore-tmp.sqlite");
-    gunzip_file(&gz_path, &tmp_db)?;
-    if !quick_check_healthy(&tmp_db) {
-        let _ = fs::remove_file(&tmp_db);
-        return Err("restored sqlite failed quick_check".into());
-    }
-    let tag = unique_corrupt_tag(target_library_dir);
-    for suffix in ["", "-wal", "-shm"] {
-        let existing = target_library_dir.join(format!("litboard.sqlite{suffix}"));
-        if existing.exists() {
-            let preserved = target_library_dir.join(format!("litboard.sqlite.corrupt-{tag}{suffix}"));
-            fs::rename(&existing, &preserved).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::rename(&tmp_db, &db_file).map_err(|e| e.to_string())?;
-    restore_manifest_assets(backup_root, snapshot_id, &manifest.assets, target_config_dir)?;
-    Ok(db_file)
-}
-
-/// 还原快照资产到 `restored-assets/<snapshot_id>/`（同名异哈希自动带 `item_id` 防覆盖）。
-fn restore_manifest_assets(
-    backup_root: &Path,
-    snapshot_id: &str,
-    assets: &[SnapshotAssetEntry],
-    target_config_dir: &Path,
-) -> Result<(), String> {
-    if assets.is_empty() {
-        return Ok(());
-    }
-    let restored_dir = target_config_dir.join("restored-assets").join(snapshot_id);
-    fs::create_dir_all(&restored_dir).map_err(|e| e.to_string())?;
-    for asset in assets {
-        let safe_name = Path::new(&asset.name)
-            .file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("asset.bin");
-        let src = backup_root.join(&asset.archive_path);
-        let mut dst = restored_dir.join(safe_name);
-        if dst.exists() && sha256_file(&dst).map(|(h, _)| h != asset.hash).unwrap_or(true) {
-            dst = restored_dir.join(format!("{}-{safe_name}", asset.item_id));
-        }
-        fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// 按保留份数上限清理旧快照并回收不再被引用的对象仓文件。
-fn prune_snapshots(backup_root: &Path, keep: usize) -> Result<(), String> {
-    let list = list_snapshots(backup_root)?;
-    for stale in list.iter().skip(keep) {
-        let _ = fs::remove_dir_all(backup_root.join("snapshots").join(&stale.snapshot_id));
-    }
-    let live_hashes: HashSet<String> = list.iter().take(keep)
-        .flat_map(|m| m.assets.iter().map(|a| a.hash.clone())).collect();
-    let obj_root = backup_root.join("objects");
-    if let Ok(buckets) = fs::read_dir(&obj_root) {
-        for b in buckets.flatten() {
-            if let Ok(files) = fs::read_dir(b.path()) {
-                for f in files.flatten() {
-                    let name = f.file_name().to_string_lossy().into_owned();
-                    if !live_hashes.contains(&name) {
-                        let _ = fs::remove_file(f.path());
-                    }
-                }
+    let live: HashSet<_> = list_snapshots(root)?.into_iter().flat_map(|m| m.assets).map(|a| a.hash).collect();
+    for bucket in fs::read_dir(root.join("objects")).map_err(error)? {
+        let bucket = bucket.map_err(error)?;
+        if !bucket.file_type().map_err(error)?.is_dir() { continue; }
+        for entry in fs::read_dir(bucket.path()).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if valid_digest(&name) && !live.contains(&name) && entry.file_type().map_err(error)?.is_file() {
+                fs::remove_file(entry.path()).map_err(error)?;
             }
         }
     }

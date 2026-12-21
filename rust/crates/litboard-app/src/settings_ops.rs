@@ -4,8 +4,6 @@ pub use crate::settings_ops_extra::{
     export_bibtex_to_path_op, generate_mcp_config_json, open_folder_in_explorer,
     register_library_to_research_op, research_stats_op,
 };
-
-use litboard_assets::move_managed_dirs;
 use litboard_integrations::{merge_zotero_into_workspace, read_zotero_sqlite};
 use litboard_library::WorkspaceService;
 use litboard_model::{FolderSnapshot, PaperSnapshot, WorkspaceSnapshot};
@@ -13,11 +11,9 @@ use litboard_reader_core::ReaderDocument;
 use litboard_reader_epub::EpubDocument;
 use litboard_reader_pdf::PdfDocument;
 use litboard_search::{FulltextEntry, FulltextStore};
-use litboard_ui::BackupEntryView;
-use litboard_ui::settings_state::ZoteroPreviewView;
+use litboard_ui::{BackupEntryView, settings_state::ZoteroPreviewView};
 use rusqlite::{Connection, OpenFlags};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::{fs, path::{Component, Path, PathBuf}};
 
 /// 归一化路径并检测两目录是否相同或互相嵌套（Windows 忽略大小写）。
 pub fn paths_are_nested(a: &Path, b: &Path) -> bool {
@@ -64,21 +60,35 @@ pub fn validate_backup_dir(backup_dir: &Path, config_dir: &Path, library_dir: &P
     Ok(())
 }
 
-/// 校验本地配置/文献库目录搬移合法性并执行受管目录迁移。
-pub fn validate_and_move_data_dirs(
-    cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path, svc: Option<&mut WorkspaceService>,
-) -> Result<String, String> {
-    if next_cfg.as_os_str().is_empty() || next_lib.as_os_str().is_empty() { return Err("配置目录与文献库目录均不能为空".into()); }
-    if next_cfg != cur_cfg && paths_are_nested(next_cfg, cur_cfg) { return Err("新配置目录不能与当前配置目录互相嵌套".into()); }
-    if next_lib != cur_lib && paths_are_nested(next_lib, cur_lib) { return Err("新文献库目录不能与当前文献库目录互相嵌套".into()); }
-    ensure_target_dir_empty_or_same(cur_cfg, next_cfg)?;
-    ensure_target_dir_empty_or_same(cur_lib, next_lib)?;
-    if let Some(library) = svc {
-        let rebased = if next_cfg != cur_cfg { library.move_config_dir(next_cfg)? } else { 0 };
-        return Ok(format!("目录校验通过并完成搬移（重写受管路径 {rebased} 处）"));
+/// 校验并切换数据库与受管资产。
+pub fn validate_and_move_data_dirs(cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path,
+    svc: Option<&mut WorkspaceService>) -> Result<String, String> {
+    move_data_dirs_with(cur_cfg, cur_lib, next_cfg, next_lib, svc, || Ok(()))
+}
+
+/// 仅在目标验证成功后调用定位文件写入器。
+pub(crate) fn move_data_dirs_with(
+    cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path,
+    svc: Option<&mut WorkspaceService>, publish: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
+    for (old, new) in [(cur_cfg, next_cfg), (cur_lib, next_lib)] {
+        if !new.is_absolute() { return Err("请选择配置目录和文献库的绝对路径".into()); }
+        if old == new { continue; }
+        if paths_are_nested(new, cur_cfg) || paths_are_nested(new, cur_lib) { return Err("目录不可与原目录互相嵌套".into()); }
+        ensure_target_dir_empty_or_same(old, new)?;
     }
-    let moved = if next_cfg != cur_cfg { move_managed_dirs(cur_cfg, next_cfg)?.len() } else { 0 };
-    Ok(format!("目录校验通过（搬移受管子目录 {moved} 个）"))
+    if next_cfg != next_lib && next_cfg != cur_cfg && next_lib != cur_lib && paths_are_nested(next_cfg, next_lib) { return Err("目标目录不可互相嵌套".into()); }
+    let mut opened;
+    let service = if let Some(service) = svc { service } else {
+        if !cur_lib.join("litboard.sqlite").try_exists().map_err(|e| e.to_string())? {
+            if cur_lib != next_lib { return Err("当前文献库不存在".into()); }
+            let count = WorkspaceService::move_unbound_config(cur_cfg, next_cfg, cur_lib)?;
+            return Ok(format!("已迁移受管子目录 {count} 个"));
+        }
+        opened = WorkspaceService::open(cur_cfg, cur_lib).map_err(|e| e.to_string())?;
+        &mut opened
+    };
+    let rebased = service.move_data_dirs_with(next_cfg, next_lib, publish)?;
+    Ok(format!("目录校验通过并完成搬移（重写受管路径 {rebased} 处）"))
 }
 
 /// 校验目标目录为空目录或与当前目录一致。
@@ -272,7 +282,7 @@ pub fn import_zotero_with_options_op(
     Ok(format!("Zotero 导入完成：新增 {} 篇，补全 {} 篇，新建文件夹 {} 个", outcome.stats.papers_added, outcome.stats.papers_filled, folders_added))
 }
 
-/// 从 Zotero 目录读取 `zotero.sqlite` 并增量合并落盘到当前工作区（兼容一键导入）。
+/// 从本地库增量导入文献。
 pub fn import_zotero_op(
     zotero_dir: &Path, svc: Option<&mut WorkspaceService>, mem_ws: &mut WorkspaceSnapshot, now: i64,
 ) -> Result<String, String> {
@@ -280,7 +290,7 @@ pub fn import_zotero_op(
     let batch = read_zotero_sqlite(&sqlite).map_err(|e| e.to_string())?;
     if let Some(library) = svc {
         let stats = library.import_zotero(&sqlite, &batch.source_library_id, now)?;
-        library.save_incremental().map_err(|e| e.to_string())?;
+        library.save_incremental().and_then(|r| r.into_result()).map_err(|e| e.to_string())?;
         return Ok(format!("Zotero 导入完成：新增 {} 篇，补全 {} 篇", stats.added, stats.enriched));
     }
     let outcome = merge_zotero_into_workspace(mem_ws, &batch, now);

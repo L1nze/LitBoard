@@ -148,18 +148,18 @@ pub(crate) fn write_tag_color(conn: &Connection, r: &TagColorRecordSnapshot) -> 
     Ok(())
 }
 
-/// 在事务内逐集合裁决并写入全量快照的差异实体。
+/// 在事务内写入全量快照的差异。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_incremental(
-    conn: &Connection,
-    ws: &WorkspaceSnapshot,
-    base: Option<&WorkspaceSignatures>,
-    current: &WorkspaceSignatures,
-    next: &WorkspaceSignatures,
-    result_sigs: &mut WorkspaceSignatures,
-    rcpt: &mut SaveReceipt,
-    now: i64,
+    conn: &Connection, ws: &WorkspaceSnapshot, base: Option<&WorkspaceSignatures>,
+    current: &WorkspaceSignatures, next: &WorkspaceSignatures,
+    result_sigs: &mut WorkspaceSignatures, rcpt: &mut SaveReceipt, now: i64,
 ) -> Result<(), DbError> {
+    if let Some(known) = base {
+        let removed = crate::removals::missing(known, next);
+        crate::removals::apply(conn, &removed, base, rcpt)?;
+        crate::forget(result_sigs, &rcpt.removed);
+    }
     for p in &ws.papers {
         let k = p.id.as_str();
         let sig = &next.papers[k];
