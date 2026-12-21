@@ -37,6 +37,7 @@ pub mod projection;
 pub mod reader_note_export;
 mod reader_ops;
 pub mod reader_services;
+mod reader_workbench_ops;
 pub mod research_bridge;
 pub mod runner;
 pub mod screenshot;

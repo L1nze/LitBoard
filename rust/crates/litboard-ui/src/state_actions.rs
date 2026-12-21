@@ -112,6 +112,13 @@ pub enum UiAction {
     LoadDemoData,
     /// 双击或点击附件打开阅读标签页。
     OpenPaperReader(PaperId),
+    /// 打开指定文献阅读标签并直达指定 0 基页码（供全文命中页徽标点击直达）。
+    OpenPaperAtPage {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 目标 0 基页码索引。
+        page_index: usize,
+    },
     /// 按精确附件 ID 打开内置阅读器或外部默认程序。
     OpenAttachment {
         /// 文献标识。
@@ -199,6 +206,56 @@ pub enum UiAction {
         note_id: String,
         /// 新正文。
         content: String,
+    },
+    /// 保存阅读器内嵌笔记面板正文修改（持久化至 SQLite 并支持撤销）。
+    UpdateNoteContent {
+        /// 笔记标识。
+        note_id: String,
+        /// 更新后的 Markdown 正文。
+        content: String,
+    },
+    /// 删除单条文献批注（持久化至 SQLite 并支持完整撤销）。
+    DeletePaperAnnotation {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 批注标识。
+        annotation_id: String,
+    },
+    /// 行内更新单条批注评论备注。
+    UpdateAnnotationComment {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 批注标识。
+        annotation_id: String,
+        /// 评论新内容。
+        comment: String,
+    },
+    /// 为单条批注添加标签并持久化。
+    AddAnnotationTag {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 批注标识。
+        annotation_id: String,
+        /// 待新增标签名。
+        tag: String,
+    },
+    /// 移除单条批注上的指定标签并持久化。
+    RemoveAnnotationTag {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 批注标识。
+        annotation_id: String,
+        /// 待移除标签名。
+        tag: String,
+    },
+    /// 将多选批注批量追加到目标笔记（目标为空时追加首条笔记或新建笔记）。
+    BatchAnnotationsToNote {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 选中的批注 ID 列表。
+        annotation_ids: Vec<String>,
+        /// 可选目标笔记 ID。
+        target_note_id: Option<String>,
     },
     /// 确认软删除指定文献。
     ConfirmDeletePaper(PaperId),

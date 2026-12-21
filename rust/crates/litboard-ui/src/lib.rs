@@ -33,6 +33,8 @@ mod palette;
 mod paper_row;
 mod reader;
 mod reader_panel;
+mod reader_panel_notes;
+pub mod reader_sidebar;
 pub mod reader_types;
 mod right_detail_parts;
 mod right_panel;
@@ -66,12 +68,17 @@ pub use integration_state::{
     BridgeViewState, EnrichViewState, IntegrationAction, IntegrationViewState, WordDocView,
     WordStyleOption, WordViewState,
 };
+pub use reader_panel::render_reader_workbench_with_notes;
+pub use reader_sidebar::{
+    OutlineNodeView, PageThumbView, ReaderFindState, ReaderSidebarTab, render_reader_find_bar,
+    render_reader_left_sidebar,
+};
 pub use reader_types::ReaderAction;
 pub use settings_actions::{
     SettingsAction, SyncConflictItemView, SyncDialogMode, SyncDialogsState,
 };
 pub use settings_state::{AiProviderView, BackupEntryView, SettingsTab, SettingsViewState};
-pub use state::{PaperRowView, UiAction, UiViewState};
+pub use state::{PaperRowView, ReaderWorkbenchState, UiAction, UiViewState};
 pub use state_actions::FolderDropMode;
 pub use state_types::{
     AddPaperDraft, AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentGraphSummaryView,

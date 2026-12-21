@@ -6,8 +6,8 @@ use litboard_reader_core::{
     SearchOptions, TextGeometry, TextItem,
 };
 use litboard_reader_pdf::{
-    PdfDocument, build_page_search_index, merge_annotations_by_fingerprint, run_page_search,
-    select_in_rect,
+    OutlineItem, PdfDocument, build_page_search_index, merge_annotations_by_fingerprint,
+    run_page_search, select_in_rect,
 };
 
 #[test]
@@ -146,4 +146,52 @@ fn sample_five_annotations() -> Vec<ReaderAnnotation> {
         mk("a-ik", AnnotationKind::Ink, Some(vec![[72.0, 700.0], [100.0, 715.0]])),
         mk("a-sn", AnnotationKind::Snapshot, None),
     ]
+}
+
+#[test]
+fn pdf_outline_items_thumbnails_and_search_options_behave_accurately() {
+    let bytes = build_sample_pdf(
+        "P1 Outline & Find",
+        &[
+            SamplePageSpec::new(600.0, 800.0, &["Rust runtime and rusty tools", "RUST engine"]),
+            SamplePageSpec::new(600.0, 800.0, &["Rust in page two", "Another Rust hit"]),
+        ],
+        &[("1. Introduction", 0), ("2. Evaluation", 1)],
+    );
+    let doc = PdfDocument::open(&bytes).expect("open pdf");
+
+    let items = doc.outline_items();
+    assert_eq!(
+        items,
+        vec![
+            OutlineItem { title: "1. Introduction".into(), page_index: Some(0), depth: 0 },
+            OutlineItem { title: "2. Evaluation".into(), page_index: Some(1), depth: 0 },
+        ]
+    );
+    let fallback_doc = PdfDocument::open_with_backend(
+        &bytes,
+        std::sync::Arc::new(litboard_pdf_sys::BuiltinPdfBackend::new()),
+    )
+    .expect("open builtin pdf");
+    assert_eq!(fallback_doc.outline_items(), items, "pdfium and builtin backends must agree on 0-based page_index");
+
+    let thumb = doc.render_thumbnail(0, 120).expect("thumbnail");
+    assert!(thumb.width <= 122 && thumb.width >= 118, "unexpected thumb width {}", thumb.width);
+    assert!(thumb.height > thumb.width, "portrait aspect ratio preserved: {}x{}", thumb.width, thumb.height);
+    assert_eq!(thumb.rgba.len(), (thumb.width * thumb.height * 4) as usize);
+
+    let insensitive = doc.search("rust", SearchOptions { case_sensitive: false, whole_word: false, limit: 20 }).unwrap();
+    assert_eq!(insensitive.len(), 5, "all occurrences across both pages");
+
+    let case_only = doc.search("Rust", SearchOptions { case_sensitive: true, whole_word: false, limit: 20 }).unwrap();
+    assert_eq!(case_only.len(), 3, "only exact 'Rust' matches");
+
+    let whole_only = doc.search("rust", SearchOptions { case_sensitive: false, whole_word: true, limit: 20 }).unwrap();
+    assert_eq!(whole_only.len(), 4, "excludes 'rusty' when whole_word=true");
+
+    let both = doc.search("Rust", SearchOptions { case_sensitive: true, whole_word: true, limit: 2 }).unwrap();
+    assert_eq!(both.len(), 2, "limit caps returned matches");
+
+    let zero_cap = doc.search("Rust", SearchOptions { case_sensitive: false, whole_word: false, limit: 0 }).unwrap();
+    assert!(zero_cap.is_empty());
 }

@@ -81,6 +81,24 @@ impl AppState {
         fx.toast = Some(format!("已打开阅读：{}", paper.title));
     }
 
+    /// 打开指定文献阅读标签并立即跳转到指定 0 基页码（供全文命中页徽标直达）。
+    pub(crate) fn handle_open_paper_at_page(&mut self, pid: &PaperId, page_index: usize, fx: &mut DispatchEffects) {
+        self.open_paper_reader(pid, fx);
+        self.on_reader_opened(pid);
+        let tab_id = self
+            .view
+            .active_tab_id
+            .clone()
+            .filter(|id| self.view.reader_tabs.iter().any(|t| &t.id == id && &t.paper_id == pid))
+            .or_else(|| self.view.reader_tabs.iter().find(|t| &t.paper_id == pid).map(|t| t.id.clone()));
+        if let Some(tid) = tab_id {
+            self.dispatch_reader(
+                litboard_ui::ReaderAction::JumpToPage { tab_id: tid, page_1based: page_index + 1 },
+                fx,
+            );
+        }
+    }
+
     /// 关闭指定阅读标签页并在需要时切回文献库。
     pub(crate) fn close_reader_tab(&mut self, tab_id: &str) {
         self.open_docs.remove(tab_id);
