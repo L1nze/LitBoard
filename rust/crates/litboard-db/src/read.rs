@@ -7,18 +7,76 @@ use litboard_model::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-/// 只读探针执行 `PRAGMA quick_check`（带忙等待避免并发写入误判损坏）。
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const FULL_QUICK_CHECK_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// 只读健康探针：校验 SQLite 页头与文件完整性；小库全表 `quick_check`，大库免扫描海量全文页。
 pub fn quick_check_healthy(file: &Path) -> bool {
+    let Some(file_len) = sqlite_header_healthy(file) else {
+        return false;
+    };
     let Ok(probe) = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return false;
     };
     let _ = probe.busy_timeout(Duration::from_millis(5000));
-    probe
-        .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
-        .is_ok_and(|s| s == "ok")
+    if probe.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0)).is_err()
+        || probe.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).is_err()
+    {
+        return false;
+    }
+    if file_len <= FULL_QUICK_CHECK_MAX_BYTES {
+        return pragma_quick_check_ok(&probe, "PRAGMA quick_check");
+    }
+    check_core_tables_integrity(&probe)
+}
+
+/// 校验 SQLite 100 字节魔数页头、页大小对齐与页数下界，阻止截断/垃圾文件。
+fn sqlite_header_healthy(file: &Path) -> Option<u64> {
+    let mut f = File::open(file).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return Some(0);
+    }
+    if len < 100 {
+        return None;
+    }
+    let mut hdr = [0u8; 100];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[..16] != SQLITE_MAGIC {
+        return None;
+    }
+    let raw_ps = u16::from_be_bytes([hdr[16], hdr[17]]);
+    let ps = if raw_ps == 1 { 65_536u64 } else { u64::from(raw_ps) };
+    let pages = u64::from(u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]));
+    if ps < 512 || !ps.is_power_of_two() || len < ps || !len.is_multiple_of(ps) {
+        return None;
+    }
+    if pages > 0 && len < pages.saturating_mul(ps) {
+        return None;
+    }
+    Some(len)
+}
+
+/// 针对大库仅校验核心元数据表 B-Tree 完整性，跳过数十 MB `pdf_text`/`pdf_fts` 页面扫描。
+fn check_core_tables_integrity(probe: &Connection) -> bool {
+    for tbl in ["papers", "notes", "folders"] {
+        if has_table(probe, tbl).unwrap_or(false)
+            && !pragma_quick_check_ok(probe, &format!("PRAGMA quick_check({tbl})"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 执行单条 `PRAGMA quick_check` 语句并确认首行返回 `"ok"`。
+fn pragma_quick_check_ok(probe: &Connection, sql: &str) -> bool {
+    probe.query_row(sql, [], |r| r.get::<_, String>(0)).is_ok_and(|s| s == "ok")
 }
 
 /// 读取 SQLite `PRAGMA data_version`（跨连接写入时自动递增）。

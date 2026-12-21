@@ -1,8 +1,9 @@
-//! 顶层交互式 PDF / EPUB 阅读器视图投影与意图动作定义。
+//! 顶层交互式 PDF / EPUB 阅读器视图投影与意图动作定义（支持连续多页滚动、两段式缩放与悬浮划词弹层）。
 
 use crate::state_types::PaperAnnotationView;
 use cpui::Bitmap;
 use litboard_types::PaperId;
+use std::collections::BTreeMap;
 
 /// 阅读器画布鼠标交互工具模式（划词选字 / 框选识公式与图表）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,6 +67,19 @@ pub struct ReaderAnnotOverlay {
     pub rects: Vec<[f64; 4]>,
 }
 
+/// 悬浮划词批注与翻译弹层状态（严格对齐 Electron `#pdf-translation-popover`）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReaderPopoverState {
+    /// 弹层是否处于打开状态。
+    pub open: bool,
+    /// 锚定在 PDF 视口内的逻辑坐标 `[x, y]`（左上原点）。
+    pub anchor_vp: [f32; 2],
+    /// 触发该选区的 0 基页码。
+    pub page_index: usize,
+    /// 是否展开内联批注输入面板。
+    pub note_open: bool,
+}
+
 /// 顶层打开的 PDF / EPUB 交互式阅读标签页投影。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReaderTabView {
@@ -83,20 +97,38 @@ pub struct ReaderTabView {
     pub page_count: usize,
     /// 当前页 PDF 逻辑边界 `[x0, y0, x1, y1]`（点单位）。
     pub page_bounds: [f64; 4],
+    /// 全文档各页逻辑边界 `[x0, y0, x1, y1]`（供连续滚动精确占位）。
+    pub page_bounds_list: Vec<[f64; 4]>,
     /// 当前页抽取的纯文本内容。
     pub page_text: String,
-    /// 当前页光栅化后的 RGBA 位图（`None` 时回退文本视图）。
+    /// 当前页光栅化后的 RGBA 位图（与 `page_bitmaps` 当前页保持同步）。
     pub page_bitmap: Option<Bitmap>,
+    /// 连续滚动 LRU 页位图缓存（最多保留视口附近 ~8 页）。
+    pub page_bitmaps: BTreeMap<usize, Bitmap>,
+    /// 页位图 LRU 访问顺序（队尾为最近访问）。
+    pub page_bitmap_lru: Vec<usize>,
+    /// 缓存位图对应的光栅化缩放百分比（供两段式缩放检测过期位图）。
+    pub page_bitmap_zoom: u16,
     /// 双页并排模式下的右页（`page_index + 1`）位图。
     pub second_page_bitmap: Option<Bitmap>,
     /// 缺少 `pdfium.dll` 降级时的显式中文提示。
     pub pdfium_notice: Option<String>,
-    /// 缩放百分比（50–300，默认按视口动态适合宽度）。
+    /// 缩放百分比（50–300，支持 0ms 预览与 160ms 防抖高清重绘）。
     pub zoom_pct: u16,
+    /// 两段式缩放最近一次缩放时间戳（秒，`None` 表示已高清定稿）。
+    pub zoom_dirty_at: Option<f64>,
     /// 当前显示器逻辑到物理像素倍率（×100，如 150 表示 1.5x HiDPI）。
     pub render_dpr_x100: u16,
-    /// 当前阅读画布视口逻辑宽度（像素，用于计算真实适合宽度与居中留白）。
+    /// 当前阅读画布视口逻辑宽度（像素）。
     pub viewport_w_px: u16,
+    /// 当前阅读画布视口逻辑高度（像素）。
+    pub viewport_h_px: u16,
+    /// 阅读画布视口左上角窗口坐标 `[x, y]`（供悬浮划词弹层精确锚定）。
+    pub viewport_origin: [f32; 2],
+    /// 连续滚动容器当前纵向滚动偏移（逻辑像素）。
+    pub scroll_y: f32,
+    /// 待执行程序化滚页目标（点击翻页/跳转/快捷键触发后由 UI 消费）。
+    pub pending_scroll_to_page: Option<usize>,
     /// 是否已完成首次自动适合宽度（或已恢复持久化阅读缩放）。
     pub fit_width_applied: bool,
     /// 顺时针旋转角度（0 / 90 / 180 / 270）。
@@ -113,16 +145,24 @@ pub struct ReaderTabView {
     pub bitmap_mode: bool,
     /// 画布鼠标拖拽模式（划词选字 / 框选识公式）。
     pub tool_mode: ReaderToolMode,
+    /// 正在拖拽的 0 基页码。
+    pub drag_page_index: Option<usize>,
     /// 鼠标拖拽起点（归一化 `[0..1, 0..1]` 顶左坐标）。
     pub drag_anchor_norm: Option<[f32; 2]>,
     /// 鼠标拖拽当前点（归一化 `[0..1, 0..1]` 顶左坐标）。
     pub drag_current_norm: Option<[f32; 2]>,
+    /// 当前蓝选区所属 0 基页码。
+    pub selection_page_index: usize,
     /// 当前划词命中的多行 PDF 坐标选区矩形列表。
     pub selection_rects: Vec<[f64; 4]>,
     /// 文内检索在当前页命中的 PDF 坐标高亮矩形列表。
     pub search_hit_rects: Vec<[f64; 4]>,
     /// 当前页已有批注的叠加绘制几何列表。
     pub page_ann_overlays: Vec<ReaderAnnotOverlay>,
+    /// 按页索引缓存的批注叠加绘制几何（供连续滚动各可见页实时显示）。
+    pub page_ann_overlays_map: BTreeMap<usize, Vec<ReaderAnnotOverlay>>,
+    /// 悬浮划词批注与翻译弹层状态。
+    pub popover: ReaderPopoverState,
     /// 工具栏页码跳转输入框草稿。
     pub page_jump_input: String,
     /// 大纲目录标题列表。
@@ -174,11 +214,17 @@ pub struct ReaderTabView {
 pub enum ReaderAction {
     /// 同步设置中心翻译服务商、目标语种与阅读进度。
     SyncSettings { #[doc = "标签 ID。"] tab_id: String },
-    /// 跳转到指定 1 基页码并刷新位图、批注与检索叠加层。
+    /// 跳转到指定 1 基页码、按需光栅化并触发连续滚页定位。
     JumpToPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "目标 1 基页码。"] page_1based: usize },
+    /// 连续滚动跨页后轻量同步当前页元信息与进度（不触发滚页跳转）。
+    SyncCurrentPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "新当前 0 基页码。"] page_index: usize },
+    /// 按需光栅化可见区域内尚未缓存的页位图（维护 8 页 LRU 缓存）。
+    EnsurePagesRendered { #[doc = "标签 ID。"] tab_id: String, #[doc = "待渲染 0 基页码列表。"] pages: Vec<usize> },
+    /// 两段式缩放定稿：淘汰旧缩放缓存，仅按 1:1 HiDPI 重绘当前可见 1–2 页。
+    SettleZoom { #[doc = "标签 ID。"] tab_id: String, #[doc = "当前可见 0 基页码列表。"] pages: Vec<usize> },
     /// 在文档中执行检索并更新摘要与当前页高亮坐标。
     SearchInPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "检索关键词。"] query: String },
-    /// 调整缩放百分比（50–250）并重渲染页面位图。
+    /// 调整缩放百分比（50–300）并立即重渲染当前页位图（程序化/单测兼容）。
     SetZoom { #[doc = "标签 ID。"] tab_id: String, #[doc = "目标缩放百分比。"] zoom_pct: u16 },
     /// 切换「图文画面」与「纯文本选词」视图模式。
     ToggleViewMode { #[doc = "标签 ID。"] tab_id: String, #[doc = "是否图文模式。"] bitmap_mode: bool },
@@ -186,12 +232,8 @@ pub enum ReaderAction {
     RotateClockwise { #[doc = "标签 ID。"] tab_id: String },
     /// 循环切换阅读底色（保留原色 / 羊皮纸 / 夜间）。
     CyclePaperTheme { #[doc = "标签 ID。"] tab_id: String },
-    /// 同步当前阅读画布视口宽度与显示器缩放倍率，并在首次进入时自动适配宽度。
-    SyncViewport {
-        #[doc = "标签 ID。"] tab_id: String,
-        #[doc = "视口逻辑宽度（像素）。"] viewport_w_px: u16,
-        #[doc = "显示器 DPI 倍率（×100）。"] scale_x100: u16,
-    },
+    /// 同步阅读画布视口宽度与显示器缩放倍率，首次进入时自动适配宽度。
+    SyncViewport { #[doc = "标签 ID。"] tab_id: String, #[doc = "视口逻辑宽度。"] viewport_w_px: u16, #[doc = "DPI 倍率×100。"] scale_x100: u16 },
     /// 设为适合当前视口宽度的缩放比例并按 HiDPI 重绘。
     FitWidth { #[doc = "标签 ID。"] tab_id: String },
     /// 切换单页 / 双页并排阅读模式。
@@ -201,12 +243,7 @@ pub enum ReaderAction {
     /// 关闭扫描件自动 OCR 提示横幅。
     DismissOcrBanner { #[doc = "标签 ID。"] tab_id: String },
     /// 按阅读流起止点连续划词（支持拖拽中实时高亮与松手定稿翻译）。
-    SelectTextStream {
-        #[doc = "标签 ID。"] tab_id: String,
-        #[doc = "起点归一化坐标（万分比）。"] start_norm_bp: [u16; 2],
-        #[doc = "终点归一化坐标（万分比）。"] end_norm_bp: [u16; 2],
-        #[doc = "是否为松手定稿（仅定稿时触发自动翻译）。"] finalize: bool,
-    },
+    SelectTextStream { #[doc = "标签 ID。"] tab_id: String, #[doc = "起点万分比。"] start_norm_bp: [u16; 2], #[doc = "终点万分比。"] end_norm_bp: [u16; 2], #[doc = "是否定稿。"] finalize: bool },
     /// 在 PDF 渲染画布上拖拽框选划词（万分比坐标）。
     SelectRectOnPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "归一化矩形。"] norm_rect_bp: [u16; 4] },
     /// 框选 PDF 页面区域并调用多模态 VLM 识别公式与图表。
@@ -214,21 +251,9 @@ pub enum ReaderAction {
     /// 切换划词自动翻译开关并同步到应用设置。
     ToggleAutoTranslate { #[doc = "标签 ID。"] tab_id: String, #[doc = "是否启用自动翻译。"] enabled: bool },
     /// 在当前页创建批注并持久化到 SQLite（可选写回 PDF）。
-    CreateAnnotation {
-        #[doc = "标签 ID。"] tab_id: String,
-        #[doc = "批注类型。"] kind: String,
-        #[doc = "批注色值。"] color_hex: u32,
-        #[doc = "摘录正文。"] text: String,
-        #[doc = "评论备注。"] comment: String,
-        #[doc = "是否写回 PDF。"] write_back_pdf: bool,
-    },
+    CreateAnnotation { #[doc = "标签 ID。"] tab_id: String, #[doc = "批注类型。"] kind: String, #[doc = "色值。"] color_hex: u32, #[doc = "摘录。"] text: String, #[doc = "备注。"] comment: String, #[doc = "写回 PDF。"] write_back_pdf: bool },
     /// 将选中段落或批注一键摘录进当前文献笔记。
-    ExcerptToNote {
-        #[doc = "文献 ID。"] paper_id: PaperId,
-        #[doc = "摘录正文。"] text: String,
-        #[doc = "附加评论。"] comment: String,
-        #[doc = "是否新建独立笔记。"] create_new_note: bool,
-    },
+    ExcerptToNote { #[doc = "文献 ID。"] paper_id: PaperId, #[doc = "摘录正文。"] text: String, #[doc = "附加评论。"] comment: String, #[doc = "新建笔记。"] create_new_note: bool },
     /// 将当前文献全部批注汇总生成一篇结构化 Markdown 笔记。
     AllAnnotationsToNote { #[doc = "标签 ID。"] tab_id: String },
     /// 请求弹出阅读笔记导出 Word `.docx` 保存对话框。
@@ -236,12 +261,7 @@ pub enum ReaderAction {
     /// 将当前文献阅读笔记与批注导出为指定路径的 `.docx` 文档。
     ExportNoteDocxTo { #[doc = "标签 ID。"] tab_id: String, #[doc = "目标文件路径。"] path: String },
     /// 调用设置中心打通的翻译服务翻译选中文本。
-    TranslateSelection {
-        #[doc = "标签 ID。"] tab_id: String,
-        #[doc = "待翻译文本。"] text: String,
-        #[doc = "目标语言。"] target_lang: String,
-        #[doc = "可选 API Key。"] api_key: String,
-    },
+    TranslateSelection { #[doc = "标签 ID。"] tab_id: String, #[doc = "待翻译文本。"] text: String, #[doc = "目标语言。"] target_lang: String, #[doc = "可选密钥。"] api_key: String },
     /// 复制译文、公式或摘录文本到剪贴板。
     CopyText(String),
     /// 触发本页或全文 OCR 识别并回写 `FulltextStore`。

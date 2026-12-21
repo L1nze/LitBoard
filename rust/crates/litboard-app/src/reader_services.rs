@@ -196,22 +196,37 @@ pub(crate) fn project_annotations_for_paper(ws: &WorkspaceSnapshot, paper_id: &P
 
 /// 投影单篇文献在指定 0 基页上的批注叠加绘制矩形列表。
 pub(crate) fn project_page_ann_overlays(paper: &PaperSnapshot, page_index: usize) -> Vec<ReaderAnnotOverlay> {
-    paper.pdf_annotations.iter()
-        .filter(|a| a.position.page_index == Some(page_index as i64) && !a.position.rects.is_empty())
-        .map(|a| ReaderAnnotOverlay {
-            kind: a.kind.clone(),
-            color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400),
-            rects: a.position.rects.clone(),
-        }).collect()
+    paper.pdf_annotations.iter().filter(|a| a.position.page_index == Some(page_index as i64) && !a.position.rects.is_empty())
+        .map(|a| ReaderAnnotOverlay { kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400), rects: a.position.rects.clone() }).collect()
+}
+
+/// 按页号分组投影单篇文献全部批注叠加几何（供连续多页滚动画布直接绘制）。
+pub(crate) fn project_all_page_ann_overlays(paper: &PaperSnapshot) -> std::collections::BTreeMap<usize, Vec<ReaderAnnotOverlay>> {
+    let mut map: std::collections::BTreeMap<usize, Vec<ReaderAnnotOverlay>> = std::collections::BTreeMap::new();
+    for a in &paper.pdf_annotations {
+        if let Some(p) = a.position.page_index.and_then(|i| usize::try_from(i).ok()) && !a.position.rects.is_empty() {
+            map.entry(p).or_default().push(ReaderAnnotOverlay { kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400), rects: a.position.rects.clone() });
+        }
+    }
+    map
+}
+
+/// 将光栅化页位图写入 LRU 缓存并淘汰超出上限（默认 8 页）的最旧离屏页。
+pub(crate) fn lru_put_page_bitmap(bitmaps: &mut std::collections::BTreeMap<usize, Bitmap>, lru: &mut Vec<usize>, page: usize, bmp: Bitmap, max_pages: usize) {
+    bitmaps.insert(page, bmp);
+    if let Some(pos) = lru.iter().position(|&p| p == page) { lru.remove(pos); }
+    lru.push(page);
+    while bitmaps.len() > max_pages && !lru.is_empty() {
+        let victim = lru.remove(0);
+        if victim != page { bitmaps.remove(&victim); }
+    }
 }
 
 /// 投影单篇文献上的全部批注条目。
 pub(crate) fn project_paper_annotations(p: &PaperSnapshot) -> Vec<PaperAnnotationView> {
     p.pdf_annotations.iter().map(|a| PaperAnnotationView {
-        id: a.id.clone(), kind: a.kind.clone(),
-        color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400),
-        page_label: a.position.page_index.map(|i| format!("第 {} 页", i + 1)).unwrap_or_else(|| "EPUB".into()),
-        text: a.text.clone(), comment: a.comment.clone(),
+        id: a.id.clone(), kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400),
+        page_label: a.position.page_index.map(|i| format!("第 {} 页", i + 1)).unwrap_or_else(|| "EPUB".into()), text: a.text.clone(), comment: a.comment.clone(),
     }).collect()
 }
 
@@ -235,51 +250,34 @@ pub fn rotate_rgba(rgba: &[u8], w: u32, h: u32, deg: u16) -> (u32, u32, Vec<u8>)
 pub fn apply_paper_theme_rgba(rgba: &mut [u8], theme: ReaderPaperTheme) {
     match theme {
         ReaderPaperTheme::Original => {}
-        ReaderPaperTheme::Sepia => for px in rgba.as_chunks_mut::<4>().0 {
-            px[0] = ((u16::from(px[0]) * 246) / 255) as u8;
-            px[1] = ((u16::from(px[1]) * 236) / 255) as u8;
-            px[2] = ((u16::from(px[2]) * 210) / 255) as u8;
-        },
-        ReaderPaperTheme::NightInvert => for px in rgba.as_chunks_mut::<4>().0 {
-            px[0] = 30 + ((u16::from(255 - px[0]) * 196) / 255) as u8;
-            px[1] = 32 + ((u16::from(255 - px[1]) * 196) / 255) as u8;
-            px[2] = 38 + ((u16::from(255 - px[2]) * 194) / 255) as u8;
-        },
+        ReaderPaperTheme::Sepia => for px in rgba.as_chunks_mut::<4>().0 { (px[0], px[1], px[2]) = (((u16::from(px[0]) * 246) / 255) as u8, ((u16::from(px[1]) * 236) / 255) as u8, ((u16::from(px[2]) * 210) / 255) as u8); },
+        ReaderPaperTheme::NightInvert => for px in rgba.as_chunks_mut::<4>().0 { (px[0], px[1], px[2]) = (30 + ((u16::from(255 - px[0]) * 196) / 255) as u8, 32 + ((u16::from(255 - px[1]) * 196) / 255) as u8, 38 + ((u16::from(255 - px[2]) * 194) / 255) as u8); },
     }
 }
 
 /// 计算贴合当前阅读视口宽度的缩放百分比（对齐 PDF.js 96/72 CSS 基准，范围 50%–300%）。
 pub fn compute_fit_width_zoom(viewport_w_px: u16, page_bounds: [f64; 4], spread_two_page: bool) -> u16 {
     if viewport_w_px < 200 { return 125; }
-    let page_pt_w = (page_bounds[2] - page_bounds[0]).clamp(320.0, 1000.0);
-    let base_css_w = page_pt_w * (96.0 / 72.0);
+    let base_css_w = (page_bounds[2] - page_bounds[0]).clamp(320.0, 1000.0) * (96.0 / 72.0);
     let vp = f64::from(viewport_w_px);
     let avail = if spread_two_page { ((vp - 64.0) * 0.5).max(240.0) } else { (vp - 40.0).max(240.0) };
     ((avail / base_css_w) * 100.0).round().clamp(50.0, 300.0) as u16
 }
 
 /// 按缩放、显示器 DPR、旋转角度与阅读底色渲染并转换指定页为 `cpui::Bitmap`（1:1 原生 HiDPI 像素）。
-pub fn render_doc_styled_bitmap_dpr(
-    doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, dpr_x100: u16, rotation_deg: u16, theme: ReaderPaperTheme,
-) -> Option<Bitmap> {
+pub fn render_doc_styled_bitmap_dpr(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, dpr_x100: u16, rotation_deg: u16, theme: ReaderPaperTheme) -> Option<Bitmap> {
     let raw = render_doc_raw_bitmap_dpr(doc, page_index, zoom_pct, dpr_x100).ok()?;
-    if rotation_deg.is_multiple_of(360) && theme == ReaderPaperTheme::Original {
-        return Bitmap::from_rgba(raw.width, raw.height, raw.rgba);
-    }
+    if rotation_deg.is_multiple_of(360) && theme == ReaderPaperTheme::Original { return Bitmap::from_rgba(raw.width, raw.height, raw.rgba); }
     let (ow, oh, mut pixels) = rotate_rgba(&raw.rgba, raw.width, raw.height, rotation_deg);
     apply_paper_theme_rgba(&mut pixels, theme);
     Bitmap::from_rgba(ow, oh, pixels)
 }
 
 /// 按默认 1.5x HiDPI 渲染并转换指定页为 `cpui::Bitmap`（兼容旧调用方）。
-pub fn render_doc_styled_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, rotation_deg: u16, theme: ReaderPaperTheme) -> Option<Bitmap> {
-    render_doc_styled_bitmap_dpr(doc, page_index, zoom_pct, 150, rotation_deg, theme)
-}
+pub fn render_doc_styled_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, rotation_deg: u16, theme: ReaderPaperTheme) -> Option<Bitmap> { render_doc_styled_bitmap_dpr(doc, page_index, zoom_pct, 150, rotation_deg, theme) }
 
 /// 光栅化 PDF 指定页并转换为 `cpui::Bitmap`（默认 0° 原色 1.5x HiDPI）。
-pub fn render_doc_cpui_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Option<Bitmap> {
-    render_doc_styled_bitmap_dpr(doc, page_index, zoom_pct, 150, 0, ReaderPaperTheme::Original)
-}
+pub fn render_doc_cpui_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Option<Bitmap> { render_doc_styled_bitmap_dpr(doc, page_index, zoom_pct, 150, 0, ReaderPaperTheme::Original) }
 
 /// 按指定缩放与显示器倍率（×100）光栅化 PDF 页（96/72 CSS 基准，1:1 物理像素清晰无模糊）。
 pub fn render_doc_raw_bitmap_dpr(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, dpr_x100: u16) -> Result<PageBitmap, OcrError> {
@@ -287,14 +285,11 @@ pub fn render_doc_raw_bitmap_dpr(doc: &LoadedReaderDoc, page_index: usize, zoom_
         LoadedReaderDoc::Pdf(pdf, _) => {
             let scale = (f64::from(zoom_pct.clamp(50, 300)) / 100.0) * (96.0 / 72.0);
             let dpr = (f64::from(dpr_x100.clamp(100, 250)) / 100.0).max(1.0);
-            let opts = RenderOptions { scale, device_pixel_ratio: dpr, max_canvas_pixels: 10_000_000, ..RenderOptions::default() };
-            pdf.render_page(page_index, opts).map_err(|e| OcrError::Engine(e.to_string()))
+            pdf.render_page(page_index, RenderOptions { scale, device_pixel_ratio: dpr, max_canvas_pixels: 10_000_000, ..RenderOptions::default() }).map_err(|e| OcrError::Engine(e.to_string()))
         }
         LoadedReaderDoc::Epub(_) => PageBitmap::new(64, 64, vec![255u8; 64 * 64 * 4], 1.0, 0).map_err(|e| OcrError::Engine(e.to_string())),
     }
 }
 
 /// 光栅化 PDF 指定页为 `litboard_reader_core::PageBitmap`（供 OCR 与 VLM 裁剪复用）。
-pub fn render_doc_raw_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Result<PageBitmap, OcrError> {
-    render_doc_raw_bitmap_dpr(doc, page_index, zoom_pct, 150)
-}
+pub fn render_doc_raw_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Result<PageBitmap, OcrError> { render_doc_raw_bitmap_dpr(doc, page_index, zoom_pct, 150) }

@@ -1,6 +1,9 @@
 //! 后端专业能力桥接：引文生成、多格式导出、SQLite 全文检索、AI 会话存储与 PDF/EPUB 阅读器。
 
-use crate::reader_services::{detect_scanned_no_text, project_page_ann_overlays, project_paper_annotations, render_doc_cpui_bitmap};
+use crate::reader_services::{
+    detect_scanned_no_text, project_all_page_ann_overlays, project_page_ann_overlays,
+    project_paper_annotations, render_doc_cpui_bitmap,
+};
 use litboard_agent::{PermissionMode, SessionDocument, SessionStore};
 use litboard_citation::{export_bibtex, export_csl_json, export_ris, format_gbt7714};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
@@ -9,13 +12,13 @@ use litboard_reader_core::{ReaderDocument, SearchOptions};
 use litboard_reader_epub::EpubDocument;
 use litboard_reader_pdf::{PdfDocument, select_between_points, select_in_rect};
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
-use litboard_ui::reader_types::{ReaderPaperTheme, ReaderToolMode};
+use litboard_ui::reader_types::{ReaderPaperTheme, ReaderPopoverState, ReaderToolMode};
 use litboard_ui::{
     AgentAttachmentChipView, AgentMessageView, AgentPanelState, AgentSessionSummaryView,
     AgentToolCallView, CitationStyle, ExportFormat, ReaderTabView,
 };
 use rusqlite::{Connection, OpenFlags};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// 已打开的阅读器后端文档句柄（支持真实 PDFium PDF 与 EPUB）。
@@ -43,6 +46,16 @@ impl LoadedReaderDoc {
         match self {
             Self::Pdf(d, _) => d.page_text_geometry(page).map(|g| g.bounds).unwrap_or([0.0, 0.0, 595.0, 842.0]),
             Self::Epub(_) => [0.0, 0.0, 595.0, 842.0],
+        }
+    }
+    /// 一次性读取全文档每页轻量逻辑尺寸（走 `viewport` 页信息，不触发全文字符解析）。
+    pub fn all_page_bounds(&self) -> Vec<[f64; 4]> {
+        let count = self.page_count().max(1);
+        match self {
+            Self::Pdf(d, _) => (0..count).map(|i| {
+                d.viewport(i, 1.0, 0).map(|v| [0.0, 0.0, v.width, v.height]).unwrap_or([0.0, 0.0, 595.0, 842.0])
+            }).collect(),
+            Self::Epub(_) => vec![[0.0, 0.0, 595.0, 842.0]; count],
         }
     }
     /// 若当前处于缺少 `pdfium.dll` 的降级模式，返回显式中文提示。
@@ -90,20 +103,27 @@ impl LoadedReaderDoc {
     }
 }
 
-/// 组装带首页光栅位图与批注叠加层的阅读器标签页视图。
+/// 组装带首页光栅位图、全页逻辑边界表与批注叠加层的阅读器标签页视图。
 fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String, title: String, kind: &str) -> ReaderTabView {
     let page_bitmap = render_doc_cpui_bitmap(doc, 0, 100);
-    let is_scanned_no_text = detect_scanned_no_text(doc);
+    let (mut page_bitmaps, mut page_bitmap_lru) = (BTreeMap::new(), Vec::new());
+    if let Some(bmp) = page_bitmap.clone() { page_bitmaps.insert(0, bmp); page_bitmap_lru.push(0); }
+    let page_bounds_list = doc.all_page_bounds();
+    let page_bounds = page_bounds_list.first().copied().unwrap_or_else(|| doc.page_bounds(0));
     ReaderTabView {
         id: tab_id, paper_id: paper.id.clone(), title, kind: kind.to_owned(),
-        page_index: 0, page_count: doc.page_count().max(1), page_bounds: doc.page_bounds(0),
+        page_index: 0, page_count: doc.page_count().max(1), page_bounds, page_bounds_list,
         page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap,
-        second_page_bitmap: None, pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100,
-        render_dpr_x100: 150, viewport_w_px: 0, fit_width_applied: false,
-        rotation_deg: 0, paper_theme: ReaderPaperTheme::Original, spread_two_page: false,
-        is_scanned_no_text, ocr_banner_dismissed: false, tool_mode: ReaderToolMode::TextSelect,
-        drag_anchor_norm: None, drag_current_norm: None, selection_rects: Vec::new(), search_hit_rects: Vec::new(),
-        page_ann_overlays: project_page_ann_overlays(paper, 0), page_jump_input: "1".into(),
+        page_bitmaps, page_bitmap_lru, page_bitmap_zoom: 100,
+        second_page_bitmap: None, pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100, zoom_dirty_at: None,
+        render_dpr_x100: 150, viewport_w_px: 0, viewport_h_px: 0, viewport_origin: [0.0, 0.0], scroll_y: 0.0,
+        pending_scroll_to_page: None, fit_width_applied: false, rotation_deg: 0,
+        paper_theme: ReaderPaperTheme::Original, spread_two_page: false,
+        is_scanned_no_text: detect_scanned_no_text(doc), ocr_banner_dismissed: false,
+        tool_mode: ReaderToolMode::TextSelect, drag_page_index: None, drag_anchor_norm: None, drag_current_norm: None,
+        selection_page_index: 0, selection_rects: Vec::new(), search_hit_rects: Vec::new(),
+        page_ann_overlays: project_page_ann_overlays(paper, 0), page_ann_overlays_map: project_all_page_ann_overlays(paper),
+        popover: ReaderPopoverState::default(), page_jump_input: "1".into(),
         outline: doc.outline_titles(), search_query: String::new(), search_hits: Vec::new(),
         excerpt_text: String::new(), excerpt_comment: String::new(), annot_kind: "highlight".into(),
         annot_color_hex: 0xffd400, write_back_pdf: false, vlm_result: String::new(), vlm_status: String::new(),
@@ -175,10 +195,7 @@ pub fn format_citation(p: &PaperSnapshot, style: CitationStyle) -> String {
     let yr = p.year.map_or_else(|| "n.d.".into(), |y| y.to_string());
     match style {
         CitationStyle::Gbt7714 => format_gbt7714(p),
-        CitationStyle::Apa => {
-            let doi = if p.doi.is_empty() { String::new() } else { format!(" https://doi.org/{}", p.doi) };
-            format!("{authors} ({yr}). {}. {}.{}", p.title, p.venue, doi)
-        }
+        CitationStyle::Apa => format!("{authors} ({yr}). {}. {}.{}", p.title, p.venue, if p.doi.is_empty() { String::new() } else { format!(" https://doi.org/{}", p.doi) }),
         CitationStyle::Mla => format!("{authors}. \"{}\". {}, {yr}.", p.title, p.venue),
         CitationStyle::Bibtex => export_bibtex(std::slice::from_ref(p)),
     }
@@ -186,8 +203,7 @@ pub fn format_citation(p: &PaperSnapshot, style: CitationStyle) -> String {
 
 /// 按指定导出格式序列化当前文献列表或完整工作区（支持 CSV UTF-8 BOM）。
 pub fn export_library_text(ws: &WorkspaceSnapshot, format: ExportFormat) -> String {
-    if format == ExportFormat::JsonBackup { serde_json::to_string_pretty(ws).unwrap_or_else(|_| "{}".into()) }
-    else { export_papers_text(&ws.papers, format) }
+    if format == ExportFormat::JsonBackup { serde_json::to_string_pretty(ws).unwrap_or_else(|_| "{}".into()) } else { export_papers_text(&ws.papers, format) }
 }
 
 /// 按指定格式导出给定文献子集（供全库导出与多选批量导出共用）。
@@ -204,10 +220,7 @@ pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -
     let store = FulltextStore::open_in_memory().ok()?;
     if let Some(dir) = library_dir && copy_existing_sqlite_fulltext(&dir.join("litboard.sqlite"), &store) > 0 { return Some(store); }
     for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()).take(200) {
-        let _ = store.put(&FulltextEntry {
-            paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()), fingerprint: p.key.clone(),
-            method: "extract".into(), pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)], updated_at: p.updated_at,
-        });
+        let _ = store.put(&FulltextEntry { paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()), fingerprint: p.key.clone(), method: "extract".into(), pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)], updated_at: p.updated_at });
     }
     Some(store)
 }
@@ -218,14 +231,8 @@ fn copy_existing_sqlite_fulltext(sqlite: &Path, dst: &FulltextStore) -> usize {
     let Ok(conn) = Connection::open_with_flags(sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return 0 };
     let src = FulltextStore::from_connection(conn, true);
     let Ok(mut stmt) = src.connection().prepare("SELECT paper_id, attachment_id FROM pdf_text") else { return 0 };
-    let pairs: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))
-        .ok().map(|rows| rows.flatten().collect()).unwrap_or_default();
-    pairs.into_iter().filter(|(pid, aid)| {
-        src.get(pid, aid, false).ok().flatten().is_some_and(|rec| dst.put(&FulltextEntry {
-            paper_id: rec.paper_id, attachment_id: rec.attachment_id, fingerprint: rec.fingerprint,
-            method: rec.method, pages: rec.pages, updated_at: 0,
-        }).is_ok())
-    }).count()
+    let pairs: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))).ok().map(|rows| rows.flatten().collect()).unwrap_or_default();
+    pairs.into_iter().filter(|(pid, aid)| src.get(pid, aid, false).ok().flatten().is_some_and(|rec| dst.put(&FulltextEntry { paper_id: rec.paper_id, attachment_id: rec.attachment_id, fingerprint: rec.fingerprint, method: rec.method, pages: rec.pages, updated_at: 0 }).is_ok())).count()
 }
 
 /// 通过 `litboard-search` 执行全文检索，返回命中论文 ID 集合与状态文案。
@@ -241,15 +248,13 @@ pub fn run_fulltext_search(store: &FulltextStore, query: &str) -> (HashSet<Strin
 pub fn sync_agent_panel(store: &SessionStore, mode: PermissionMode, active_id: Option<&str>) -> AgentPanelState {
     let mut sessions = store.list().unwrap_or_default();
     if sessions.is_empty() && store.create("学术文献调研会话", "gpt-4o-mini").is_ok() { sessions = store.list().unwrap_or_default(); }
-    let chosen_id = active_id.filter(|id| sessions.iter().any(|s| s.id == *id)).map(str::to_owned)
-        .or_else(|| sessions.first().map(|s| s.id.clone()));
+    let chosen_id = active_id.filter(|id| sessions.iter().any(|s| s.id == *id)).map(str::to_owned).or_else(|| sessions.first().map(|s| s.id.clone()));
     let doc_opt = chosen_id.as_deref().and_then(|id| store.read(id).ok());
     let saved_attachment_count = doc_opt.as_ref().map_or(0, |d| d.attachments.len());
     let messages = doc_opt.map(project_agent_messages).unwrap_or_default();
     AgentPanelState {
         sessions: sessions.into_iter().map(|s| AgentSessionSummaryView { id: s.id, title: s.title, msg_count: s.msg_count, updated_at: s.updated_at }).collect(),
-        active_session_id: chosen_id, messages, saved_attachment_count,
-        permission_mode: permission_mode_label(mode).to_owned(), ..AgentPanelState::default()
+        active_session_id: chosen_id, messages, saved_attachment_count, permission_mode: permission_mode_label(mode).to_owned(), ..AgentPanelState::default()
     }
 }
 
@@ -259,9 +264,7 @@ fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
     for m in &doc.messages { if m.role == "tool" && let Some(cid) = &m.tool_call_id { summaries.insert(cid.clone(), m.content.chars().take(160).collect::<String>()); } }
     let mut out: Vec<AgentMessageView> = Vec::new();
     for m in doc.messages.into_iter().filter(|m| m.role != "tool" && m.role != "system") {
-        let calls: Vec<AgentToolCallView> = m.tool_calls.into_iter().map(|c| AgentToolCallView {
-            summary: summaries.remove(&c.id).unwrap_or_else(|| "已完成".into()), id: c.id, name: c.function.name, args: c.function.arguments, finished: true,
-        }).collect();
+        let calls: Vec<AgentToolCallView> = m.tool_calls.into_iter().map(|c| AgentToolCallView { summary: summaries.remove(&c.id).unwrap_or_else(|| "已完成".into()), id: c.id, name: c.function.name, args: c.function.arguments, finished: true }).collect();
         if m.role == "assistant" && let Some(prev) = out.last_mut().filter(|p| p.role == "assistant") {
             prev.tool_calls.extend(calls);
             if let Some(r) = m.reasoning { prev.reasoning = Some(prev.reasoning.take().map_or(r.clone(), |a| format!("{a}\n{r}"))); }
@@ -272,32 +275,25 @@ fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
 }
 
 /// 返回权限模式中文标签。
-pub fn permission_mode_label(mode: PermissionMode) -> &'static str {
-    match mode { PermissionMode::Auto => "权限：自动批准", PermissionMode::Ask => "权限：询问确认", PermissionMode::Full => "权限：完全访问" }
-}
+pub fn permission_mode_label(mode: PermissionMode) -> &'static str { match mode { PermissionMode::Auto => "权限：自动批准", PermissionMode::Ask => "权限：询问确认", PermissionMode::Full => "权限：完全访问" } }
 
 /// 循环切换三档权限模式。
-pub fn next_permission_mode(mode: PermissionMode) -> PermissionMode {
-    match mode { PermissionMode::Auto => PermissionMode::Ask, PermissionMode::Ask => PermissionMode::Full, PermissionMode::Full => PermissionMode::Auto }
-}
+pub fn next_permission_mode(mode: PermissionMode) -> PermissionMode { match mode { PermissionMode::Auto => PermissionMode::Ask, PermissionMode::Ask => PermissionMode::Full, PermissionMode::Full => PermissionMode::Auto } }
 
 /// 生成待发送多模态附件的 UI 展示胶囊（识别图片、文本、PDF 与大小）。
 pub fn describe_agent_attachment(path: &Path) -> AgentAttachmentChipView {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_owned();
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let kind = match ext.as_str() { "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片", "txt" | "md" | "json" | "csv" => "文本", "pdf" => "PDF", _ => "文件" }.to_owned();
+    let kind = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() { "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片", "txt" | "md" | "json" | "csv" => "文本", "pdf" => "PDF", _ => "文件" }.to_owned();
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     AgentAttachmentChipView { name, kind, size_label: if bytes >= 1024 { format!("{} KB", bytes / 1024) } else { format!("{bytes} B") } }
 }
 
 /// 将图片或 TXT/MD/PDF 多模态附件落盘到 `SessionStore/附件/` 并返回可读摘要行。
 pub fn persist_agent_file(store: &SessionStore, session_id: &str, path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("attachment.bin");
+    let (bytes, name) = (std::fs::read(path).ok()?, path.file_name().and_then(|n| n.to_str()).unwrap_or("attachment.bin"));
     let (mime, label) = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "png" => ("image/png", "图片"), "jpg" | "jpeg" => ("image/jpeg", "图片"), "webp" => ("image/webp", "图片"),
-        "txt" => ("text/plain", "文本"), "md" => ("text/markdown", "Markdown"), "pdf" => ("application/pdf", "PDF"),
-        _ => ("application/octet-stream", "文件"),
+        "txt" => ("text/plain", "文本"), "md" => ("text/markdown", "Markdown"), "pdf" => ("application/pdf", "PDF"), _ => ("application/octet-stream", "文件"),
     };
     let att = store.save_attachment(session_id, name, &bytes, mime, label).ok()?;
     Some(format!("- `[{label}]` **{}** (`{} B`)", att.name, att.size))

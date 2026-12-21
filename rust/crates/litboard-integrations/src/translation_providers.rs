@@ -39,11 +39,22 @@ pub(crate) fn translate_chunk_via_provider<T: HttpTransport>(
     let resp = transport.send(http_req)?;
     let body = resp.text().unwrap_or("");
     if !resp.is_success() {
-        let detail = extract_error_detail(body);
-        let suffix = if detail.is_empty() { String::new() } else { format!("：{detail}") };
-        return Err(IntegrationError::Http(format!("翻译请求失败（HTTP {}）{suffix}", resp.status)));
+        return Err(format_http_error(req.provider, resp.status, body));
     }
     parse_provider_response(req.provider, body)
+}
+
+/// 将非 2xx HTTP 状态码映射为可读中文错误（含 MyMemory/Google 429 限流提示）。
+fn format_http_error(provider: TranslationProvider, status: u16, body: &str) -> IntegrationError {
+    if provider == TranslationProvider::MyMemory && status == 429 {
+        return IntegrationError::Http("MyMemory 免费额度已用完（匿名每日约 5000 字符），请切换火山/腾讯/CNKI 翻译".into());
+    }
+    if status == 429 {
+        return IntegrationError::Http("翻译服务临时限流（HTTP 429），请稍后重试或切换其他服务商".into());
+    }
+    let detail = extract_error_detail(body);
+    let suffix = if detail.is_empty() { String::new() } else { format!("：{detail}") };
+    IntegrationError::Http(format!("翻译请求失败（HTTP {status}）{suffix}"))
 }
 
 /// 构造火山翻译真实扩展端点 POST 请求。
@@ -282,5 +293,5 @@ fn iso8601_utc(secs: u64) -> String {
 fn extract_error_detail(body: &str) -> String {
     let Ok(val) = serde_json::from_str::<Value>(body) else { return String::new() };
     val.pointer("/error/message").or_else(|| val.get("message")).or_else(|| val.get("Message"))
-        .and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned()
+        .or_else(|| val.get("responseDetails")).and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned()
 }
