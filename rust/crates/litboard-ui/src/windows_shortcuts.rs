@@ -139,7 +139,7 @@ fn handle_edit_and_library_cmd_shortcuts(
     state: &mut UiViewState,
     actions: &mut Vec<UiAction>,
 ) {
-    let typing = state.search_focused || state.detail_editing || state.new_folder_open;
+    let typing = state.search_focused || state.reader_workbench.inline_text_focused || state.detail_editing || state.new_folder_open;
     if !typing {
         if ui.shortcut_pressed(Shortcut::command('z').shift()) || ui.shortcut_pressed(Shortcut::command('y')) {
             if state.can_redo { actions.push(UiAction::Redo); }

@@ -34,6 +34,14 @@ pub struct ReaderWorkbenchState {
     pub find_state: crate::reader_sidebar::ReaderFindState,
     /// 按标签 ID 挂载的独立 EPUB 阅读视图状态。
     pub epub_views: BTreeMap<String, crate::epub_reader::EpubReaderViewState>,
+    /// 文献详情原地添加标签草稿。
+    pub detail_tag_input: String,
+    /// 文献详情原地阅读笔记草稿对应的文献 ID。
+    pub detail_notes_paper_id: Option<PaperId>,
+    /// 文献详情原地阅读笔记编辑草稿。
+    pub detail_notes_draft: String,
+    /// 右侧面板行内输入框当前是否持有键盘焦点（阻断单键快捷键误触发）。
+    pub inline_text_focused: bool,
     /// 正在行内编辑评论的批注 ID。
     pub editing_comment_id: Option<String>,
     /// 行内评论编辑草稿。

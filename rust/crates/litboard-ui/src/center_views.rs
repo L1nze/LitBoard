@@ -140,6 +140,7 @@ pub(crate) fn render_table_footer(ui: &mut Ui<'_>, state: &mut UiViewState, pale
 pub(crate) fn handle_table_keyboard(ui: &Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
     let blocked = state.visible_papers.is_empty()
         || state.search_focused
+        || state.reader_workbench.inline_text_focused
         || state.detail_editing
         || state.detail_drawer_open
         || state.settings_open

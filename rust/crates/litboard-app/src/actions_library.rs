@@ -56,6 +56,7 @@ impl AppState {
             return;
         }
         apply_edit_draft_fields(&mut paper, &draft, new_key, now_millis());
+        self.view.reader_workbench.detail_notes_paper_id = None;
         self.upsert_paper_and_persist(paper);
         fx.toast = Some("文献信息已保存".into());
     }

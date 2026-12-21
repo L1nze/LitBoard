@@ -84,7 +84,7 @@ fn render_full_annot_card(
                 actions.push(UiAction::DeletePaperAnnotation { paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone() });
             }
         });
-        let (_, body) = ui.row().w_fill().children_with_response(|ui| { ui.text(&ann.text).text_sm(); });
+        let (_, body) = ui.row().w_fill().children_with_response(|ui| { ui.text(&ann.text).text_sm().selectable(); });
         if body.clicked() && let Some(p) = page { actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: p })); }
         render_annot_comment_editor(ui, state, tab, ann, actions);
         render_annot_tags_row(ui, state, tab, ann, palette, actions);
@@ -99,7 +99,7 @@ fn render_annot_comment_editor(
     let is_editing = state.reader_workbench.editing_comment_id.as_deref() == Some(ann.id.as_str());
     if !is_editing {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
-            if !ann.comment.is_empty() { ui.text(&ann.comment).text_sm().muted(); }
+            if !ann.comment.is_empty() { ui.text(&ann.comment).text_sm().muted().selectable(); }
             ui.spacer();
             let lbl = if ann.comment.is_empty() { "添加评论" } else { "编辑评论" };
             if ui.button(lbl).ghost().small().clicked() {
@@ -227,7 +227,12 @@ fn render_note_selector_and_body(
     let opts: Vec<(String, String)> = notes.iter().map(|n| (n.id.clone(), n.title.clone())).collect();
     let mut active_id = state.reader_workbench.active_note_id.clone().unwrap_or_else(|| notes[0].id.clone());
     let prev_id = active_id.clone();
-    ui.select(&mut active_id, &opts).w_fill().small();
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        ui.select(&mut active_id, &opts).w_fill().small();
+        if ui.button("删除").icon(IconName::Trash).icon_only().danger().ghost().small().tooltip("删除当前笔记（可撤销）").clicked() {
+            actions.push(UiAction::Agent(crate::ai_state::AgentAction::DeleteNote(active_id.clone())));
+        }
+    });
     if active_id != prev_id && let Some(chosen) = notes.iter().find(|n| n.id == active_id) {
         (state.reader_workbench.active_note_id, state.reader_workbench.note_draft_content) = (Some(chosen.id.clone()), chosen.content.clone());
     }

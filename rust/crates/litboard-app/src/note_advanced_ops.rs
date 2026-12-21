@@ -157,13 +157,25 @@ impl AppState {
         let now = now_millis();
         note.deleted_at = Some(now);
         note.updated_at = now;
-        self.upsert_note_quiet(note);
-        self.flush_and_rebuild();
+        if let Some(svc) = &mut self.library {
+            svc.upsert_note(note);
+            let _ = svc.save_incremental();
+            self.sync_undo_flags(true, false);
+        } else {
+            self.push_memory_undo();
+            self.upsert_note_quiet(note);
+            self.mark_memory_dirty();
+        }
+        if self.view.reader_workbench.active_note_id.as_deref() == Some(note_id) {
+            self.view.reader_workbench.active_note_id = None;
+            self.view.reader_workbench.note_draft_content.clear();
+        }
         if self.view.agent.notes_extra.editing_note_id.as_deref() == Some(note_id) {
             self.view.agent.notes_extra.editing_note_id = None;
         }
+        self.rebuild_projection();
         self.sync_advanced_notes();
-        fx.toast = Some("已删除笔记".into());
+        fx.toast = Some("已删除笔记（可 Ctrl+Z 撤销）".into());
     }
 
     /// 对过期/来源已删除的摘录执行「采用更新」「保留」或「移除摘录」并落盘 SQLite。

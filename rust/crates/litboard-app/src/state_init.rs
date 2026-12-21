@@ -173,10 +173,14 @@ impl AppState {
     /// 处理选中行变更并刷新右侧笔记、引文预览与当前行本机附件存在标记。
     pub(crate) fn handle_select_paper(&mut self, id: Option<PaperId>) {
         self.record_command("ui:select-paper", &format!("{id:?}"));
+        let prev = self.view.selected_paper().map(|p| p.id.clone());
         if let Some(pid) = id
             && let Some(pos) = self.view.visible_papers.iter().position(|p| p.id == pid)
         {
             self.view.selected_row = Some(pos);
+        }
+        if self.view.selected_paper().map(|p| &p.id) != prev.as_ref() {
+            self.view.detail_editing = false;
         }
         self.sync_selected_paper_extras();
         self.refresh_attachment_local_flags();

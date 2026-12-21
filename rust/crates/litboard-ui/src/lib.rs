@@ -37,6 +37,7 @@ mod reader_panel;
 mod reader_panel_notes;
 pub mod reader_sidebar;
 pub mod reader_types;
+mod right_detail_meta;
 mod right_detail_parts;
 mod right_panel;
 mod right_panels_extra;

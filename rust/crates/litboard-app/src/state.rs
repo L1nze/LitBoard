@@ -266,7 +266,14 @@ impl AppState {
             UiAction::CheckUpdates => self.run_update_check(fx),
             UiAction::LoadDemoData => self.handle_load_demo(fx),
             UiAction::OpenPaperReader(pid) => { self.open_paper_reader(&pid, fx); self.on_reader_opened(&pid); }
-            UiAction::SelectTab(id) => self.view.active_tab_id = id,
+            UiAction::SelectTab(id) => {
+                if let Some(tid) = id.as_deref()
+                    && let Some(pid) = self.view.reader_tabs.iter().find(|t| t.id == tid).map(|t| t.paper_id.clone())
+                {
+                    self.handle_select_paper(Some(pid));
+                }
+                self.view.active_tab_id = id;
+            }
             UiAction::CloseReaderTab(id) => self.close_reader_tab(&id),
             UiAction::ReaderPrevPage(id) => { self.step_reader_page(&id, -1); self.after_reader_page_changed(&id); }
             UiAction::ReaderNextPage(id) => { self.step_reader_page(&id, 1); self.after_reader_page_changed(&id); }

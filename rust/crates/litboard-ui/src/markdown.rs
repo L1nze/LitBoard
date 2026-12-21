@@ -73,9 +73,9 @@ fn consume_table_block(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &
 fn render_single_line(ui: &mut Ui<'_>, trimmed: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let fg = ui.theme().foreground;
     if trimmed == "---" || trimmed == "***" { ui.separator(); }
-    else if let Some(rest) = trimmed.strip_prefix("### ") { ui.text(rest).text_size(13).font_bold().text_color(fg); }
-    else if let Some(rest) = trimmed.strip_prefix("## ") { ui.text(rest).text_size(14).font_bold().text_color(fg); }
-    else if let Some(rest) = trimmed.strip_prefix("# ") { ui.text(rest).text_size(15).font_bold().text_color(palette.accent_text); }
+    else if let Some(rest) = trimmed.strip_prefix("### ") { ui.text(rest).text_size(13).font_bold().text_color(fg).selectable(); }
+    else if let Some(rest) = trimmed.strip_prefix("## ") { ui.text(rest).text_size(14).font_bold().text_color(fg).selectable(); }
+    else if let Some(rest) = trimmed.strip_prefix("# ") { ui.text(rest).text_size(15).font_bold().text_color(palette.accent_text).selectable(); }
     else if let Some(rest) = trimmed.strip_prefix("> ") { render_blockquote(ui, rest, palette, actions); }
     else if let Some(rest) = trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) { render_task_item(ui, rest, true, palette, actions); }
     else if let Some(rest) = trimmed.strip_prefix("- [ ] ") { render_task_item(ui, rest, false, palette, actions); }
@@ -95,7 +95,7 @@ fn render_code_fence(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &Ui
     let border = ui.theme().border;
     ui.column().w_fill().p(8).gap(4).rounded(7).bg(palette.page_bg).border(1, border).children(|ui| {
         if !lang.is_empty() { ui.text(lang).text_sm().muted().mono(); }
-        ui.text(body.join("\n")).text_sm().mono();
+        ui.text(body.join("\n")).text_sm().mono().selectable();
     });
     if end < lines.len() { end + 1 } else { end }
 }

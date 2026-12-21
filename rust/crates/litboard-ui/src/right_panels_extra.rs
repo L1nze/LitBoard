@@ -75,8 +75,8 @@ fn render_annotations_list(ui: &mut Ui<'_>, annotations: &[crate::state_types::P
             ui.column().w(4).h_fill().rounded(2).bg(stripe);
             ui.column().w_fill().gap(3).children(|ui| {
                 ui.text(format_args!("{} · {}", ann.page_label, ann.kind)).text_sm().muted();
-                ui.text(&ann.text).text_sm();
-                if !ann.comment.is_empty() { ui.text(&ann.comment).text_sm().text_color(palette.accent_text); }
+                ui.text(&ann.text).text_sm().selectable();
+                if !ann.comment.is_empty() { ui.text(&ann.comment).text_sm().text_color(palette.accent_text).selectable(); }
             });
         });
     }

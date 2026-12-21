@@ -34,6 +34,7 @@ pub fn is_library_shortcuts_blocked(ui: &Ui<'_>, state: &UiViewState) -> bool {
     state.active_tab_id.is_some()
         || state.graph_view.open
         || state.search_focused
+        || state.reader_workbench.inline_text_focused
         || state.detail_editing
         || state.new_folder_open
         || state.gov.save_search_open
