@@ -148,11 +148,19 @@ fn provider_switch_reasoning_effort_compaction_and_batch_session_delete() {
     let dir = std::env::temp_dir().join(format!("litboard-agent-bridge-{stamp}"));
     let mut state = AppState::open_library(&dir, &dir).expect("open");
 
-    // 切换推理强度与本机 Ollama 预设
+    // 切换推理强度，并在设置中心配置本机 localhost 服务商后从对话面板一键切换（双向同步）
     state.dispatch(UiAction::Agent(AgentAction::CycleReasoningEffort));
     assert_eq!(state.view.agent.reasoning_effort.label(), "低");
-    state.dispatch(UiAction::Agent(AgentAction::SelectProviderPreset(4)));
+    state.dispatch(UiAction::Settings(litboard_ui::SettingsAction::AddAiProvider));
+    let new_idx = state.view.settings.providers.len() - 1;
+    state.view.settings.providers[new_idx].name = "Ollama 本地".into();
+    state.view.settings.providers[new_idx].base_url = "http://localhost:11434/v1".into();
+    state.view.settings.providers[new_idx].models = vec!["qwen2.5:7b".into()];
+    state.dispatch(UiAction::Settings(litboard_ui::SettingsAction::SaveNow));
+    let ollama_idx = state.view.agent.provider_presets.iter().position(|p| p.model == "qwen2.5:7b").expect("synced preset");
+    state.dispatch(UiAction::Agent(AgentAction::SelectProviderPreset(ollama_idx)));
     assert!(state.view.agent.api_key_configured, "localhost Ollama preset should be ready without key");
+    assert_eq!(state.view.settings.active_model, "qwen2.5:7b");
 
     // 创建多个会话并批量删除
     state.dispatch(UiAction::CreateAgentSession);

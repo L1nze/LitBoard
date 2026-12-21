@@ -36,50 +36,41 @@ pub(crate) fn render_provider_picker(ui: &mut Ui<'_>, state: &mut UiViewState, p
                 state.agent.provider_picker_open = false;
             }
         });
-        for (idx, preset) in presets.iter().enumerate() {
-            let active = idx == active_idx;
-            let bg = if active { palette.accent_soft } else { palette.page_bg };
-            let (_, row) = ui.row().w_fill().px(8).py(5).gap(6).items_center().rounded(6)
-                .bg(bg).hover(|s| s.bg(palette.surface_2))
-                .children_with_response(|ui| {
-                    if active {
-                        ui.text(&preset.label).text_sm().font_semibold().text_color(palette.accent_text).truncate();
-                    } else {
-                        ui.text(&preset.label).text_sm().truncate();
-                    }
-                    ui.spacer();
-                    if active { ui.icon(IconName::Check).size(12).text_color(palette.accent_text); }
-                });
-            if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-            if row.clicked() {
-                actions.push(UiAction::Agent(AgentAction::SelectProviderPreset(idx)));
-                state.agent.provider_picker_open = false;
+        ui.scroll().w_fill().max_h(190).gap(2).children(|ui| {
+            for (idx, preset) in presets.iter().enumerate() {
+                let active = idx == active_idx;
+                let bg = if active { palette.accent_soft } else { palette.page_bg };
+                let (_, row) = ui.row().w_fill().px(8).py(5).gap(6).items_center().rounded(6)
+                    .bg(bg).hover(|s| s.bg(palette.surface_2))
+                    .children_with_response(|ui| {
+                        if active {
+                            ui.text(&preset.label).text_sm().font_semibold().text_color(palette.accent_text).truncate();
+                        } else {
+                            ui.text(&preset.label).text_sm().truncate();
+                        }
+                        ui.spacer();
+                        if active { ui.icon(IconName::Check).size(12).text_color(palette.accent_text); }
+                    });
+                if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+                if row.clicked() {
+                    actions.push(UiAction::Agent(AgentAction::SelectProviderPreset(idx)));
+                    state.agent.provider_picker_open = false;
+                }
             }
-        }
+        });
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.text("推理强度").text_sm().muted();
             ui.spacer();
-            if ui.button(state.agent.reasoning_effort.label()).outline().small().tooltip("点击切换：默认 / 低 / 中 / 高").clicked() {
+            if ui.button(state.agent.reasoning_effort.label()).outline().small().clicked() {
                 actions.push(UiAction::Agent(AgentAction::CycleReasoningEffort));
             }
         });
-        render_custom_provider_inputs(ui, state, actions);
+        if ui.button("在设置中心管理服务商与拉取模型…").icon(IconName::Settings).outline().small().w_fill().clicked() {
+            state.agent.provider_picker_open = false;
+            state.settings.active_tab = crate::SettingsTab::Integrations;
+            actions.push(UiAction::OpenSettings);
+        }
     });
-}
-
-/// 渲染自定义端点、模型与 API Key 输入及应用按钮。
-fn render_custom_provider_inputs(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
-    ui.text_input(&mut state.agent.quick_base_url).placeholder("Base URL（HTTPS 或 localhost）").w_fill().small();
-    ui.text_input(&mut state.agent.quick_model).placeholder("模型名（如 gpt-4o-mini）").w_fill().small();
-    ui.text_input(&mut state.agent.quick_api_key).placeholder("API Key（本地 Ollama 可留空）").w_fill().small();
-    if ui.button("应用服务商配置").icon(IconName::Check).primary().small().w_fill().clicked() {
-        actions.push(UiAction::Agent(AgentAction::ApplyQuickProviderConfig {
-            base_url: state.agent.quick_base_url.trim().to_owned(),
-            model: state.agent.quick_model.trim().to_owned(),
-            api_key: state.agent.quick_api_key.trim().to_owned(),
-        }));
-        state.agent.provider_picker_open = false;
-    }
 }
 
 /// 渲染底部统一输入卡片（两行极简布局：上方输入框+行内发送/排队/停止，下方精简工具栏）。
@@ -171,7 +162,7 @@ fn render_composer_controls(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &
             state.agent.provider_picker_open = !state.agent.provider_picker_open;
         }
         ui.spacer();
-        if ui.button(short_perm).ghost().small().tooltip("点击切换权限档位（自动批准 / 询问确认 / 完全访问）").clicked() {
+        if ui.button(short_perm).ghost().small().clicked() {
             actions.push(UiAction::CycleAgentPermissionMode);
         }
         if ui.button("压缩").icon(IconName::Layers).icon_only().ghost().small().tooltip("压缩上下文（原文保留在历史存档）").clicked() {

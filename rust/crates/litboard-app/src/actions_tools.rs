@@ -265,9 +265,17 @@ impl AppState {
         self.start_agent_turn(prompt, fx);
     }
 
-    /// 循环切换 AI 助手权限档位。
+    /// 循环切换 AI 助手权限档位并双向同步至设置中心与磁盘配置。
     pub(crate) fn cycle_agent_permission(&mut self, fx: &mut DispatchEffects) {
         self.permission_mode = next_permission_mode(self.permission_mode);
+        let code = match self.permission_mode {
+            litboard_agent::PermissionMode::Ask => "ask",
+            litboard_agent::PermissionMode::Full => "full",
+            litboard_agent::PermissionMode::Auto => "auto",
+        };
+        self.settings.permission_mode = code.to_owned();
+        self.view.settings.permission_mode = code.to_owned();
+        let _ = crate::app_settings::save_settings_atomic(&self.settings_rt.config_dir, &self.settings);
         self.view.agent.permission_mode = permission_mode_label(self.permission_mode).to_owned();
         fx.toast = Some(self.view.agent.permission_mode.clone());
     }

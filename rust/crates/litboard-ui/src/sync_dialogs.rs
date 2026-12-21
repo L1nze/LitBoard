@@ -231,11 +231,12 @@ fn render_plan_footer(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Ve
             actions.push(UiAction::Settings(SettingsAction::ExportConflictsJson));
         }
         ui.spacer();
-        if ui.button("取消").ghost().small().clicked() {
+        let close_label = if state.settings.sync_running { "后台继续" } else { "关闭" };
+        if ui.button(close_label).ghost().small().clicked() {
             ui.close_dialog("sync-remote-plan");
             state.sync_dialogs.remote_plan_open = false;
         }
-        if ui.button("应用选择并同步").primary().small().disabled(blocked).clicked() {
+        if ui.button("应用选择并后台同步").primary().small().disabled(blocked || state.settings.sync_running).clicked() {
             actions.push(UiAction::Settings(SettingsAction::ApplyRemotePlan));
         }
     });

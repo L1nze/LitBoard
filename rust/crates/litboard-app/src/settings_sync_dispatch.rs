@@ -163,10 +163,11 @@ impl AppState {
     }
 
     /// 后台非阻塞执行一次双向核对（`silent=true` 用于 15 分钟自动同步）。
-    fn spawn_run_sync(&mut self, silent: bool) {
+    pub(crate) fn spawn_run_sync(&mut self, silent: bool) {
         let env = match self.make_sync_env() { Ok(e) => e, Err(e) => { if !silent { self.view.settings.remote_status = format!("同步失败：{e}"); } return; } };
         self.view.settings.sync_running = true;
-        if !silent { self.view.settings.remote_status = "正在后台双向同步…".into(); }
+        self.view.sync_status = "正在后台同步云端…".into();
+        if !silent { self.view.settings.remote_status = "正在后台双向同步，可继续使用软件…".into(); }
         let (local, base, pins) = (self.workspace_ref().clone(), self.settings_rt.sync_base.clone(), self.settings_rt.sync_pins.clone());
         let override_tr = self.settings_rt.webdav_override.clone();
         self.settings_rt.bg.last_auto_sync = Instant::now();
@@ -212,9 +213,9 @@ impl AppState {
         self.settings_rt.bg.spawn(move |cancel| BgJobResult::MirrorPlanReady(build_mirror_plan_from_remote(&mut BgTransport::new(override_tr, cancel), &opts, &local, &plan_id).map(Box::new)));
     }
 
-    /// 后台提交三态对照决议（跳过项保留双侧原状）或云端整理确认。
-    fn handle_apply_remote_plan(&mut self, _fx: &mut DispatchEffects) {
-        if self.view.sync_dialogs.mode == SyncDialogMode::Mirror { self.apply_active_mirror_plan(); return; }
+    /// 后台提交三态对照决议：立即收起弹窗转入无感后台写入，不阻塞前台操作。
+    fn handle_apply_remote_plan(&mut self, fx: &mut DispatchEffects) {
+        if self.view.sync_dialogs.mode == SyncDialogMode::Mirror { self.apply_active_mirror_plan(fx); return; }
         let Some(plan) = self.settings_rt.active_sync_plan.clone() else { return };
         let env = match self.make_sync_env() { Ok(e) => e, Err(e) => { self.view.sync_dialogs.plan_status = format!("提交失败：{e}"); return; } };
         let mut choices = BTreeMap::new();
@@ -228,17 +229,26 @@ impl AppState {
         let (allow_bulk, override_tr) = (self.view.sync_dialogs.allow_bulk_delete, self.settings_rt.webdav_override.clone());
         let skipped_n = self.view.sync_dialogs.skipped_ids.len();
         self.view.settings.sync_running = true;
-        self.view.sync_dialogs.plan_status = if skipped_n > 0 { format!("正在应用决议（已跳过 {skipped_n} 项保留双侧原状）…") } else { "正在后台应用决议并写入云端…".into() };
+        self.view.sync_dialogs.remote_plan_open = false;
+        let msg = if skipped_n > 0 { format!("已转入后台同步（跳过 {skipped_n} 项保留双侧原状）") } else { "已转入后台写入云端，可继续正常使用".into() };
+        self.view.sync_dialogs.plan_status = msg.clone();
+        self.view.settings.remote_status = msg.clone();
+        self.view.sync_status = "正在后台写入云端…".into();
+        fx.toast = Some(msg);
         self.settings_rt.bg.spawn(move |cancel| BgJobResult::ApplySyncDone(apply_resolved_sync_plan(BgTransport::new(override_tr, cancel), &env, &plan, &choices, allow_bulk).map(Box::new)));
     }
 
-    /// 后台执行云端整理计划（校验确认复选框后提交 WebDAV）。
-    fn apply_active_mirror_plan(&mut self) {
+    /// 后台执行云端整理计划（立即关闭弹窗无感后台执行）。
+    fn apply_active_mirror_plan(&mut self, fx: &mut DispatchEffects) {
         let Some(plan) = self.settings_rt.active_mirror_plan.clone() else { return };
         let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) { Ok(o) => o, Err(e) => { self.view.sync_dialogs.plan_status = format!("整理失败：{e}"); return; } };
         let (local, confirm, archive, override_tr) = (self.workspace_ref().clone(), self.view.sync_dialogs.mirror_confirm, self.view.sync_dialogs.mirror_cleanup, self.settings_rt.webdav_override.clone());
         self.view.settings.sync_running = true;
-        self.view.sync_dialogs.plan_status = "正在后台整理云端…".into();
+        self.view.sync_dialogs.remote_plan_open = false;
+        self.view.sync_dialogs.plan_status = "已转入后台整理云端…".into();
+        self.view.settings.remote_status = "已转入后台整理云端，可继续正常使用…".into();
+        self.view.sync_status = "正在后台整理云端…".into();
+        fx.toast = Some("已转入后台整理云端".into());
         self.settings_rt.bg.spawn(move |cancel| BgJobResult::ApplyMirrorDone(execute_mirror_plan(&mut BgTransport::new(override_tr, cancel), &opts, &plan, &local, confirm, archive, now_millis())));
     }
 

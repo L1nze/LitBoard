@@ -165,6 +165,8 @@ pub struct SettingsViewState {
     pub active_provider_id: String,
     /// 全局激活模型名。
     pub active_model: String,
+    /// AI 服务商拉取模型 / 测试模型状态提示。
+    pub ai_test_status: String,
     /// AI 助手权限模式（`auto` / `ask` / `full`）。
     pub permission_mode: String,
     /// 自动压缩上下文。
@@ -259,7 +261,7 @@ impl Default for SettingsViewState {
             rank_provider: "scigreat".into(), has_scigreat_key: false,
             has_easyscholar_key: false, rank_key_draft: String::new(), rank_test_status: String::new(),
             providers: Vec::new(), selected_provider_idx: 0,
-            active_provider_id: String::new(), active_model: String::new(),
+            active_provider_id: String::new(), active_model: String::new(), ai_test_status: String::new(),
             permission_mode: "auto".into(), auto_compact: true,
             show_suggestions: true, allow_steering: true,
             context_tokens: "256000".into(), max_output_tokens: "12800".into(),

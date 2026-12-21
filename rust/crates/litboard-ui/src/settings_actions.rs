@@ -200,6 +200,10 @@ pub enum SettingsAction {
         /// 模型名。
         model: String,
     },
+    /// 从指定服务商的 `/models` 接口拉取可用模型列表。
+    FetchAiModels(usize),
+    /// 测试指定服务商与当前模型的实时连通性。
+    TestAiProvider(usize),
     /// 测试全部科研检索服务。
     TestResearchSources,
     /// 测试向量嵌入模型。

@@ -1,10 +1,11 @@
 //! 设置中心「集成与服务」及「偏好」动作分发器（含真实后台网络探测与 10 套主题映射）。
 
 use crate::actions_library::now_millis;
+use crate::ai_provider_probe::{fetch_ai_models_real, test_ai_provider_real};
 use crate::app_settings::{AiProviderConfig, language_from_id, preset_from_theme_id};
 use crate::cred_vault::{
     CRED_ELSEVIER, CRED_EMBED, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT,
-    cred_translator_key, has_credential,
+    cred_ai_provider_key, cred_translator_key, has_credential,
 };
 use crate::settings_bg::BgJobResult;
 use crate::settings_ops::{
@@ -43,6 +44,8 @@ impl AppState {
             SettingsAction::AddAiModel(i) => self.handle_add_ai_model(i, fx),
             SettingsAction::RemoveAiModel { provider_idx, model_idx } => self.handle_remove_ai_model(provider_idx, model_idx, fx),
             SettingsAction::SetActiveAiModel { provider_id, model } => self.handle_set_active_ai_model(provider_id, model, fx),
+            SettingsAction::FetchAiModels(i) => self.handle_fetch_ai_models(i, fx),
+            SettingsAction::TestAiProvider(i) => self.handle_test_ai_provider(i, fx),
             SettingsAction::TestResearchSources => self.handle_test_research_sources(fx),
             SettingsAction::TestEmbedding => self.handle_test_embedding(fx),
             SettingsAction::BuildEmbeddingIndex => self.handle_build_embedding(fx),
@@ -150,6 +153,34 @@ impl AppState {
         self.view.agent.model_name = model.clone();
         self.save_settings_now(fx);
         fx.toast = Some(format!("已切换默认模型：{model}"));
+    }
+
+    /// 后台真实请求当前服务商 `/models` 接口拉取可用模型列表。
+    fn handle_fetch_ai_models(&mut self, idx: usize, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
+        let Some(p) = self.settings.providers.get(idx).cloned() else { return };
+        let key = self.credentials.get(&cred_ai_provider_key(&p.id)).ok().flatten().unwrap_or_default();
+        self.view.settings.ai_test_status = format!("正在从 {} 拉取模型列表…", p.name);
+        self.settings_rt.bg.spawn(move |cancel| BgJobResult::AiModelsFetched {
+            provider_idx: idx,
+            result: fetch_ai_models_real(&p.base_url, &p.protocol, &key, Some(cancel)),
+        });
+    }
+
+    /// 后台真实向当前服务商选定模型发送极简探测请求。
+    fn handle_test_ai_provider(&mut self, idx: usize, fx: &mut DispatchEffects) {
+        self.save_settings_now(fx);
+        let Some(p) = self.settings.providers.get(idx).cloned() else { return };
+        let model = if self.settings.active_provider_id == p.id && !self.settings.active_model.trim().is_empty() {
+            self.settings.active_model.clone()
+        } else {
+            p.models.first().cloned().unwrap_or_default()
+        };
+        let key = self.credentials.get(&cred_ai_provider_key(&p.id)).ok().flatten().unwrap_or_default();
+        self.view.settings.ai_test_status = format!("正在测试模型 [{model}]…");
+        self.settings_rt.bg.spawn(move |cancel| {
+            BgJobResult::AiProviderTested(test_ai_provider_real(&p.base_url, &p.protocol, &model, &key, Some(cancel)))
+        });
     }
 
     /// 后台真实探测 OpenAlex 与 Crossref polite pool 可达性。

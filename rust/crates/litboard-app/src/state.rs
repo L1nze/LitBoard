@@ -258,7 +258,14 @@ impl AppState {
             UiAction::DeleteFolder(id) => self.handle_delete_folder(&id, fx),
             UiAction::Undo => self.handle_undo_redo(true, fx),
             UiAction::Redo => self.handle_undo_redo(false, fx),
-            UiAction::TriggerSyncCheck => { self.view.sync_status = "本地 SQLite WAL 已同步".into(); fx.toast = Some(self.view.sync_status.clone()); }
+            UiAction::TriggerSyncCheck => {
+                if crate::settings_webdav::build_webdav_options(&self.settings, self.credentials.as_ref()).is_ok() {
+                    if !self.view.settings.sync_running { self.spawn_run_sync(false); fx.toast = Some("已启动后台云同步…".into()); }
+                } else {
+                    self.view.sync_status = "本地 SQLite WAL 已同步".into();
+                    fx.toast = Some(self.view.sync_status.clone());
+                }
+            }
             UiAction::SelectExportFormat(fmt) => self.refresh_export_preview(fmt),
             UiAction::ExecuteExport(fmt) => self.execute_export(fmt, fx),
             UiAction::CopyCitation(citekey) => self.copy_text_effect("clipboard:write-text", citekey, fx),

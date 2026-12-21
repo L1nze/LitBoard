@@ -7,6 +7,7 @@ mod actions_tools;
 mod agent_actions;
 mod agent_commands;
 pub mod agent_runtime;
+pub mod ai_provider_probe;
 pub mod app_settings;
 pub mod attachment_ops;
 mod auto_housekeeping;

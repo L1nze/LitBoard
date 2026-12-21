@@ -1,6 +1,7 @@
 //! AI 助手运行时控制动作：停止生成、审批响应、上下文压缩、服务商/推理切换与历史批量删除。
 
 use crate::agent_commands::env_key_for_provider;
+use crate::ai_provider_probe::build_presets_from_settings;
 use crate::cred_vault::{
     CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT, CRED_S2, cred_ai_provider_key,
 };
@@ -14,30 +15,28 @@ use litboard_net::{UrlPolicy, validate_url};
 use litboard_ui::AgentAction;
 
 impl AppState {
-    /// 将设置中心落盘的当前 AI 服务商、模型、协议与加密凭据同步至实时流式运行时。
+    /// 将设置中心落盘的全部 AI 服务商、模型列表、默认模型、权限档位与加密凭据同步至对话面板与运行时。
     pub(crate) fn sync_settings_ai_to_agent_bridge(&mut self) {
-        let Some(provider) = self
-            .settings
-            .providers
-            .iter()
-            .find(|p| p.id == self.settings.active_provider_id)
-            .or_else(|| self.settings.providers.first())
-            .cloned()
-        else {
-            return;
+        self.permission_mode = match self.settings.permission_mode.as_str() {
+            "ask" => litboard_agent::PermissionMode::Ask,
+            "full" => litboard_agent::PermissionMode::Full,
+            _ => litboard_agent::PermissionMode::Auto,
         };
+        self.view.agent.permission_mode = crate::tools_bridge::permission_mode_label(self.permission_mode).into();
+        let (presets, active_idx) = build_presets_from_settings(&self.settings);
+        if !presets.is_empty() {
+            self.agent_bridge.provider.presets = presets;
+            self.agent_bridge.provider.active_preset = active_idx;
+        }
+        let Some(provider) = self.settings.providers.iter()
+            .find(|p| p.id == self.settings.active_provider_id)
+            .or_else(|| self.settings.providers.first()).cloned()
+        else { return };
         let model = if !self.settings.active_model.trim().is_empty() {
             self.settings.active_model.clone()
-        } else {
-            provider.models.first().cloned().unwrap_or_else(|| "gpt-4o-mini".into())
-        };
-        let key = self
-            .credentials
-            .get(&cred_ai_provider_key(&provider.id))
-            .ok()
-            .flatten()
-            .or_else(|| env_key_for_provider(&provider.name))
-            .unwrap_or_default();
+        } else { provider.models.first().cloned().unwrap_or_else(|| "gpt-4o-mini".into()) };
+        let key = self.credentials.get(&cred_ai_provider_key(&provider.id)).ok().flatten()
+            .or_else(|| env_key_for_provider(&provider.name)).unwrap_or_default();
         let dialect = match provider.protocol.as_str() {
             "anthropic" => Some(ApiDialect::Messages),
             "openai_responses" => Some(ApiDialect::Responses),
@@ -46,6 +45,30 @@ impl AppState {
         };
         if !provider.base_url.trim().is_empty() {
             self.configure_agent_provider(provider.base_url, key, model, dialect);
+        }
+    }
+
+    /// 合并后台 `/models` 拉取结果到指定服务商、落盘并同步至对话面板模型列表。
+    pub(crate) fn on_ai_models_fetched(&mut self, idx: usize, res: Result<Vec<String>, String>, fx: &mut DispatchEffects) {
+        match res {
+            Ok(fetched) => {
+                let mut added = 0usize;
+                if let Some(p) = self.settings.providers.get_mut(idx) {
+                    for m in fetched {
+                        if !p.models.contains(&m) { p.models.push(m); added += 1; }
+                    }
+                }
+                let _ = crate::app_settings::save_settings_atomic(&self.settings_rt.config_dir, &self.settings);
+                self.view.settings = crate::settings_projection::project_settings_view(&self.settings, self.credentials.as_ref(), &self.view.settings);
+                self.sync_settings_ai_to_agent_bridge();
+                let msg = format!("模型拉取完成：新增 {added} 个模型（已同步至对话面板）");
+                self.view.settings.ai_test_status = msg.clone();
+                fx.toast = Some(msg);
+            }
+            Err(err) => {
+                self.view.settings.ai_test_status = err.clone();
+                fx.toast = Some(err);
+            }
         }
     }
 
@@ -141,9 +164,21 @@ impl AppState {
         }
     }
 
-    /// 切换内置服务商与模型预设并尝试匹配对应环境变量密钥。
+    /// 切换服务商与模型预设：优先双向写回设置中心并读取本机加密凭据，保证两处 100% 同步。
     fn select_provider_preset(&mut self, idx: usize, fx: &mut DispatchEffects) {
         let Some(preset) = self.agent_bridge.provider.presets.get(idx).cloned() else { return };
+        if let Some(prov) = self.settings.providers.iter().find(|p| p.base_url == preset.base_url && p.name == preset.provider_name)
+            .or_else(|| self.settings.providers.iter().find(|p| p.base_url == preset.base_url))
+        {
+            self.settings.active_provider_id = prov.id.clone();
+            self.settings.active_model = preset.model.clone();
+            self.view.settings.active_provider_id = prov.id.clone();
+            self.view.settings.active_model = preset.model.clone();
+            let _ = crate::app_settings::save_settings_atomic(&self.settings_rt.config_dir, &self.settings);
+            self.sync_settings_ai_to_agent_bridge();
+            fx.toast = Some(format!("已切换至 {}", preset.label));
+            return;
+        }
         self.agent_bridge.provider.active_preset = idx;
         self.agent_bridge.provider.base_url = preset.base_url.clone();
         self.agent_bridge.provider.model = preset.model.clone();

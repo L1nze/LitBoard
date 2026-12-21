@@ -56,6 +56,10 @@ pub enum BgJobResult {
     ResearchSourcesTest(Result<String, String>),
     /// 调研库批量摘要回填完成。
     AbstractBackfillDone(Result<BackfillReport, String>),
+    /// 设置中心拉取 AI 模型列表完成。
+    AiModelsFetched { #[doc = "服务商下标。"] provider_idx: usize, #[doc = "拉取结果。"] result: Result<Vec<String>, String> },
+    /// 设置中心测试 AI 模型完成。
+    AiProviderTested(Result<String, String>),
     /// 阅读器后台划词翻译完成。
     ReaderTranslateDone {
         /// 目标阅读标签 ID。
@@ -204,17 +208,22 @@ impl AppState {
         match res {
             Ok(RunSyncOutcome::Applied(applied)) => self.commit_applied_sync(*applied, fx),
             Ok(RunSyncOutcome::NeedsResolution(plan)) => {
-                if !silent {
-                    populate_plan_dialog(&plan, SyncDialogMode::Merge, &mut self.view.sync_dialogs);
-                }
+                if !silent { populate_plan_dialog(&plan, SyncDialogMode::Merge, &mut self.view.sync_dialogs); }
                 self.settings_rt.active_sync_plan = Some(*plan);
                 self.view.settings.remote_status = "检测到同步冲突，请逐项确认".into();
+                self.view.sync_status = "云同步待确认冲突".into();
             }
-            Err(e) => { self.view.settings.remote_status = format!("同步失败：{e}"); }
+            Err(e) => {
+                let msg = format!("同步失败：{e}");
+                self.view.settings.remote_status = msg.clone();
+                self.view.sync_status = "云同步失败（点击通知查看）".into();
+                self.push_issue("error", msg.clone());
+                if !silent { fx.toast = Some(msg); }
+            }
         }
     }
 
-    /// 处理同步对照提交完成事件。
+    /// 处理同步对照提交完成事件（无感后台写入结束后主动回报结果与异常）。
     fn on_apply_sync_done(&mut self, res: Result<FullSyncCommitResult, String>, fx: &mut DispatchEffects) {
         self.view.settings.sync_running = false;
         match res {
@@ -224,7 +233,14 @@ impl AppState {
                 self.settings_rt.active_sync_plan = None;
                 self.commit_applied_sync(commit, fx);
             }
-            Err(e) => { self.view.sync_dialogs.plan_status = format!("提交失败：{e}"); }
+            Err(e) => {
+                let msg = format!("后台云同步失败：{e}");
+                self.view.sync_dialogs.plan_status = msg.clone();
+                self.view.settings.remote_status = msg.clone();
+                self.view.sync_status = "云同步失败".into();
+                self.push_issue("error", msg.clone());
+                fx.toast = Some(msg);
+            }
         }
     }
 
@@ -243,7 +259,14 @@ impl AppState {
                 self.view.sync_status = msg.clone();
                 fx.toast = Some(msg);
             }
-            Err(e) => { self.view.sync_dialogs.plan_status = format!("整理失败：{e}"); }
+            Err(e) => {
+                let msg = format!("云端整理失败：{e}");
+                self.view.sync_dialogs.plan_status = msg.clone();
+                self.view.settings.remote_status = msg.clone();
+                self.view.sync_status = "云端整理失败".into();
+                self.push_issue("error", msg.clone());
+                fx.toast = Some(msg);
+            }
         }
     }
 
@@ -269,6 +292,12 @@ impl AppState {
                 }
                 Err(e) => { self.view.settings.research_status = format!("摘要回填失败：{e}"); }
             },
+            BgJobResult::AiModelsFetched { provider_idx, result } => self.on_ai_models_fetched(provider_idx, result, fx),
+            BgJobResult::AiProviderTested(res) => {
+                let msg = res.unwrap_or_else(|e| format!("模型测试失败：{e}"));
+                self.view.settings.ai_test_status = msg.clone();
+                fx.toast = Some(msg);
+            }
             BgJobResult::ReaderTranslateDone { tab_id, provider_label, result } => {
                 self.apply_reader_translate_result(&tab_id, &provider_label, result, fx);
             }

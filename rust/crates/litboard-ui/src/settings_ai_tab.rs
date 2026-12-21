@@ -1,7 +1,7 @@
 //! 设置中心「AI 助手（多服务商与模型列表）」配置卡片渲染。
 
 use crate::settings_dialog::{
-    setting_check_row, setting_secret_field, setting_text_field, settings_card,
+    inline_status, setting_check_row, setting_secret_field, setting_text_field, settings_card,
 };
 use crate::settings_actions::SettingsAction;
 use crate::settings_state::AiProviderView;
@@ -66,9 +66,19 @@ fn render_selected_provider_editor(
     state.settings.selected_provider_idx = idx;
     let active_pid = state.settings.active_provider_id.clone();
     let active_model = state.settings.active_model.clone();
+    let ai_status = state.settings.ai_test_status.clone();
     let prov = &mut state.settings.providers[idx];
     render_provider_basic_fields(ui, prov, idx, count > 1, actions);
     setting_secret_field(ui, "API Key", &mut prov.api_key_draft, prov.has_api_key, actions);
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
+        if ui.button("拉取模型").icon(IconName::Refresh).outline().small().clicked() {
+            actions.push(UiAction::Settings(SettingsAction::FetchAiModels(idx)));
+        }
+        if ui.button("测试模型").icon(IconName::Sparkle).outline().small().clicked() {
+            actions.push(UiAction::Settings(SettingsAction::TestAiProvider(idx)));
+        }
+    });
+    inline_status(ui, &ai_status, palette);
     render_provider_models(ui, prov, idx, &active_pid, &active_model, palette, actions);
 }
 

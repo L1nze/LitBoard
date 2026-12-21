@@ -174,7 +174,7 @@ fn render_top_right_quick_tools(
     let theme_icon = if state.theme_preset.is_dark() { IconName::Moon } else { IconName::Sun };
     let theme_tip = format!("切换主题（当前：{}）", state.theme_preset.label());
     ui.row().h(38).pr(4).gap(2).items_center().children(|ui| {
-        if bar_icon_btn(ui, "同步", IconName::Sync, &state.sync_status, false, false, palette) {
+        if bar_icon_btn(ui, "同步", IconName::Sync, &state.sync_status, state.settings.sync_running, false, palette) {
             actions.push(UiAction::TriggerSyncCheck);
         }
         if bar_icon_btn(ui, "通知", IconName::Bell, &bell_tip, issue_n > 0, false, palette) {
