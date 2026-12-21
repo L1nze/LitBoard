@@ -80,6 +80,10 @@ pub struct ReaderPopoverState {
     pub note_open: bool,
 }
 
+#[path = "reader_ocr_mailbox.rs"]
+mod reader_ocr_mailbox;
+pub use reader_ocr_mailbox::{ReaderOcrMailbox, ReaderOcrUpdate};
+
 /// 顶层打开的 PDF / EPUB 交互式阅读标签页投影。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReaderTabView {
@@ -87,6 +91,14 @@ pub struct ReaderTabView {
     pub id: String,
     /// 关联文献标识。
     pub paper_id: PaperId,
+    /// 当前附件标识。
+    pub attachment_id: String,
+    /// 该标签独立的查找选项与游标。
+    pub find: crate::ReaderFindState,
+    /// 每条命中对应的零基页码。
+    pub search_pages: Vec<usize>,
+    /// 后台识别进度与结果。
+    pub ocr_mailbox: Option<ReaderOcrMailbox>,
     /// 标签显示标题。
     pub title: String,
     /// 格式标识（`PDF` / `EPUB`）。
@@ -212,6 +224,10 @@ pub struct ReaderTabView {
 /// 阅读器交互动作集合（挂载于 `UiAction::Reader`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReaderAction {
+    /// 按方向跳到上一个或下一个命中。
+    StepFind { #[doc = "标签标识。"] tab_id: String, #[doc = "向后查找。"] forward: bool },
+    /// 接收后台朗读与识别状态。
+    PollReaderJobs,
     /// 同步设置中心翻译服务商、目标语种与阅读进度。
     SyncSettings { #[doc = "标签 ID。"] tab_id: String },
     /// 跳转到指定 1 基页码、按需光栅化并触发连续滚页定位。

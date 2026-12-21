@@ -1,7 +1,10 @@
 //! EPUB 专属后端服务：章节排版切片、跨章全书检索、CFI 批注落盘 SQLite 与可测朗读 TTS 控制器。
 
 use crate::actions_library::now_millis;
-use crate::reader_services::project_paper_annotations;
+use crate::reader_services::project_attachment_annotations;
+#[path = "epub_tts.rs"]
+mod epub_tts;
+pub use epub_tts::WindowsSapiTtsBackend;
 use crate::state::{AppState, DispatchEffects};
 use litboard_model::{AnnotationSnapshot, PaperSnapshot, normalize_paper};
 use litboard_protocol::{AnnotationPositionSnapshot, TextAnchorSnapshot};
@@ -11,8 +14,7 @@ use litboard_types::PaperId;
 use litboard_ui::epub_reader::{
     EpubAction, EpubReaderViewState, EpubSearchHitView, EpubTocItemView, EpubViewPrefs,
 };
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// 可注入测试替身的纯 Rust 朗读后端接口。
 pub trait TtsBackend: Send + Sync {
@@ -20,35 +22,8 @@ pub trait TtsBackend: Send + Sync {
     #[doc = "暂停当前朗读。"] fn pause(&self) -> Result<(), String>;
     #[doc = "恢复当前朗读。"] fn resume(&self) -> Result<(), String>;
     #[doc = "停止并清理朗读进程。"] fn stop(&self) -> Result<(), String>;
-}
-
-/// 基于 Windows PowerShell SAPI `System.Speech.Synthesis.SpeechSynthesizer` 的真实朗读后端。
-#[derive(Default)]
-pub struct WindowsSapiTtsBackend { active_child: Mutex<Option<Child>> }
-
-impl WindowsSapiTtsBackend {
-    /// 创建 Windows SAPI 朗读后端实例。
-    pub fn new() -> Self { Self::default() }
-    /// 终止上一次尚未结束的 PowerShell 朗读子进程。
-    fn kill_child(&self) {
-        if let Ok(mut slot) = self.active_child.lock() && let Some(mut c) = slot.take() { let _ = c.kill(); let _ = c.wait(); }
-    }
-}
-
-impl TtsBackend for WindowsSapiTtsBackend {
-    fn speak(&self, text: &str, rate_x10: u8) -> Result<(), String> {
-        self.kill_child();
-        let sapi_rate = ((i32::from(rate_x10.clamp(8, 20)) - 10) * 5 / 10).clamp(-4, 6);
-        let script = format!("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = {sapi_rate}; $s.Speak($env:LITBOARD_TTS_TEXT)");
-        let child = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .env("LITBOARD_TTS_TEXT", text).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-            .map_err(|e| format!("启动 SAPI 朗读失败：{e}"))?;
-        if let Ok(mut slot) = self.active_child.lock() { *slot = Some(child); }
-        Ok(())
-    }
-    fn pause(&self) -> Result<(), String> { self.kill_child(); Ok(()) }
-    fn resume(&self) -> Result<(), String> { Ok(()) }
-    fn stop(&self) -> Result<(), String> { self.kill_child(); Ok(()) }
+    /// 非阻塞检查当前句是否播完。
+    fn try_poll_finished(&self) -> Result<bool, String> { Ok(false) }
 }
 
 /// 朗读推进单句后的状态转换结果。
@@ -61,14 +36,14 @@ pub enum TtsAdvanceOutcome {
 
 /// 纯 Rust 可测 EPUB 朗读控制器（语速 `0.8x..2.0x`、分句、暂停/继续/停止与自动翻章）。
 pub struct EpubTtsController {
-    backend: Arc<dyn TtsBackend>, sentences: Vec<String>, index: usize,
+    backend: Arc<dyn TtsBackend>, owner: Option<String>, sentences: Vec<String>, index: usize,
     chapter_index: usize, chapter_count: usize, playing: bool, paused: bool, rate_x10: u8,
 }
 
 impl EpubTtsController {
-    /// 使用给定 `TtsBackend` 创建朗读控制器（默认 1.2x 语速）。
+    /// 创建默认语速的朗读控制器。
     pub fn new(backend: Arc<dyn TtsBackend>) -> Self {
-        Self { backend, sentences: Vec::new(), index: 0, chapter_index: 0, chapter_count: 1, playing: false, paused: false, rate_x10: 12 }
+        Self { backend, owner: None, sentences: Vec::new(), index: 0, chapter_index: 0, chapter_count: 1, playing: false, paused: false, rate_x10: 12 }
     }
     /// 返回当前语速倍率（×10）。
     pub const fn rate_x10(&self) -> u8 { self.rate_x10 }
@@ -84,8 +59,9 @@ impl EpubTtsController {
         let sentences = split_tts_sentences(text);
         if sentences.is_empty() { return Err("本章没有可朗读的文本".into()); }
         (self.sentences, self.index, self.chapter_index, self.chapter_count) = (sentences, 0, chapter_index, chapter_count.max(1));
+        self.backend.speak(&self.sentences[0], self.rate_x10)?;
         (self.playing, self.paused) = (true, false);
-        self.backend.speak(&self.sentences[0], self.rate_x10)
+        Ok(())
     }
 
     /// 切换暂停或恢复朗读（返回切换后的暂停状态）。
@@ -101,10 +77,21 @@ impl EpubTtsController {
     /// 停止朗读并清空句队列。
     pub fn stop(&mut self) {
         (self.playing, self.paused, self.index) = (false, false, 0);
+        self.owner = None;
         self.sentences.clear(); let _ = self.backend.stop();
     }
 
-    /// 当前句播完后推进至下一句；本章播完时自动跳过最多 3 个空章并续播下一章。
+    /// 当前句完成时自动推进一次。
+    pub fn try_poll_finished(&mut self, load: impl FnMut(usize) -> Option<String>) -> Result<Option<TtsAdvanceOutcome>, String> {
+        if !self.playing || self.paused { return Ok(None); }
+        let result = self.backend.try_poll_finished().and_then(|done| {
+            if done { self.advance_next(load).map(Some) } else { Ok(None) }
+        });
+        if result.is_err() { self.stop(); }
+        result
+    }
+
+    /// 续播下一句或下一个非空章节。
     pub fn advance_next(&mut self, mut load_chapter: impl FnMut(usize) -> Option<String>) -> Result<TtsAdvanceOutcome, String> {
         if !self.playing || self.paused { return Ok(TtsAdvanceOutcome::BookFinished); }
         if self.index + 1 < self.sentences.len() {
@@ -112,9 +99,7 @@ impl EpubTtsController {
             self.backend.speak(&self.sentences[self.index], self.rate_x10)?;
             return Ok(TtsAdvanceOutcome::NextSentence(self.index));
         }
-        for step in 1..=3 {
-            let next_ch = self.chapter_index + step;
-            if next_ch >= self.chapter_count { break; }
+        for next_ch in self.chapter_index.saturating_add(1)..self.chapter_count {
             if let Some(txt) = load_chapter(next_ch) && !split_tts_sentences(&txt).is_empty() {
                 self.start_chapter(next_ch, self.chapter_count, &txt)?;
                 return Ok(TtsAdvanceOutcome::AdvancedChapter(next_ch));
@@ -152,14 +137,22 @@ fn push_sentence_if_valid(out: &mut Vec<String>, buf: &mut String) {
     buf.clear();
 }
 
-/// 基于 `EpubDocument` 与领域文献快照构造初始 `EpubReaderViewState`。
+/// 优先按标签键识别电子书附件。
+fn epub_attachment(paper: &PaperSnapshot, tab: &str) -> String {
+    let mut books = paper.attachments.iter().filter(|a| a.kind == "epub");
+    books.clone().find(|a| crate::actions_tools::reader_tab_key(&paper.id, a.id.as_str()) == tab)
+        .or_else(|| books.next()).map(|a| a.id.as_str().to_owned())
+        .unwrap_or_else(|| format!("att_epub_{}", paper.id.as_str()))
+}
+
+/// 创建独立附件的章节阅读视图。
 pub fn build_epub_view_state(doc: &EpubDocument, paper: &PaperSnapshot, tab_id: &str) -> EpubReaderViewState {
     let mut view = EpubReaderViewState {
         tab_id: tab_id.to_owned(), paper_id: paper.id.clone(), title: if doc.title().is_empty() { paper.title.clone() } else { doc.title().to_owned() },
         chapter_index: 0, chapter_count: doc.chapters().len().max(1), chapter_title: String::new(), chapter_paragraphs: Vec::new(),
         toc_items: extract_toc_items(doc), prefs: EpubViewPrefs::default(), search_query: String::new(), search_matches: Vec::new(), match_index: 0,
         selected_para_idx: None, selected_text: String::new(), selected_cfi: String::new(), popover_open: false, popover_color_hex: 0xffd400, popover_comment: String::new(),
-        annotations: project_paper_annotations(paper), tts_playing: false, tts_paused: false, tts_sentence_index: 0, tts_sentence_total: 0, tts_current_sentence: String::new(),
+        annotations: project_attachment_annotations(paper, &epub_attachment(paper, tab_id)), tts_playing: false, tts_paused: false, tts_sentence_index: 0, tts_sentence_total: 0, tts_current_sentence: String::new(),
     };
     epub_load_chapter(doc, &mut view, 0);
     view
@@ -174,10 +167,12 @@ fn extract_toc_items(doc: &EpubDocument) -> Vec<EpubTocItemView> {
     doc.chapters().iter().enumerate().map(|(i, c)| EpubTocItemView { title: if c.id.is_empty() { format!("第 {} 章", i + 1) } else { format!("第 {} 章 · {}", i + 1, c.id) }, chapter_index: i }).collect()
 }
 
-/// 载入指定 0 基章节的正文段落并更新标题与进度状态。
+/// 加载章节并重置选区锚点。
 pub fn epub_load_chapter(doc: &EpubDocument, view: &mut EpubReaderViewState, chapter_idx: usize) {
     let clamped = chapter_idx.min(doc.chapters().len().saturating_sub(1));
     view.chapter_index = clamped;
+    view.selected_text.clear();
+    view.selected_cfi = doc.chapters().get(clamped).map(|ch| build_chapter_cfi(ch.spine_index, &ch.id, 0, 0)).unwrap_or_default();
     view.chapter_title = view.toc_items.iter().find(|t| t.chapter_index == clamped)
         .map(|t| t.title.clone()).unwrap_or_else(|| format!("第 {} 章", clamped + 1));
     let plain = doc.chapters().get(clamped).map(|c| c.plain_text.as_str()).unwrap_or("");
@@ -223,14 +218,21 @@ pub fn epub_step_match(doc: &EpubDocument, view: &mut EpubReaderViewState, delta
 }
 
 impl AppState {
-    /// 将 EPUB CFI 划选批注（含 `position.cfi` 与 `text_anchor`）持久化到 SQLite。
+    /// 保存当前电子书附件的锚点批注。
     #[allow(clippy::too_many_arguments)]
     pub fn save_epub_annotation(&mut self, paper_id: &PaperId, kind: &str, color_hex: u32, text: &str, comment: &str, cfi: &str, doc: Option<&EpubDocument>, chapter_idx: usize, fx: &mut DispatchEffects) -> Option<String> {
+        let tab = self.view.active_tab_id.clone().unwrap_or_default();
+        self.save_epub_for_tab(&tab, paper_id, kind, color_hex, text, comment, cfi, doc, chapter_idx, fx)
+    }
+
+    /// 绑定发出批注动作的标签。
+    #[allow(clippy::too_many_arguments)]
+    fn save_epub_for_tab(&mut self, tab: &str, paper_id: &PaperId, kind: &str, color_hex: u32, text: &str, comment: &str, cfi: &str, doc: Option<&EpubDocument>, chapter_idx: usize, fx: &mut DispatchEffects) -> Option<String> {
         let clean = text.trim();
         if clean.is_empty() || cfi.trim().is_empty() { return None; }
         let mut paper = self.workspace_ref().papers.iter().find(|p| &p.id == paper_id)?.clone();
         let (now, ann_id) = (now_millis(), format!("ann_epub_{}_{}", now_millis(), self.next_seq()));
-        let att_id = paper.attachments.iter().find(|a| a.kind == "epub").or_else(|| paper.attachments.first()).map(|a| a.id.as_str().to_owned()).unwrap_or_else(|| format!("att_epub_{}", paper.id.as_str()));
+        let att_id = epub_attachment(&paper, tab);
         let (prefix, suffix) = extract_anchor_context(doc, chapter_idx, clean);
         paper.pdf_annotations.push(AnnotationSnapshot {
             id: ann_id.clone(), attachment_id: att_id, source_library_id: None, zotero_key: None,
@@ -245,7 +247,7 @@ impl AppState {
         Some(ann_id)
     }
 
-    /// 统一分发独立 EPUB 视图的导航、字号、检索、CFI 批注与朗读控制动作。
+    /// 分发章节、选区和朗读动作。
     pub fn dispatch_epub_action(&mut self, doc: &EpubDocument, view: &mut EpubReaderViewState, tts: &mut EpubTtsController, action: EpubAction, fx: &mut DispatchEffects) {
         match action {
             EpubAction::PrevChapter => epub_load_chapter(doc, view, view.chapter_index.saturating_sub(1)),
@@ -259,28 +261,20 @@ impl AppState {
             EpubAction::NextMatch => epub_step_match(doc, view, 1),
             EpubAction::SelectParagraph { para_idx, .. } => epub_select_paragraph(doc, view, para_idx),
             EpubAction::SaveAnnotation { kind, color_hex, text, comment, cfi } => {
-                if self.save_epub_annotation(&view.paper_id, &kind, color_hex, &text, &comment, &cfi, Some(doc), view.chapter_index, fx).is_some() {
+                if self.save_epub_for_tab(&view.tab_id, &view.paper_id, &kind, color_hex, &text, &comment, &cfi, Some(doc), view.chapter_index, fx).is_some() {
                     view.popover_open = false;
-                    if let Some(p) = self.workspace_ref().papers.iter().find(|p| p.id == view.paper_id) { view.annotations = project_paper_annotations(p); }
+                    if let Some(p) = self.workspace_ref().papers.iter().find(|p| p.id == view.paper_id) {
+                        view.annotations = project_attachment_annotations(p, &epub_attachment(p, &view.tab_id));
+                    }
                 }
             }
             EpubAction::DismissPopover => view.popover_open = false,
-            EpubAction::TtsPlayPause => handle_tts_play_pause(doc, view, tts, fx),
+            EpubAction::TtsPlayPause => self.handle_tts_play_pause(doc, view, tts, fx),
             EpubAction::TtsStop => { tts.stop(); tts.sync_to_view(view); }
             EpubAction::TtsSetRateX10(r) => { tts.set_rate_x10(r); tts.sync_to_view(view); }
-            EpubAction::CloseTab => { tts.stop(); self.close_reader_tab(&view.tab_id); }
+            EpubAction::CloseTab => { if tts.owner.as_ref() == Some(&view.tab_id) { tts.stop(); } self.close_reader_tab(&view.tab_id); }
         }
     }
-}
-
-/// 处理 EPUB 朗读的开始/暂停/继续切换。
-fn handle_tts_play_pause(doc: &EpubDocument, view: &mut EpubReaderViewState, tts: &mut EpubTtsController, fx: &mut DispatchEffects) {
-    let res = if tts.is_playing() { tts.toggle_pause().map(|_| ()) } else {
-        let text = doc.chapters().get(view.chapter_index).map(|c| c.plain_text.as_str()).unwrap_or("");
-        tts.start_chapter(view.chapter_index, doc.chapters().len(), text)
-    };
-    if let Err(err) = res { fx.toast = Some(err); }
-    tts.sync_to_view(view);
 }
 
 /// 从章节纯文本中提取批注摘录的前后各 32 字符作为 `textAnchor` 上下文。

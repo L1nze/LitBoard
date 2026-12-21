@@ -145,21 +145,27 @@ pub(crate) fn unpack_value_ref(value: ValueRef<'_>) -> Vec<String> {
     }
 }
 
-/// 写入或覆盖单个附件的 `pdf_text` 与 `pdf_fts`（事务保证原子性）。
+/// 事务写入单个附件全文与索引。
 pub(crate) fn put_fulltext(conn: &Connection, entry: &FulltextEntry) -> Result<usize, SearchError> {
+    let tx = conn.unchecked_transaction()?;
+    let count = write_pages(&tx, entry)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+/// 将完整页数组写入当前事务。
+pub(crate) fn write_pages(tx: &Connection, entry: &FulltextEntry) -> Result<usize, SearchError> {
     if entry.paper_id.is_empty() {
         return Err(SearchError::InvalidArgument("missing paper_id".to_owned()));
     }
-    let pages: Vec<String> = entry
-        .pages
-        .iter()
-        .take(MAX_INDEXED_PAGES)
-        .map(|p| p.chars().take(MAX_PAGE_CHARS).collect())
-        .collect();
-    let has_cjk = has_cjk_pages(&pages);
-    let packed = pack_pages(&pages)?;
+    let limited: Vec<String>;
+    let pages = if entry.method == "ocr" { &entry.pages } else {
+        limited = entry.pages.iter().take(MAX_INDEXED_PAGES).map(|p| p.chars().take(MAX_PAGE_CHARS).collect()).collect();
+        &limited
+    };
+    let has_cjk = has_cjk_pages(pages);
+    let packed = pack_pages(pages)?;
     let method = if entry.method.is_empty() { "mupdf" } else { &entry.method };
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO pdf_text(paper_id, attachment_id, fingerprint, method, pages, has_cjk, updated_at)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -168,6 +174,12 @@ pub(crate) fn put_fulltext(conn: &Connection, entry: &FulltextEntry) -> Result<u
            pages=excluded.pages, has_cjk=excluded.has_cjk, updated_at=excluded.updated_at",
         params![entry.paper_id, entry.attachment_id, entry.fingerprint, method, packed, has_cjk, entry.updated_at],
     )?;
+    replace_fts(tx, entry, pages)?;
+    Ok(pages.len())
+}
+
+/// 与正文同步替换逐页检索记录。
+fn replace_fts(tx: &Connection, entry: &FulltextEntry, pages: &[String]) -> Result<(), SearchError> {
     tx.execute(
         "DELETE FROM pdf_fts WHERE paper_id = ?1 AND attachment_id = ?2",
         params![entry.paper_id, entry.attachment_id],
@@ -182,33 +194,28 @@ pub(crate) fn put_fulltext(conn: &Connection, entry: &FulltextEntry) -> Result<u
             }
         }
     }
-    tx.commit()?;
-    Ok(pages.len())
+    Ok(())
 }
 
-/// 读取指定 `(paper_id, attachment_id)` 的全文记录（仅显式允许时回退空 `attachment_id`）。
+/// 严格读取全文，显式允许时回退旧记录。
 pub(crate) fn get_fulltext(
-    conn: &Connection,
-    paper_id: &str,
-    attachment_id: &str,
-    legacy_fallback: bool,
+    conn: &Connection, paper_id: &str, attachment_id: &str, legacy_fallback: bool,
 ) -> Result<Option<FulltextRecord>, SearchError> {
     let mut stmt = conn.prepare(
         "SELECT attachment_id, COALESCE(fingerprint, ''), COALESCE(method, ''), pages
          FROM pdf_text WHERE paper_id = ?1 AND attachment_id = ?2",
     )?;
     let mut read_one = |att: &str| -> Result<Option<FulltextRecord>, SearchError> {
-        let row = stmt
-            .query_row(params![paper_id, att], |r| {
-                Ok(FulltextRecord {
-                    paper_id: paper_id.to_owned(),
-                    attachment_id: r.get(0)?,
-                    fingerprint: r.get(1)?,
-                    method: r.get(2)?,
-                    pages: unpack_value_ref(r.get_ref(3)?),
-                })
+        let row = stmt.query_row(params![paper_id, att], |r| {
+            Ok(FulltextRecord {
+                paper_id: paper_id.to_owned(), attachment_id: r.get(0)?,
+                fingerprint: r.get(1)?, method: r.get(2)?,
+                pages: match r.get_ref(3)? {
+                    ValueRef::Null => Vec::new(),
+                    v => unpack_pages(v.as_bytes()?).map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, v.data_type(), Box::new(e)))?,
+                },
             })
-            .optional()?;
+        }).optional()?;
         Ok(row)
     };
     if let Some(found) = read_one(attachment_id)? {

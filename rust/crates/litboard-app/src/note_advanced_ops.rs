@@ -23,7 +23,7 @@ pub(crate) enum StaleActionMode {
 }
 
 impl AppState {
-    /// 根据当前未静音的实时上下文胶囊组装发送给 LLM 的结构化上下文前言。
+    /// 将附件页码加入实时阅读上下文。
     pub fn build_agent_context_preamble(&self) -> String {
         let muted = &self.view.agent.muted_context_chips;
         let mut lines = Vec::new();
@@ -33,7 +33,7 @@ impl AppState {
         if let Some(tab) = self.active_reader_tab_view() {
             let page = tab.page_index + 1;
             if !muted.contains("page") {
-                lines.push(format!("- 正在阅读：《{}》第 {page}/{} 页 (litboard://paper/{}?page={page})", tab.title, tab.page_count.max(1), tab.paper_id.as_str()));
+                lines.push(format!("- 正在阅读：《{}》第 {page}/{} 页 (litboard://paper/{}?page={page}&att={})", tab.title, tab.page_count.max(1), tab.paper_id.as_str(), tab.attachment_id));
             }
             let excerpt = tab.excerpt_text.trim();
             if !muted.contains("selection") && !excerpt.is_empty() {
@@ -60,9 +60,10 @@ impl AppState {
         fx.toast = Some(if enabled { format!("已重新附带上下文：{chip_key}") } else { format!("已排除上下文：{chip_key}") });
     }
 
-    /// 解析 `litboard://` 深链并直接打开对应文献阅读页并跳转至目标 1 基页码。
+    /// 按链接指定的附件和位置跳转。
     pub(crate) fn jump_to_litboard_link(&mut self, raw_url: &str, fx: &mut DispatchEffects) {
-        let Some(target) = parse_litboard_link(raw_url) else {
+        let url = raw_url.replace("?att=", "?attachment=").replace("&att=", "&attachment=");
+        let Some(target) = parse_litboard_link(&url) else {
             fx.toast = Some(format!("无效的 litboard 链接：{raw_url}"));
             return;
         };
@@ -73,10 +74,14 @@ impl AppState {
         if let Some(pos) = self.view.visible_papers.iter().position(|r| r.id == paper.id) {
             self.view.selected_row = Some(pos);
         }
-        self.open_paper_reader(&paper.id, fx);
-        if let Some(page_1based) = target.page_1based
-            && let Some(tab_id) = self.view.active_tab_id.clone()
-        {
+        if let Some(att) = target.attachment_id.as_deref() { self.handle_open_attachment(&paper.id, att, fx); }
+        else { self.open_paper_reader(&paper.id, fx); }
+        let Some(tab) = self.active_reader_tab_view().filter(|t| t.paper_id == paper.id && target.attachment_id.as_ref().is_none_or(|att| *att == t.attachment_id)) else { return };
+        let tab_id = tab.id.clone();
+        if let Some(cfi) = target.epubcfi.filter(|_| tab.kind == "EPUB") {
+            self.locate_epub(&tab_id, tab.page_index, &cfi);
+            self.persist_reader_position(&tab_id);
+        } else if let Some(page_1based) = target.page_1based {
             self.dispatch_reader(ReaderAction::JumpToPage { tab_id, page_1based }, fx);
             fx.toast = Some(format!("已跳转至《{}》第 {page_1based} 页", paper.title));
         } else {

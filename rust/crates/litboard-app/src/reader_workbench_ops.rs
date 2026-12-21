@@ -2,7 +2,9 @@
 
 use crate::actions_library::now_millis;
 use crate::state::{AppState, DispatchEffects};
-use litboard_model::{AnnotationSnapshot, NoteSnapshot, normalize_paper, normalize_workspace};
+use crate::excerpt_sync::{ExcerptMeta, build_excerpt_block};
+use crate::reader_services::{attachment_annotations, primary_attachment};
+use litboard_model::{AnnotationSnapshot, NoteSnapshot, PaperSnapshot, normalize_paper, normalize_workspace};
 use litboard_types::PaperId;
 use litboard_ui::UiAction;
 
@@ -26,7 +28,7 @@ impl AppState {
         }
     }
 
-    /// 将独立 EPUB 视图动作转发至 `dispatch_epub_action`（安全拆借文档与 TTS 控制器）。
+    /// 分发章节动作并保存位置变化。
     fn handle_epub_ui_action(&mut self, tab_id: &str, action: litboard_ui::epub_reader::EpubAction, fx: &mut DispatchEffects) {
         let Some(mut view) = self.view.reader_workbench.epub_views.remove(tab_id) else { return };
         let Some(doc) = self.open_docs.remove(tab_id) else {
@@ -37,6 +39,7 @@ impl AppState {
             &mut self.epub_tts,
             crate::epub_ops::EpubTtsController::new(std::sync::Arc::new(crate::epub_ops::WindowsSapiTtsBackend::new())),
         );
+        let previous = (view.chapter_index, view.selected_cfi.clone());
         let closed = matches!(action, litboard_ui::epub_reader::EpubAction::CloseTab);
         if let crate::tools_bridge::LoadedReaderDoc::Epub(ref epub) = doc {
             self.dispatch_epub_action(epub, &mut view, &mut tts, action, fx);
@@ -44,12 +47,16 @@ impl AppState {
         self.epub_tts = tts;
         if !closed {
             self.open_docs.insert(tab_id.to_owned(), doc);
+            let moved = previous.0 != view.chapter_index || previous.1 != view.selected_cfi;
             self.view.reader_workbench.epub_views.insert(tab_id.to_owned(), view);
+            if moved { self.sync_epub_position(tab_id); self.persist_reader_position(tab_id); }
         }
     }
 
-    /// 将当前工作区所有批注的标签与 1 基页码同步到 `UiViewState` 映射表（零触碰 `reader_services.rs`）。
+    /// 重建投影后逐标签隔离附件批注。
     pub(crate) fn sync_annotation_meta_maps(&mut self) {
+        let tabs: Vec<_> = self.view.reader_tabs.iter().map(|t| (t.id.clone(), t.paper_id.clone())).collect();
+        for (id, pid) in tabs { self.sync_reader_tab_annotations(&id, &pid); }
         self.view.annotation_tags.clear();
         self.view.annotation_pages.clear();
         let ws = self.library.as_ref().map_or(&self.memory_ws, litboard_library::WorkspaceService::workspace);
@@ -129,14 +136,14 @@ impl AppState {
         fx.toast = Some(format!("已移除批注标签 #{tag}"));
     }
 
-    /// 将多选批注按原文顺序格式化为 Markdown 并追加到目标笔记（或新建独立笔记）。
+    /// 追加带来源锚点的批注摘录。
     fn handle_batch_annotations_to_note(
         &mut self, pid: &PaperId, ann_ids: &[String], target_note_id: Option<&str>, fx: &mut DispatchEffects,
     ) {
         let Some(paper) = (!ann_ids.is_empty()).then(|| self.find_paper_clone(pid)).flatten() else { return };
         let chosen: Vec<&AnnotationSnapshot> = paper.pdf_annotations.iter().filter(|a| ann_ids.iter().any(|id| id == &a.id)).collect();
         if chosen.is_empty() { return; }
-        let (block, now) = (format_annotations_markdown(&chosen), now_millis());
+        let (block, now) = (format_annotations_markdown(&paper, &chosen), now_millis());
         let note = match find_target_note(self.workspace_ref(), pid, target_note_id) {
             Some(mut old) => {
                 if !old.content.is_empty() && !old.content.ends_with('\n') { old.content.push('\n'); }
@@ -154,6 +161,28 @@ impl AppState {
         (self.view.reader_workbench.active_note_id, self.view.reader_workbench.note_draft_content) = (Some(nid), content);
         self.view.reader_workbench.selected_annotation_ids.clear();
         fx.toast = Some(format!("已将 {} 条选中批注加入笔记", chosen.len()));
+    }
+
+    /// 直接摘录优先关联当前页唯一的来源。
+    pub(crate) fn reader_excerpt_block(&self, pid: &PaperId, text: &str, comment: &str) -> Option<String> {
+        let paper = self.workspace_ref().papers.iter().find(|p| &p.id == pid)?;
+        let tab = self.view.reader_tabs.iter().find(|t| &t.paper_id == pid && Some(&t.id) == self.view.active_tab_id.as_ref());
+        let att = tab.map_or_else(|| primary_attachment(paper), |t| t.attachment_id.as_str());
+        let epub = tab.and_then(|t| self.view.reader_workbench.epub_views.get(&t.id));
+        let page = tab.filter(|t| t.kind == "PDF").map(|t| {
+            if t.selection_rects.is_empty() { t.page_index } else { t.selection_page_index }
+        }).map(|p| p as i64);
+        let cfi = epub.map(|v| v.selected_cfi.clone()).unwrap_or_default();
+        let mut matches = attachment_annotations(paper, att).filter(|a| {
+            a.text.trim() == text && a.comment.trim() == comment.trim() && a.position.page_index == page
+                && a.position.cfi.as_deref().unwrap_or_default() == cfi
+        });
+        if let Some(ann) = matches.next() && matches.next().is_none() { return Some(annotation_block(paper, ann)); }
+        let meta = ExcerptMeta {
+            paper_id: pid.as_str().into(), paper_title: paper.title.clone(), attachment_id: att.to_owned(),
+            page_index: page, epubcfi: cfi, ..Default::default()
+        };
+        Some(build_excerpt_block(&meta, text, comment))
     }
 
     /// 更新已有独立笔记正文（支持 SQLite 与内存模式撤销）。
@@ -211,8 +240,19 @@ fn find_target_note(
     ws.notes.iter().find(|n| n.deleted_at.is_none() && n.paper_id == pid.as_str()).cloned()
 }
 
-/// 将多条批注格式化为可读 Markdown 摘录块（含页码、标签与评论）。
-fn format_annotations_markdown(anns: &[&AnnotationSnapshot]) -> String {
+/// 写出可由摘录同步器解析的来源块。
+pub(crate) fn annotation_block(paper: &PaperSnapshot, ann: &AnnotationSnapshot) -> String {
+    let attachment = if ann.attachment_id.is_empty() { primary_attachment(paper) } else { &ann.attachment_id };
+    let meta = ExcerptMeta {
+        paper_id: paper.id.as_str().into(), paper_title: paper.title.clone(), attachment_id: attachment.into(),
+        annotation_id: ann.id.clone(), source_updated_at: Some(ann.updated_at), page_index: ann.position.page_index,
+        epubcfi: ann.position.cfi.clone().unwrap_or_default(), ..Default::default()
+    };
+    build_excerpt_block(&meta, &ann.text, &ann.comment)
+}
+
+/// 标题和标签留在可替换的摘录块之外。
+fn format_annotations_markdown(paper: &PaperSnapshot, anns: &[&AnnotationSnapshot]) -> String {
     let mut out = String::new();
     for ann in anns {
         let page = ann.position.page_index.map(|i| format!("第 {} 页", i + 1)).unwrap_or_else(|| "EPUB".into());
@@ -221,10 +261,7 @@ fn format_annotations_markdown(anns: &[&AnnotationSnapshot]) -> String {
         } else {
             format!(" · {}", ann.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "))
         };
-        out.push_str(&format!("- **[{page}{tag_str}]**\n  > {}\n", ann.text.trim()));
-        if !ann.comment.trim().is_empty() {
-            out.push_str(&format!("  - 评论：{}\n", ann.comment.trim()));
-        }
+        out.push_str(&format!("**[{page}{tag_str}]**\n\n{}\n\n", annotation_block(paper, ann)));
     }
     out
 }

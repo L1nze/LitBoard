@@ -6,60 +6,50 @@ pub mod vlm;
 pub use vlm::{crop_pdf_region_to_png, recognize_formula_vlm, translate_with_settings, translator_provider_label};
 
 use crate::tools_bridge::LoadedReaderDoc;
+#[path = "reader_position.rs"]
+mod position;
+pub use position::{SavedReadPos, load_readpos, readpos_key, save_readpos};
 use cpui::Bitmap;
 use litboard_model::{AnnotationSnapshot, PaperSnapshot, WorkspaceSnapshot};
 use litboard_ocr::{OcrEngine, OcrError, OcrFulltextPayload};
 use litboard_protocol::AnnotationPositionSnapshot;
 use litboard_reader_core::{AnnotationKind, AnnotationPosition, PageBitmap, ReaderAnnotation, ReaderDocument, RenderOptions};
-use litboard_search::{FulltextEntry, FulltextStore};
+use litboard_search::FulltextStore;
 use litboard_types::PaperId;
 use litboard_ui::PaperAnnotationView;
 use litboard_ui::reader_types::{ReaderAnnotOverlay, ReaderPaperTheme};
-use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::Path;
 use std::time::Duration;
 
-/// 持久化到 `litboard.sqlite` `settings` 表的单篇阅读进度记录（`readpos:<paper_id>`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SavedReadPos {
-    /// 0 基页码索引。
-    pub page: usize,
-    /// 缩放百分比（50–250）。
-    pub zoom: u16,
-    /// 最后更新时间（Unix 毫秒）。
-    pub updated_at: i64,
+/// 取默认主附件，优先首个 PDF。
+pub(crate) fn primary_attachment(paper: &PaperSnapshot) -> &str {
+    paper.attachments.iter().find(|a| a.kind == "pdf").or_else(|| paper.attachments.first())
+        .map_or("", |a| a.id.as_str())
 }
 
-/// 生成文献对应的 `readpos:<paper_id>` 键名。
-pub fn readpos_key(paper_id: &PaperId) -> String { format!("readpos:{}", paper_id.as_str()) }
-
-/// 读取指定文献的阅读进度（优先从 `<library_dir>/litboard.sqlite` `settings` 表读取）。
-pub fn load_readpos(library_dir: Option<&Path>, fallback: &HashMap<String, SavedReadPos>, paper_id: &PaperId) -> Option<SavedReadPos> {
-    let key = readpos_key(paper_id);
-    if let Some(dir) = library_dir {
-        let sqlite = dir.join("litboard.sqlite");
-        if sqlite.is_file() && let Ok(conn) = Connection::open(&sqlite) {
-            let raw: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = ?1", [&key], |r| r.get(0)).ok();
-            if let Some(json) = raw && let Ok(parsed) = serde_json::from_str::<SavedReadPos>(&json) { return Some(parsed); }
-        }
-    }
-    fallback.get(&key).cloned()
+/// 由标签键或实际路径确认当前附件。
+pub(crate) fn reader_attachment(paper: &PaperSnapshot, tab_id: &str, path: Option<&std::path::Path>) -> String {
+    let keyed = paper.attachments.iter().find(|a| crate::actions_tools::reader_tab_key(&paper.id, a.id.as_str()) == tab_id);
+    let matching = |a: &&litboard_model::AttachmentSnapshot| path.is_none_or(|p| p == std::path::Path::new(&a.path));
+    keyed.filter(matching).or_else(|| paper.attachments.iter().find(matching))
+        .map(|a| a.id.as_str().to_owned()).unwrap_or_else(|| format!("att_{}", paper.id.as_str()))
 }
 
-/// 持久化指定文献的阅读进度到 `litboard.sqlite` `settings` 表（并同步内存回退表）。
-pub fn save_readpos(library_dir: Option<&Path>, fallback: &mut HashMap<String, SavedReadPos>, paper_id: &PaperId, page: usize, zoom: u16, updated_at: i64) {
-    let key = readpos_key(paper_id);
-    let entry = SavedReadPos { page, zoom: zoom.clamp(50, 300), updated_at };
-    fallback.insert(key.clone(), entry.clone());
-    let Some(dir) = library_dir else { return };
-    if let Ok(conn) = Connection::open(dir.join("litboard.sqlite")) && let Ok(json) = serde_json::to_string(&entry) {
-        let _ = conn.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)", []);
-        let _ = conn.execute("INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, json]);
-    }
+/// 空附件标识只归入主附件。
+pub(crate) fn attachment_annotations<'a>(paper: &'a PaperSnapshot, att: &'a str) -> impl Iterator<Item = &'a AnnotationSnapshot> {
+    let primary = primary_attachment(paper) == att || paper.attachments.is_empty();
+    paper.pdf_annotations.iter().filter(move |a| a.attachment_id == att || (primary && a.attachment_id.is_empty()))
+}
+
+/// 旧批注只能在主附件显示。
+#[test]
+fn legacy_overlays_belong_to_primary() {
+    let mut paper: PaperSnapshot = serde_json::from_value(serde_json::json!({
+        "id":"p", "attachments":[{"id":"first","kind":"pdf"},{"id":"second","kind":"pdf"}]
+    })).unwrap();
+    paper.pdf_annotations.push(build_annotation_snapshot(String::new(), 0, "note", 0, "old", "", vec![], 1, 1));
+    assert_eq!(project_page_ann_overlays(&paper, "first", 0).len(), 1);
+    assert!(project_all_page_ann_overlays(&paper, "second").is_empty());
 }
 
 /// 检测 PDF 前 3 页是否均缺少有效文本层（字符数 < 12），判定为疑似扫描件。
@@ -146,22 +136,17 @@ impl OcrEngine for FallbackOcrEngine {
     }
 }
 
-/// 将 `litboard-ocr` 产出的 `OcrFulltextPayload` 写入 `FulltextStore` 并返回索引页数。
+/// 合并识别结果并返回索引页数。
 pub fn write_ocr_payload_to_store(store: &FulltextStore, payload: &OcrFulltextPayload, updated_at: i64) -> Result<usize, OcrError> {
-    let entry = FulltextEntry {
-        paper_id: payload.identity.paper_id.as_str().to_owned(), attachment_id: payload.identity.attachment_id.as_str().to_owned(),
-        fingerprint: payload.identity.fingerprint.clone(), method: payload.method.clone(), pages: payload.pages.clone(), updated_at,
-    };
-    store.put(&entry).map_err(|e| OcrError::Writeback(e.to_string()))
+    store.write_ocr_payload_at(payload, updated_at).map_err(|e| OcrError::Writeback(e.to_string()))
 }
 
-/// 构造待落盘的领域批注快照（优先保存 PDFium 真实划词多行矩形坐标）。
+/// 按当前附件构造批注快照。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_annotation_snapshot(
-    paper: &PaperSnapshot, page_index: usize, kind: &str, color_hex: u32,
+    att_id: String, page_index: usize, kind: &str, color_hex: u32,
     text: &str, comment: &str, rects: Vec<[f64; 4]>, now: i64, seq: u64,
 ) -> AnnotationSnapshot {
-    let att_id = paper.attachments.first().map(|a| a.id.as_str().to_owned()).unwrap_or_else(|| format!("att_{}", paper.id.as_str()));
     let norm_kind = match kind { "underline" | "note" => kind, _ => "highlight" };
     let final_rects = if rects.is_empty() { vec![[72.0, 120.0, 480.0, 140.0]] } else { rects };
     AnnotationSnapshot {
@@ -194,16 +179,16 @@ pub(crate) fn project_annotations_for_paper(ws: &WorkspaceSnapshot, paper_id: &P
     ws.papers.iter().find(|p| &p.id == paper_id).map(project_paper_annotations).unwrap_or_default()
 }
 
-/// 投影单篇文献在指定 0 基页上的批注叠加绘制矩形列表。
-pub(crate) fn project_page_ann_overlays(paper: &PaperSnapshot, page_index: usize) -> Vec<ReaderAnnotOverlay> {
-    paper.pdf_annotations.iter().filter(|a| a.position.page_index == Some(page_index as i64) && !a.position.rects.is_empty())
+/// 按附件投影当前页批注。
+pub(crate) fn project_page_ann_overlays(paper: &PaperSnapshot, att: &str, page_index: usize) -> Vec<ReaderAnnotOverlay> {
+    attachment_annotations(paper, att).filter(|a| a.position.page_index == Some(page_index as i64) && !a.position.rects.is_empty())
         .map(|a| ReaderAnnotOverlay { kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400), rects: a.position.rects.clone() }).collect()
 }
 
-/// 按页号分组投影单篇文献全部批注叠加几何（供连续多页滚动画布直接绘制）。
-pub(crate) fn project_all_page_ann_overlays(paper: &PaperSnapshot) -> std::collections::BTreeMap<usize, Vec<ReaderAnnotOverlay>> {
+/// 按附件和页码分组投影批注。
+pub(crate) fn project_all_page_ann_overlays(paper: &PaperSnapshot, att: &str) -> std::collections::BTreeMap<usize, Vec<ReaderAnnotOverlay>> {
     let mut map: std::collections::BTreeMap<usize, Vec<ReaderAnnotOverlay>> = std::collections::BTreeMap::new();
-    for a in &paper.pdf_annotations {
+    for a in attachment_annotations(paper, att) {
         if let Some(p) = a.position.page_index.and_then(|i| usize::try_from(i).ok()) && !a.position.rects.is_empty() {
             map.entry(p).or_default().push(ReaderAnnotOverlay { kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400), rects: a.position.rects.clone() });
         }
@@ -222,12 +207,22 @@ pub(crate) fn lru_put_page_bitmap(bitmaps: &mut std::collections::BTreeMap<usize
     }
 }
 
-/// 投影单篇文献上的全部批注条目。
+/// 投影指定附件的工作台批注。
+pub(crate) fn project_attachment_annotations(p: &PaperSnapshot, att: &str) -> Vec<PaperAnnotationView> {
+    attachment_annotations(p, att).map(annotation_view).collect()
+}
+
+/// 投影文献的全部批注。
 pub(crate) fn project_paper_annotations(p: &PaperSnapshot) -> Vec<PaperAnnotationView> {
-    p.pdf_annotations.iter().map(|a| PaperAnnotationView {
+    p.pdf_annotations.iter().map(annotation_view).collect()
+}
+
+/// 生成批注列表条目。
+fn annotation_view(a: &AnnotationSnapshot) -> PaperAnnotationView {
+    PaperAnnotationView {
         id: a.id.clone(), kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400),
         page_label: a.position.page_index.map(|i| format!("第 {} 页", i + 1)).unwrap_or_else(|| "EPUB".into()), text: a.text.clone(), comment: a.comment.clone(),
-    }).collect()
+    }
 }
 
 /// 纯安全 Rust 顺时针旋转 RGBA8 位图（0° / 90° / 180° / 270°）。

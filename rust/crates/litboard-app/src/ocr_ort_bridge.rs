@@ -1,6 +1,9 @@
 //! `litboard-app` 与 `litboard-ocr`（ORT + PaddleOCR PP-OCRv5）的独立桥接模块。
 //! 提供默认 ONNX 识别引擎工厂、后台模型下载状态追踪与异步批量 OCR + FulltextStore 回写执行器。
 
+#[path = "reader_ocr.rs"]
+mod reader_ocr;
+
 use crate::actions_library::now_millis;
 use crate::runner::SharedWaker;
 use litboard_ocr::{
@@ -8,7 +11,7 @@ use litboard_ocr::{
     OcrIndexWriteback, OcrJobHandle, OcrJobRequest, OcrProgress, OcrService, PaddleOrtOcrEngine,
 };
 use litboard_reader_core::PageBitmap;
-use litboard_search::{FulltextEntry, FulltextStore};
+use litboard_search::FulltextStore;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -70,17 +73,10 @@ impl FulltextStoreWriteback {
 }
 
 impl OcrIndexWriteback for FulltextStoreWriteback {
+    /// 与交互式识别共用事务合并逻辑。
     fn write_ocr_fulltext(&self, payload: &OcrFulltextPayload) -> Result<(), OcrError> {
-        let entry = FulltextEntry {
-            paper_id: payload.identity.paper_id.as_str().to_owned(),
-            attachment_id: payload.identity.attachment_id.as_str().to_owned(),
-            fingerprint: payload.identity.fingerprint.clone(),
-            method: payload.method.clone(),
-            pages: payload.pages.clone(),
-            updated_at: now_millis(),
-        };
         let guard = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        guard.put(&entry).map(|_| ()).map_err(|e| OcrError::Writeback(e.to_string()))
+        crate::reader_services::write_ocr_payload_to_store(&guard, payload, now_millis()).map(|_| ())
     }
 }
 
@@ -176,7 +172,7 @@ impl OcrOrtBridge {
         })
     }
 
-    /// 异步启动扫描件多页 OCR 并可选自动回写 `FulltextStore` FTS5 索引。
+    /// 后台识别并在进度和完成时唤醒窗口。
     pub fn spawn_ocr_pages<R, P>(
         &self,
         request: OcrJobRequest,
@@ -190,8 +186,12 @@ impl OcrOrtBridge {
     {
         let wb: Option<Arc<dyn OcrIndexWriteback>> =
             fulltext_store.map(|s| Arc::new(FulltextStoreWriteback::new(s)) as Arc<dyn OcrIndexWriteback>);
-        self.service
-            .spawn_ocr_pages(request, self.engine(), render_page, on_progress, wb)
+        let waker = self.waker.clone();
+        let mut on_progress = on_progress;
+        self.service.spawn_ocr_pages(request, self.engine(), render_page, move |progress| {
+            on_progress(progress);
+            wake_ui(&waker);
+        }, wb)
     }
 }
 

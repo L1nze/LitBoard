@@ -6,7 +6,7 @@ mod reader_canvas;
 mod reader_popover;
 
 use crate::reader_panel::render_reader_workbench_with_notes;
-use crate::reader_sidebar::{OutlineNodeView, render_reader_find_bar, render_reader_left_sidebar};
+use crate::reader_sidebar::{OutlineNodeView, render_reader_left_sidebar};
 use crate::reader_types::{ReaderAction, ReaderTabView, ReaderToolMode};
 use crate::right_panel::render_detail_panel;
 use crate::right_panels_extra::render_ai_panel;
@@ -19,8 +19,12 @@ use std::time::Duration;
 
 const ZOOM_SETTLE_SECS: f64 = 0.100;
 
-/// 渲染当前激活的交互式阅读标签页（支持连续多页滚动、两段式缩放与悬浮划词弹层）。
+/// 渲染当前激活的阅读标签页。
 pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    if crate::reader_sidebar::reader_jobs_running(state) {
+        ui.request_repaint_after(Duration::from_millis(120));
+        actions.push(UiAction::Reader(ReaderAction::PollReaderJobs));
+    }
     let Some(active_id) = state.active_tab_id.clone() else { return };
     let Some(pos) = state.reader_tabs.iter().position(|t| t.id == active_id) else { return };
     if state.reader_tabs[pos].kind == "EPUB" && let Some(epub) = state.reader_workbench.epub_views.get_mut(&active_id) {
@@ -29,16 +33,21 @@ pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palet
         }
         return;
     }
+    render_pdf_view(ui, state, palette, actions, pos);
+}
+
+/// 同步工具栏与当前标签查找状态。
+fn render_pdf_view(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>, pos: usize) {
     let mut tab = state.reader_tabs[pos].clone();
     if !tab.settings_synced {
         tab.settings_synced = true;
         actions.push(UiAction::Reader(ReaderAction::SyncSettings { tab_id: tab.id.clone() }));
     }
-    let (prev_search, mut toolbar_focused) = (tab.search_query.clone(), false);
+    let mut toolbar_focused = false;
     let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
     ui.column().fill().px(6).gap(6).overflow_hidden().children(|ui| {
         render_reader_toolbar(ui, &mut tab, palette, actions, focus_search, &mut toolbar_focused);
-        render_reader_find_strip(ui, state, &mut tab, palette, actions, focus_search);
+        crate::reader_sidebar::render_reader_find_strip(ui, state, &mut tab, palette, actions, focus_search);
         render_banners(ui, &tab, palette, actions);
         ui.row().fill().overflow_hidden().children(|ui| {
             if state.left_sidebar_collapsed {
@@ -53,9 +62,8 @@ pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palet
         });
     });
     if !toolbar_focused { handle_reader_shortcuts(ui, &mut tab, actions); }
-    let (changed, tab_id, query) = (tab.search_query != prev_search, tab.id.clone(), tab.search_query.clone());
+    if tab.search_query != tab.find.query { actions.push(UiAction::Reader(ReaderAction::SearchInPage { tab_id: tab.id.clone(), query: tab.search_query.clone() })); }
     state.reader_tabs[pos] = tab;
-    if changed { actions.push(UiAction::Reader(ReaderAction::SearchInPage { tab_id, query })); }
 }
 
 /// 渲染阅读器中间连续页画布与右侧可拖拽多面板（工作台 / AI 助手 / 文献详情）。
@@ -151,18 +159,6 @@ fn render_layout_and_external_controls(ui: &mut Ui<'_>, tab: &ReaderTabView, act
     let spread_btn = if tab.spread_two_page { ui.button(spread_label).icon(IconName::Layers).primary().small() } else { ui.button(spread_label).icon(IconName::Layers).ghost().small() };
     if spread_btn.tooltip("切换单页 / 双页并排").clicked() { actions.push(UiAction::Reader(ReaderAction::ToggleSpreadMode { tab_id: tab.id.clone() })); }
     if ui.button("外部打开").icon(IconName::ExternalLink).ghost().small().tooltip("用系统默认程序打开当前文件").clicked() { actions.push(UiAction::Reader(ReaderAction::OpenExternalReader { tab_id: tab.id.clone() })); }
-}
-
-/// 按需渲染增强文内查找条（`Aa` 区分大小写、`W` 全字匹配、命中计数与上下跳转）。
-fn render_reader_find_strip(ui: &mut Ui<'_>, state: &mut UiViewState, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>, open_now: bool) {
-    if !open_now && tab.search_query.is_empty() && state.reader_workbench.find_state.query.is_empty() { return; }
-    state.reader_workbench.find_state.total_hits = tab.search_hits.len();
-    if state.reader_workbench.find_state.query != tab.search_query && !tab.search_query.is_empty() {
-        state.reader_workbench.find_state.query = tab.search_query.clone();
-    }
-    if render_reader_find_bar(ui, &tab.id, &mut state.reader_workbench.find_state, palette, actions) {
-        tab.search_query = state.reader_workbench.find_state.query.clone();
-    }
 }
 
 /// 渲染左侧页面缩略图网格与结构化可点击文档大纲导航栏。

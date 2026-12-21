@@ -3,17 +3,15 @@
 use crate::actions_library::now_millis;
 use crate::reader_services::{
     TranslateClient, TranslateRequest, build_annotation_snapshot, compute_fit_width_zoom,
-    crop_pdf_region_to_png, project_all_page_ann_overlays, project_annotations_for_paper,
-    project_page_ann_overlays, recognize_formula_vlm, render_doc_raw_bitmap, to_reader_annotation,
-    translate_with_settings, translator_provider_label, write_ocr_payload_to_store,
+    attachment_annotations, crop_pdf_region_to_png, primary_attachment, project_all_page_ann_overlays,
+    project_attachment_annotations, recognize_formula_vlm, to_reader_annotation,
+    translate_with_settings, translator_provider_label,
 };
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::LoadedReaderDoc;
 use litboard_model::{NoteSnapshot, PaperSnapshot, normalize_paper};
-use litboard_ocr::{OcrAttachmentIdentity, OcrCancelToken, OcrEngine, OcrFulltextPayload, merge_ocr_into_pages, run_ocr_batch};
-use litboard_reader_core::ReaderAnnotation;
-use litboard_search::{FulltextStore, SharedFulltextStore};
-use litboard_types::{AttachmentId, PaperId};
+use litboard_ocr::OcrEngine;
+use litboard_types::PaperId;
 use litboard_ui::ReaderAction;
 use std::sync::Arc;
 
@@ -49,13 +47,15 @@ impl AppState {
             ReaderAction::CopyText(text) => self.copy_text_effect("reader:copy", text, fx),
             ReaderAction::RunOcr { tab_id, full_document } => self.reader_run_ocr(&tab_id, full_document, fx),
             ReaderAction::CancelOcr { tab_id } => self.reader_cancel_ocr(&tab_id, fx),
+            ReaderAction::PollReaderJobs => fx.toast = self.poll_reader_jobs(),
             other => self.dispatch_reader_toggles(other),
         }
     }
 
-    /// 分发视图模式、旋转、底色、双页并排、扫描横幅与自动翻译开关动作。
+    /// 分发视图与查找动作。
     fn dispatch_reader_toggles(&mut self, action: ReaderAction) {
         match action {
+            ReaderAction::StepFind { tab_id, forward } => self.step_reader_find(&tab_id, forward),
             ReaderAction::ToggleViewMode { tab_id, bitmap_mode } => if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.bitmap_mode = bitmap_mode; },
             ReaderAction::RotateClockwise { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.rotation_deg = (t.rotation_deg + 90) % 360; t.page_bitmaps.clear(); t.page_bitmap_lru.clear(); } self.refresh_reader_tab_visuals(&tab_id); }
             ReaderAction::CyclePaperTheme { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.paper_theme = t.paper_theme.next(); t.page_bitmaps.clear(); t.page_bitmap_lru.clear(); } self.refresh_reader_tab_visuals(&tab_id); }
@@ -132,21 +132,30 @@ impl AppState {
         self.push_issue("warn", err.clone()); fx.toast = Some(err);
     }
 
-    /// 跳转到指定 1 基页码、按需刷新位图、触发连续滚动定位并持久化阅读进度。
-    fn reader_jump_page(&mut self, tab_id: &str, page_1based: usize) {
+    /// 跳页后定位画布并保存进度。
+    pub(crate) fn reader_jump_page(&mut self, tab_id: &str, page_1based: usize) {
         let Some(count) = self.open_docs.get(tab_id).map(LoadedReaderDoc::page_count) else { return };
         let idx = page_1based.saturating_sub(1).min(count.saturating_sub(1));
         if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
             (t.page_index, t.page_jump_input, t.pending_scroll_to_page) = (idx, (idx + 1).to_string(), Some(idx));
         }
+        self.locate_epub(tab_id, idx, "");
         self.after_reader_page_changed(tab_id);
     }
 
-    /// 在文档内执行检索并同时更新左侧摘要与当前页高亮矩形。
-    fn reader_search_in_page(&mut self, tab_id: &str, query: &str) {
-        let Some(doc) = self.open_docs.get(tab_id) else { return };
-        let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) else { return };
-        (t.search_query, t.search_hits, t.search_hit_rects) = (query.to_owned(), doc.search_hits(query), doc.search_page_rects(t.page_index, query));
+    /// 惰性填充当前页附近的缩略图。
+    pub(crate) fn refresh_reader_thumbs(&mut self, tab_id: &str) {
+        let Some(LoadedReaderDoc::Pdf(pdf, _)) = self.open_docs.get(tab_id) else { return };
+        let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return };
+        let Some(thumbs) = self.view.reader_workbench.sidebar_thumbs.get_mut(tab_id) else { return };
+        for thumb in thumbs {
+            let distance = thumb.page_index.abs_diff(tab.page_index);
+            if distance > 12 { thumb.bitmap = None; }
+            if distance <= 4 && thumb.bitmap.is_none() {
+                thumb.bitmap = pdf.render_thumbnail(thumb.page_index, 96).ok()
+                    .and_then(|b| cpui::Bitmap::from_rgba(b.width, b.height, b.rgba));
+            }
+        }
     }
 
     /// 同步视口宽度与显示器缩放倍率，并在首次进入且未恢复历史缩放时自动适合宽度。
@@ -176,40 +185,44 @@ impl AppState {
         self.after_reader_page_changed(tab_id);
     }
 
-    /// 在当前页（或悬浮弹层锚定页）创建批注并持久化到 SQLite（可选写回 PDF）。
+    /// 将批注绑定到实际选区所在附件。
     #[allow(clippy::too_many_arguments)]
     fn reader_create_annotation(&mut self, tab_id: &str, kind: &str, color_hex: u32, text: &str, comment: &str, write_back_pdf: bool, fx: &mut DispatchEffects) {
         let clean = text.trim();
         if clean.is_empty() { return; }
-        let Some((paper_id, page_index, sel_rects)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| {
+        let Some((paper_id, att, page_index, sel_rects)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| {
             let p = if t.popover.open { t.popover.page_index } else if !t.selection_rects.is_empty() { t.selection_page_index } else { t.page_index };
-            (t.paper_id.clone(), p, t.selection_rects.clone())
+            (t.paper_id.clone(), t.attachment_id.clone(), p, t.selection_rects.clone())
         }) else { return };
         let Some(mut paper) = self.find_paper_clone(&paper_id) else { return };
         let now = now_millis();
-        paper.pdf_annotations.push(build_annotation_snapshot(&paper, page_index, kind, color_hex, clean, comment, sel_rects, now, self.next_seq()));
+        paper.pdf_annotations.push(build_annotation_snapshot(att, page_index, kind, color_hex, clean, comment, sel_rects, now, self.next_seq()));
         paper.updated_at = now; normalize_paper(&mut paper);
         let note = if write_back_pdf { self.try_writeback_pdf_annotations(tab_id, &paper) } else { String::new() };
         self.upsert_paper_quiet(paper); self.flush_and_rebuild(); self.sync_reader_tab_annotations(tab_id, &paper_id);
         fx.toast = Some(format!("已创建阅读批注并落盘 SQLite{note}"));
     }
 
-    /// 若当前打开了磁盘上的真实 PDF，调用 `PdfDocument::write_annotations` 写回 PDF 文件。
+    /// 仅将本标签附件批注写回源文件。
     fn try_writeback_pdf_annotations(&mut self, tab_id: &str, paper: &PaperSnapshot) -> String {
-        let Some(LoadedReaderDoc::Pdf(pdf, Some(path))) = self.open_docs.get(tab_id) else { return String::new() };
-        let anns: Vec<ReaderAnnotation> = paper.pdf_annotations.iter().map(to_reader_annotation).collect();
-        match pdf.write_annotations(&anns, true) {
-            Ok(s) if std::fs::write(path, &s.bytes).is_ok() => format!("（已写回 PDF {} 条）", s.written),
-            Ok(_) => "（PDF 写回磁盘失败，已保留在库内）".into(),
-            Err(_) => "（PDF 写回跳过，已保留在库内）".into(),
+        let Some(LoadedReaderDoc::Pdf(pdf, Some(path))) = self.open_docs.get_mut(tab_id) else { return String::new() };
+        let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id && t.paper_id == paper.id) else { return String::new() };
+        let att = tab.attachment_id.as_str();
+        if !paper.attachments.iter().any(|a| a.id.as_str() == att && std::path::Path::new(&a.path) == path) {
+            return "（附件路径已变化，未写回 PDF）".into();
+        }
+        let anns: Vec<_> = attachment_annotations(paper, att).map(to_reader_annotation).collect();
+        match pdf.save_attachment_annotations(path, att, primary_attachment(paper) == att, &anns) {
+            Ok(n) => format!("（已写回 PDF {n} 条）"),
+            Err(e) => format!("（PDF 写回失败，已保留在库内：{e}）"),
         }
     }
 
-    /// 将选中段落或批注一键摘录进当前文献笔记（追加至首条笔记或新建独立关联笔记）。
+    /// 按实际来源生成或追加摘录。
     fn reader_excerpt_to_note(&mut self, paper_id: &PaperId, text: &str, comment: &str, create_new_note: bool, fx: &mut DispatchEffects) {
         let clean = text.trim();
         if clean.is_empty() { return; }
-        let snippet = if comment.trim().is_empty() { format!("> {clean}\n") } else { format!("> {clean}\n\n{}\n", comment.trim()) };
+        let Some(snippet) = self.reader_excerpt_block(paper_id, clean, comment) else { return };
         let now = now_millis();
         let existing = (!create_new_note).then(|| self.workspace_ref().notes.iter().find(|n| n.deleted_at.is_none() && n.paper_id == paper_id.as_str()).cloned()).flatten();
         let note = if let Some(mut old) = existing {
@@ -245,52 +258,15 @@ impl AppState {
         }
     }
 
-    /// 触发 `litboard-ocr` 识别当前页或全文、回写全文索引并清除扫描件横幅。
-    fn reader_run_ocr(&mut self, tab_id: &str, full_document: bool, fx: &mut DispatchEffects) {
-        let Some((paper_id, page_idx, page_count, zoom_pct)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| (t.paper_id.clone(), t.page_index, t.page_count.max(1), t.zoom_pct)) else { return };
-        let pages: Vec<usize> = if full_document { (0..page_count).collect() } else { vec![page_idx] };
-        let token = OcrCancelToken::new(); self.ocr_cancel_token = Some(token.clone());
-        let att_id = AttachmentId::new(format!("att_ocr_{}", paper_id.as_str())).expect("att id");
-        let (engine, Some(doc)) = (DynOcrEngine(Arc::clone(&self.ocr_engine)), self.open_docs.get(tab_id)) else { return };
-        let mut last_pct = 0u8;
-        let batch = run_ocr_batch(OcrAttachmentIdentity::new(paper_id, att_id, "fp_ocr"), &pages, &engine, |i| render_doc_raw_bitmap(doc, i, zoom_pct), |p| { last_pct = ((p.done * 100) / p.total.max(1)) as u8; }, &token);
-        self.ocr_cancel_token = None;
-        if batch.cancelled { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (t.ocr_running, t.ocr_status) = (false, "OCR 已取消".into()); } return; }
-        let payload = OcrFulltextPayload::new(batch.identity, merge_ocr_into_pages(&[], page_count, &batch.pages));
-        if self.fulltext.is_none() { self.fulltext = FulltextStore::open_in_memory().ok().map(|s| Arc::new(SharedFulltextStore::new(s))); }
-        let status = self.commit_ocr_payload(&payload, batch.pages.len());
-        if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-            (t.ocr_running, t.ocr_progress_pct, t.ocr_status, t.is_scanned_no_text) = (false, last_pct.max(100), status.clone(), false);
-            if let Some(p) = batch.pages.get(&page_idx) && !p.trim().is_empty() { t.page_text = p.clone(); }
-        }
-        fx.toast = Some(status);
-    }
-
-    /// 将 OCR 结果写入全文检索引擎并返回状态文案。
-    fn commit_ocr_payload(&mut self, payload: &OcrFulltextPayload, pages_done: usize) -> String {
-        let Some(shared) = &self.fulltext else { return format!("OCR 完成（{pages_done} 页）"); };
-        match shared.with_store(|s| write_ocr_payload_to_store(s, payload, now_millis())) {
-            Ok(_) => format!("OCR 已识别 {pages_done} 页并写入全文检索"),
-            Err(err) => { let msg = format!("OCR 索引回写失败：{err}"); self.push_issue("error", msg.clone()); msg }
-        }
-    }
-
-    /// 取消正在执行的 OCR 任务。
-    fn reader_cancel_ocr(&mut self, tab_id: &str, fx: &mut DispatchEffects) {
-        if let Some(tok) = &self.ocr_cancel_token { tok.cancel(); }
-        if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.ocr_running = false; t.ocr_status = "已取消 OCR 任务".into(); }
-        fx.toast = Some("已取消 OCR 任务".into());
-    }
-
-    /// 同步指定阅读标签页的批注列表与全文档按页批注叠加层。
+    /// 重建当前附件的批注和叠加层。
     pub(crate) fn sync_reader_tab_annotations(&mut self, tab_id: &str, paper_id: &PaperId) {
-        let ws = self.workspace_ref();
-        let (anns, page_idx) = (project_annotations_for_paper(ws, paper_id), self.view.reader_tabs.iter().find(|t| t.id == tab_id).map_or(0, |t| t.page_index));
-        let (overlays, all_map) = ws.papers.iter().find(|p| &p.id == paper_id).map(|p| (project_page_ann_overlays(p, page_idx), project_all_page_ann_overlays(p))).unwrap_or_default();
-        if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (t.annotations, t.page_ann_overlays, t.page_ann_overlays_map) = (anns, overlays, all_map); }
+        let Some(t) = self.view.reader_tabs.iter().find(|t| t.id == tab_id && &t.paper_id == paper_id) else { return };
+        let paper = self.workspace_ref().papers.iter().find(|p| &p.id == paper_id);
+        let (anns, all_map) = paper.map(|p| (project_attachment_annotations(p, &t.attachment_id), project_all_page_ann_overlays(p, &t.attachment_id))).unwrap_or_default();
+        if let Some(view) = self.view.reader_workbench.epub_views.get_mut(tab_id) { view.annotations = anns.clone(); }
+        if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
+            t.page_ann_overlays = all_map.get(&t.page_index).cloned().unwrap_or_default();
+            (t.annotations, t.page_ann_overlays_map) = (anns, all_map);
+        }
     }
 }
-
-/// 将 `Arc<dyn OcrEngine>` 适配为满足 `Sized` 约束的 `OcrEngine`。
-struct DynOcrEngine(Arc<dyn OcrEngine>);
-impl OcrEngine for DynOcrEngine { fn predict_page(&self, bitmap: &litboard_reader_core::PageBitmap) -> Result<String, litboard_ocr::OcrError> { self.0.predict_page(bitmap) } }

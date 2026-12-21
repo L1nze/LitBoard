@@ -55,6 +55,16 @@ pub struct FulltextStore {
 }
 
 impl FulltextStore {
+    /// 读写已迁移的主库，拒绝创建空库。
+    pub fn open_library(dir: &std::path::Path) -> Result<Self, SearchError> {
+        let conn = Connection::open_with_flags(
+            dir.join("litboard.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.prepare("SELECT attachment_id, has_cjk, pages FROM pdf_text LIMIT 0")?;
+        conn.prepare("SELECT attachment_id, page, text FROM pdf_fts LIMIT 0")?;
+        Ok(Self::from_connection(conn, false))
+    }
     /// 创建内存 SQLite 全文索引实例并初始化完整表结构（测试与独立检索用）。
     pub fn open_in_memory() -> Result<Self, SearchError> {
         let conn = Connection::open_in_memory()?;
@@ -154,17 +164,42 @@ impl FulltextStore {
         fill_snippets(&self.conn, self.read_only, query, mode, hits)
     }
 
-    /// 将 OCR 批次载荷写入全文索引（沿用冻结附件身份与 `method='ocr'`）。
+    /// 在同一事务内保留未识别的旧页。
+    pub fn merge_ocr_batch(
+        &self, batch: &litboard_ocr::OcrBatchResult, total: usize, primary: bool,
+        token: &litboard_ocr::OcrCancelToken, now: i64,
+    ) -> Result<usize, SearchError> {
+        if self.read_only { return Err(SearchError::InvalidArgument("只读全文库".into())); }
+        if batch.cancelled || token.is_cancelled() { return Ok(0); }
+        let id = &batch.identity;
+        let (pid, att) = (id.paper_id.as_str(), id.attachment_id.as_str());
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let old = self.get(pid, att, primary)?.map(|r| r.pages).unwrap_or_default();
+        let recognized = batch.pages.iter().filter(|(_, s)| !s.trim().is_empty())
+            .map(|(&p, s)| (p, s.clone())).collect::<std::collections::BTreeMap<_, _>>();
+        if recognized.is_empty() { return Ok(0); }
+        let pages = litboard_ocr::merge_ocr_into_pages(&old, total, &recognized);
+        let indexed = storage::write_pages(&tx, &FulltextEntry {
+            paper_id: pid.to_owned(), attachment_id: att.to_owned(), fingerprint: id.fingerprint.clone(),
+            pages, method: "ocr".into(), updated_at: now,
+        })?;
+        if token.is_cancelled() { return Ok(0); }
+        tx.commit()?;
+        Ok(indexed)
+    }
+
+    /// 沿用冻结身份合并识别结果。
     pub fn write_ocr_payload(&self, payload: &OcrFulltextPayload) -> Result<usize, SearchError> {
-        let entry = FulltextEntry {
-            paper_id: payload.identity.paper_id.as_str().to_owned(),
-            attachment_id: payload.identity.attachment_id.as_str().to_owned(),
-            fingerprint: payload.identity.fingerprint.clone(),
-            method: payload.method.clone(),
-            pages: payload.pages.clone(),
-            updated_at: 0,
+        self.write_ocr_payload_at(payload, 0)
+    }
+
+    /// 空白结果不得覆盖已有页文本。
+    pub fn write_ocr_payload_at(&self, payload: &OcrFulltextPayload, now: i64) -> Result<usize, SearchError> {
+        let batch = litboard_ocr::OcrBatchResult {
+            identity: payload.identity.clone(), cancelled: false,
+            pages: payload.pages.iter().cloned().enumerate().collect(),
         };
-        self.put(&entry)
+        self.merge_ocr_batch(&batch, payload.pages.len(), false, &litboard_ocr::OcrCancelToken::new(), now)
     }
 }
 
