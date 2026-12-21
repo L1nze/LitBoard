@@ -5,7 +5,8 @@ mod reader_canvas;
 #[path = "reader_popover.rs"]
 mod reader_popover;
 
-use crate::reader_panel::render_reader_workbench;
+use crate::reader_panel::render_reader_workbench_with_notes;
+use crate::reader_sidebar::{OutlineNodeView, render_reader_find_bar, render_reader_left_sidebar};
 use crate::reader_types::{ReaderAction, ReaderTabView, ReaderToolMode};
 use crate::right_panel::render_detail_panel;
 use crate::right_panels_extra::render_ai_panel;
@@ -22,6 +23,12 @@ const ZOOM_SETTLE_SECS: f64 = 0.160;
 pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let Some(active_id) = state.active_tab_id.clone() else { return };
     let Some(pos) = state.reader_tabs.iter().position(|t| t.id == active_id) else { return };
+    if state.reader_tabs[pos].kind == "EPUB" && let Some(epub) = state.reader_workbench.epub_views.get_mut(&active_id) {
+        for act in crate::epub_reader::render_epub_view(ui, epub, palette) {
+            actions.push(UiAction::Epub { tab_id: active_id.clone(), action: act });
+        }
+        return;
+    }
     let mut tab = state.reader_tabs[pos].clone();
     if !tab.settings_synced {
         tab.settings_synced = true;
@@ -31,6 +38,7 @@ pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palet
     let focus_search = ui.shortcut_pressed(Shortcut::command('f'));
     ui.column().fill().px(6).gap(6).overflow_hidden().children(|ui| {
         render_reader_toolbar(ui, &mut tab, palette, actions, focus_search, &mut toolbar_focused);
+        render_reader_find_strip(ui, state, &mut tab, palette, actions, focus_search);
         render_banners(ui, &tab, palette, actions);
         ui.row().fill().overflow_hidden().children(|ui| {
             if state.left_sidebar_collapsed {
@@ -38,7 +46,7 @@ pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palet
             } else {
                 let mut left_w = state.left_sidebar_width;
                 ui.resizable(&mut left_w).min(168).max(320)
-                    .first(|ui| render_outline_pane(ui, &mut tab, palette))
+                    .first(|ui| render_outline_pane(ui, state, &tab, palette, actions))
                     .second(|ui| render_reader_center_and_right(ui, state, &mut tab, palette, actions));
                 state.left_sidebar_width = left_w;
             }
@@ -57,7 +65,7 @@ fn render_reader_center_and_right(ui: &mut Ui<'_>, state: &mut UiViewState, tab:
     ui.resizable(&mut right_w).size_second().min(256).max(460)
         .first(|ui| render_page_canvas_or_text(ui, tab, palette, actions))
         .second(|ui| ui.column().fill().rounded(12).bg(palette.glass_panel).border(1, palette.glass_rim).overflow_hidden().children(|ui| match state.right_panel {
-            RightPanelTab::AnnotationsNotes => render_reader_workbench(ui, tab, palette, actions),
+            RightPanelTab::AnnotationsNotes => render_reader_workbench_with_notes(ui, state, tab, palette, actions),
             RightPanelTab::AiAssistant => render_ai_panel(ui, state, palette, actions),
             RightPanelTab::Detail => render_detail_panel(ui, state, palette, actions),
         }));
@@ -145,25 +153,25 @@ fn render_layout_and_external_controls(ui: &mut Ui<'_>, tab: &ReaderTabView, act
     if ui.button("外部打开").icon(IconName::ExternalLink).ghost().small().tooltip("用系统默认程序打开当前文件").clicked() { actions.push(UiAction::Reader(ReaderAction::OpenExternalReader { tab_id: tab.id.clone() })); }
 }
 
-/// 渲染左侧可拖拽缩放的文档大纲与文内命中列表。
-fn render_outline_pane(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette) {
-    ui.column().fill().p(10).gap(8).rounded(12).bg(palette.glass_sidebar).border(1, palette.glass_rim).children(|ui| {
-        ui.text("文档大纲").text_sm().font_semibold().muted();
-        if !tab.ocr_status.is_empty() {
-            ui.row().w_fill().px(6).py(3).rounded(6).bg(palette.accent_soft).children(|ui| { ui.text(&tab.ocr_status).text_sm().text_color(palette.accent_text); });
-        }
-        ui.scroll().fill().gap(4).children(|ui| {
-            if tab.outline.is_empty() { ui.text("未检测到章节目录").text_sm().muted(); }
-            else { for item in &tab.outline { ui.text(item).text_sm().truncate(); } }
-            if !tab.search_hits.is_empty() {
-                ui.separator();
-                ui.text(format_args!("命中 ({})", tab.search_hits.len())).text_sm().font_semibold().text_color(palette.accent_text);
-                for hit in tab.search_hits.iter().take(6) {
-                    if ui.button(hit).ghost().small().clicked() { tab.excerpt_text = hit.clone(); }
-                }
-            }
-        });
+/// 按需渲染增强文内查找条（`Aa` 区分大小写、`W` 全字匹配、命中计数与上下跳转）。
+fn render_reader_find_strip(ui: &mut Ui<'_>, state: &mut UiViewState, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>, open_now: bool) {
+    if !open_now && tab.search_query.is_empty() && state.reader_workbench.find_state.query.is_empty() { return; }
+    state.reader_workbench.find_state.total_hits = tab.search_hits.len();
+    if state.reader_workbench.find_state.query != tab.search_query && !tab.search_query.is_empty() {
+        state.reader_workbench.find_state.query = tab.search_query.clone();
+    }
+    if render_reader_find_bar(ui, &tab.id, &mut state.reader_workbench.find_state, palette, actions) {
+        tab.search_query = state.reader_workbench.find_state.query.clone();
+    }
+}
+
+/// 渲染左侧页面缩略图网格与结构化可点击文档大纲导航栏。
+fn render_outline_pane(ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let thumbs = state.reader_workbench.sidebar_thumbs.get(&tab.id).cloned().unwrap_or_default();
+    let outline = state.reader_workbench.sidebar_outline.get(&tab.id).cloned().unwrap_or_else(|| {
+        tab.outline.iter().map(|t| OutlineNodeView { title: t.clone(), page_index: None, depth: 0 }).collect()
     });
+    render_reader_left_sidebar(ui, &tab.id, &mut state.reader_workbench.sidebar_tab, tab.page_index, &thumbs, &outline, palette, actions);
 }
 
 /// 处理阅读器快捷键（缩放走 0ms 预览、翻页平滑滚动、Esc 优先关闭悬浮划词弹层）。

@@ -134,6 +134,7 @@ fn handle_single_key_shortcuts(
 ) {
     if pressed_char(ui, '/') && !ui.input().shift {
         state.search_focused = true;
+        state.reader_workbench.focus_search_requested = true;
     } else if pressed_char(ui, '?') || ui.shortcut_pressed(Shortcut::new('/').shift()) {
         state.gov.shortcuts_open = true;
     } else if pressed_char(ui, 'j') {

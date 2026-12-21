@@ -75,6 +75,7 @@ impl AppState {
         let (doc, tab) = open_reader_for_paper(&paper, seq);
         let tab_id = tab.id.clone();
         self.open_docs.insert(tab_id.clone(), doc);
+        self.populate_reader_sidebar_and_epub(&paper, &tab_id);
         self.view.reader_tabs.push(tab);
         self.view.active_tab_id = Some(tab_id);
         self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
@@ -102,6 +103,9 @@ impl AppState {
     /// 关闭指定阅读标签页并在需要时切回文献库。
     pub(crate) fn close_reader_tab(&mut self, tab_id: &str) {
         self.open_docs.remove(tab_id);
+        self.view.reader_workbench.sidebar_outline.remove(tab_id);
+        self.view.reader_workbench.sidebar_thumbs.remove(tab_id);
+        if self.view.reader_workbench.epub_views.remove(tab_id).is_some() { self.epub_tts.stop(); }
         self.view.reader_tabs.retain(|t| t.id != tab_id);
         if self.view.active_tab_id.as_deref() == Some(tab_id) {
             self.view.active_tab_id = self.view.reader_tabs.last().map(|t| t.id.clone());
@@ -125,6 +129,7 @@ impl AppState {
         match open_real_reader_tab(paper, path, tab_id, title) {
             Ok((doc, tab)) => {
                 self.open_docs.insert(tab_id.to_owned(), doc);
+                self.populate_reader_sidebar_and_epub(paper, tab_id);
                 self.view.reader_tabs.push(tab);
                 self.view.active_tab_id = Some(tab_id.to_owned());
                 self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
@@ -150,10 +155,34 @@ impl AppState {
         }
         let (doc, tab) = open_synthetic_reader_tab(paper, tab_id, title);
         self.open_docs.insert(tab_id.to_owned(), doc);
+        self.populate_reader_sidebar_and_epub(paper, tab_id);
         self.view.reader_tabs.push(tab);
         self.view.active_tab_id = Some(tab_id.to_owned());
         self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
         fx.toast = Some(format!("已打开阅读：{title}"));
+    }
+
+    /// 初始化 PDF 侧栏可点击大纲与缩略图列表，或初始化独立 EPUB 专属阅读状态。
+    pub(crate) fn populate_reader_sidebar_and_epub(&mut self, paper: &PaperSnapshot, tab_id: &str) {
+        let Some(doc) = self.open_docs.get(tab_id) else { return };
+        match doc {
+            crate::tools_bridge::LoadedReaderDoc::Pdf(pdf, _) => {
+                let outline = pdf.outline_items().into_iter().map(|i| litboard_ui::OutlineNodeView {
+                    title: i.title, page_index: i.page_index, depth: i.depth,
+                }).collect();
+                let count = litboard_reader_core::ReaderDocument::page_count(pdf);
+                let thumbs = (0..count).map(|p| {
+                    let bmp = (p < 12).then(|| pdf.render_thumbnail(p, 96).ok().and_then(|b| cpui::Bitmap::from_rgba(b.width, b.height, b.rgba))).flatten();
+                    litboard_ui::PageThumbView { page_index: p, bitmap: bmp }
+                }).collect();
+                self.view.reader_workbench.sidebar_outline.insert(tab_id.to_owned(), outline);
+                self.view.reader_workbench.sidebar_thumbs.insert(tab_id.to_owned(), thumbs);
+            }
+            crate::tools_bridge::LoadedReaderDoc::Epub(epub) => {
+                let view = crate::epub_ops::build_epub_view_state(epub, paper, tab_id);
+                self.view.reader_workbench.epub_views.insert(tab_id.to_owned(), view);
+            }
+        }
     }
 
     /// 阅读标签页翻页并刷新页面文本与位图。

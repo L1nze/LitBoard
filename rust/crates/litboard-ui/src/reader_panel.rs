@@ -1,9 +1,7 @@
 //! 交互式阅读器右侧工作台：框选公式 2D LaTeX 预览、批注创建与摘录、设置打通划词翻译与批注列表。
 
 use crate::markdown::render_markdown;
-use crate::reader_panel_notes::{
-    render_basic_annotations_card, render_embedded_note_panel, render_workbench_annotations_full,
-};
+use crate::reader_panel_notes::{render_embedded_note_panel, render_workbench_annotations_full};
 use crate::reader_types::{ReaderAction, ReaderTabView};
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
@@ -28,25 +26,6 @@ pub fn render_reader_workbench_with_notes(
             render_translate_card(ui, tab, palette, actions);
             render_workbench_annotations_full(ui, state, tab, palette, actions);
             render_embedded_note_panel(ui, state, tab, palette, actions);
-        });
-    });
-}
-
-/// 兼容旧签名包装器：供未改动的 `reader.rs` 直接调用，零冲突接入基础批注管理。
-pub(crate) fn render_reader_workbench(
-    ui: &mut Ui<'_>,
-    tab: &mut ReaderTabView,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.column().fill().p(10).gap(8).children(|ui| {
-        ui.scroll().fill().gap(10).children(|ui| {
-            if !tab.vlm_result.is_empty() || !tab.vlm_status.is_empty() {
-                render_vlm_formula_card(ui, tab, palette, actions);
-            }
-            render_excerpt_annot_card(ui, tab, palette, actions);
-            render_translate_card(ui, tab, palette, actions);
-            render_basic_annotations_card(ui, tab, palette, actions);
         });
     });
 }

@@ -155,9 +155,9 @@ pub(crate) fn handle_table_keyboard(ui: &Ui<'_>, state: &mut UiViewState, action
         return;
     }
     let last = state.visible_papers.len() - 1;
-    let next = if ui.key_pressed(Key::Down) {
+    let next = if !ui.input().shift && ui.key_pressed(Key::Down) {
         Some(state.selected_row.map_or(0, |r| (r + 1).min(last)))
-    } else if ui.key_pressed(Key::Up) {
+    } else if !ui.input().shift && ui.key_pressed(Key::Up) {
         Some(state.selected_row.map_or(0, |r| r.saturating_sub(1)))
     } else {
         None

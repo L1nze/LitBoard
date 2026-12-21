@@ -21,7 +21,30 @@ impl AppState {
             UiAction::UpdateNoteContent { note_id, content } | UiAction::UpdateNote { note_id, content } => {
                 self.handle_update_note_content(&note_id, content, fx)
             }
+            UiAction::Epub { tab_id, action } => self.handle_epub_ui_action(&tab_id, action, fx),
             other => self.dispatch_attachment_action(other, fx),
+        }
+    }
+
+    /// 将独立 EPUB 视图动作转发至 `dispatch_epub_action`（安全拆借文档与 TTS 控制器）。
+    fn handle_epub_ui_action(&mut self, tab_id: &str, action: litboard_ui::epub_reader::EpubAction, fx: &mut DispatchEffects) {
+        let Some(mut view) = self.view.reader_workbench.epub_views.remove(tab_id) else { return };
+        let Some(doc) = self.open_docs.remove(tab_id) else {
+            self.view.reader_workbench.epub_views.insert(tab_id.to_owned(), view);
+            return;
+        };
+        let mut tts = std::mem::replace(
+            &mut self.epub_tts,
+            crate::epub_ops::EpubTtsController::new(std::sync::Arc::new(crate::epub_ops::WindowsSapiTtsBackend::new())),
+        );
+        let closed = matches!(action, litboard_ui::epub_reader::EpubAction::CloseTab);
+        if let crate::tools_bridge::LoadedReaderDoc::Epub(ref epub) = doc {
+            self.dispatch_epub_action(epub, &mut view, &mut tts, action, fx);
+        }
+        self.epub_tts = tts;
+        if !closed {
+            self.open_docs.insert(tab_id.to_owned(), doc);
+            self.view.reader_workbench.epub_views.insert(tab_id.to_owned(), view);
         }
     }
 

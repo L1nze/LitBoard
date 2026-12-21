@@ -18,48 +18,6 @@ fn resolve_ann_page(state: Option<&UiViewState>, ann: &PaperAnnotationView) -> O
     state.and_then(|s| s.annotation_pages.get(&ann.id).copied()).or_else(|| parse_page_1based(&ann.page_label))
 }
 
-/// 兼容旧签名的批注列表卡片（支持点击跳页、删除单条批注、整篇生成笔记与导出 Word）。
-pub(crate) fn render_basic_annotations_card(
-    ui: &mut Ui<'_>, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>,
-) {
-    let border = ui.theme().border;
-    render_annot_header(ui, tab, 0, None, actions);
-    if tab.annotations.is_empty() {
-        ui.text("暂无批注，可在左侧 PDF 划词后点击「新建批注」。").text_sm().muted();
-        return;
-    }
-    for ann in &tab.annotations {
-        render_basic_annot_card(ui, tab, ann, palette, border, actions);
-    }
-}
-
-/// 渲染兼容模式下的单条批注卡片（点击跳页、`×` 删除与加入笔记）。
-fn render_basic_annot_card(
-    ui: &mut Ui<'_>, tab: &ReaderTabView, ann: &PaperAnnotationView,
-    palette: &UiPalette, border: Color, actions: &mut Vec<UiAction>,
-) {
-    let page = resolve_ann_page(None, ann);
-    ui.column().w_fill().p(8).gap(4).rounded(7).bg(palette.surface_2).border(1, border).children(|ui| {
-        ui.row().w_fill().gap(5).items_center().children(|ui| {
-            ui.column().size(8, 8).rounded(999).bg(Color::hex(ann.color_hex));
-            if ui.button(format!("{} · {}", ann.page_label, ann.kind)).ghost().small().clicked() && let Some(p) = page {
-                actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: p }));
-            }
-            ui.spacer();
-            if ui.button("加入笔记").ghost().small().clicked() {
-                actions.push(UiAction::Reader(ReaderAction::ExcerptToNote {
-                    paper_id: tab.paper_id.clone(), text: ann.text.clone(), comment: ann.comment.clone(), create_new_note: false,
-                }));
-            }
-            if ui.button("×").danger().ghost().small().tooltip("删除批注").clicked() {
-                actions.push(UiAction::DeletePaperAnnotation { paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone() });
-            }
-        });
-        ui.text(&ann.text).text_sm();
-        if !ann.comment.is_empty() { ui.text(&ann.comment).text_sm().muted(); }
-    });
-}
-
 /// 渲染完整生命周期批注列表（点击跳页、多选批量入笔记、删除、行内评论编辑与标签芯片）。
 pub(crate) fn render_workbench_annotations_full(
     ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>,

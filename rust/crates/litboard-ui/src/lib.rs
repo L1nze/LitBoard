@@ -201,6 +201,7 @@ fn render_library_workspace(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
+    shortcuts_handler::handle_global_library_shortcuts(ui, state, actions);
     ui.row().fill().children(|ui| {
         if state.left_sidebar_collapsed {
             render_center_and_right(ui, state, palette, actions);

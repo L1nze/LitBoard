@@ -34,6 +34,10 @@ pub(crate) fn render_filter_bar(
             .w_fill()
             .small()
             .response();
+        if state.reader_workbench.focus_search_requested {
+            state.reader_workbench.focus_search_requested = false;
+            ui.focus(&search_resp);
+        }
         state.search_focused = search_resp.focused();
         if state.search_query != prev {
             actions.push(UiAction::SearchChanged(state.search_query.clone()));

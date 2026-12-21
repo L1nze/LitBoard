@@ -17,9 +17,21 @@ use cpui::Sort;
 use litboard_types::PaperId;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 阅读器右侧工作台交互草稿状态（行内评论编辑、批注标签、多选批注与内嵌笔记面板）。
+/// 阅读器右侧工作台交互草稿状态（行内评论编辑、批注标签、多选批注、内嵌笔记、大纲缩略图与 EPUB 状态）。
 #[derive(Debug, Clone, Default)]
 pub struct ReaderWorkbenchState {
+    /// `/` 快捷键触发的单次聚焦搜索框标记（避免失焦后反复抢焦）。
+    pub focus_search_requested: bool,
+    /// 左侧阅读器导航分页（页面缩略图 / 文档大纲）。
+    pub sidebar_tab: crate::reader_sidebar::ReaderSidebarTab,
+    /// 按标签 ID 缓存的结构化可点击 PDF 大纲条目。
+    pub sidebar_outline: BTreeMap<String, Vec<crate::reader_sidebar::OutlineNodeView>>,
+    /// 按标签 ID 缓存的 PDF 页面缩略图列表。
+    pub sidebar_thumbs: BTreeMap<String, Vec<crate::reader_sidebar::PageThumbView>>,
+    /// 增强型文内查找栏状态（`Aa` / `W` / 命中游标）。
+    pub find_state: crate::reader_sidebar::ReaderFindState,
+    /// 按标签 ID 挂载的独立 EPUB 阅读视图状态。
+    pub epub_views: BTreeMap<String, crate::epub_reader::EpubReaderViewState>,
     /// 正在行内编辑评论的批注 ID。
     pub editing_comment_id: Option<String>,
     /// 行内评论编辑草稿。

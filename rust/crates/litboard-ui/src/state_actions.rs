@@ -285,6 +285,8 @@ pub enum UiAction {
     Governance(GovAction),
     /// 交互式阅读器子动作（位图缩放、跳转、批注摘录、翻译与 OCR）。
     Reader(ReaderAction),
+    /// 独立 EPUB 阅读器子动作（字号、目录、主题、全书检索、CFI 批注与朗读）。
+    Epub { #[doc = "标签 ID。"] tab_id: String, #[doc = "EPUB 意图动作。"] action: crate::epub_reader::EpubAction },
     /// 放弃未保存修改并退出。
     ConfirmQuit,
     /// 取消退出确认。
