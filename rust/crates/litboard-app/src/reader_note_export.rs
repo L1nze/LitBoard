@@ -2,8 +2,7 @@
 
 use crate::actions_library::now_millis;
 use crate::reader_services::{
-    detect_scanned_no_text, load_readpos, lru_put_page_bitmap, project_all_page_ann_overlays,
-    project_page_ann_overlays, render_doc_styled_bitmap_dpr, save_readpos,
+    detect_scanned_no_text, lru_put_page_bitmap, render_doc_styled_bitmap_dpr,
 };
 use crate::settings_ops_extra::open_path_with_system;
 use crate::state::{AppState, DispatchEffects};
@@ -29,66 +28,71 @@ impl AppState {
     /// 注入外部打开文件钩子（供无头测试捕获路径而不弹出系统阅读器）。
     pub fn set_external_open_hook(&mut self, hook: ExternalOpenHook) { self.external_open_hook = Some(hook); }
 
-    /// 打开阅读标签页后检测扫描件状态、恢复阅读进度并更新 `last_read_at`。
+    /// 只恢复实际激活的附件。
     pub(crate) fn on_reader_opened(&mut self, pid: &PaperId) {
-        let Some(tab_id) = self.view.reader_tabs.iter().find(|t| &t.paper_id == pid).map(|t| t.id.clone()) else { return };
+        let Some(tab_id) = self.view.active_tab_id.clone().filter(|id| self.view.reader_tabs.iter().any(|t| &t.paper_id == pid && &t.id == id)) else { return };
         let is_scanned = self.open_docs.get(&tab_id).is_some_and(detect_scanned_no_text);
         if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.is_scanned_no_text = is_scanned; }
         self.restore_readpos_and_touch_recent(&tab_id);
     }
 
-    /// 首次打开或同步阅读页时恢复保存页码/缩放并刷新 `last_read_at` 供「最近阅读」排序。
+    /// 按附件恢复页码、缩放或章节。
     pub(crate) fn restore_readpos_and_touch_recent(&mut self, tab_id: &str) {
-        let Some((paper_id, cur_page, page_count)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| (t.paper_id.clone(), t.page_index, t.page_count.max(1))) else { return };
+        let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return };
+        let (paper_id, page_count) = (tab.paper_id.clone(), tab.page_count.max(1));
+        let saved = (tab.page_index == 0).then(|| self.tab_position(tab)).flatten();
         self.touch_paper_last_read(&paper_id);
-        if cur_page == 0 && let Some(saved) = load_readpos(self.library_dir.as_deref(), &self.memory_readpos, &paper_id) {
+        self.refresh_reader_thumbs(tab_id);
+        if let Some(saved) = saved {
             let idx = saved.page.min(page_count.saturating_sub(1));
             let zoom = saved.zoom.clamp(50, 300);
             if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
                 (t.page_index, t.page_jump_input, t.zoom_pct, t.fit_width_applied) = (idx, (idx + 1).to_string(), zoom, true);
                 t.pending_scroll_to_page = (idx > 0).then_some(idx);
             }
+            self.locate_epub(tab_id, idx, &saved.cfi);
             self.refresh_reader_tab_visuals(tab_id);
         }
     }
 
-    /// 翻页或缩放后刷新当前页/双页位图并写入 `readpos:<paper_id>` 进度。
+    /// 翻页或缩放后刷新并记录附件位置。
     pub(crate) fn after_reader_page_changed(&mut self, tab_id: &str) { self.refresh_reader_tab_visuals(tab_id); self.persist_reader_position(tab_id); }
 
-    /// 按当前页码、缩放、DPR、旋转、底色与双页开关刷新 LRU 位图缓存与批注叠加层。
+    /// 刷新当前附件的位图与查找高亮。
     pub(crate) fn refresh_reader_tab_visuals(&mut self, tab_id: &str) {
-        let Some((pid, idx, zoom, dpr, rot, theme, spread, query)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id)
-            .map(|t| (t.paper_id.clone(), t.page_index, t.zoom_pct, t.render_dpr_x100, t.rotation_deg, t.paper_theme, t.spread_two_page, t.search_query.clone()))
+        self.refresh_reader_thumbs(tab_id);
+        let Some((idx, zoom, dpr, rot, theme, spread, find)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id)
+            .map(|t| (t.page_index, t.zoom_pct, t.render_dpr_x100, t.rotation_deg, t.paper_theme, t.spread_two_page, t.find.clone()))
         else { return };
         let Some(doc) = self.open_docs.get(tab_id) else { return };
-        let (bounds, text, hits) = (doc.page_bounds(idx), doc.page_text(idx), doc.search_page_rects(idx, &query));
+        let (bounds, text, hits) = (doc.page_bounds(idx), doc.page_text(idx), doc.find_rects(idx, &find));
         let bmp1 = render_doc_styled_bitmap_dpr(doc, idx, zoom, dpr, rot, theme);
         let bmp2 = (spread && idx + 1 < doc.page_count()).then(|| render_doc_styled_bitmap_dpr(doc, idx + 1, zoom, dpr, rot, theme)).flatten();
-        let (overlays, all_map) = self.workspace_ref().papers.iter().find(|p| p.id == pid)
-            .map(|p| (project_page_ann_overlays(p, idx), project_all_page_ann_overlays(p))).unwrap_or_default();
         if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
             if t.page_bitmap_zoom != zoom { t.page_bitmaps.clear(); t.page_bitmap_lru.clear(); t.page_bitmap_zoom = zoom; }
             if let Some(ref b) = bmp1 { lru_put_page_bitmap(&mut t.page_bitmaps, &mut t.page_bitmap_lru, idx, b.clone(), 8); }
             if let Some(ref b2) = bmp2 { lru_put_page_bitmap(&mut t.page_bitmaps, &mut t.page_bitmap_lru, idx + 1, b2.clone(), 8); }
             (t.page_bounds, t.page_text, t.page_bitmap, t.second_page_bitmap) = (bounds, text, bmp1, bmp2);
-            (t.search_hit_rects, t.page_ann_overlays, t.page_ann_overlays_map) = (hits, overlays, all_map);
+            t.search_hit_rects = hits;
+            t.page_ann_overlays = t.page_ann_overlays_map.get(&idx).cloned().unwrap_or_default();
             t.selection_rects.clear();
         }
     }
 
-    /// 连续滚动跨页后轻量同步当前页文本/边界/批注叠层并落盘阅读进度（不重绘位图）。
+    /// 连续滚动时同步本页高亮和进度。
     pub(crate) fn reader_sync_current_page(&mut self, tab_id: &str, page_index: usize) {
-        let Some((pid, query)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| (t.paper_id.clone(), t.search_query.clone())) else { return };
+        let Some(t) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return };
         let Some(doc) = self.open_docs.get(tab_id) else { return };
         let idx = page_index.min(doc.page_count().saturating_sub(1));
-        let (bounds, text, hits) = (doc.page_bounds(idx), doc.page_text(idx), doc.search_page_rects(idx, &query));
-        let overlays = self.workspace_ref().papers.iter().find(|p| p.id == pid).map(|p| project_page_ann_overlays(p, idx)).unwrap_or_default();
+        let (bounds, text, hits) = (doc.page_bounds(idx), doc.page_text(idx), doc.find_rects(idx, &t.find));
+        let overlays = t.page_ann_overlays_map.get(&idx).cloned().unwrap_or_default();
         if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
             (t.page_index, t.page_jump_input, t.page_bounds, t.page_text) = (idx, (idx + 1).to_string(), bounds, text);
             (t.search_hit_rects, t.page_ann_overlays) = (hits, overlays);
             if let Some(b) = t.page_bitmaps.get(&idx).cloned() { t.page_bitmap = Some(b); }
             t.second_page_bitmap = t.spread_two_page.then(|| t.page_bitmaps.get(&(idx + 1)).cloned()).flatten();
         }
+        self.refresh_reader_thumbs(tab_id);
         self.persist_reader_position(tab_id);
     }
 
@@ -121,10 +125,10 @@ impl AppState {
         }
     }
 
-    /// 将当前阅读标签页的页码与缩放持久化至 `litboard.sqlite` `settings` 表。
+    /// 记录当前附件位置及最近阅读时间。
     pub(crate) fn persist_reader_position(&mut self, tab_id: &str) {
-        let Some((pid, page, zoom)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| (t.paper_id.clone(), t.page_index, t.zoom_pct)) else { return };
-        save_readpos(self.library_dir.as_deref(), &mut self.memory_readpos, &pid, page, zoom, now_millis());
+        let Some(pid) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| t.paper_id.clone()) else { return };
+        self.save_tab_position(tab_id);
         self.touch_paper_last_read(&pid);
     }
 
@@ -147,14 +151,15 @@ impl AppState {
         fx.toast = Some(match res { Ok(()) => format!("已通过外部程序打开：{}", disk_path.display()), Err(err) => err });
     }
 
-    /// 解析已打开标签页对应的本地磁盘文件路径（内存合成 PDF 返回 `None`）。
+    /// 只解析当前标签对应的本地文件。
     fn resolve_reader_disk_path(&self, tab_id: &str) -> Option<PathBuf> {
         match self.open_docs.get(tab_id)? {
             LoadedReaderDoc::Pdf(_, Some(p)) if p.is_file() => Some(p.clone()),
             LoadedReaderDoc::Pdf(_, _) => None,
             LoadedReaderDoc::Epub(_) => {
-                let pid = self.view.reader_tabs.iter().find(|t| t.id == tab_id)?.paper_id.clone();
-                self.workspace_ref().papers.iter().find(|p| p.id == pid)?.attachments.iter().map(|a| PathBuf::from(&a.path)).find(|p| p.is_file())
+                let t = self.view.reader_tabs.iter().find(|t| t.id == tab_id)?;
+                self.workspace_ref().papers.iter().find(|p| p.id == t.paper_id)?.attachments.iter()
+                    .find(|a| a.id.as_str() == t.attachment_id).map(|a| PathBuf::from(&a.path)).filter(|p| p.is_file())
             }
         }
     }
@@ -203,16 +208,16 @@ impl AppState {
     }
 }
 
-/// 将单篇文献的全部批注按页码排序并格式化为 Markdown 引用块与评论列表。
+/// 按页汇总可追踪的批注摘录。
 pub fn format_annotations_markdown(paper: &PaperSnapshot) -> String {
     let mut anns: Vec<&AnnotationSnapshot> = paper.pdf_annotations.iter().collect();
     anns.sort_by_key(|a| (a.position.page_index.unwrap_or(0), a.created_at));
     let mut out = format!("# 批注汇总 · {}\n\n", paper.title);
     for ann in anns {
         let page = ann.position.page_index.map(|i| format!("P.{}", i + 1)).unwrap_or_else(|| "EPUB".into());
-        out.push_str(&format!("> \"{}\" *({page} · {})*\n", ann.text.trim(), ann.kind));
-        if !ann.comment.trim().is_empty() { out.push_str(&format!("- {}\n", ann.comment.trim())); }
-        out.push('\n');
+        out.push_str(&format!("*({page} · {})*\n\n", ann.kind));
+        out.push_str(&crate::reader_workbench_ops::annotation_block(paper, ann));
+        out.push_str("\n\n");
     }
     out
 }

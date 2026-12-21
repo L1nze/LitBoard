@@ -2,13 +2,15 @@
 
 use crate::reader_services::{
     detect_scanned_no_text, project_all_page_ann_overlays, project_page_ann_overlays,
-    project_paper_annotations, render_doc_cpui_bitmap,
+    project_attachment_annotations, reader_attachment, render_doc_cpui_bitmap,
 };
 use litboard_agent::{PermissionMode, SessionDocument, SessionStore};
 use litboard_citation::{export_bibtex, export_csl_json, export_ris, format_gbt7714};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
-use litboard_reader_core::{ReaderDocument, SearchOptions};
+use litboard_reader_core::ReaderDocument;
+#[path = "reader_find.rs"]
+mod reader_find;
 use litboard_reader_epub::EpubDocument;
 use litboard_reader_pdf::{PdfDocument, select_between_points, select_in_rect};
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
@@ -17,7 +19,7 @@ use litboard_ui::{
     AgentAttachmentChipView, AgentMessageView, AgentPanelState, AgentSessionSummaryView,
     AgentToolCallView, CitationStyle, ExportFormat, ReaderTabView,
 };
-use rusqlite::{Connection, OpenFlags};
+use litboard_ui::ReaderFindState;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -93,18 +95,11 @@ impl LoadedReaderDoc {
     pub fn search_page_rects(&self, page: usize, query: &str) -> Vec<[f64; 4]> {
         match self { Self::Pdf(pdf, _) => pdf.search_page_rects(page, query).unwrap_or_default(), Self::Epub(_) => Vec::new() }
     }
-
-    /// 在文档内执行检索并返回摘要片段列表。
-    pub fn search_hits(&self, query: &str) -> Vec<String> {
-        if query.trim().is_empty() { return Vec::new(); }
-        let opts = SearchOptions { case_sensitive: false, whole_word: false, limit: 8 };
-        let hits = match self { Self::Pdf(d, _) => d.search(query, opts), Self::Epub(d) => d.search(query, opts) }.unwrap_or_default();
-        hits.into_iter().map(|h| format!("P.{} · {}", h.page, h.excerpt)).collect()
-    }
 }
 
-/// 组装带首页光栅位图、全页逻辑边界表与批注叠加层的阅读器标签页视图。
-fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String, title: String, kind: &str) -> ReaderTabView {
+/// 构建按附件隔离的阅读标签页。
+fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String, title: String, kind: &str, path: Option<&Path>) -> ReaderTabView {
+    let att = reader_attachment(paper, &tab_id, path);
     let page_bitmap = render_doc_cpui_bitmap(doc, 0, 100);
     let (mut page_bitmaps, mut page_bitmap_lru) = (BTreeMap::new(), Vec::new());
     if let Some(bmp) = page_bitmap.clone() { page_bitmaps.insert(0, bmp); page_bitmap_lru.push(0); }
@@ -113,29 +108,27 @@ fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String
     ReaderTabView {
         id: tab_id, paper_id: paper.id.clone(), title, kind: kind.to_owned(),
         page_index: 0, page_count: doc.page_count().max(1), page_bounds, page_bounds_list,
-        page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap,
-        page_bitmaps, page_bitmap_lru, page_bitmap_zoom: 100,
+        page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap, page_bitmaps, page_bitmap_lru, page_bitmap_zoom: 100,
         second_page_bitmap: None, pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100, zoom_dirty_at: None,
         render_dpr_x100: 150, viewport_w_px: 0, viewport_h_px: 0, viewport_origin: [0.0, 0.0], scroll_y: 0.0,
-        pending_scroll_to_page: None, fit_width_applied: false, rotation_deg: 0,
-        paper_theme: ReaderPaperTheme::Original, spread_two_page: false,
+        pending_scroll_to_page: None, fit_width_applied: false, rotation_deg: 0, paper_theme: ReaderPaperTheme::Original, spread_two_page: false,
         is_scanned_no_text: detect_scanned_no_text(doc), ocr_banner_dismissed: false,
         tool_mode: ReaderToolMode::TextSelect, drag_page_index: None, drag_anchor_norm: None, drag_current_norm: None,
         selection_page_index: 0, selection_rects: Vec::new(), search_hit_rects: Vec::new(),
-        page_ann_overlays: project_page_ann_overlays(paper, 0), page_ann_overlays_map: project_all_page_ann_overlays(paper),
+        page_ann_overlays: project_page_ann_overlays(paper, &att, 0), page_ann_overlays_map: project_all_page_ann_overlays(paper, &att),
         popover: ReaderPopoverState::default(), page_jump_input: "1".into(),
-        outline: doc.outline_titles(), search_query: String::new(), search_hits: Vec::new(),
+        outline: doc.outline_titles(), search_query: String::new(), search_hits: Vec::new(), search_pages: Vec::new(), find: ReaderFindState::default(),
         excerpt_text: String::new(), excerpt_comment: String::new(), annot_kind: "highlight".into(),
         annot_color_hex: 0xffd400, write_back_pdf: false, vlm_result: String::new(), vlm_status: String::new(),
         translator_provider_label: String::new(), auto_translate: false, settings_synced: false,
         translate_target_lang: "zh-CN".into(), translate_api_key: String::new(),
         translate_result: String::new(), translate_status: String::new(),
-        ocr_running: false, ocr_progress_pct: 0, ocr_status: String::new(),
-        annotations: project_paper_annotations(paper),
+        ocr_running: false, ocr_progress_pct: 0, ocr_status: String::new(), ocr_mailbox: None,
+        annotations: project_attachment_annotations(paper, &att), attachment_id: att,
     }
 }
 
-/// 严格打开磁盘真实 PDF/EPUB 文件到阅读标签页（绝不回退伪造样本文档）。
+/// 打开实际附件并按路径校验身份。
 pub fn open_real_reader_tab(paper: &PaperSnapshot, path: &Path, tab_id: &str, title: &str) -> Result<(LoadedReaderDoc, ReaderTabView), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("无法读取本地附件：{e}"))?;
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -148,11 +141,11 @@ pub fn open_real_reader_tab(paper: &PaperSnapshot, path: &Path, tab_id: &str, ti
     } else {
         return Err(format!("不支持内置阅读器打开该格式：.{ext}"));
     };
-    let tab = build_reader_tab(paper, &doc, tab_id.to_owned(), title.to_owned(), kind);
+    let tab = build_reader_tab(paper, &doc, tab_id.to_owned(), title.to_owned(), kind, Some(path));
     Ok((doc, tab))
 }
 
-/// 仅用于合成演示/烟测模式：构建 2 页样本文档标签页。
+/// 构建演示用的两页样本文档。
 pub fn open_synthetic_reader_tab(paper: &PaperSnapshot, tab_id: &str, title: &str) -> (LoadedReaderDoc, ReaderTabView) {
     let abs = if paper.abstract_text.is_empty() { "No abstract recorded yet." } else { &paper.abstract_text };
     let note = if paper.notes.is_empty() { "Add reading notes or highlights on the right panel." } else { &paper.notes };
@@ -164,7 +157,7 @@ pub fn open_synthetic_reader_tab(paper: &PaperSnapshot, tab_id: &str, title: &st
     ];
     let bytes = build_sample_pdf(&paper.title, &pages, &[("1. Overview", 0), ("2. Notes", 1)]);
     let doc = LoadedReaderDoc::Pdf(PdfDocument::open(&bytes).expect("sample pdf"), None);
-    let tab = build_reader_tab(paper, &doc, tab_id.to_owned(), title.to_owned(), "PDF");
+    let tab = build_reader_tab(paper, &doc, tab_id.to_owned(), title.to_owned(), "PDF", None);
     (doc, tab)
 }
 
@@ -215,24 +208,22 @@ pub fn export_papers_text(papers: &[PaperSnapshot], format: ExportFormat) -> Str
     }
 }
 
-/// 初始化可写全文检索存储（不长持 `litboard.sqlite` 句柄，避免阻塞 Windows 备份恢复）。
+/// 真实库直连主库，仅演示使用内存。
 pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -> Option<FulltextStore> {
+    if let Some(dir) = library_dir { return FulltextStore::open_library(dir).ok(); }
     let store = FulltextStore::open_in_memory().ok()?;
-    if let Some(dir) = library_dir && copy_existing_sqlite_fulltext(&dir.join("litboard.sqlite"), &store) > 0 { return Some(store); }
     for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()).take(200) {
         let _ = store.put(&FulltextEntry { paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()), fingerprint: p.key.clone(), method: "extract".into(), pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)], updated_at: p.updated_at });
     }
     Some(store)
 }
 
-/// 短暂只读打开 `litboard.sqlite` 载入已有 `pdf_text` 记录后立即释放文件锁。
-fn copy_existing_sqlite_fulltext(sqlite: &Path, dst: &FulltextStore) -> usize {
-    if !sqlite.exists() { return 0; }
-    let Ok(conn) = Connection::open_with_flags(sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return 0 };
-    let src = FulltextStore::from_connection(conn, true);
-    let Ok(mut stmt) = src.connection().prepare("SELECT paper_id, attachment_id FROM pdf_text") else { return 0 };
-    let pairs: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default()))).ok().map(|rows| rows.flatten().collect()).unwrap_or_default();
-    pairs.into_iter().filter(|(pid, aid)| src.get(pid, aid, false).ok().flatten().is_some_and(|rec| dst.put(&FulltextEntry { paper_id: rec.paper_id, attachment_id: rec.attachment_id, fingerprint: rec.fingerprint, method: rec.method, pages: rec.pages, updated_at: 0 }).is_ok())).count()
+impl crate::state::AppState {
+    /// 非阻塞接收识别及朗读事件。
+    pub fn poll_reader_jobs(&mut self) -> Option<String> {
+        let ocr = self.poll_reader_ocr();
+        self.poll_epub_tts().or(ocr)
+    }
 }
 
 /// 通过 `litboard-search` 执行全文检索，返回命中论文 ID 集合与状态文案。

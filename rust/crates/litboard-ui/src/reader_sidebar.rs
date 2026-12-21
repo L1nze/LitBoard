@@ -180,14 +180,10 @@ fn render_outline_tree(
     }
 }
 
-/// 渲染增强文内查找栏（`Aa` 大小写、`W` 全字匹配、`3/12 匹配` 计数与 `↑`/`↓` 上下导航）。
-/// 当查询词或匹配选项变化时返回 `true`，便于调用方立即重跑检索引擎。
+/// 查找选项变化时触发重新检索。
 pub fn render_reader_find_bar(
-    ui: &mut Ui<'_>,
-    tab_id: &str,
-    find: &mut ReaderFindState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
+    ui: &mut Ui<'_>, tab_id: &str, find: &mut ReaderFindState,
+    palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) -> bool {
     let (prev_q, prev_case, prev_word) = (find.query.clone(), find.case_sensitive, find.whole_word);
     let border = ui.theme().border;
@@ -200,8 +196,11 @@ pub fn render_reader_find_bar(
         ui.row().px(6).py(2).rounded(999).bg(palette.accent_soft).children(|ui| {
             ui.text(find.counter_label()).text_size(11).text_color(palette.accent_text).tabular_nums(true);
         });
-        if ui.button("↑").ghost().small().disabled(find.total_hits == 0).tooltip("上一处匹配").clicked() { find.step_prev(); }
-        if ui.button("↓").ghost().small().disabled(find.total_hits == 0).tooltip("下一处匹配").clicked() { find.step_next(); }
+        for (label, tip, forward) in [("↑", "上一处匹配", false), ("↓", "下一处匹配", true)] {
+            if ui.button(label).ghost().small().disabled(find.total_hits == 0).tooltip(tip).clicked() {
+                actions.push(UiAction::Reader(ReaderAction::StepFind { tab_id: tab_id.to_owned(), forward }));
+            }
+        }
     });
     let changed = find.query != prev_q || find.case_sensitive != prev_case || find.whole_word != prev_word;
     if changed {
@@ -209,6 +208,24 @@ pub fn render_reader_find_bar(
         actions.push(UiAction::Reader(ReaderAction::SearchInPage { tab_id: tab_id.to_owned(), query: find.query.clone() }));
     }
     changed
+}
+
+/// 仅在阅读后台任务运行时请求刷新。
+pub(crate) fn reader_jobs_running(state: &crate::UiViewState) -> bool {
+    state.reader_tabs.iter().any(|t| t.ocr_running)
+        || state.reader_workbench.epub_views.values().any(|v| v.tts_playing && !v.tts_paused)
+}
+
+/// 使用当前标签独立的查找状态。
+pub(crate) fn render_reader_find_strip(ui: &mut Ui<'_>, state: &mut crate::UiViewState, tab: &mut crate::ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>, open_now: bool) {
+    let find = &mut state.reader_workbench.find_state;
+    *find = tab.find.clone();
+    if !open_now && tab.search_query.is_empty() { return; }
+    find.query = tab.search_query.clone();
+    if render_reader_find_bar(ui, &tab.id, find, palette, actions) {
+        tab.search_query = find.query.clone();
+        tab.find = find.clone();
+    }
 }
 
 #[cfg(test)]

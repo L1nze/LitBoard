@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "writeback.rs"]
+mod writeback;
 mod annotations;
 mod export;
 mod outline;
@@ -34,7 +36,7 @@ pub struct PdfDocument<B: PdfBackend = AutoPdfBackend> {
     page_count: usize,
     title: String,
     fingerprint: String,
-    source_bytes: Vec<u8>,
+    source_bytes: Arc<[u8]>,
     bitmap_cache: Mutex<BitmapLru>,
     geometry_cache: Mutex<HashMap<usize, Arc<TextGeometry>>>,
 }
@@ -52,7 +54,7 @@ impl PdfDocument<AutoPdfBackend> {
 }
 
 impl<B: PdfBackend> PdfDocument<B> {
-    /// 使用指定 `PdfBackend` 打开 PDF 字节流。
+    /// 打开文档并冻结原始字节。
     pub fn open_with_backend(bytes: &[u8], backend: Arc<B>) -> Result<Self, ReaderError> {
         let doc_id = backend.open_document(bytes).map_err(map_sys_err)?;
         let page_count = backend.page_count(doc_id).map_err(map_sys_err)?;
@@ -63,7 +65,7 @@ impl<B: PdfBackend> PdfDocument<B> {
             page_count,
             title: meta.title,
             fingerprint: sha256_hex(bytes),
-            source_bytes: bytes.to_vec(),
+            source_bytes: Arc::from(bytes),
             bitmap_cache: Mutex::new(BitmapLru::default()),
             geometry_cache: Mutex::new(HashMap::new()),
         })
@@ -87,12 +89,20 @@ impl<B: PdfBackend> PdfDocument<B> {
     /// 返回 PDF 原始字节的 SHA-256 十六进制指纹。
     pub fn fingerprint(&self) -> &str { &self.fingerprint }
 
-    /// 在指定 0 基页中执行关键词检索并返回 PDF 坐标命中高亮矩形列表。
+    /// 共享后台渲染所需的原始字节。
+    pub fn source_bytes(&self) -> Arc<[u8]> { Arc::clone(&self.source_bytes) }
+
+    /// 返回本页默认匹配矩形。
     pub fn search_page_rects(&self, page_index: usize, query: &str) -> Result<Vec<[f64; 4]>, ReaderError> {
+        self.search_page_rects_with(page_index, query, SearchOptions::default())
+    }
+
+    /// 按查找选项生成本页高亮矩形。
+    pub fn search_page_rects_with(&self, page_index: usize, query: &str, options: SearchOptions) -> Result<Vec<[f64; 4]>, ReaderError> {
         if query.trim().is_empty() { return Ok(Vec::new()); }
         let geom = self.page_text_geometry(page_index)?;
         let idx = build_page_search_index(&geom.items);
-        let hits = run_page_search(&idx, query, SearchOptions::default());
+        let hits = run_page_search(&idx, query, options);
         let mut rects = Vec::new();
         for hit in hits {
             rects.extend(select_fragments(&geom, &hit.fragments).pdf_rects);
