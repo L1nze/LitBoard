@@ -67,6 +67,7 @@ impl AppState {
             self.dispatch_settings_action(action, fx);
             return;
         }
+        self.release_reader_storage();
         let status = self.apply_storage_paths().unwrap_or_else(|e| format!("目录搬移失败：{e}"));
         self.view.settings.data_path_status = status.clone();
         fx.toast = Some(status);

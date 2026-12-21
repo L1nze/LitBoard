@@ -1,11 +1,13 @@
 //! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
 
+#[path = "state_demo.rs"]
+mod state_demo;
+
 use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
 use crate::attachment_ops::{NativeOsLauncher, OsAttachmentLauncher};
 use crate::auto_housekeeping::HousekeepingState;
 use crate::cred_vault::ProtectedFileCredentialStore;
-use crate::data_bootstrap::ensure_pre_rust_backup;
 use crate::legacy_electron_cfg::migrate_electron_config_if_needed;
 use crate::live_dispatch::IntegrationRuntime;
 use crate::reader_note_export::ExternalOpenHook;
@@ -13,7 +15,6 @@ use crate::reader_services::{FallbackOcrEngine, SavedReadPos, TranslateClient, U
 use crate::research_bridge::init_research_db;
 use crate::settings_dispatch::SettingsRuntime;
 use crate::state_init::{default_view_state, empty_workspace};
-use crate::synthetic::build_synthetic_workspace;
 use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store};
 use crate::zotero_cloud_job::ZoteroCloudJobRuntime;
 use litboard_agent::{PermissionMode, SessionStore};
@@ -21,8 +22,7 @@ use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
 use litboard_ocr::{OcrCancelToken, OcrEngine};
 use litboard_platform::{
-    ClipboardAction, CredentialStore, DialogRequest, MemoryCredentialStore, UpdateStatus,
-    WindowLifecycleState,
+    ClipboardAction, CredentialStore, DialogRequest, UpdateStatus, WindowLifecycleState,
 };
 use litboard_protocol::{CommandEnvelope, JsonPayload};
 use litboard_research::SharedResearchDb;
@@ -32,9 +32,6 @@ use litboard_ui::{ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SYNTH_AGENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
@@ -97,13 +94,12 @@ impl AppState {
         Self::open_library_with_bootstrap(config_dir, library_dir, None)
     }
 
-    /// 打开真实目录并接入首次备份、Electron 迁移与自动维护。
+    /// 恢复文献库并迁移旧版设置。
     pub fn open_library_with_bootstrap(config_dir: &Path, library_dir: &Path, bootstrap_dir: Option<&Path>) -> Result<Self, String> {
-        ensure_pre_rust_backup(library_dir)?;
-        let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
+        let svc = crate::data_bootstrap::open_bootstrapped_library(config_dir, library_dir, bootstrap_dir)?;
         let research_db = init_research_db(Some(config_dir), Some(library_dir), svc.workspace());
         let credentials: Box<dyn CredentialStore> = Box::new(ProtectedFileCredentialStore::open(config_dir));
-        let _ = migrate_electron_config_if_needed(config_dir, library_dir, bootstrap_dir, credentials.as_ref());
+        let migration = migrate_electron_config_if_needed(config_dir, library_dir, bootstrap_dir, credentials.as_ref());
         let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(config_dir.to_path_buf(), library_dir.to_path_buf());
         let mut state = Self::new_inner(
@@ -118,27 +114,10 @@ impl AppState {
         state.refresh_agent_panel(None);
         state.rebuild_projection();
         state.refresh_attachment_local_flags();
+        if let Err(err) = migration {
+            state.view.status_banner = Some(format!("旧版设置迁移失败：{err}"));
+        }
         Ok(state)
-    }
-
-    /// 使用指定数量合成文献初始化应用状态（50k 大库跳过全文本建索引）。
-    pub fn with_synthetic_count(count: usize) -> Self {
-        let credentials: Box<dyn CredentialStore> = Box::new(MemoryCredentialStore::new());
-        let ws = build_synthetic_workspace(count);
-        let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten().map(|s| Arc::new(SharedFulltextStore::new(s)));
-        let research_db = (count <= 500).then(|| init_research_db(None, None, &ws)).flatten();
-        let seq = SYNTH_AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let demo_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}-{seq}", std::process::id()));
-        let view = default_view_state(credentials.backend_name());
-        let rt = SettingsRuntime::new(demo_root.clone(), demo_root.clone());
-        let mut state = Self::new_inner(
-            None, ws, fulltext, research_db, None, None, SessionStore::at_workspace_root(&demo_root),
-            credentials, view, rt, IntegrationRuntime::new(None, None),
-        );
-        if count <= 500 { state.hydrate_settings_from_disk(); state.refresh_agent_panel(None); }
-        state.rebuild_projection();
-        state.refresh_attachment_local_flags();
-        state
     }
 
     /// 组装内部字段的统一构造器。

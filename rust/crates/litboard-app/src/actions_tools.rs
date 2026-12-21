@@ -162,7 +162,7 @@ impl AppState {
         fx.toast = Some(format!("已打开阅读：{title}"));
     }
 
-    /// 初始化 PDF 侧栏可点击大纲与缩略图列表，或初始化独立 EPUB 专属阅读状态。
+    /// 初始化 PDF 侧栏占位图或 EPUB 视图。
     pub(crate) fn populate_reader_sidebar_and_epub(&mut self, paper: &PaperSnapshot, tab_id: &str) {
         let Some(doc) = self.open_docs.get(tab_id) else { return };
         match doc {
@@ -171,9 +171,8 @@ impl AppState {
                     title: i.title, page_index: i.page_index, depth: i.depth,
                 }).collect();
                 let count = litboard_reader_core::ReaderDocument::page_count(pdf);
-                let thumbs = (0..count).map(|p| {
-                    let bmp = (p < 12).then(|| pdf.render_thumbnail(p, 96).ok().and_then(|b| cpui::Bitmap::from_rgba(b.width, b.height, b.rgba))).flatten();
-                    litboard_ui::PageThumbView { page_index: p, bitmap: bmp }
+                let thumbs = (0..count).map(|page_index| litboard_ui::PageThumbView {
+                    page_index, bitmap: None,
                 }).collect();
                 self.view.reader_workbench.sidebar_outline.insert(tab_id.to_owned(), outline);
                 self.view.reader_workbench.sidebar_thumbs.insert(tab_id.to_owned(), thumbs);
@@ -199,10 +198,7 @@ impl AppState {
 
     /// 在当前阅读器句柄内执行文内搜索。
     pub(crate) fn search_in_reader(&mut self, tab_id: &str, query: &str) {
-        let Some(doc) = self.open_docs.get(tab_id) else { return };
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.search_hits = doc.search_hits(query);
-        }
+        self.reader_search_in_page(tab_id, query);
     }
 
     /// 新建 AI 助手磁盘会话。

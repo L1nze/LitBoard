@@ -70,7 +70,7 @@ impl AppState {
         }
     }
 
-    /// 消费后台 GitHub Releases 更新检查状态并更新顶栏与手动下载链接。
+    /// 更新版本检查状态和下载链接。
     fn apply_update_status(&mut self, status: UpdateStatus, toasts: &mut Vec<String>) {
         self.update_status = status.clone();
         match status {
@@ -93,7 +93,7 @@ impl AppState {
                 self.view.update_status_text = "正在检查更新…".into();
             }
             UpdateStatus::Idle => {
-                self.view.update_status_text = "v0.2.0".into();
+                self.view.update_status_text = format!("v{}", crate::live_update::APP_CURRENT_VERSION);
             }
         }
     }

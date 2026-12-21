@@ -171,6 +171,14 @@ impl LitBoardApp {
         self.poll_import_dialogs(ui);
     }
 
+    /// 汇集后台消息，切换标签后仍继续阅读任务。
+    fn poll_events(&mut self) {
+        self.pending_toasts.extend(self.state.poll_reader_jobs());
+        self.pending_toasts.extend(self.state.poll_agent_events());
+        self.pending_toasts.extend(self.state.poll_background_integrations());
+        self.pending_toasts.extend(self.state.poll_zotero_cloud_job());
+    }
+
     /// 接收阅读笔记导出、单篇挂附件及批量导入类对话框回传。
     fn poll_import_dialogs(&mut self, ui: &mut Ui<'_>) {
         if let Some(paths) = ui.file_dialog_result("note-export-docx") && let Some(first) = paths.first()
@@ -190,7 +198,10 @@ impl LitBoardApp {
         }
         if let Some(paths) = ui.file_dialog_result("import-folder") && let Some(dir) = paths.first() && let Some(svc) = &mut self.state.library {
             let msg = match svc.import_folder_tree(dir, crate::actions_library::now_millis()) {
-                Ok(stats) => { let _ = svc.save_incremental(); format!("文件夹导入完成：新增 {} 篇", stats.added) }
+                Ok(stats) => match self.state.retry_library_save() {
+                    Ok(()) => format!("文件夹导入完成：新增 {} 篇", stats.added),
+                    Err(err) => err,
+                },
                 Err(e) => format!("文件夹导入失败：{e}"),
             };
             self.state.rebuild_projection();
@@ -210,9 +221,10 @@ impl App for LitBoardApp {
                 ui.set_appearance(cpui::Appearance::System);
             }
         }
-        if let Some(toast) = self.state.poll_agent_events() { ui.toast(toast); }
-        self.pending_toasts.extend(self.state.poll_background_integrations());
-        if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
+        self.poll_events();
+        if self.state.epub_tts.is_playing() && !self.state.epub_tts.is_paused() {
+            ui.request_repaint_after(std::time::Duration::from_millis(120));
+        }
         for msg in self.pending_toasts.drain(..) { ui.toast(msg); }
         self.poll_file_dialogs(ui);
         let bg_fx = self.state.poll_background_jobs();
@@ -230,8 +242,10 @@ impl App for LitBoardApp {
         if was_editing && !self.state.view.settings_open { self.state.sync_session_root(); }
     }
 
+    /// 后台任务或未保存更改需要退出确认。
     fn close_requested(&mut self, _window: Window) -> bool {
-        if self.state.settings_rt.bg.in_flight > 0 && !self.state.housekeeping.force_quit_confirmed {
+        let pending = self.state.settings_rt.bg.in_flight > 0 || self.state.has_unsaved_library_changes();
+        if pending && !self.state.housekeeping.force_quit_confirmed {
             self.state.view.close_confirm_open = true;
             return false;
         }
@@ -250,15 +264,9 @@ impl App for LitBoardApp {
         if let Some(slot) = &self.waker_slot && let Ok(mut guard) = slot.lock() && guard.is_none() {
             *guard = Some(control.waker());
         }
-        if let Some(toast) = self.state.poll_agent_events() { self.pending_toasts.push(toast); }
-        self.pending_toasts.extend(self.state.poll_background_integrations());
-        if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
+        self.poll_events();
         let mut received = Vec::new();
-        if let Some(rx) = &self.second_instance_rx {
-            while let Ok(msg) = rx.try_recv() {
-                received.push(msg);
-            }
-        }
+        if let Some(rx) = &self.second_instance_rx { received.extend(rx.try_iter()); }
         if !received.is_empty() {
             for msg in received {
                 for target in msg.deep_links {
