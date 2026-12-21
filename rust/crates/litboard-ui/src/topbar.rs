@@ -16,16 +16,16 @@ pub(crate) fn render_winc_titlebar(
     actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
-    let in_library = state.active_tab_id.is_none() && !state.graph_view.open;
+    let has_split_panes = !state.graph_view.open;
     ui.row().w_fill().h(40).pl(0).pr(0).gap(0).items_center().drag_window().children(|ui| {
         render_brand_logo(ui, state, palette, actions);
-        if in_library && !state.left_sidebar_collapsed {
+        if has_split_panes && !state.left_sidebar_collapsed {
             render_left_sidebar_header_slot(ui, state, palette, actions);
         } else {
             render_compact_history_nav(ui, state, palette, actions);
         }
         render_center_tabs_zone(ui, state, palette, actions);
-        render_right_titlebar_zone(ui, state, in_library, palette, border, actions);
+        render_right_titlebar_zone(ui, state, has_split_panes, palette, border, actions);
     });
 }
 

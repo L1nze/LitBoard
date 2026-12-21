@@ -125,3 +125,55 @@ fn single_instance_guard_drop_is_instant() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(elapsed_ms < 25.0, "SingleInstanceGuard drop took {elapsed_ms:.2}ms");
 }
+
+/// 验收 PDF 1.5x HiDPI 1:1 清晰渲染、首次自动适合宽度、Ctrl+滚轮缩放、翻页快捷键与左右栏/右侧轨切换。
+#[test]
+fn reader_hidpi_clarity_auto_fit_width_ctrl_wheel_shortcuts_and_sidebars() {
+    install_translations();
+    let mut target = Offscreen::new(1920.0, 1080.0, 1.5).expect("offscreen");
+    let mut ctx = Context::new(litboard_dark_theme());
+    let mut app = LitBoardApp::with_synthetic_count(12);
+    let first_id = app.state.view.visible_papers[0].id.clone();
+    app.state.dispatch(UiAction::OpenPaperReader(first_id));
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    let tab = &app.state.view.reader_tabs[0];
+    assert!(tab.fit_width_applied, "should auto-fit width on initial open");
+    assert_eq!(tab.render_dpr_x100, 150, "must sync real 1.5x HiDPI scale_factor");
+    assert!(tab.zoom_pct >= 130, "1920px wide viewport should auto-fit >=130%, got {}%", tab.zoom_pct);
+    let bmp_w = tab.page_bitmap.as_ref().expect("bmp").size().0;
+    let expected_min_px = (f64::from(tab.viewport_w_px.saturating_sub(60)) * 1.40) as u32;
+    assert!(bmp_w >= expected_min_px, "HiDPI bitmap too blurry: {bmp_w}px < {expected_min_px}px");
+
+    let before_zoom = tab.zoom_pct;
+    ctx.input.pointer = Some((900.0, 520.0));
+    ctx.input.command = true;
+    ctx.input.scroll = -60.0;
+    ctx.frame(&mut target, &mut app);
+    let zoomed_in = app.state.view.reader_tabs[0].zoom_pct;
+    assert!(zoomed_in > before_zoom, "Ctrl+Wheel up must zoom in: {before_zoom} -> {zoomed_in}");
+    ctx.input.command = true;
+    ctx.input.scroll = 60.0;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.command = false;
+    ctx.input.scroll = 0.0;
+    let zoomed_out = app.state.view.reader_tabs[0].zoom_pct;
+    assert!(zoomed_out < zoomed_in, "Ctrl+Wheel down must zoom out: {zoomed_in} -> {zoomed_out}");
+
+    ctx.input.keys.push(cpui::Key::PageDown);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.state.view.reader_tabs[0].page_index, 1, "PageDown must go to next page");
+    ctx.input.keys.push(cpui::Key::PageUp);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.state.view.reader_tabs[0].page_index, 0, "PageUp must go to prev page");
+
+    app.state.dispatch(UiAction::ToggleLeftSidebar);
+    app.state.dispatch(UiAction::SetRightPanel(litboard_ui::RightPanelTab::AiAssistant));
+    ctx.frame(&mut target, &mut app);
+    assert!(app.state.view.left_sidebar_collapsed);
+    assert_eq!(app.state.view.right_panel, litboard_ui::RightPanelTab::AiAssistant);
+    app.state.dispatch(UiAction::ToggleRightSidebar);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.state.view.right_sidebar_collapsed);
+}

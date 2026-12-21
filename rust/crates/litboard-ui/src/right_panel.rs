@@ -42,10 +42,15 @@ pub(crate) fn render_right_icon_rail(
     ui.column().w(42).h_fill().py(4).gap(4).items_center().children(|ui| {
         render_right_drawer_toggle(ui, state, palette, actions);
         ui.row().w(20).h(1).my(2).bg(border);
+        let notes_tip = if state.active_tab_id.is_some() {
+            "阅读工作台（批注 / 摘录 / 划词翻译）"
+        } else {
+            "批注与笔记"
+        };
         let tabs = [
             (RightPanelTab::Detail, IconName::Info, "文献详情"),
             (RightPanelTab::AiAssistant, IconName::Sparkle, "AI 助手"),
-            (RightPanelTab::AnnotationsNotes, IconName::PenTool, "批注与笔记"),
+            (RightPanelTab::AnnotationsNotes, IconName::PenTool, notes_tip),
         ];
         for (tab, icon, label) in tabs {
             let active = !state.right_sidebar_collapsed && state.right_panel == tab;
@@ -83,8 +88,8 @@ fn render_right_drawer_toggle(
     }
 }
 
-/// 渲染面板 1：文献详情（查看态与行内编辑态）。
-fn render_detail_panel(
+/// 渲染面板 1：文献详情（查看态与行内编辑态；供文献库与阅读器右侧栏共用）。
+pub(crate) fn render_detail_panel(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     palette: &UiPalette,

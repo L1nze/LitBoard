@@ -248,9 +248,21 @@ pub fn apply_paper_theme_rgba(rgba: &mut [u8], theme: ReaderPaperTheme) {
     }
 }
 
-/// 按缩放、旋转角度与阅读底色渲染并转换指定页为 `cpui::Bitmap`（0° 原色零多余拷贝）。
-pub fn render_doc_styled_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, rotation_deg: u16, theme: ReaderPaperTheme) -> Option<Bitmap> {
-    let raw = render_doc_raw_bitmap(doc, page_index, zoom_pct).ok()?;
+/// 计算贴合当前阅读视口宽度的缩放百分比（对齐 PDF.js 96/72 CSS 基准，范围 50%–300%）。
+pub fn compute_fit_width_zoom(viewport_w_px: u16, page_bounds: [f64; 4], spread_two_page: bool) -> u16 {
+    if viewport_w_px < 200 { return 125; }
+    let page_pt_w = (page_bounds[2] - page_bounds[0]).clamp(320.0, 1000.0);
+    let base_css_w = page_pt_w * (96.0 / 72.0);
+    let vp = f64::from(viewport_w_px);
+    let avail = if spread_two_page { ((vp - 64.0) * 0.5).max(240.0) } else { (vp - 40.0).max(240.0) };
+    ((avail / base_css_w) * 100.0).round().clamp(50.0, 300.0) as u16
+}
+
+/// 按缩放、显示器 DPR、旋转角度与阅读底色渲染并转换指定页为 `cpui::Bitmap`（1:1 原生 HiDPI 像素）。
+pub fn render_doc_styled_bitmap_dpr(
+    doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, dpr_x100: u16, rotation_deg: u16, theme: ReaderPaperTheme,
+) -> Option<Bitmap> {
+    let raw = render_doc_raw_bitmap_dpr(doc, page_index, zoom_pct, dpr_x100).ok()?;
     if rotation_deg.is_multiple_of(360) && theme == ReaderPaperTheme::Original {
         return Bitmap::from_rgba(raw.width, raw.height, raw.rgba);
     }
@@ -259,20 +271,30 @@ pub fn render_doc_styled_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_p
     Bitmap::from_rgba(ow, oh, pixels)
 }
 
-/// 光栅化 PDF 指定页并转换为 `cpui::Bitmap`（默认 0° 原色）。
-pub fn render_doc_cpui_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Option<Bitmap> {
-    render_doc_styled_bitmap(doc, page_index, zoom_pct, 0, ReaderPaperTheme::Original)
+/// 按默认 1.5x HiDPI 渲染并转换指定页为 `cpui::Bitmap`（兼容旧调用方）。
+pub fn render_doc_styled_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, rotation_deg: u16, theme: ReaderPaperTheme) -> Option<Bitmap> {
+    render_doc_styled_bitmap_dpr(doc, page_index, zoom_pct, 150, rotation_deg, theme)
 }
 
-/// 光栅化 PDF 指定页为 `litboard_reader_core::PageBitmap`（平衡清晰度与 60fps 渲染预算）。
-pub fn render_doc_raw_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Result<PageBitmap, OcrError> {
+/// 光栅化 PDF 指定页并转换为 `cpui::Bitmap`（默认 0° 原色 1.5x HiDPI）。
+pub fn render_doc_cpui_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Option<Bitmap> {
+    render_doc_styled_bitmap_dpr(doc, page_index, zoom_pct, 150, 0, ReaderPaperTheme::Original)
+}
+
+/// 按指定缩放与显示器倍率（×100）光栅化 PDF 页（96/72 CSS 基准，1:1 物理像素清晰无模糊）。
+pub fn render_doc_raw_bitmap_dpr(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, dpr_x100: u16) -> Result<PageBitmap, OcrError> {
     match doc {
         LoadedReaderDoc::Pdf(pdf, _) => {
-            let clamped = zoom_pct.clamp(50, 300);
-            let dpr = if clamped >= 150 { 1.0 } else { 1.25 };
-            let opts = RenderOptions { scale: (f64::from(clamped) / 100.0).max(0.5), device_pixel_ratio: dpr, max_canvas_pixels: 3_200_000, ..RenderOptions::default() };
+            let scale = (f64::from(zoom_pct.clamp(50, 300)) / 100.0) * (96.0 / 72.0);
+            let dpr = (f64::from(dpr_x100.clamp(100, 250)) / 100.0).max(1.0);
+            let opts = RenderOptions { scale, device_pixel_ratio: dpr, max_canvas_pixels: 10_000_000, ..RenderOptions::default() };
             pdf.render_page(page_index, opts).map_err(|e| OcrError::Engine(e.to_string()))
         }
         LoadedReaderDoc::Epub(_) => PageBitmap::new(64, 64, vec![255u8; 64 * 64 * 4], 1.0, 0).map_err(|e| OcrError::Engine(e.to_string())),
     }
+}
+
+/// 光栅化 PDF 指定页为 `litboard_reader_core::PageBitmap`（供 OCR 与 VLM 裁剪复用）。
+pub fn render_doc_raw_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Result<PageBitmap, OcrError> {
+    render_doc_raw_bitmap_dpr(doc, page_index, zoom_pct, 150)
 }

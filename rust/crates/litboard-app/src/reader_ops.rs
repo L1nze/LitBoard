@@ -2,9 +2,9 @@
 
 use crate::actions_library::now_millis;
 use crate::reader_services::{
-    TranslateClient, TranslateRequest, build_annotation_snapshot, crop_pdf_region_to_png,
-    project_annotations_for_paper, project_page_ann_overlays, recognize_formula_vlm,
-    render_doc_raw_bitmap, to_reader_annotation, translate_with_settings,
+    TranslateClient, TranslateRequest, build_annotation_snapshot, compute_fit_width_zoom,
+    crop_pdf_region_to_png, project_annotations_for_paper, project_page_ann_overlays,
+    recognize_formula_vlm, render_doc_raw_bitmap, to_reader_annotation, translate_with_settings,
     translator_provider_label, write_ocr_payload_to_store,
 };
 use crate::state::{AppState, DispatchEffects};
@@ -34,7 +34,8 @@ impl AppState {
             ReaderAction::ToggleViewMode { tab_id, bitmap_mode } => if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.bitmap_mode = bitmap_mode; },
             ReaderAction::RotateClockwise { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.rotation_deg = (t.rotation_deg + 90) % 360; } self.refresh_reader_tab_visuals(&tab_id); }
             ReaderAction::CyclePaperTheme { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.paper_theme = t.paper_theme.next(); } self.refresh_reader_tab_visuals(&tab_id); }
-            ReaderAction::FitWidth { tab_id } => self.reader_set_zoom(&tab_id, 125),
+            ReaderAction::FitWidth { tab_id } => self.reader_fit_width(&tab_id),
+            ReaderAction::SyncViewport { tab_id, viewport_w_px, scale_x100 } => self.reader_sync_viewport(&tab_id, viewport_w_px, scale_x100),
             ReaderAction::ToggleSpreadMode { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.spread_two_page = !t.spread_two_page; } self.refresh_reader_tab_visuals(&tab_id); }
             ReaderAction::OpenExternalReader { tab_id } => self.reader_open_external(&tab_id, fx),
             ReaderAction::DismissOcrBanner { tab_id } => if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.ocr_banner_dismissed = true; },
@@ -130,9 +131,29 @@ impl AppState {
         (tab.search_query, tab.search_hits, tab.search_hit_rects) = (query.to_owned(), doc.search_hits(query), doc.search_page_rects(tab.page_index, query));
     }
 
+    /// 同步视口宽度与显示器缩放倍率，并在首次进入且未恢复历史缩放时自动适合宽度。
+    fn reader_sync_viewport(&mut self, tab_id: &str, viewport_w_px: u16, scale_x100: u16) {
+        let clamped_dpr = scale_x100.clamp(100, 250);
+        let Some((need_fit, dpr_changed)) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id).map(|t| {
+            let dpr_changed = t.render_dpr_x100 != clamped_dpr;
+            (t.viewport_w_px, t.render_dpr_x100) = (viewport_w_px, clamped_dpr);
+            let need_fit = !t.fit_width_applied && viewport_w_px >= 200;
+            if need_fit { (t.zoom_pct, t.fit_width_applied) = (compute_fit_width_zoom(viewport_w_px, t.page_bounds, t.spread_two_page), true); }
+            (need_fit, dpr_changed)
+        }) else { return };
+        if need_fit || dpr_changed { self.refresh_reader_tab_visuals(tab_id); }
+    }
+
+    /// 计算并应用贴合当前中间阅读视口宽度的缩放比例。
+    fn reader_fit_width(&mut self, tab_id: &str) {
+        let Some(zoom) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| compute_fit_width_zoom(t.viewport_w_px, t.page_bounds, t.spread_two_page)) else { return };
+        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.fit_width_applied = true; }
+        self.reader_set_zoom(tab_id, zoom);
+    }
+
     /// 调整阅读器缩放比例（50–300%）、重绘页面并持久化阅读进度。
     fn reader_set_zoom(&mut self, tab_id: &str, zoom_pct: u16) {
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.zoom_pct = zoom_pct.clamp(50, 300); }
+        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (tab.zoom_pct, tab.fit_width_applied) = (zoom_pct.clamp(50, 300), true); }
         self.after_reader_page_changed(tab_id);
     }
 

@@ -91,8 +91,14 @@ pub struct ReaderTabView {
     pub second_page_bitmap: Option<Bitmap>,
     /// 缺少 `pdfium.dll` 降级时的显式中文提示。
     pub pdfium_notice: Option<String>,
-    /// 缩放百分比（50–250，默认 100）。
+    /// 缩放百分比（50–300，默认按视口动态适合宽度）。
     pub zoom_pct: u16,
+    /// 当前显示器逻辑到物理像素倍率（×100，如 150 表示 1.5x HiDPI）。
+    pub render_dpr_x100: u16,
+    /// 当前阅读画布视口逻辑宽度（像素，用于计算真实适合宽度与居中留白）。
+    pub viewport_w_px: u16,
+    /// 是否已完成首次自动适合宽度（或已恢复持久化阅读缩放）。
+    pub fit_width_applied: bool,
     /// 顺时针旋转角度（0 / 90 / 180 / 270）。
     pub rotation_deg: u16,
     /// 当前阅读纸面底色主题。
@@ -180,7 +186,13 @@ pub enum ReaderAction {
     RotateClockwise { #[doc = "标签 ID。"] tab_id: String },
     /// 循环切换阅读底色（保留原色 / 羊皮纸 / 夜间）。
     CyclePaperTheme { #[doc = "标签 ID。"] tab_id: String },
-    /// 设为适合宽度缩放比例（125%）并重绘。
+    /// 同步当前阅读画布视口宽度与显示器缩放倍率，并在首次进入时自动适配宽度。
+    SyncViewport {
+        #[doc = "标签 ID。"] tab_id: String,
+        #[doc = "视口逻辑宽度（像素）。"] viewport_w_px: u16,
+        #[doc = "显示器 DPI 倍率（×100）。"] scale_x100: u16,
+    },
+    /// 设为适合当前视口宽度的缩放比例并按 HiDPI 重绘。
     FitWidth { #[doc = "标签 ID。"] tab_id: String },
     /// 切换单页 / 双页并排阅读模式。
     ToggleSpreadMode { #[doc = "标签 ID。"] tab_id: String },

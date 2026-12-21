@@ -1,7 +1,7 @@
 //! 阅读器整篇批注汇总笔记、纯 Rust OOXML `.docx` 导出与外部打开/页面渲染辅助。
 
 use crate::actions_library::now_millis;
-use crate::reader_services::{detect_scanned_no_text, load_readpos, project_page_ann_overlays, render_doc_styled_bitmap, save_readpos};
+use crate::reader_services::{detect_scanned_no_text, load_readpos, project_page_ann_overlays, render_doc_styled_bitmap_dpr, save_readpos};
 use crate::settings_ops_extra::open_path_with_system;
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::LoadedReaderDoc;
@@ -51,7 +51,7 @@ impl AppState {
             let target_idx = saved.page.min(page_count.saturating_sub(1));
             let zoom = saved.zoom.clamp(50, 300);
             if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-                (tab.page_index, tab.page_jump_input, tab.zoom_pct) = (target_idx, (target_idx + 1).to_string(), zoom);
+                (tab.page_index, tab.page_jump_input, tab.zoom_pct, tab.fit_width_applied) = (target_idx, (target_idx + 1).to_string(), zoom, true);
             }
             self.refresh_reader_tab_visuals(tab_id);
         }
@@ -63,16 +63,16 @@ impl AppState {
         self.persist_reader_position(tab_id);
     }
 
-    /// 按当前页码、缩放、旋转角度、底色主题与双页并排开关重绘页面位图与批注叠加层。
+    /// 按当前页码、缩放、显示器倍率、旋转角度、底色主题与双页开关重绘高清位图与叠加层。
     pub(crate) fn refresh_reader_tab_visuals(&mut self, tab_id: &str) {
-        let Some((paper_id, idx, zoom, rot, theme, spread, query)) = self.view.reader_tabs.iter()
+        let Some((paper_id, idx, zoom, dpr, rot, theme, spread, query)) = self.view.reader_tabs.iter()
             .find(|t| t.id == tab_id)
-            .map(|t| (t.paper_id.clone(), t.page_index, t.zoom_pct, t.rotation_deg, t.paper_theme, t.spread_two_page, t.search_query.clone()))
+            .map(|t| (t.paper_id.clone(), t.page_index, t.zoom_pct, t.render_dpr_x100, t.rotation_deg, t.paper_theme, t.spread_two_page, t.search_query.clone()))
         else { return };
         let Some(doc) = self.open_docs.get(tab_id) else { return };
         let (bounds, text, hit_rects) = (doc.page_bounds(idx), doc.page_text(idx), doc.search_page_rects(idx, &query));
-        let bmp1 = render_doc_styled_bitmap(doc, idx, zoom, rot, theme);
-        let bmp2 = (spread && idx + 1 < doc.page_count()).then(|| render_doc_styled_bitmap(doc, idx + 1, zoom, rot, theme)).flatten();
+        let bmp1 = render_doc_styled_bitmap_dpr(doc, idx, zoom, dpr, rot, theme);
+        let bmp2 = (spread && idx + 1 < doc.page_count()).then(|| render_doc_styled_bitmap_dpr(doc, idx + 1, zoom, dpr, rot, theme)).flatten();
         let overlays = self.workspace_ref().papers.iter().find(|p| p.id == paper_id)
             .map(|p| project_page_ann_overlays(p, idx)).unwrap_or_default();
         if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {

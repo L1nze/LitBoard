@@ -128,6 +128,7 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
             } else {
                 render_library_workspace(ui, state, &palette, &mut actions);
             }
+            right_panel::render_right_icon_rail(ui, state, &palette, &mut actions);
         });
     });
     render_drag_preview(ui, &palette);
@@ -184,7 +185,7 @@ fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPa
         });
 }
 
-/// 渲染文献库主三栏（左侧导航栏 + 中间矩阵 + 右侧多面板 + 最右 42px 面板图标轨）。
+/// 渲染文献库主三栏（左侧可调导航栏 + 中间矩阵 + 右侧可调多面板，最右图标轨由外层统一渲染）。
 fn render_library_workspace(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -203,7 +204,6 @@ fn render_library_workspace(
                 .second(|ui| render_center_and_right(ui, state, palette, actions));
             state.left_sidebar_width = left_w;
         }
-        right_panel::render_right_icon_rail(ui, state, palette, actions);
     });
 }
 

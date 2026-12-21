@@ -8,15 +8,14 @@ use cpui::{Color, IconName, Ui};
 
 const ANNOT_COLORS: [u32; 5] = [0xffd400, 0x34d399, 0x60a5fa, 0xf472b6, 0xc084fc];
 
-/// 渲染阅读器右侧 294px 交互工作台（框选识公式预览、批注/摘录、设置中心划词翻译与批注流）。
+/// 渲染阅读器右侧可拖拽工作台（框选识公式预览、批注/摘录、设置中心划词翻译与批注流）。
 pub(crate) fn render_reader_workbench(
     ui: &mut Ui<'_>,
     tab: &mut ReaderTabView,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let border = ui.theme().border;
-    ui.column().w(294).h_fill().p(10).gap(8).rounded(10).bg(palette.card_bg).border(1, border).children(|ui| {
+    ui.column().fill().p(10).gap(8).children(|ui| {
         ui.scroll().fill().gap(10).children(|ui| {
             if !tab.vlm_result.is_empty() || !tab.vlm_status.is_empty() {
                 render_vlm_formula_card(ui, tab, palette, actions);

@@ -1,6 +1,5 @@
 //! 阅读标签页、多格式引文导出、AI 会话入口与离线更新动作分发实现。
 
-use crate::reader_services::render_doc_cpui_bitmap;
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::{
     export_library_text, format_citation, next_permission_mode, open_reader_for_paper,
@@ -68,6 +67,7 @@ impl AppState {
         }
         if let Some(existing) = self.view.reader_tabs.iter().find(|t| &t.paper_id == pid) {
             self.view.active_tab_id = Some(existing.id.clone());
+            self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
             return;
         }
         let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
@@ -77,6 +77,7 @@ impl AppState {
         self.open_docs.insert(tab_id.clone(), doc);
         self.view.reader_tabs.push(tab);
         self.view.active_tab_id = Some(tab_id);
+        self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
         fx.toast = Some(format!("已打开阅读：{}", paper.title));
     }
 
@@ -100,6 +101,7 @@ impl AppState {
     ) {
         if self.view.reader_tabs.iter().any(|t| t.id == tab_id) {
             self.view.active_tab_id = Some(tab_id.to_owned());
+            self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
             return;
         }
         match open_real_reader_tab(paper, path, tab_id, title) {
@@ -107,6 +109,7 @@ impl AppState {
                 self.open_docs.insert(tab_id.to_owned(), doc);
                 self.view.reader_tabs.push(tab);
                 self.view.active_tab_id = Some(tab_id.to_owned());
+                self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
                 self.restore_readpos_and_touch_recent(tab_id);
                 fx.toast = Some(format!("已打开阅读：{title}"));
             }
@@ -124,12 +127,14 @@ impl AppState {
     ) {
         if self.view.reader_tabs.iter().any(|t| t.id == tab_id) {
             self.view.active_tab_id = Some(tab_id.to_owned());
+            self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
             return;
         }
         let (doc, tab) = open_synthetic_reader_tab(paper, tab_id, title);
         self.open_docs.insert(tab_id.to_owned(), doc);
         self.view.reader_tabs.push(tab);
         self.view.active_tab_id = Some(tab_id.to_owned());
+        self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
         fx.toast = Some(format!("已打开阅读：{title}"));
     }
 
@@ -142,7 +147,7 @@ impl AppState {
         tab.page_index = next;
         tab.page_jump_input = (next + 1).to_string();
         tab.page_text = doc.page_text(next);
-        tab.page_bitmap = render_doc_cpui_bitmap(doc, next, tab.zoom_pct);
+        tab.page_bitmap = crate::reader_services::render_doc_styled_bitmap_dpr(doc, next, tab.zoom_pct, tab.render_dpr_x100, tab.rotation_deg, tab.paper_theme);
     }
 
     /// 在当前阅读器句柄内执行文内搜索。

@@ -99,6 +99,7 @@ fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String
         page_index: 0, page_count: doc.page_count().max(1), page_bounds: doc.page_bounds(0),
         page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap,
         second_page_bitmap: None, pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100,
+        render_dpr_x100: 150, viewport_w_px: 0, fit_width_applied: false,
         rotation_deg: 0, paper_theme: ReaderPaperTheme::Original, spread_two_page: false,
         is_scanned_no_text, ocr_banner_dismissed: false, tool_mode: ReaderToolMode::TextSelect,
         drag_anchor_norm: None, drag_current_norm: None, selection_rects: Vec::new(), search_hit_rects: Vec::new(),
@@ -171,7 +172,7 @@ pub fn build_citation_previews(paper: &PaperSnapshot) -> Vec<(String, CitationSt
 /// 按指定引文样式格式化单篇文献。
 pub fn format_citation(p: &PaperSnapshot, style: CitationStyle) -> String {
     let authors = if p.authors.is_empty() { "Anonymous".to_owned() } else { p.authors.join(", ") };
-    let yr = p.year.map(|y| y.to_string()).unwrap_or_else(|| "n.d.".into());
+    let yr = p.year.map_or_else(|| "n.d.".into(), |y| y.to_string());
     match style {
         CitationStyle::Gbt7714 => format_gbt7714(p),
         CitationStyle::Apa => {
@@ -185,19 +186,15 @@ pub fn format_citation(p: &PaperSnapshot, style: CitationStyle) -> String {
 
 /// 按指定导出格式序列化当前文献列表或完整工作区（支持 CSV UTF-8 BOM）。
 pub fn export_library_text(ws: &WorkspaceSnapshot, format: ExportFormat) -> String {
-    match format {
-        ExportFormat::JsonBackup => serde_json::to_string_pretty(ws).unwrap_or_else(|_| "{}".into()),
-        _ => export_papers_text(&ws.papers, format),
-    }
+    if format == ExportFormat::JsonBackup { serde_json::to_string_pretty(ws).unwrap_or_else(|_| "{}".into()) }
+    else { export_papers_text(&ws.papers, format) }
 }
 
 /// 按指定格式导出给定文献子集（供全库导出与多选批量导出共用）。
 pub fn export_papers_text(papers: &[PaperSnapshot], format: ExportFormat) -> String {
     match format {
-        ExportFormat::Bibtex => export_bibtex(papers),
-        ExportFormat::Ris => export_ris(papers),
-        ExportFormat::CslJson => export_csl_json(papers),
-        ExportFormat::Csv => crate::governance_scan::export_csv(papers),
+        ExportFormat::Bibtex => export_bibtex(papers), ExportFormat::Ris => export_ris(papers),
+        ExportFormat::CslJson => export_csl_json(papers), ExportFormat::Csv => crate::governance_scan::export_csv(papers),
         ExportFormat::JsonBackup => serde_json::to_string_pretty(papers).unwrap_or_else(|_| "[]".into()),
     }
 }
@@ -205,15 +202,11 @@ pub fn export_papers_text(papers: &[PaperSnapshot], format: ExportFormat) -> Str
 /// 初始化可写全文检索存储（不长持 `litboard.sqlite` 句柄，避免阻塞 Windows 备份恢复）。
 pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -> Option<FulltextStore> {
     let store = FulltextStore::open_in_memory().ok()?;
-    if let Some(dir) = library_dir && copy_existing_sqlite_fulltext(&dir.join("litboard.sqlite"), &store) > 0 {
-        return Some(store);
-    }
+    if let Some(dir) = library_dir && copy_existing_sqlite_fulltext(&dir.join("litboard.sqlite"), &store) > 0 { return Some(store); }
     for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()).take(200) {
         let _ = store.put(&FulltextEntry {
-            paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()),
-            fingerprint: p.key.clone(), method: "extract".into(),
-            pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)],
-            updated_at: p.updated_at,
+            paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()), fingerprint: p.key.clone(),
+            method: "extract".into(), pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)], updated_at: p.updated_at,
         });
     }
     Some(store)
@@ -225,8 +218,7 @@ fn copy_existing_sqlite_fulltext(sqlite: &Path, dst: &FulltextStore) -> usize {
     let Ok(conn) = Connection::open_with_flags(sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return 0 };
     let src = FulltextStore::from_connection(conn, true);
     let Ok(mut stmt) = src.connection().prepare("SELECT paper_id, attachment_id FROM pdf_text") else { return 0 };
-    let pairs: Vec<(String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))
+    let pairs: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))
         .ok().map(|rows| rows.flatten().collect()).unwrap_or_default();
     pairs.into_iter().filter(|(pid, aid)| {
         src.get(pid, aid, false).ok().flatten().is_some_and(|rec| dst.put(&FulltextEntry {
@@ -240,11 +232,7 @@ fn copy_existing_sqlite_fulltext(sqlite: &Path, dst: &FulltextStore) -> usize {
 pub fn run_fulltext_search(store: &FulltextStore, query: &str) -> (HashSet<String>, String) {
     if query.trim().is_empty() { return (HashSet::new(), "请输入正文关键词".into()); }
     match store.search(query, FulltextSearchOptions::default()) {
-        Ok(res) => {
-            let ids: HashSet<String> = res.hits.iter().map(|h| h.paper_id.clone()).collect();
-            let status = format!("全文命中 {} 篇", ids.len());
-            (ids, status)
-        }
+        Ok(res) => { let ids: HashSet<String> = res.hits.iter().map(|h| h.paper_id.clone()).collect(); let s = format!("全文命中 {} 篇", ids.len()); (ids, s) }
         Err(_) => (HashSet::new(), "全文索引未就绪".into()),
     }
 }
@@ -252,18 +240,14 @@ pub fn run_fulltext_search(store: &FulltextStore, query: &str) -> (HashSet<Strin
 /// 从真实 `SessionStore` 同步 AI 助手面板的会话列表与消息流。
 pub fn sync_agent_panel(store: &SessionStore, mode: PermissionMode, active_id: Option<&str>) -> AgentPanelState {
     let mut sessions = store.list().unwrap_or_default();
-    if sessions.is_empty() && store.create("学术文献调研会话", "gpt-4o-mini").is_ok() {
-        sessions = store.list().unwrap_or_default();
-    }
+    if sessions.is_empty() && store.create("学术文献调研会话", "gpt-4o-mini").is_ok() { sessions = store.list().unwrap_or_default(); }
     let chosen_id = active_id.filter(|id| sessions.iter().any(|s| s.id == *id)).map(str::to_owned)
         .or_else(|| sessions.first().map(|s| s.id.clone()));
     let doc_opt = chosen_id.as_deref().and_then(|id| store.read(id).ok());
     let saved_attachment_count = doc_opt.as_ref().map_or(0, |d| d.attachments.len());
     let messages = doc_opt.map(project_agent_messages).unwrap_or_default();
     AgentPanelState {
-        sessions: sessions.into_iter().map(|s| AgentSessionSummaryView {
-            id: s.id, title: s.title, msg_count: s.msg_count, updated_at: s.updated_at,
-        }).collect(),
+        sessions: sessions.into_iter().map(|s| AgentSessionSummaryView { id: s.id, title: s.title, msg_count: s.msg_count, updated_at: s.updated_at }).collect(),
         active_session_id: chosen_id, messages, saved_attachment_count,
         permission_mode: permission_mode_label(mode).to_owned(), ..AgentPanelState::default()
     }
@@ -271,25 +255,18 @@ pub fn sync_agent_panel(store: &SessionStore, mode: PermissionMode, active_id: O
 
 /// 将 `SessionDocument` 消息转为 UI 消息气泡列表（合并同轮连续工具调用与最终回复）。
 fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
-    let mut tool_summaries = std::collections::HashMap::new();
-    for m in &doc.messages {
-        if m.role == "tool" && let Some(cid) = &m.tool_call_id {
-            tool_summaries.insert(cid.clone(), m.content.chars().take(160).collect::<String>());
-        }
-    }
+    let mut summaries = std::collections::HashMap::new();
+    for m in &doc.messages { if m.role == "tool" && let Some(cid) = &m.tool_call_id { summaries.insert(cid.clone(), m.content.chars().take(160).collect::<String>()); } }
     let mut out: Vec<AgentMessageView> = Vec::new();
     for m in doc.messages.into_iter().filter(|m| m.role != "tool" && m.role != "system") {
         let calls: Vec<AgentToolCallView> = m.tool_calls.into_iter().map(|c| AgentToolCallView {
-            summary: tool_summaries.remove(&c.id).unwrap_or_else(|| "已完成".into()),
-            id: c.id, name: c.function.name, args: c.function.arguments, finished: true,
+            summary: summaries.remove(&c.id).unwrap_or_else(|| "已完成".into()), id: c.id, name: c.function.name, args: c.function.arguments, finished: true,
         }).collect();
         if m.role == "assistant" && let Some(prev) = out.last_mut().filter(|p| p.role == "assistant") {
             prev.tool_calls.extend(calls);
             if let Some(r) = m.reasoning { prev.reasoning = Some(prev.reasoning.take().map_or(r.clone(), |a| format!("{a}\n{r}"))); }
             if !m.content.is_empty() { prev.content = if prev.content.is_empty() { m.content } else { format!("{}\n\n{}", prev.content, m.content) }; }
-        } else {
-            out.push(AgentMessageView { role: m.role, content: m.content, reasoning: m.reasoning, tool_calls: calls });
-        }
+        } else { out.push(AgentMessageView { role: m.role, content: m.content, reasoning: m.reasoning, tool_calls: calls }); }
     }
     out
 }
@@ -310,19 +287,16 @@ pub fn describe_agent_attachment(path: &Path) -> AgentAttachmentChipView {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let kind = match ext.as_str() { "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片", "txt" | "md" | "json" | "csv" => "文本", "pdf" => "PDF", _ => "文件" }.to_owned();
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let size_label = if bytes >= 1024 { format!("{} KB", bytes / 1024) } else { format!("{bytes} B") };
-    AgentAttachmentChipView { name, kind, size_label }
+    AgentAttachmentChipView { name, kind, size_label: if bytes >= 1024 { format!("{} KB", bytes / 1024) } else { format!("{bytes} B") } }
 }
 
 /// 将图片或 TXT/MD/PDF 多模态附件落盘到 `SessionStore/附件/` 并返回可读摘要行。
 pub fn persist_agent_file(store: &SessionStore, session_id: &str, path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("attachment.bin");
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let (mime, label) = match ext.as_str() {
-        "png" => ("image/png", "图片"), "jpg" | "jpeg" => ("image/jpeg", "图片"),
-        "webp" => ("image/webp", "图片"), "txt" => ("text/plain", "文本"),
-        "md" => ("text/markdown", "Markdown"), "pdf" => ("application/pdf", "PDF"),
+    let (mime, label) = match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "png" => ("image/png", "图片"), "jpg" | "jpeg" => ("image/jpeg", "图片"), "webp" => ("image/webp", "图片"),
+        "txt" => ("text/plain", "文本"), "md" => ("text/markdown", "Markdown"), "pdf" => ("application/pdf", "PDF"),
         _ => ("application/octet-stream", "文件"),
     };
     let att = store.save_attachment(session_id, name, &bytes, mime, label).ok()?;
