@@ -44,6 +44,7 @@ mod settings_dialog;
 mod settings_integrations_tab;
 pub mod settings_state;
 mod settings_tabs;
+pub mod shortcuts_handler;
 mod sidebar;
 pub mod state;
 mod state_actions;

@@ -48,6 +48,20 @@ pub struct BackupEntryView {
     pub paper_count: usize,
 }
 
+/// Zotero 两步导入向导的只读扫描预览结果与导入选项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoteroPreviewView {
+    #[doc = "预计新增文献篇数。"] pub new_count: usize,
+    #[doc = "预计与库内重复（补全）篇数。"] pub dup_count: usize,
+    #[doc = "发现的附件总数。"] pub att_count: usize,
+    #[doc = "发现的 Zotero 集合（文件夹）数。"] pub folder_count: usize,
+    #[doc = "发现的笔记总数。"] pub note_count: usize,
+    #[doc = "示例文献标题（最多 5 条）。"] pub sample_titles: Vec<String>,
+    #[doc = "是否导入标签。"] pub import_tags: bool,
+    #[doc = "是否导入文件夹结构。"] pub import_folders: bool,
+    #[doc = "是否导入独立笔记。"] pub import_notes: bool,
+}
+
 /// 4 分组设置中心持有的完整纯视图状态。
 #[derive(Debug, Clone)]
 pub struct SettingsViewState {
@@ -69,6 +83,8 @@ pub struct SettingsViewState {
     pub zotero_dir: String,
     /// Zotero 导入状态。
     pub zotero_status: String,
+    /// Zotero 两步向导扫描预览卡片状态（`None` 表示尚未扫描预览）。
+    pub zotero_preview: Option<ZoteroPreviewView>,
     /// 完整备份目录。
     pub backup_dir: String,
     /// 备份保留份数（文本编辑草稿）。
@@ -209,6 +225,10 @@ pub struct SettingsViewState {
     pub language_id: String,
     /// 界面字体缩放百分比（85–130）。
     pub font_scale_pct: u16,
+    /// 全局快捷键：切换仅搜索含 PDF 附件。
+    pub shortcut_pdf_only: String,
+    /// 全局快捷键：打开按 bibkey 检索弹窗。
+    pub shortcut_bibkey: String,
 }
 
 impl Default for SettingsViewState {
@@ -217,7 +237,7 @@ impl Default for SettingsViewState {
             active_tab: SettingsTab::Storage, save_status: String::new(),
             config_dir: String::new(), library_dir: String::new(), data_path_status: String::new(),
             agent_session_root: String::new(), zotero_webdav_folder: "zotero".into(),
-            zotero_dir: String::new(), zotero_status: String::new(),
+            zotero_dir: String::new(), zotero_status: String::new(), zotero_preview: None,
             backup_dir: String::new(), backup_keep_limit: "7".into(),
             backups: Vec::new(), backup_status: String::new(),
             pdf_index_stats: "点击「更新统计数字」查看当前索引状态".into(),
@@ -255,6 +275,7 @@ impl Default for SettingsViewState {
             embed_source_hint: "—".into(), embed_usage_hint: "嵌入用量：—".into(),
             embed_status: String::new(),
             theme_id: "light-github".into(), language_id: "zh-CN".into(), font_scale_pct: 100,
+            shortcut_pdf_only: "Ctrl+Shift+P".into(), shortcut_bibkey: "Ctrl+Shift+B".into(),
         }
     }
 }

@@ -67,6 +67,10 @@ pub struct WordViewState {
     #[doc = "可选自定义 CSL 样式路径。"] pub custom_csl_path: String,
     #[doc = "实时状态或错误回显文案。"] pub status_text: String,
     #[doc = "状态文案是否表示错误告警。"] pub is_error: bool,
+    #[doc = "在线获取 Zotero CSL 样式 ID 输入草稿。"] pub online_csl_id_draft: String,
+    #[doc = "在线获取 CSL 样式状态回显。"] pub online_csl_status: String,
+    #[doc = "多选引文文献选择器检索词。"] pub cite_picker_filter: String,
+    #[doc = "多选引文文献选择器按勾选顺序保存的文献 ID。"] pub cite_picker_selected: Vec<litboard_types::PaperId>,
 }
 
 impl Default for WordViewState {
@@ -75,7 +79,9 @@ impl Default for WordViewState {
             open: false, connected: false, docs: Vec::new(), selected_doc_id: String::new(),
             style: WordStyleOption::Gbt7714, custom_csl_path: String::new(),
             status_text: "未连接。打开 Word（2016 及以上桌面版）后点「检测 Word」。".into(),
-            is_error: false,
+            is_error: false, online_csl_id_draft: String::new(),
+            online_csl_status: String::new(), cite_picker_filter: String::new(),
+            cite_picker_selected: Vec::new(),
         }
     }
 }
@@ -186,7 +192,9 @@ pub enum IntegrationAction {
     #[doc = "切换 Word 引文格式。"] SelectWordStyle(WordStyleOption),
     #[doc = "请求弹出原生文件框选择自定义 CSL 文件。"] RequestImportCslDialog,
     #[doc = "应用选中的自定义 CSL 路径。"] SetCustomCslPath(String),
+    #[doc = "从 Zotero 在线样式库按样式 ID 获取并缓存 CSL 文件。"] FetchOnlineCslStyle(String),
     #[doc = "在 Word 中插入当前选中文献引文。"] WordInsertCitation,
+    #[doc = "在 Word 中插入多选引文选择器勾选的文献列表。"] WordInsertSelectedCitations(Vec<litboard_types::PaperId>),
     #[doc = "刷新 Word 文档引文与参考文献表。"] WordRefreshCitations,
     #[doc = "在 Word 中插入/更新参考文献表。"] WordInsertBibliography,
     #[doc = "解除 Word 引文域关联并另存副本。"] WordUnlinkCopy,

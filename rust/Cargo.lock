@@ -1791,6 +1791,7 @@ version = "0.1.0"
 dependencies = [
  "litboard-model",
  "litboard-types",
+ "quick-xml 0.42.0",
  "serde",
  "serde_json",
 ]
@@ -4495,7 +4496,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

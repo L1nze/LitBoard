@@ -68,6 +68,8 @@ fn project_integrations_prefs(
     v.theme_id = cfg.theme_preset.clone();
     v.language_id = cfg.language.clone();
     v.font_scale_pct = cfg.font_scale_pct;
+    v.shortcut_pdf_only = cfg.shortcut_pdf_only.clone();
+    v.shortcut_bibkey = cfg.shortcut_bibkey.clone();
     v.providers = cfg.providers.iter().map(|p| AiProviderView {
         id: p.id.clone(), name: p.name.clone(), protocol: p.protocol.clone(),
         base_url: p.base_url.clone(), models: p.models.clone(),
@@ -146,6 +148,8 @@ fn sync_integrations_prefs(cfg: &mut AppSettings, v: &SettingsViewState) {
     cfg.theme_preset = v.theme_id.clone();
     cfg.language = v.language_id.clone();
     cfg.font_scale_pct = v.font_scale_pct.clamp(85, 130);
+    if !v.shortcut_pdf_only.trim().is_empty() { cfg.shortcut_pdf_only = v.shortcut_pdf_only.trim().to_owned(); }
+    if !v.shortcut_bibkey.trim().is_empty() { cfg.shortcut_bibkey = v.shortcut_bibkey.trim().to_owned(); }
     cfg.providers = v.providers.iter().map(|p| AiProviderConfig {
         id: p.id.clone(), name: p.name.clone(), protocol: p.protocol.clone(),
         base_url: p.base_url.clone(), models: p.models.clone(),

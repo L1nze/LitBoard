@@ -70,17 +70,21 @@ fn render_remote_plan_body(
     });
 }
 
-/// 渲染批量决议与搜索过滤工具栏。
+/// 渲染批量决议（全部本机 / 全部云端）与搜索过滤工具栏。
 fn render_plan_toolbar(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
     ui.row().w_fill().gap(6).items_center().children(|ui| {
-        if ui.button("未决项采用本机").outline().small().clicked() {
-            actions.push(UiAction::Settings(SettingsAction::ResolveAllUnresolved { use_local: true }));
+        if ui.button("全部本机").outline().small().clicked() {
+            actions.push(UiAction::Settings(SettingsAction::SetAllConflicts { use_local: true }));
         }
-        if ui.button("未决项采用云端").outline().small().clicked() {
-            actions.push(UiAction::Settings(SettingsAction::ResolveAllUnresolved { use_local: false }));
+        if ui.button("全部云端").outline().small().clicked() {
+            actions.push(UiAction::Settings(SettingsAction::SetAllConflicts { use_local: false }));
         }
+        let decided = state.sync_dialogs.conflicts.iter()
+            .filter(|c| c.choice_local.is_some() || state.sync_dialogs.skipped_ids.contains(&c.conflict_id))
+            .count();
+        ui.text(format_args!("已决 {decided}/{}", state.sync_dialogs.conflicts.len())).text_sm().muted();
         ui.spacer();
-        ui.text_input(&mut state.sync_dialogs.filter).placeholder("搜索对照项…").w(210).small();
+        ui.text_input(&mut state.sync_dialogs.filter).placeholder("搜索标题/字段/内容…").w(200).small();
     });
 }
 
@@ -138,7 +142,9 @@ fn render_conflict_items(
 ) {
     let needle = state.sync_dialogs.filter.trim().to_ascii_lowercase();
     let list: Vec<&SyncConflictItemView> = state.sync_dialogs.conflicts.iter().filter(|c| {
+        let title = state.sync_dialogs.item_meta.get(&c.conflict_id).map(|m| m.title.as_str()).unwrap_or("");
         needle.is_empty()
+            || title.to_ascii_lowercase().contains(&needle)
             || c.entity_id.to_ascii_lowercase().contains(&needle)
             || c.field.to_ascii_lowercase().contains(&needle)
             || c.local_preview.to_ascii_lowercase().contains(&needle)
@@ -149,42 +155,64 @@ fn render_conflict_items(
         return;
     }
     for item in list {
-        render_single_conflict_card(ui, item, palette, actions);
+        render_single_conflict_card(ui, state, item, palette, actions);
     }
 }
 
-/// 渲染单条字段级同步冲突的本机 vs 云端对比与按钮。
+/// 渲染单条同步差异的标题、时间、差异字段与三态选择器（保留本机 / 采用云端 / 跳过）。
 fn render_single_conflict_card(
     ui: &mut Ui<'_>,
+    state: &UiViewState,
     item: &SyncConflictItemView,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().border;
+    let skipped = state.sync_dialogs.skipped_ids.contains(&item.conflict_id);
+    let meta = state.sync_dialogs.item_meta.get(&item.conflict_id);
+    let fallback_title = state.visible_papers.iter().find(|p| p.id.as_str() == item.entity_id).map(|p| p.title.as_str());
+    let title = meta.map(|m| m.title.as_str()).filter(|s| !s.is_empty()).or(fallback_title).unwrap_or(&item.entity_id);
+    let diffs = meta.filter(|m| !m.diff_fields.is_empty()).map(|m| m.diff_fields.join("、")).unwrap_or_else(|| item.field.clone());
     ui.column().w_fill().p(10).gap(6).rounded(8).bg(palette.card_bg).border(1, border).children(|ui| {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text(format_args!("[{}] {} · 字段：{}", item.collection, item.entity_id, item.field)).text_sm().font_semibold();
-            ui.spacer();
-            let loc_btn = if item.choice_local == Some(true) { ui.button("采用本机").primary().small() } else { ui.button("采用本机").outline().small() };
-            if loc_btn.clicked() {
-                actions.push(UiAction::Settings(SettingsAction::SetConflictChoice { conflict_id: item.conflict_id.clone(), use_local: true }));
-            }
-            let rem_btn = if item.choice_local == Some(false) { ui.button("采用云端").primary().small() } else { ui.button("采用云端").outline().small() };
-            if rem_btn.clicked() {
-                actions.push(UiAction::Settings(SettingsAction::SetConflictChoice { conflict_id: item.conflict_id.clone(), use_local: false }));
-            }
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.column().w_fill().gap(1).children(|ui| {
+                ui.text(format_args!("[{}] {title}", item.collection)).text_sm().font_semibold().truncate();
+                ui.text(format_args!("差异字段：{diffs}")).text_sm().muted().truncate();
+            });
+            render_three_way_choice_buttons(ui, item, skipped, actions);
         });
+        let (loc_ts, rem_ts) = meta.map_or(("—", "—"), |m| (m.local_updated_at.as_str(), m.remote_updated_at.as_str()));
         ui.row().w_fill().gap(8).children(|ui| {
-            ui.column().w_fill().p(6).rounded(6).bg(palette.surface_2).children(|ui| {
-                ui.text("本机版本").text_sm().muted();
+            ui.column().w_fill().p(6).gap(2).rounded(6).bg(palette.surface_2).children(|ui| {
+                ui.text(format_args!("本机版本 · 更新：{loc_ts}")).text_sm().muted();
                 ui.text(&item.local_preview).text_sm().mono();
             });
-            ui.column().w_fill().p(6).rounded(6).bg(palette.surface_2).children(|ui| {
-                ui.text("云端版本").text_sm().muted();
+            ui.column().w_fill().p(6).gap(2).rounded(6).bg(palette.surface_2).children(|ui| {
+                ui.text(format_args!("云端版本 · 更新：{rem_ts}")).text_sm().muted();
                 ui.text(&item.remote_preview).text_sm().mono();
             });
         });
     });
+}
+
+/// 渲染单条冲突的 3 态操作按钮组（保留本机 / 采用云端 / 跳过）。
+fn render_three_way_choice_buttons(
+    ui: &mut Ui<'_>,
+    item: &SyncConflictItemView,
+    skipped: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    let loc_on = !skipped && item.choice_local == Some(true);
+    let rem_on = !skipped && item.choice_local == Some(false);
+    if (if loc_on { ui.button("保留本机").primary().small() } else { ui.button("保留本机").outline().small() }).clicked() {
+        actions.push(UiAction::Settings(SettingsAction::SetConflictChoice { conflict_id: item.conflict_id.clone(), use_local: true }));
+    }
+    if (if rem_on { ui.button("采用云端").primary().small() } else { ui.button("采用云端").outline().small() }).clicked() {
+        actions.push(UiAction::Settings(SettingsAction::SetConflictChoice { conflict_id: item.conflict_id.clone(), use_local: false }));
+    }
+    if (if skipped { ui.button("跳过").primary().small() } else { ui.button("跳过").outline().small() }).clicked() {
+        actions.push(UiAction::Settings(SettingsAction::SetConflictSkip { conflict_id: item.conflict_id.clone() }));
+    }
 }
 
 /// 渲染对照弹窗底部按钮（导出冲突 JSON、取消、应用选择并同步）。
@@ -192,7 +220,7 @@ fn render_plan_footer(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Ve
     let blocked = match state.sync_dialogs.mode {
         SyncDialogMode::Mirror => !state.sync_dialogs.mirror_confirm,
         _ => {
-            state.sync_dialogs.conflicts.iter().any(|c| c.choice_local.is_none())
+            state.sync_dialogs.conflicts.iter().any(|c| c.choice_local.is_none() && !state.sync_dialogs.skipped_ids.contains(&c.conflict_id))
                 || (state.sync_dialogs.bulk_delete_warning.is_some() && !state.sync_dialogs.allow_bulk_delete)
         }
     };
