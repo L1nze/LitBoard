@@ -38,54 +38,38 @@ pub fn translator_provider_label(provider: &str) -> String {
 
 /// 按设置中心翻译服务商、目标语种与加密凭据执行划词翻译（复用 `TranslationService` LRU 缓存）。
 pub fn translate_with_settings(
-    settings: &AppSettings,
-    creds: &dyn CredentialStore,
-    text: &str,
-    target_lang: &str,
-    override_key: &str,
+    settings: &AppSettings, creds: &dyn CredentialStore, text: &str, target_lang: &str, override_key: &str,
 ) -> Result<(String, String), String> {
     let clean = text.trim();
-    if clean.is_empty() {
-        return Err("待翻译文本为空".into());
-    }
+    if clean.is_empty() { return Err("待翻译文本为空".into()); }
     let raw_provider = settings.translator_provider.trim().to_ascii_lowercase();
     let label = translator_provider_label(&raw_provider);
     let target = if target_lang.starts_with("en") { TargetLang::En } else { TargetLang::Zh };
     let (provider, endpoint, model, api_key) = resolve_translator_config(settings, creds, &raw_provider, override_key);
     let req = TranslationRequest { provider, target, text: clean.to_owned(), endpoint, model, api_key };
     let mut transport = UreqIntegrationsTransport::new();
-    let svc = shared_translation_service();
-    let mut guard = svc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = shared_translation_service().lock().unwrap_or_else(|e| e.into_inner());
     let res = guard.translate(&mut transport, &req).map_err(|e| format!("{label}失败：{e}"))?;
     let note = if res.from_cache { format!("{label}（缓存命中）") } else { format!("{label}完成") };
     Ok((res.translation, note))
 }
 
 /// 将 PDF 指定页的归一化选区（万分比 `0..=10000`）以 2.0× 高清光栅裁剪并编码为 PNG。
-pub fn crop_pdf_region_to_png(
-    doc: &LoadedReaderDoc,
-    page_index: usize,
-    norm_bp: [u16; 4],
-) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn crop_pdf_region_to_png(doc: &LoadedReaderDoc, page_index: usize, norm_bp: [u16; 4]) -> Result<(Vec<u8>, u32, u32), String> {
     let bmp = render_doc_raw_bitmap(doc, page_index, 200).map_err(|e| format!("渲染高清页面失败：{e}"))?;
-    let w = bmp.width.max(1);
-    let h = bmp.height.max(1);
+    let (w, h) = (bmp.width.max(1), bmp.height.max(1));
     let x0 = ((u64::from(norm_bp[0].min(norm_bp[2])) * u64::from(w)) / 10_000) as u32;
     let y0 = ((u64::from(norm_bp[1].min(norm_bp[3])) * u64::from(h)) / 10_000) as u32;
     let x1 = (((u64::from(norm_bp[0].max(norm_bp[2])) * u64::from(w)) / 10_000) as u32).clamp(x0 + 1, w);
     let y1 = (((u64::from(norm_bp[1].max(norm_bp[3])) * u64::from(h)) / 10_000) as u32).clamp(y0 + 1, h);
-    let cw = (x1 - x0).max(1);
-    let ch = (y1 - y0).max(1);
+    let (cw, ch) = ((x1 - x0).max(1), (y1 - y0).max(1));
     let mut cropped = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
     for row in y0..y1 {
         let start = ((row as usize) * (w as usize) + (x0 as usize)) * 4;
-        let end = start + (cw as usize) * 4;
-        cropped.extend_from_slice(&bmp.rgba[start..end]);
+        cropped.extend_from_slice(&bmp.rgba[start..start + (cw as usize) * 4]);
     }
-    let sub = litboard_reader_core::PageBitmap::new(cw, ch, cropped, 1.0, 0)
-        .map_err(|e| format!("裁剪位图构造失败：{e}"))?;
-    let png = encode_rgba_to_png(&sub).map_err(|e| format!("PNG 编码失败：{e}"))?;
-    Ok((png, cw, ch))
+    let sub = litboard_reader_core::PageBitmap::new(cw, ch, cropped, 1.0, 0).map_err(|e| format!("裁剪位图构造失败：{e}"))?;
+    Ok((encode_rgba_to_png(&sub).map_err(|e| format!("PNG 编码失败：{e}"))?, cw, ch))
 }
 
 /// 将裁剪得到的 PNG 图像发送至设置中心已配置的多模态视觉模型（兼容 OpenAI 与 Anthropic 协议）。
@@ -229,22 +213,14 @@ fn resolve_translator_config(
 
 /// 返回设置中心当前激活的 AI 服务商配置。
 fn active_ai_provider(settings: &AppSettings) -> AiProviderConfig {
-    settings
-        .providers
-        .iter()
-        .find(|p| p.id == settings.active_provider_id)
-        .or_else(|| settings.providers.first())
-        .cloned()
-        .unwrap_or_default()
+    settings.providers.iter().find(|p| p.id == settings.active_provider_id)
+        .or_else(|| settings.providers.first()).cloned().unwrap_or_default()
 }
 
 /// 返回当前生效的 AI/VLM 模型名称。
 fn resolve_active_model(settings: &AppSettings, prov: &AiProviderConfig) -> String {
-    if !settings.active_model.trim().is_empty() {
-        settings.active_model.clone()
-    } else {
-        prov.models.first().cloned().unwrap_or_else(|| "gpt-4.1-mini".into())
-    }
+    if !settings.active_model.trim().is_empty() { settings.active_model.clone() }
+    else { prov.models.first().cloned().unwrap_or_else(|| "gpt-4.1-mini".into()) }
 }
 
 /// 返回进程级共享翻译 LRU 缓存服务。
@@ -279,14 +255,33 @@ impl HttpTransport for UreqIntegrationsTransport {
     }
 }
 
-/// 将本地默认免费翻译路由转发至真实公开 MyMemory API 并返回统一 JSON 响应。
+/// 将免费翻译路由按 ≤420 字符分块转发至 MyMemory API，规避 500 字符上限报错。
 fn dispatch_free_mymemory(agent: &ureq::Agent, body: &[u8]) -> Result<HttpResponse, IntegrationError> {
     let val: Value = serde_json::from_slice(body).unwrap_or_default();
-    let text = val.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = val.get("text").and_then(Value::as_str).unwrap_or("").trim();
     let pair = if val.get("target").and_then(Value::as_str).unwrap_or("zh").starts_with("en") { "zh-CN|en" } else { "en|zh-CN" };
-    let resp = agent.get("https://api.mymemory.translated.net/get").query("q", text).query("langpair", pair)
-        .call().map_err(|e| IntegrationError::Http(e.to_string()))?;
-    let status = resp.status();
-    let raw = resp.into_string().map_err(|e| IntegrationError::Http(e.to_string()))?;
-    Ok(HttpResponse { status, headers: BTreeMap::new(), body: raw.into_bytes() })
+    let mut parts = Vec::new();
+    for chunk in split_translate_chunks(text, 420) {
+        let resp = agent.get("https://api.mymemory.translated.net/get").query("q", &chunk).query("langpair", pair)
+            .call().map_err(|e| IntegrationError::Http(e.to_string()))?;
+        let raw: Value = resp.into_json().map_err(|e| IntegrationError::Http(e.to_string()))?;
+        if let Some(t) = raw.pointer("/responseData/translatedText").and_then(Value::as_str) { parts.push(t.trim().to_owned()); }
+    }
+    let merged = json!({ "responseData": { "translatedText": parts.join("\n") } }).to_string();
+    Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: merged.into_bytes() })
+}
+
+/// 按自然句边界或空白将长文本切分为不超过 `max_chars` 的片段。
+fn split_translate_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    if text.chars().count() <= max_chars { return vec![text.to_owned()]; }
+    let (mut chunks, mut cur) = (Vec::new(), String::new());
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + word.chars().count() + 1 > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() { cur.push(' '); }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() { chunks.push(cur); }
+    chunks
 }

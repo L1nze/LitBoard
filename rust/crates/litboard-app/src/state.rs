@@ -235,7 +235,6 @@ impl AppState {
             other => self.dispatch_extended(other, &mut fx),
         }
         self.sync_auto_bib_if_needed();
-        self.refresh_attachment_local_flags();
         fx
     }
 

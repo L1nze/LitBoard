@@ -71,10 +71,9 @@ impl BridgeServer {
         self.addr
     }
 
-    /// 优雅停止监听线程。
+    /// 优雅停止监听线程（非阻塞监听轮询，无需阻塞回环自连）。
     pub fn stop(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -84,7 +83,6 @@ impl BridgeServer {
 impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -107,7 +105,7 @@ fn accept_loop(
                 handle_connection(&mut stream, bound_port, &config, backend.as_ref());
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(2));
             }
             Err(_) => break,
         }

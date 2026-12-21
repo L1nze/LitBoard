@@ -49,14 +49,62 @@ pub fn select_in_rect(geom: &TextGeometry, selection_rect: [f64; 4]) -> PdfSelec
     let mut fragments = Vec::new();
     for (item_idx, item) in geom.items.iter().enumerate() {
         if let Some((start, end)) = hit_char_span(item, norm) {
-            fragments.push(SearchFragment {
-                item_index: item_idx,
-                start,
-                end,
-            });
+            fragments.push(SearchFragment { item_index: item_idx, start, end });
         }
     }
     select_fragments(geom, &fragments)
+}
+
+/// 按阅读流连续划词：从起点坐标对应字符沿阅读顺序连续选中至终点坐标对应字符。
+pub fn select_between_points(geom: &TextGeometry, start_pt: [f64; 2], end_pt: [f64; 2]) -> PdfSelection {
+    let (Some(a), Some(b)) = (nearest_char_pos(geom, start_pt), nearest_char_pos(geom, end_pt)) else {
+        return select_fragments(geom, &[]);
+    };
+    let (from, to) = if a <= b { (a, b) } else { (b, a) };
+    let mut fragments = Vec::new();
+    for idx in from.0..=to.0 {
+        let Some(item) = geom.items.get(idx) else { continue };
+        let len = item.text.chars().count();
+        if len == 0 { continue; }
+        let start = if idx == from.0 { from.1.min(len.saturating_sub(1)) } else { 0 };
+        let end = if idx == to.0 { (to.1 + 1).min(len) } else { len };
+        if start < end {
+            fragments.push(SearchFragment { item_index: idx, start, end });
+        }
+    }
+    select_fragments(geom, &fragments)
+}
+
+/// 在页面文本流中定位距离给定坐标最近的字符位置 `(item_index, char_index)`。
+fn nearest_char_pos(geom: &TextGeometry, pt: [f64; 2]) -> Option<(usize, usize)> {
+    let (px, py) = (pt[0], pt[1]);
+    let mut best: Option<((usize, usize), f64)> = None;
+    for (item_idx, item) in geom.items.iter().enumerate() {
+        let chars = item.text.chars().count();
+        if chars == 0 || item.quads.len() != chars * 8 { continue; }
+        let b = item.bbox;
+        if let Some((_, best_d)) = best {
+            let dy_line = (b[1] - py).max(0.0).max(py - b[3]);
+            if (dy_line * 3.0).powi(2) > best_d { continue; }
+        }
+        for c_idx in 0..chars {
+            let o = c_idx * 8;
+            let (x0, y0, x1, y1) = (
+                f64::from(item.quads[o].min(item.quads[o + 6])),
+                f64::from(item.quads[o + 1].min(item.quads[o + 3])),
+                f64::from(item.quads[o + 2].max(item.quads[o + 4])),
+                f64::from(item.quads[o + 5].max(item.quads[o + 7])),
+            );
+            let dx = (x0 - px).max(0.0).max(px - x1);
+            let dy = (y0 - py).max(0.0).max(py - y1);
+            let dist = dx * dx + (dy * 3.0) * (dy * 3.0);
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some(((item_idx, c_idx), dist));
+                if dist == 0.0 { return Some((item_idx, c_idx)); }
+            }
+        }
+    }
+    best.map(|(pos, _)| pos)
 }
 
 /// 按给定文本项片段列表提取文本与合并后的 PDF 坐标矩形。

@@ -118,7 +118,6 @@ pub(crate) fn render_table_card(
         .rounded(12)
         .bg(palette.glass_panel)
         .border(1, palette.glass_rim)
-        .shadow(10, 2, palette.glass_shadow)
         .overflow_hidden()
         .children(|ui| {
             render_bulk_action_bar(ui, state, palette, actions);
@@ -162,7 +161,7 @@ fn render_papers_body(
     let prev_row = state.selected_row;
     let in_trash = state.scope == LibraryScope::Trash;
     let is_dark = state.theme_preset.is_dark();
-    let checked_ids = state.gov.checked_ids.clone();
+    let checked_ids = &state.gov.checked_ids;
     let resp = ui
         .table(&columns, state.visible_papers.len())
         .row_height(30)
@@ -280,10 +279,10 @@ fn render_rank_pill(ui: &mut Ui<'_>, rank: &str, is_dark: bool) {
     });
 }
 
-/// 渲染 5 级星级评分文本。
+/// 渲染 5 级星级评分文本（零堆分配常量查找表）。
 fn render_rating_stars(ui: &mut Ui<'_>, rating: u8, palette: &UiPalette) {
+    const STARS: [&str; 6] = ["☆☆☆☆☆", "★☆☆☆☆", "★★☆☆☆", "★★★☆☆", "★★★★☆", "★★★★★"];
     let filled = rating.min(5) as usize;
-    let stars = format!("{}{}", "★".repeat(filled), "☆".repeat(5 - filled));
     let color = if filled > 0 { palette.amber_text } else { ui.theme().muted_foreground };
-    ui.text(stars).text_sm().text_color(color);
+    ui.text(STARS[filled]).text_sm().text_color(color);
 }

@@ -188,6 +188,13 @@ pub enum ReaderAction {
     OpenExternalReader { #[doc = "标签 ID。"] tab_id: String },
     /// 关闭扫描件自动 OCR 提示横幅。
     DismissOcrBanner { #[doc = "标签 ID。"] tab_id: String },
+    /// 按阅读流起止点连续划词（支持拖拽中实时高亮与松手定稿翻译）。
+    SelectTextStream {
+        #[doc = "标签 ID。"] tab_id: String,
+        #[doc = "起点归一化坐标（万分比）。"] start_norm_bp: [u16; 2],
+        #[doc = "终点归一化坐标（万分比）。"] end_norm_bp: [u16; 2],
+        #[doc = "是否为松手定稿（仅定稿时触发自动翻译）。"] finalize: bool,
+    },
     /// 在 PDF 渲染画布上拖拽框选划词（万分比坐标）。
     SelectRectOnPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "归一化矩形。"] norm_rect_bp: [u16; 4] },
     /// 框选 PDF 页面区域并调用多模态 VLM 识别公式与图表。

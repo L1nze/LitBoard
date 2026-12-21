@@ -46,18 +46,15 @@ struct ForwardPacket {
     args: Vec<String>,
 }
 
-/// 主实例生命周期守卫，Drop 时停止监听并清理锁文件。
+/// 主实例生命周期守卫，Drop 时立即标记停止并清理锁文件（无阻塞网络重连）。
 pub struct SingleInstanceGuard {
     lock_path: PathBuf,
-    port: u16,
     stopped: Arc<AtomicBool>,
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
         let _ = fs::remove_file(&self.lock_path);
     }
 }
@@ -151,5 +148,5 @@ pub fn acquire_or_forward(
     }
     let stopped = Arc::new(AtomicBool::new(false));
     spawn_listener(listener, token, Arc::clone(&stopped), Arc::new(on_message));
-    Ok(AcquireOutcome::Primary(SingleInstanceGuard { lock_path, port, stopped }))
+    Ok(AcquireOutcome::Primary(SingleInstanceGuard { lock_path, stopped }))
 }

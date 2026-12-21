@@ -25,11 +25,11 @@ pub(crate) fn render_interactive_pdf_page(
     ui.column().w(disp_w).h(disp_h).children(|ui| {
         ui.image(bitmap).size(disp_w, disp_h);
         ui.column().absolute().left(0).top(0).w(disp_w).h(disp_h).children(|ui| {
-            let resp = ui.canvas(disp_w, disp_h).track_pointer().paint(|p| {
+            let resp = ui.canvas(disp_w, disp_h).paint(|p| {
                 paint_annotations(p, &overlays, bounds, disp_w, disp_h);
                 paint_pdf_rects(p, &search_rects, bounds, disp_w, disp_h, Color::hex(0xf59e0b).alpha(0.32), Some(Color::hex(0xd97706).alpha(0.7)));
-                paint_pdf_rects(p, &sel_rects, bounds, disp_w, disp_h, Color::hex(0x3b82f6).alpha(0.28), Some(Color::hex(0x2563eb).alpha(0.65)));
-                if let Some(norm) = drag_box {
+                paint_pdf_rects(p, &sel_rects, bounds, disp_w, disp_h, Color::hex(0x3b82f6).alpha(0.30), None);
+                if tool_mode == ReaderToolMode::FormulaCrop && let Some(norm) = drag_box {
                     paint_live_drag_rect(p, norm, disp_w, disp_h, tool_mode);
                 }
             });
@@ -81,10 +81,17 @@ fn handle_canvas_pointer(
         ((py - rect.y) / rect.h).clamp(0.0, 1.0),
     ]);
     if resp.pressed() && let Some(pt) = norm {
+        let prev = tab.drag_current_norm;
         if tab.drag_anchor_norm.is_none() {
             tab.drag_anchor_norm = Some(pt);
         }
         tab.drag_current_norm = Some(pt);
+        if tab.tool_mode == ReaderToolMode::TextSelect
+            && let Some(a) = tab.drag_anchor_norm
+            && prev.is_none_or(|p| (p[0] - pt[0]).abs() > 0.002 || (p[1] - pt[1]).abs() > 0.002)
+        {
+            dispatch_text_stream(tab, a, pt, false, actions);
+        }
     } else if resp.released() {
         if let Some(a) = tab.drag_anchor_norm.take() {
             let b = norm.or(tab.drag_current_norm.take()).unwrap_or(a);
@@ -97,35 +104,34 @@ fn handle_canvas_pointer(
     }
 }
 
-/// 根据当前工具模式将松手后的归一化选区转换为 `SelectRectOnPage` 或 `CropRecognizeFormula`。
-fn dispatch_drag_selection(
-    tab: &mut ReaderTabView,
-    a: [f32; 2],
-    b: [f32; 2],
-    actions: &mut Vec<UiAction>,
-) {
-    let x0 = a[0].min(b[0]);
-    let y0 = a[1].min(b[1]);
-    let x1 = a[0].max(b[0]);
-    let y1 = a[1].max(b[1]);
-    if (x1 - x0) < 0.004 && (y1 - y0) < 0.004 {
-        if tab.tool_mode == ReaderToolMode::TextSelect {
-            tab.selection_rects.clear();
-        }
+/// 分发按阅读流起止点的实时或定稿划词动作。
+fn dispatch_text_stream(tab: &mut ReaderTabView, a: [f32; 2], b: [f32; 2], finalize: bool, actions: &mut Vec<UiAction>) {
+    if (a[0] - b[0]).abs() < 0.003 && (a[1] - b[1]).abs() < 0.003 {
+        if finalize { tab.selection_rects.clear(); }
         return;
     }
-    let norm_rect_bp = [to_bp(x0), to_bp(y0), to_bp(x1), to_bp(y1)];
-    let action = match tab.tool_mode {
-        ReaderToolMode::TextSelect => ReaderAction::SelectRectOnPage {
-            tab_id: tab.id.clone(),
-            norm_rect_bp,
-        },
-        ReaderToolMode::FormulaCrop => ReaderAction::CropRecognizeFormula {
-            tab_id: tab.id.clone(),
-            norm_rect_bp,
-        },
-    };
-    actions.push(UiAction::Reader(action));
+    actions.push(UiAction::Reader(ReaderAction::SelectTextStream {
+        tab_id: tab.id.clone(),
+        start_norm_bp: [to_bp(a[0]), to_bp(a[1])],
+        end_norm_bp: [to_bp(b[0]), to_bp(b[1])],
+        finalize,
+    }));
+}
+
+/// 根据当前工具模式将松手后的起止点分发为流式划词定稿或公式截屏识别动作。
+fn dispatch_drag_selection(tab: &mut ReaderTabView, a: [f32; 2], b: [f32; 2], actions: &mut Vec<UiAction>) {
+    if tab.tool_mode == ReaderToolMode::TextSelect {
+        dispatch_text_stream(tab, a, b, true, actions);
+        return;
+    }
+    let (x0, y0, x1, y1) = (a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1]));
+    if (x1 - x0) < 0.004 && (y1 - y0) < 0.004 {
+        return;
+    }
+    actions.push(UiAction::Reader(ReaderAction::CropRecognizeFormula {
+        tab_id: tab.id.clone(),
+        norm_rect_bp: [to_bp(x0), to_bp(y0), to_bp(x1), to_bp(y1)],
+    }));
 }
 
 /// 将归一化 `[0..1]` 浮点坐标量化为 `0..=10000` 万分比整数。

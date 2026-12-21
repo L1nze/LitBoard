@@ -7,7 +7,7 @@ use crate::reader_panel::render_reader_workbench;
 use crate::reader_types::{ReaderAction, ReaderTabView, ReaderToolMode};
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
-use cpui::{Color, IconName, Ui};
+use cpui::{Color, IconName, Shortcut, Ui};
 
 /// 渲染当前激活的交互式阅读标签页（工具栏 + 扫描件横幅 + 大纲 + 画布 + 工作台）。
 pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
@@ -18,6 +18,7 @@ pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palet
         tab.settings_synced = true;
         actions.push(UiAction::Reader(ReaderAction::SyncSettings { tab_id: tab.id.clone() }));
     }
+    handle_reader_zoom_shortcuts(ui, &tab, actions);
     let prev_search = tab.search_query.clone();
     ui.column().fill().px(8).gap(8).children(|ui| {
         render_reader_toolbar(ui, &mut tab, palette, actions);
@@ -103,8 +104,8 @@ fn render_zoom_and_page_controls(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actio
     if ui.button(format!("{}%", tab.zoom_pct)).ghost().small().tooltip("重置为 100%").clicked() {
         actions.push(UiAction::Reader(ReaderAction::SetZoom { tab_id: tab.id.clone(), zoom_pct: 100 }));
     }
-    if ui.button("放大").icon(IconName::ZoomIn).icon_only().ghost().small().disabled(tab.zoom_pct >= 250).tooltip("放大画面").clicked() {
-        actions.push(UiAction::Reader(ReaderAction::SetZoom { tab_id: tab.id.clone(), zoom_pct: (tab.zoom_pct + 25).min(250) }));
+    if ui.button("放大").icon(IconName::ZoomIn).icon_only().ghost().small().disabled(tab.zoom_pct >= 300).tooltip("放大画面 (Ctrl+=)").clicked() {
+        actions.push(UiAction::Reader(ReaderAction::SetZoom { tab_id: tab.id.clone(), zoom_pct: (tab.zoom_pct + 25).min(300) }));
     }
     if ui.button("适合宽度").ghost().small().tooltip("适合中间阅读宽度（125%）").clicked() {
         actions.push(UiAction::Reader(ReaderAction::FitWidth { tab_id: tab.id.clone() }));
@@ -202,17 +203,30 @@ fn render_outline_pane(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPal
     });
 }
 
-/// 渲染中央阅读纸面：单页或双页并排高清位图 + 鼠标拖拽划词叠层，或纯文本选词视图。
+/// 响应阅读器缩放快捷键（`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 还原 100%）。
+fn handle_reader_zoom_shortcuts(ui: &Ui<'_>, tab: &ReaderTabView, actions: &mut Vec<UiAction>) {
+    if ui.shortcut_pressed(Shortcut::command('=')) || ui.shortcut_pressed(Shortcut::command('+')) {
+        actions.push(UiAction::Reader(ReaderAction::SetZoom { tab_id: tab.id.clone(), zoom_pct: (tab.zoom_pct + 25).min(300) }));
+    } else if ui.shortcut_pressed(Shortcut::command('-')) {
+        actions.push(UiAction::Reader(ReaderAction::SetZoom { tab_id: tab.id.clone(), zoom_pct: tab.zoom_pct.saturating_sub(25).max(50) }));
+    } else if ui.shortcut_pressed(Shortcut::command('0')) {
+        actions.push(UiAction::Reader(ReaderAction::SetZoom { tab_id: tab.id.clone(), zoom_pct: 100 }));
+    }
+}
+
+/// 渲染中央阅读纸面：支持 `50%–300%` 真缩放、纵横双向自由滚动与顺滑流式划词。
 fn render_page_canvas_or_text(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let (border, paper_bg) = (ui.theme().border, Color::hex(tab.paper_theme.paper_bg_hex()));
-    ui.scroll().fill().p(10).gap(10).children(|ui| {
+    ui.scroll().both_axes().fill().p(12).gap(10).children(|ui| {
         if tab.bitmap_mode && let Some(bitmap) = tab.page_bitmap.clone() {
             let ((bw, bh), scale) = (bitmap.size(), f32::from(tab.zoom_pct) / 100.0);
-            let disp_w = (if tab.spread_two_page && tab.second_page_bitmap.is_some() { 390.0 } else { 540.0 } * scale).clamp(220.0, 1280.0);
+            let base_w = if tab.spread_two_page && tab.second_page_bitmap.is_some() { 500.0 } else { 680.0 };
+            let disp_w = (base_w * scale).clamp(240.0, 2200.0);
             let disp_h = disp_w * (bh.max(1) as f32) / (bw.max(1) as f32);
             let (second_bmp, page_next, total) = (tab.spread_two_page.then(|| tab.second_page_bitmap.clone()).flatten(), tab.page_index + 2, tab.page_count.max(1));
-            ui.row().w_fill().justify_center().items_start().gap(10).children(|ui| {
-                ui.column().p(6).gap(4).rounded(8).bg(paper_bg).border(1, border).shadow_sm().children(|ui| {
+            let row_w = if second_bmp.is_some() { disp_w * 2.0 + 38.0 } else { disp_w + 14.0 };
+            ui.row().w(row_w).items_start().gap(10).children(|ui| {
+                ui.column().p(6).gap(4).rounded(8).bg(paper_bg).border(1, border).children(|ui| {
                     reader_canvas::render_interactive_pdf_page(ui, tab, &bitmap, disp_w, disp_h, actions);
                     ui.text(format_args!("第 {} / {total} 页 · {}×{} · {}% · {}°", tab.page_index + 1, bw, bh, tab.zoom_pct, tab.rotation_deg)).text_sm().muted();
                 });

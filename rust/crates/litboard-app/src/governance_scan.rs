@@ -221,24 +221,26 @@ fn given_names_compatible(a: &str, b: &str) -> bool {
     (a.chars().count() == 1 && b.starts_with(a)) || (b.chars().count() == 1 && a.starts_with(b))
 }
 
-/// 投影当前文献已关联的相关文献及全库活跃候选列表。
-pub(crate) fn project_related_views(
+/// 投影全库活跃文献候选列表（仅在工作区或筛选投影重建时调用，不在每次点选行时重复全库克隆）。
+pub(crate) fn project_all_active_refs(ws: &WorkspaceSnapshot) -> Vec<RelatedPaperView> {
+    ws.papers.iter().filter(|p| p.deleted_at.is_none()).map(to_related_view).collect()
+}
+
+/// 仅投影当前选中文献直接关联的相关文献（O(|related_ids|)，点击切换行零全库扫描）。
+pub(crate) fn project_selected_related(
     ws: &WorkspaceSnapshot,
     selected_id: Option<&PaperId>,
-) -> (Vec<RelatedPaperView>, Vec<RelatedPaperView>) {
-    let active_map: HashMap<&str, &PaperSnapshot> = ws
-        .papers.iter().filter(|p| p.deleted_at.is_none()).map(|p| (p.id.as_str(), p)).collect();
-    let all_active: Vec<RelatedPaperView> = ws
-        .papers.iter().filter(|p| p.deleted_at.is_none()).map(to_related_view).collect();
-    let selected = selected_id
-        .and_then(|pid| active_map.get(pid.as_str()))
-        .map(|paper| {
-            paper.related_ids.iter()
-                .filter_map(|rid| active_map.get(rid.as_str()).map(|p| to_related_view(p)))
-                .collect()
-        })
-        .unwrap_or_default();
-    (selected, all_active)
+) -> Vec<RelatedPaperView> {
+    let Some(pid) = selected_id else { return Vec::new() };
+    let Some(paper) = ws.papers.iter().find(|p| p.deleted_at.is_none() && &p.id == pid) else {
+        return Vec::new();
+    };
+    if paper.related_ids.is_empty() {
+        return Vec::new();
+    }
+    paper.related_ids.iter().filter_map(|rid| {
+        ws.papers.iter().find(|p| p.deleted_at.is_none() && p.id.as_str() == rid).map(to_related_view)
+    }).collect()
 }
 
 /// 将单篇文献投影为相关文献轻量项。

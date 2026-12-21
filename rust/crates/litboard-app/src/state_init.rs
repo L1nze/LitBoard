@@ -1,7 +1,7 @@
 //! 应用状态构造器、初始视图投影与合成模式撤销/持久化辅助函数。
 
 use crate::governance_extra_ops::project_saved_searches;
-use crate::governance_scan::project_related_views;
+use crate::governance_scan::{project_all_active_refs, project_selected_related};
 use crate::projection::{
     FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
     project_paper_notes, project_tags,
@@ -23,12 +23,8 @@ use std::collections::{BTreeSet, HashSet};
 /// 构造空领域工作区快照。
 pub(crate) fn empty_workspace() -> WorkspaceSnapshot {
     WorkspaceSnapshot {
-        papers: Vec::new(),
-        notes: Vec::new(),
-        folders: Vec::new(),
-        saved_searches: Vec::new(),
-        tag_colors: Default::default(),
-        tag_color_records: Vec::new(),
+        papers: Vec::new(), notes: Vec::new(), folders: Vec::new(),
+        saved_searches: Vec::new(), tag_colors: Default::default(), tag_color_records: Vec::new(),
     }
 }
 
@@ -182,7 +178,7 @@ impl AppState {
         self.rebuild_projection();
     }
 
-    /// 处理选中行变更并刷新右侧笔记与引文预览。
+    /// 处理选中行变更并刷新右侧笔记、引文预览与当前行本机附件存在标记。
     pub(crate) fn handle_select_paper(&mut self, id: Option<PaperId>) {
         self.record_command("ui:select-paper", &format!("{id:?}"));
         if let Some(pid) = id
@@ -191,13 +187,14 @@ impl AppState {
             self.view.selected_row = Some(pos);
         }
         self.sync_selected_paper_extras();
+        self.refresh_attachment_local_flags();
     }
 
     /// 按全部筛选条件、全文检索、排序条件重建 UI 投影。
     pub fn rebuild_projection(&mut self) {
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
         let ft_ids = self.compute_fulltext_ids();
-        let (rows, folders, tags, stats, hits, saved) = {
+        let (rows, folders, tags, stats, hits, saved, all_refs) = {
             let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
             let params = FilterParams {
                 scope: self.view.scope, status: self.view.status_filter,
@@ -206,19 +203,14 @@ impl AppState {
                 fulltext_ids: ft_ids.as_ref(), sort: self.view.table_sort,
             };
             (
-                filter_and_sort_papers(ws, &params),
-                project_folders(&ws.folders, &ws.papers),
-                project_tags(ws),
-                compute_stats(ws),
+                filter_and_sort_papers(ws, &params), project_folders(&ws.folders, &ws.papers),
+                project_tags(ws), compute_stats(ws),
                 build_entity_hits(ws, self.view.result_view, &self.view.search_query),
-                project_saved_searches(ws),
+                project_saved_searches(ws), project_all_active_refs(ws),
             )
         };
-        self.view.folders = folders;
-        self.view.tags = tags;
-        self.view.stats = stats;
-        self.view.entity_hits = hits;
-        self.view.gov.saved_searches = saved;
+        (self.view.folders, self.view.tags, self.view.stats, self.view.entity_hits) = (folders, tags, stats, hits);
+        (self.view.gov.saved_searches, self.view.gov.all_active_refs) = (saved, all_refs);
         self.view.selected_row = selected_id
             .and_then(|id| rows.iter().position(|p| p.id == id))
             .or_else(|| (!rows.is_empty()).then_some(0));
@@ -228,15 +220,13 @@ impl AppState {
             tab.annotations = project_annotations_for_paper(ws, &tab.paper_id);
         }
         self.sync_selected_paper_extras();
+        self.refresh_attachment_local_flags();
         self.sync_integrations_projection();
     }
 
     /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
     pub(crate) fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
-        if !self.view.fulltext_enabled {
-            self.view.fulltext_status.clear();
-            return None;
-        }
+        if !self.view.fulltext_enabled { self.view.fulltext_status.clear(); return None; }
         let Some(store) = &self.fulltext else {
             self.view.fulltext_status = "全文索引未就绪".into();
             return Some(HashSet::new());
@@ -246,12 +236,12 @@ impl AppState {
         Some(ids)
     }
 
-    /// 刷新当前选中文献关联的独立笔记、相关文献互链与四类引文预览。
+    /// 刷新当前选中文献关联的独立笔记、相关文献互链与四类引文预览（O(1) 无全库扫描）。
     pub(crate) fn sync_selected_paper_extras(&mut self) {
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
-        let (notes, cites, related, all_refs) = {
+        let (notes, cites, related) = {
             let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let (related, all_refs) = project_related_views(ws, selected_id.as_ref());
+            let related = project_selected_related(ws, selected_id.as_ref());
             let (notes, cites) = match selected_id.as_ref() {
                 Some(pid) => (
                     project_paper_notes(ws, pid.as_str()),
@@ -259,28 +249,15 @@ impl AppState {
                 ),
                 None => (Vec::new(), Vec::new()),
             };
-            (notes, cites, related, all_refs)
+            (notes, cites, related)
         };
-        self.view.selected_paper_notes = notes;
-        self.view.citation_previews = cites;
-        self.view.gov.selected_related = related;
-        self.view.gov.all_active_refs = all_refs;
+        (self.view.selected_paper_notes, self.view.citation_previews, self.view.gov.selected_related) = (notes, cites, related);
     }
 
-    /// 刷新真实库当前选中文献（及小规模可见列表）中各附件的本机存在标记，避免大库全量磁盘探测。
+    /// 仅探测当前选中文献的附件本机存在标记（O(1) 磁盘调用，消除点选行批量 stat 卡顿）。
     pub(crate) fn refresh_attachment_local_flags(&mut self) {
-        if self.library.is_none() {
-            return;
-        }
-        if self.view.visible_papers.len() <= 128 {
-            for row in &mut self.view.visible_papers {
-                for att in &mut row.attachments {
-                    att.is_local = !att.path.is_empty() && std::path::Path::new(&att.path).exists();
-                }
-            }
-        } else if let Some(idx) = self.view.selected_row
-            && let Some(row) = self.view.visible_papers.get_mut(idx)
-        {
+        if self.library.is_none() { return; }
+        if let Some(idx) = self.view.selected_row && let Some(row) = self.view.visible_papers.get_mut(idx) {
             for att in &mut row.attachments {
                 att.is_local = !att.path.is_empty() && std::path::Path::new(&att.path).exists();
             }

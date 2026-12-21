@@ -22,7 +22,6 @@ pub(crate) fn render_stats_row(
         .rounded(12)
         .bg(palette.glass_panel)
         .border(1, palette.glass_rim)
-        .shadow(10, 2, palette.glass_shadow)
         .children(|ui| {
             render_total_tile(ui, state, palette);
             ui.vertical_separator();

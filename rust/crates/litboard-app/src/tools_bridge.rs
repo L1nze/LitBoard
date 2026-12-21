@@ -7,7 +7,7 @@ use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
 use litboard_reader_core::{ReaderDocument, SearchOptions};
 use litboard_reader_epub::EpubDocument;
-use litboard_reader_pdf::{PdfDocument, select_in_rect};
+use litboard_reader_pdf::{PdfDocument, select_between_points, select_in_rect};
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
 use litboard_ui::reader_types::{ReaderPaperTheme, ReaderToolMode};
 use litboard_ui::{
@@ -50,10 +50,22 @@ impl LoadedReaderDoc {
         match self { Self::Pdf(d, _) => d.missing_pdfium_notice().map(str::to_owned), Self::Epub(_) => None }
     }
 
+    /// 按阅读流起止归一化坐标（万分比 `0..=10000`）命中连续逐行字符选区（走几何缓存）。
+    pub fn select_stream(&self, page: usize, start_bp: [u16; 2], end_bp: [u16; 2]) -> Option<(String, Vec<[f64; 4]>)> {
+        let Self::Pdf(pdf, _) = self else { return None };
+        let geom = pdf.cached_page_text_geometry(page).ok()?;
+        let pw = (geom.bounds[2] - geom.bounds[0]).max(1.0);
+        let ph = (geom.bounds[3] - geom.bounds[1]).max(1.0);
+        let p0 = [f64::from(start_bp[0]) / 10_000.0 * pw, f64::from(start_bp[1]) / 10_000.0 * ph];
+        let p1 = [f64::from(end_bp[0]) / 10_000.0 * pw, f64::from(end_bp[1]) / 10_000.0 * ph];
+        let sel = select_between_points(&geom, p0, p1);
+        (!sel.text.trim().is_empty()).then_some((sel.text, sel.pdf_rects))
+    }
+
     /// 将画布归一化拖拽矩形（万分比 `0..=10000`，顶左原点）反算为 PDF 点并命中字符级选区。
     pub fn select_rect(&self, page: usize, norm_bp: [u16; 4]) -> Option<(String, Vec<[f64; 4]>)> {
         let Self::Pdf(pdf, _) = self else { return None };
-        let geom = pdf.page_text_geometry(page).ok()?;
+        let geom = pdf.cached_page_text_geometry(page).ok()?;
         let pw = (geom.bounds[2] - geom.bounds[0]).max(1.0);
         let ph = (geom.bounds[3] - geom.bounds[1]).max(1.0);
         let rect = [

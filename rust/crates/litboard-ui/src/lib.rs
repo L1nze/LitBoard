@@ -116,7 +116,7 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
         };
     }
     let palette = UiPalette::for_preset(state.theme_preset);
-    ui.column().fill().bg_gradient(palette.shell_gradient).children(|ui| {
+    ui.column().fill().bg(palette.shell_bg).children(|ui| {
         topbar::render_winc_titlebar(ui, state, &palette, &mut actions);
         render_status_banner(ui, state, &palette);
         ui.row().fill().pb(8).children(|ui| {

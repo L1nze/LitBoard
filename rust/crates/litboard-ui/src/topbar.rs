@@ -196,7 +196,7 @@ fn render_winc_tab_item(
     if active {
         let (_, resp) = ui
             .row().h(28).px(12).gap(6).items_center().rounded(8)
-            .bg(palette.glass_panel).border(1, palette.glass_rim).shadow(6, 1, palette.glass_shadow)
+            .bg(palette.glass_panel).border(1, palette.glass_rim)
             .children_with_response(|ui| {
                 ui.icon(icon).size(13).text_color(text_fg);
                 ui.text(label).text_sm().text_color(text_fg).font_semibold();

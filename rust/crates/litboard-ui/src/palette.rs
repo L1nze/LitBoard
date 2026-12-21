@@ -7,11 +7,13 @@ use cpui::{Color, Gradient};
 /// 补充 CPUI `Theme` 之外的磨砂玻璃材质、环境渐变与语义微色令牌。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiPalette {
-    /// 全窗口底层大气渐变（供透明顶栏/侧轨与半透明磨砂玻璃面板透出柔和光影）。
+    /// 全窗口底层大气渐变（保留供浮层与大背景引用）。
     pub shell_gradient: Gradient,
-    /// 主内容磨砂玻璃面（统计卡、文献矩阵、右侧详情与 AI 面板）。
+    /// 全窗口底层预混合不透明基色（启用 CPUI `plain` 零重绘快路径）。
+    pub shell_bg: Color,
+    /// 主内容磨砂面（预混合不透明层次，保留磨砂色阶同时开启滚动 blit）。
     pub glass_panel: Color,
-    /// 轻度磨砂玻璃面（左侧导航栏、悬浮输入与次级浮层）。
+    /// 轻度磨砂侧栏面（预混合不透明层次，避免每帧全屏 alpha 合成）。
     pub glass_sidebar: Color,
     /// 玻璃边缘 1px 微光高光描边（替代生硬灰线）。
     pub glass_rim: Color,
@@ -82,17 +84,21 @@ fn palette_from_spec(s: ThemeColorSpec) -> UiPalette {
             Color::hex(s.sidebar).mix(accent, 0.055),
         )
     };
+    let shell_bg = shell_from.mix(shell_mid, 0.55);
     let (panel_a, side_a, rim, shadow) = if s.is_dark {
         (0.76, 0.44, Color::hex(0xffffff).alpha(0.085), Color::hex(0x000000).alpha(0.30))
     } else {
-        (0.80, 0.48, Color::hex(0xffffff).alpha(0.82), Color::hex(0x0f172a).alpha(0.065))
+        (0.84, 0.52, Color::hex(0xffffff).alpha(0.82), Color::hex(0x0f172a).alpha(0.065))
     };
+    let glass_panel = shell_bg.mix(surface, panel_a);
+    let glass_sidebar = shell_bg.mix(surface, side_a);
     let soft_a = if s.is_dark { 0.16 } else { 0.11 };
     let row_a = if s.is_dark { 0.032 } else { 0.026 };
     UiPalette {
         shell_gradient: Gradient::linear(135.0, shell_from, shell_to).via(shell_mid),
-        glass_panel: surface.alpha(panel_a),
-        glass_sidebar: surface.alpha(side_a),
+        shell_bg,
+        glass_panel,
+        glass_sidebar,
         glass_rim: rim,
         glass_shadow: shadow,
         topbar_bg: Color::hex(s.topbar),
@@ -101,7 +107,7 @@ fn palette_from_spec(s: ThemeColorSpec) -> UiPalette {
         rail_bg: Color::hex(s.rail),
         page_bg: base,
         card_bg: surface,
-        surface_2: Color::hex(s.surface_2).alpha(if s.is_dark { 0.72 } else { 0.78 }),
+        surface_2: glass_panel.mix(Color::hex(s.surface_2), if s.is_dark { 0.74 } else { 0.80 }),
         accent_soft: accent.alpha(soft_a),
         accent_text: Color::hex(s.accent_text),
         green_soft: Color::hex(s.success).alpha(0.12),

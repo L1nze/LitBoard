@@ -13,7 +13,7 @@ pub use annotations::{
 };
 pub use export::{PngExportItem, PngPageImage, encode_rgba_to_png, render_page_to_png, render_pages_to_png};
 pub use search::{PageSearchIndex, build_page_search_index, fold_search_text, run_page_search};
-pub use text_selection::{PdfSelection, select_fragments, select_in_rect};
+pub use text_selection::{PdfSelection, select_between_points, select_fragments, select_in_rect};
 pub use viewport::{BitmapCacheKey, BitmapLru, PdfViewport};
 
 use litboard_pdf_sys::{AutoPdfBackend, BackendInfo, PdfBackend, PdfSysError, RawOutlineItem};
@@ -22,9 +22,10 @@ use litboard_reader_core::{
     ReaderKind, RenderOptions, SearchOptions, TextGeometry, compute_pixel_ratio,
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// 已打开的 PDF 文档句柄，封装后端实例、内容指纹与位图 LRU 缓存。
+/// 已打开的 PDF 文档句柄，封装后端实例、内容指纹、位图 LRU 与文本几何缓存。
 pub struct PdfDocument<B: PdfBackend = AutoPdfBackend> {
     backend: Arc<B>,
     doc_id: u64,
@@ -33,6 +34,7 @@ pub struct PdfDocument<B: PdfBackend = AutoPdfBackend> {
     fingerprint: String,
     source_bytes: Vec<u8>,
     bitmap_cache: Mutex<BitmapLru>,
+    geometry_cache: Mutex<HashMap<usize, Arc<TextGeometry>>>,
 }
 
 impl PdfDocument<AutoPdfBackend> {
@@ -61,7 +63,20 @@ impl<B: PdfBackend> PdfDocument<B> {
             fingerprint: sha256_hex(bytes),
             source_bytes: bytes.to_vec(),
             bitmap_cache: Mutex::new(BitmapLru::default()),
+            geometry_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 读取或缓存指定 0 基页的字符级 `TextGeometry`（避免划词拖拽反复跨 FFI 解析）。
+    pub fn cached_page_text_geometry(&self, page_index: usize) -> Result<Arc<TextGeometry>, ReaderError> {
+        if let Some(hit) = self.geometry_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&page_index).cloned() {
+            return Ok(hit);
+        }
+        let geom = Arc::new(self.page_text_geometry(page_index)?);
+        let mut cache = self.geometry_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 16 { cache.clear(); }
+        cache.insert(page_index, Arc::clone(&geom));
+        Ok(geom)
     }
 
     /// 返回底层 PDF 引擎元信息（如 `pdfium-render`）。

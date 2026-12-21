@@ -32,15 +32,16 @@ impl AppState {
             ReaderAction::SearchInPage { tab_id, query } => self.reader_search_in_page(&tab_id, &query),
             ReaderAction::SetZoom { tab_id, zoom_pct } => self.reader_set_zoom(&tab_id, zoom_pct),
             ReaderAction::ToggleViewMode { tab_id, bitmap_mode } => if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.bitmap_mode = bitmap_mode; },
-            ReaderAction::RotateClockwise { tab_id } => self.reader_rotate_clockwise(&tab_id),
-            ReaderAction::CyclePaperTheme { tab_id } => self.reader_cycle_paper_theme(&tab_id),
+            ReaderAction::RotateClockwise { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.rotation_deg = (t.rotation_deg + 90) % 360; } self.refresh_reader_tab_visuals(&tab_id); }
+            ReaderAction::CyclePaperTheme { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.paper_theme = t.paper_theme.next(); } self.refresh_reader_tab_visuals(&tab_id); }
             ReaderAction::FitWidth { tab_id } => self.reader_set_zoom(&tab_id, 125),
-            ReaderAction::ToggleSpreadMode { tab_id } => self.reader_toggle_spread(&tab_id),
+            ReaderAction::ToggleSpreadMode { tab_id } => { if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.spread_two_page = !t.spread_two_page; } self.refresh_reader_tab_visuals(&tab_id); }
             ReaderAction::OpenExternalReader { tab_id } => self.reader_open_external(&tab_id, fx),
             ReaderAction::DismissOcrBanner { tab_id } => if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.ocr_banner_dismissed = true; },
+            ReaderAction::SelectTextStream { tab_id, start_norm_bp, end_norm_bp, finalize } => self.reader_select_stream(&tab_id, start_norm_bp, end_norm_bp, finalize, fx),
             ReaderAction::SelectRectOnPage { tab_id, norm_rect_bp } => self.reader_select_rect(&tab_id, norm_rect_bp, fx),
             ReaderAction::CropRecognizeFormula { tab_id, norm_rect_bp } => self.reader_crop_vlm(&tab_id, norm_rect_bp, fx),
-            ReaderAction::ToggleAutoTranslate { tab_id, enabled } => self.reader_toggle_auto_translate(&tab_id, enabled),
+            ReaderAction::ToggleAutoTranslate { tab_id, enabled } => { self.settings.auto_translate = enabled; if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.auto_translate = enabled; } }
             ReaderAction::CreateAnnotation { tab_id, kind, color_hex, text, comment, write_back_pdf } => self.reader_create_annotation(&tab_id, &kind, color_hex, &text, &comment, write_back_pdf, fx),
             ReaderAction::ExcerptToNote { paper_id, text, comment, create_new_note } => self.reader_excerpt_to_note(&paper_id, &text, &comment, create_new_note, fx),
             ReaderAction::AllAnnotationsToNote { tab_id } => self.reader_all_annotations_to_note(&tab_id, fx),
@@ -64,42 +65,31 @@ impl AppState {
         self.restore_readpos_and_touch_recent(tab_id);
     }
 
-    /// 顺时针旋转页面 90° 并重绘当前页/双页位图。
-    fn reader_rotate_clockwise(&mut self, tab_id: &str) {
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.rotation_deg = (tab.rotation_deg + 90) % 360; }
-        self.refresh_reader_tab_visuals(tab_id);
+    /// 按阅读流起止点连续划词（拖拽过程毫秒级实时高亮，松手定稿后才按需后台翻译）。
+    fn reader_select_stream(&mut self, tab_id: &str, start_bp: [u16; 2], end_bp: [u16; 2], finalize: bool, fx: &mut DispatchEffects) {
+        let page_idx = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| t.page_index);
+        let res = page_idx.and_then(|idx| self.open_docs.get(tab_id)?.select_stream(idx, start_bp, end_bp));
+        self.apply_reader_selection(tab_id, res, finalize, fx);
     }
 
-    /// 循环切换阅读纸面底色主题并重绘页面像素。
-    fn reader_cycle_paper_theme(&mut self, tab_id: &str) {
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.paper_theme = tab.paper_theme.next(); }
-        self.refresh_reader_tab_visuals(tab_id);
-    }
-
-    /// 切换单页 / 双页并排模式并同步渲染右页位图。
-    fn reader_toggle_spread(&mut self, tab_id: &str) {
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.spread_two_page = !tab.spread_two_page; }
-        self.refresh_reader_tab_visuals(tab_id);
-    }
-
-    /// 切换划词自动翻译开关并同步至应用设置。
-    fn reader_toggle_auto_translate(&mut self, tab_id: &str, enabled: bool) {
-        self.settings.auto_translate = enabled;
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.auto_translate = enabled; }
-    }
-
-    /// 在 PDF 画布上执行鼠标拖拽划词，同步选中文本与多行选区坐标。
+    /// 在 PDF 画布上执行矩形区域划词并同步选中文本与多行选区坐标。
     fn reader_select_rect(&mut self, tab_id: &str, norm_bp: [u16; 4], fx: &mut DispatchEffects) {
-        let Some((page_idx, auto_tr, target_lang, api_key)) = self.view.reader_tabs.iter()
-            .find(|t| t.id == tab_id)
-            .map(|t| (t.page_index, t.auto_translate || self.settings.auto_translate, t.translate_target_lang.clone(), t.translate_api_key.clone()))
+        let page_idx = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| t.page_index);
+        let res = page_idx.and_then(|idx| self.open_docs.get(tab_id)?.select_rect(idx, norm_bp));
+        self.apply_reader_selection(tab_id, res, true, fx);
+    }
+
+    /// 将划词结果写回阅读标签页，并在定稿且开启自动翻译时触发后台翻译。
+    fn apply_reader_selection(&mut self, tab_id: &str, res: Option<(String, Vec<[f64; 4]>)>, finalize: bool, fx: &mut DispatchEffects) {
+        let Some((auto_tr, lang, key)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id)
+            .map(|t| (t.auto_translate || self.settings.auto_translate, t.translate_target_lang.clone(), t.translate_api_key.clone()))
         else { return };
-        let Some((text, rects)) = self.open_docs.get(tab_id).and_then(|d| d.select_rect(page_idx, norm_bp)) else {
-            if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.selection_rects.clear(); }
+        let Some((text, rects)) = res else {
+            if finalize && let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.selection_rects.clear(); }
             return;
         };
         if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (tab.excerpt_text, tab.selection_rects) = (text.clone(), rects); }
-        if auto_tr { self.reader_translate_selection(tab_id, &text, &target_lang, &api_key, fx); }
+        if finalize && auto_tr { self.reader_translate_selection(tab_id, &text, &lang, &key, fx); }
     }
 
     /// 框选 PDF 页面区域裁剪高清 PNG，调用设置中心多模态 VLM 识别公式与图表。
@@ -140,9 +130,9 @@ impl AppState {
         (tab.search_query, tab.search_hits, tab.search_hit_rects) = (query.to_owned(), doc.search_hits(query), doc.search_page_rects(tab.page_index, query));
     }
 
-    /// 调整阅读器缩放比例（50–250%）、重绘页面并持久化阅读进度。
+    /// 调整阅读器缩放比例（50–300%）、重绘页面并持久化阅读进度。
     fn reader_set_zoom(&mut self, tab_id: &str, zoom_pct: u16) {
-        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.zoom_pct = zoom_pct.clamp(50, 250); }
+        if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.zoom_pct = zoom_pct.clamp(50, 300); }
         self.after_reader_page_changed(tab_id);
     }
 
@@ -205,26 +195,40 @@ impl AppState {
         fx.toast = Some(if create_new_note { "已新建摘录关联笔记" } else { "已追加摘录到阅读笔记" }.into());
     }
 
-    /// 调用设置中心打通的翻译服务（或测试注入客户端）翻译选中段落并写回状态。
+    /// 调用设置中心翻译服务（桌面活窗口下走后台非阻塞线程，绝不卡主线程）。
     fn reader_translate_selection(&mut self, tab_id: &str, text: &str, target_lang: &str, api_key: &str, fx: &mut DispatchEffects) {
         let label = translator_provider_label(&self.settings.translator_provider);
+        let live_waker = self.settings_rt.bg.waker.as_ref().and_then(|s| s.lock().ok()?.as_ref().map(|_| ())).is_some();
+        if self.translate_client.is_default_ureq() && live_waker {
+            if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
+                (tab.translator_provider_label, tab.translate_status) = (label.clone(), "正在后台翻译…".into());
+            }
+            let (cfg, cfg_dir, tid, txt, lang, key) = (self.settings.clone(), self.settings_rt.config_dir.clone(), tab_id.to_owned(), text.to_owned(), target_lang.to_owned(), api_key.to_owned());
+            self.settings_rt.bg.spawn(move |_| {
+                let creds = crate::cred_vault::ProtectedFileCredentialStore::open(&cfg_dir);
+                let result = translate_with_settings(&cfg, &creds, &txt, &lang, &key);
+                crate::settings_bg::BgJobResult::ReaderTranslateDone { tab_id: tid, provider_label: label, result }
+            });
+            return;
+        }
         let result = if self.translate_client.is_default_ureq() {
             translate_with_settings(&self.settings, self.credentials.as_ref(), text, target_lang, api_key)
         } else {
             let req = TranslateRequest { text: text.to_owned(), target_lang: target_lang.to_owned(), api_key: api_key.to_owned() };
             self.translate_client.translate(&req).map(|t| (t, "翻译完成".into()))
         };
+        self.apply_reader_translate_result(tab_id, &label, result, fx);
+    }
+
+    /// 将划词翻译结果写回指定阅读标签页并提示状态。
+    pub(crate) fn apply_reader_translate_result(&mut self, tab_id: &str, label: &str, result: Result<(String, String), String>, fx: &mut DispatchEffects) {
         match result {
             Ok((translated, status)) => {
-                if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-                    (tab.translator_provider_label, tab.translate_result, tab.translate_status) = (label, translated, status);
-                }
+                if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (tab.translator_provider_label, tab.translate_result, tab.translate_status) = (label.to_owned(), translated, status); }
                 fx.toast = Some("划词翻译完成".into());
             }
             Err(err) => {
-                if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-                    (tab.translator_provider_label, tab.translate_status) = (label, err.clone());
-                }
+                if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (tab.translator_provider_label, tab.translate_status) = (label.to_owned(), err.clone()); }
                 self.push_issue("warn", err);
             }
         }
@@ -239,14 +243,13 @@ impl AppState {
         let token = OcrCancelToken::new();
         self.ocr_cancel_token = Some(token.clone());
         let att_id = AttachmentId::new(format!("att_ocr_{}", paper_id.as_str())).expect("att id");
-        let engine = DynOcrEngine(Arc::clone(&self.ocr_engine));
-        let Some(doc) = self.open_docs.get(tab_id) else { return };
+        let (engine, Some(doc)) = (DynOcrEngine(Arc::clone(&self.ocr_engine)), self.open_docs.get(tab_id)) else { return };
         let mut last_pct = 0u8;
         let batch = run_ocr_batch(OcrAttachmentIdentity::new(paper_id, att_id, "fp_ocr"), &pages, &engine,
             |i| render_doc_raw_bitmap(doc, i, zoom_pct), |p| { last_pct = ((p.done * 100) / p.total.max(1)) as u8; }, &token);
         self.ocr_cancel_token = None;
         if batch.cancelled {
-            if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { tab.ocr_running = false; tab.ocr_status = "OCR 已取消".into(); }
+            if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (tab.ocr_running, tab.ocr_status) = (false, "OCR 已取消".into()); }
             return;
         }
         let payload = OcrFulltextPayload::new(batch.identity, merge_ocr_into_pages(&[], page_count, &batch.pages));

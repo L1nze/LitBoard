@@ -53,7 +53,7 @@ pub fn load_readpos(library_dir: Option<&Path>, fallback: &HashMap<String, Saved
 /// 持久化指定文献的阅读进度到 `litboard.sqlite` `settings` 表（并同步内存回退表）。
 pub fn save_readpos(library_dir: Option<&Path>, fallback: &mut HashMap<String, SavedReadPos>, paper_id: &PaperId, page: usize, zoom: u16, updated_at: i64) {
     let key = readpos_key(paper_id);
-    let entry = SavedReadPos { page, zoom: zoom.clamp(50, 250), updated_at };
+    let entry = SavedReadPos { page, zoom: zoom.clamp(50, 300), updated_at };
     fallback.insert(key.clone(), entry.clone());
     let Some(dir) = library_dir else { return };
     if let Ok(conn) = Connection::open(dir.join("litboard.sqlite")) && let Ok(json) = serde_json::to_string(&entry) {
@@ -248,9 +248,12 @@ pub fn apply_paper_theme_rgba(rgba: &mut [u8], theme: ReaderPaperTheme) {
     }
 }
 
-/// 按缩放、旋转角度与阅读底色渲染并转换指定页为 `cpui::Bitmap`。
+/// 按缩放、旋转角度与阅读底色渲染并转换指定页为 `cpui::Bitmap`（0° 原色零多余拷贝）。
 pub fn render_doc_styled_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16, rotation_deg: u16, theme: ReaderPaperTheme) -> Option<Bitmap> {
     let raw = render_doc_raw_bitmap(doc, page_index, zoom_pct).ok()?;
+    if rotation_deg.is_multiple_of(360) && theme == ReaderPaperTheme::Original {
+        return Bitmap::from_rgba(raw.width, raw.height, raw.rgba);
+    }
     let (ow, oh, mut pixels) = rotate_rgba(&raw.rgba, raw.width, raw.height, rotation_deg);
     apply_paper_theme_rgba(&mut pixels, theme);
     Bitmap::from_rgba(ow, oh, pixels)
@@ -261,11 +264,13 @@ pub fn render_doc_cpui_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct
     render_doc_styled_bitmap(doc, page_index, zoom_pct, 0, ReaderPaperTheme::Original)
 }
 
-/// 光栅化 PDF 指定页为 `litboard_reader_core::PageBitmap`（供 CPUI 与 OCR 共用）。
+/// 光栅化 PDF 指定页为 `litboard_reader_core::PageBitmap`（平衡清晰度与 60fps 渲染预算）。
 pub fn render_doc_raw_bitmap(doc: &LoadedReaderDoc, page_index: usize, zoom_pct: u16) -> Result<PageBitmap, OcrError> {
     match doc {
         LoadedReaderDoc::Pdf(pdf, _) => {
-            let opts = RenderOptions { scale: (f64::from(zoom_pct.clamp(50, 250)) / 100.0).max(0.5), device_pixel_ratio: 1.5, ..RenderOptions::default() };
+            let clamped = zoom_pct.clamp(50, 300);
+            let dpr = if clamped >= 150 { 1.0 } else { 1.25 };
+            let opts = RenderOptions { scale: (f64::from(clamped) / 100.0).max(0.5), device_pixel_ratio: dpr, max_canvas_pixels: 3_200_000, ..RenderOptions::default() };
             pdf.render_page(page_index, opts).map_err(|e| OcrError::Engine(e.to_string()))
         }
         LoadedReaderDoc::Epub(_) => PageBitmap::new(64, 64, vec![255u8; 64 * 64 * 4], 1.0, 0).map_err(|e| OcrError::Engine(e.to_string())),

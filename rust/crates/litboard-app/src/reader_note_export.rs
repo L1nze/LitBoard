@@ -49,7 +49,7 @@ impl AppState {
             && let Some(saved) = load_readpos(self.library_dir.as_deref(), &self.memory_readpos, &paper_id)
         {
             let target_idx = saved.page.min(page_count.saturating_sub(1));
-            let zoom = saved.zoom.clamp(50, 250);
+            let zoom = saved.zoom.clamp(50, 300);
             if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
                 (tab.page_index, tab.page_jump_input, tab.zoom_pct) = (target_idx, (target_idx + 1).to_string(), zoom);
             }

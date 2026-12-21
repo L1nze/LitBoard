@@ -56,6 +56,15 @@ pub enum BgJobResult {
     ResearchSourcesTest(Result<String, String>),
     /// 调研库批量摘要回填完成。
     AbstractBackfillDone(Result<BackfillReport, String>),
+    /// 阅读器后台划词翻译完成。
+    ReaderTranslateDone {
+        /// 目标阅读标签 ID。
+        tab_id: String,
+        /// 翻译服务商显示名。
+        provider_label: String,
+        /// 译文及状态或错误信息。
+        result: Result<(String, String), String>,
+    },
 }
 
 /// 后台任务通道、取消令牌、唤醒器与 15 分钟自动同步计时器。
@@ -260,6 +269,9 @@ impl AppState {
                 }
                 Err(e) => { self.view.settings.research_status = format!("摘要回填失败：{e}"); }
             },
+            BgJobResult::ReaderTranslateDone { tab_id, provider_label, result } => {
+                self.apply_reader_translate_result(&tab_id, &provider_label, result, fx);
+            }
             _ => {}
         }
     }

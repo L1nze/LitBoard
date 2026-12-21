@@ -21,7 +21,6 @@ pub(crate) fn render_right_panel_body(
         .rounded(12)
         .bg(palette.glass_panel)
         .border(1, palette.glass_rim)
-        .shadow(10, 2, palette.glass_shadow)
         .overflow_hidden()
         .children(|ui| match state.right_panel {
             RightPanelTab::Detail => render_detail_panel(ui, state, palette, actions),
