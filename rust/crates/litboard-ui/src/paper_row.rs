@@ -19,6 +19,24 @@ pub struct PaperRowView {
     pub year: Option<i64>,
     /// 期刊或会议名。
     pub venue: String,
+    /// 条目类型（`article` 等）。
+    pub entry_type: String,
+    /// 卷号。
+    pub volume: String,
+    /// 期号。
+    pub issue: String,
+    /// 页码范围。
+    pub pages: String,
+    /// 语种。
+    pub language: String,
+    /// 出版商。
+    pub publisher: String,
+    /// ISSN。
+    pub issn: String,
+    /// ISBN。
+    pub isbn: String,
+    /// 原文链接 URL。
+    pub url: String,
     /// 期刊分区标签（如 `Q1` / `CCF-A`）。
     pub journal_rank: String,
     /// 阅读状态（`unread` / `reading`）。
@@ -69,18 +87,31 @@ impl UiViewState {
             || self.fulltext_enabled
     }
 
-    /// 将当前选中文献填入行内编辑草稿并进入编辑态。
+    /// 将当前选中文献完整 16 字段填入行内编辑草稿并进入编辑态。
     pub fn begin_inline_edit(&mut self) {
         if let Some(p) = self.selected_paper().cloned() {
+            let entry_type = if p.entry_type.trim().is_empty() { "article".into() } else { p.entry_type };
             self.edit_draft = EditPaperDraft {
                 paper_id: Some(p.id),
                 title: p.title,
                 authors: p.authors,
                 year: p.year.map(|y| y.to_string()).unwrap_or_default(),
+                entry_type,
                 venue: p.venue,
+                volume: p.volume,
+                issue: p.issue,
+                pages: p.pages,
+                language: p.language,
+                publisher: p.publisher,
+                issn: p.issn,
+                isbn: p.isbn,
                 doi: p.doi,
+                url: p.url,
+                citekey: p.citekey,
+                abstract_text: p.abstract_text,
                 tags: p.tags.join(", "),
                 notes: p.notes,
+                more_expanded: false,
             };
             self.detail_editing = true;
         }

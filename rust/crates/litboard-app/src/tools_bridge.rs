@@ -30,22 +30,16 @@ pub enum LoadedReaderDoc {
 
 impl LoadedReaderDoc {
     /// 返回页数或章节数。
-    pub fn page_count(&self) -> usize {
-        match self { Self::Pdf(d, _) => d.page_count(), Self::Epub(d) => d.page_count() }
-    }
-
+    pub fn page_count(&self) -> usize { match self { Self::Pdf(d, _) => d.page_count(), Self::Epub(d) => d.page_count() } }
     /// 提取大纲标题列表。
     pub fn outline_titles(&self) -> Vec<String> {
-        let nodes = match self { Self::Pdf(d, _) => d.outline(), Self::Epub(d) => d.outline() }.unwrap_or_default();
-        nodes.into_iter().map(|n| n.title).collect()
+        match self { Self::Pdf(d, _) => d.outline(), Self::Epub(d) => d.outline() }.unwrap_or_default().into_iter().map(|n| n.title).collect()
     }
-
     /// 读取指定 0 基页的纯文本内容。
     pub fn page_text(&self, page: usize) -> String {
         match self { Self::Pdf(d, _) => d.page_plain_text(page), Self::Epub(d) => d.page_plain_text(page) }
             .unwrap_or_else(|e| format!("无法读取第 {} 页：{e}", page + 1))
     }
-
     /// 返回指定 0 基页的 PDF 逻辑边界 `[x0, y0, x1, y1]`（点单位）。
     pub fn page_bounds(&self, page: usize) -> [f64; 4] {
         match self {
@@ -53,7 +47,6 @@ impl LoadedReaderDoc {
             Self::Epub(_) => [0.0, 0.0, 595.0, 842.0],
         }
     }
-
     /// 若当前处于缺少 `pdfium.dll` 的降级模式，返回显式中文提示。
     pub fn missing_pdfium_notice(&self) -> Option<String> {
         match self { Self::Pdf(d, _) => d.missing_pdfium_notice().map(str::to_owned), Self::Epub(_) => None }
@@ -66,16 +59,11 @@ impl LoadedReaderDoc {
         let pw = (geom.bounds[2] - geom.bounds[0]).max(1.0);
         let ph = (geom.bounds[3] - geom.bounds[1]).max(1.0);
         let rect = [
-            f64::from(norm_bp[0]) / 10_000.0 * pw,
-            f64::from(norm_bp[1]) / 10_000.0 * ph,
-            f64::from(norm_bp[2]) / 10_000.0 * pw,
-            f64::from(norm_bp[3]) / 10_000.0 * ph,
+            f64::from(norm_bp[0]) / 10_000.0 * pw, f64::from(norm_bp[1]) / 10_000.0 * ph,
+            f64::from(norm_bp[2]) / 10_000.0 * pw, f64::from(norm_bp[3]) / 10_000.0 * ph,
         ];
         let sel = select_in_rect(&geom, rect);
-        if sel.text.trim().is_empty() {
-            return None;
-        }
-        Some((sel.text, sel.pdf_rects))
+        (!sel.text.trim().is_empty()).then_some((sel.text, sel.pdf_rects))
     }
 
     /// 在指定 0 基页内返回检索词命中的精确 PDF 坐标高亮矩形列表。
@@ -95,44 +83,46 @@ impl LoadedReaderDoc {
     }
 }
 
-/// 为指定文献打开真实 PDF / EPUB 后端句柄并生成含首页位图与批注叠加层的标签页视图。
-pub fn open_reader_for_paper(paper: &PaperSnapshot, seq: usize) -> (LoadedReaderDoc, ReaderTabView) {
-    let local_path = paper.attachments.iter().find(|a| !a.path.is_empty()).map(|a| a.path.as_str())
-        .or_else(|| (!paper.pdf_path.is_empty()).then_some(paper.pdf_path.as_str()));
-    let (doc, kind) = load_or_synthesize_doc(paper, local_path);
-    let page_bitmap = render_doc_cpui_bitmap(&doc, 0, 100);
-    let tab = ReaderTabView {
-        id: format!("tab_{}_{seq}", paper.id.as_str()),
-        paper_id: paper.id.clone(), title: paper.title.clone(), kind: kind.to_owned(),
+/// 组装带首页光栅位图与批注叠加层的阅读器标签页视图。
+fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String, title: String, kind: &str) -> ReaderTabView {
+    let page_bitmap = render_doc_cpui_bitmap(doc, 0, 100);
+    ReaderTabView {
+        id: tab_id, paper_id: paper.id.clone(), title, kind: kind.to_owned(),
         page_index: 0, page_count: doc.page_count().max(1), page_bounds: doc.page_bounds(0),
         page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap,
-        pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100,
-        tool_mode: ReaderToolMode::TextSelect, drag_anchor_norm: None, drag_current_norm: None,
-        selection_rects: Vec::new(), search_hit_rects: Vec::new(),
-        page_ann_overlays: project_page_ann_overlays(paper, 0),
-        page_jump_input: "1".into(), outline: doc.outline_titles(), search_query: String::new(),
-        search_hits: Vec::new(), excerpt_text: String::new(), excerpt_comment: String::new(),
-        annot_kind: "highlight".into(), annot_color_hex: 0xffd400, write_back_pdf: false,
-        vlm_result: String::new(), vlm_status: String::new(),
+        pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100, tool_mode: ReaderToolMode::TextSelect,
+        drag_anchor_norm: None, drag_current_norm: None, selection_rects: Vec::new(), search_hit_rects: Vec::new(),
+        page_ann_overlays: project_page_ann_overlays(paper, 0), page_jump_input: "1".into(),
+        outline: doc.outline_titles(), search_query: String::new(), search_hits: Vec::new(),
+        excerpt_text: String::new(), excerpt_comment: String::new(), annot_kind: "highlight".into(),
+        annot_color_hex: 0xffd400, write_back_pdf: false, vlm_result: String::new(), vlm_status: String::new(),
         translator_provider_label: String::new(), auto_translate: false, settings_synced: false,
         translate_target_lang: "zh-CN".into(), translate_api_key: String::new(),
         translate_result: String::new(), translate_status: String::new(),
         ocr_running: false, ocr_progress_pct: 0, ocr_status: String::new(),
         annotations: project_paper_annotations(paper),
-    };
-    (doc, tab)
+    }
 }
 
-/// 优先打开磁盘真实 PDF/EPUB；若路径不存在则用 `build_sample_pdf` 构建真实多页 PDF。
-fn load_or_synthesize_doc(paper: &PaperSnapshot, path: Option<&str>) -> (LoadedReaderDoc, &'static str) {
-    if let Some(p) = path && let Ok(bytes) = std::fs::read(p) {
-        if p.to_ascii_lowercase().ends_with(".pdf") && let Ok(pdf) = PdfDocument::open(&bytes) {
-            return (LoadedReaderDoc::Pdf(pdf, Some(PathBuf::from(p))), "PDF");
-        }
-        if p.to_ascii_lowercase().ends_with(".epub") && let Ok(epub) = EpubDocument::open(&bytes) {
-            return (LoadedReaderDoc::Epub(epub), "EPUB");
-        }
-    }
+/// 严格打开磁盘真实 PDF/EPUB 文件到阅读标签页（绝不回退伪造样本文档）。
+pub fn open_real_reader_tab(paper: &PaperSnapshot, path: &Path, tab_id: &str, title: &str) -> Result<(LoadedReaderDoc, ReaderTabView), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("无法读取本地附件：{e}"))?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let (doc, kind) = if ext == "pdf" {
+        let pdf = PdfDocument::open(&bytes).map_err(|e| format!("无法解析 PDF：{e}"))?;
+        (LoadedReaderDoc::Pdf(pdf, Some(path.to_path_buf())), "PDF")
+    } else if ext == "epub" {
+        let epub = EpubDocument::open(&bytes).map_err(|e| format!("无法解析 EPUB：{e}"))?;
+        (LoadedReaderDoc::Epub(epub), "EPUB")
+    } else {
+        return Err(format!("不支持内置阅读器打开该格式：.{ext}"));
+    };
+    let tab = build_reader_tab(paper, &doc, tab_id.to_owned(), title.to_owned(), kind);
+    Ok((doc, tab))
+}
+
+/// 仅用于合成演示/烟测模式：构建 2 页样本文档标签页。
+pub fn open_synthetic_reader_tab(paper: &PaperSnapshot, tab_id: &str, title: &str) -> (LoadedReaderDoc, ReaderTabView) {
     let abs = if paper.abstract_text.is_empty() { "No abstract recorded yet." } else { &paper.abstract_text };
     let note = if paper.notes.is_empty() { "Add reading notes or highlights on the right panel." } else { &paper.notes };
     let authors_line = format!("Authors: {}", paper.authors.join(", "));
@@ -142,7 +132,20 @@ fn load_or_synthesize_doc(paper: &PaperSnapshot, path: Option<&str>) -> (LoadedR
         SamplePageSpec::new(595.0, 842.0, &["Reading Notes & Key Excerpts", note, &venue_line]),
     ];
     let bytes = build_sample_pdf(&paper.title, &pages, &[("1. Overview", 0), ("2. Notes", 1)]);
-    (LoadedReaderDoc::Pdf(PdfDocument::open(&bytes).expect("sample pdf"), None), "PDF")
+    let doc = LoadedReaderDoc::Pdf(PdfDocument::open(&bytes).expect("sample pdf"), None);
+    let tab = build_reader_tab(paper, &doc, tab_id.to_owned(), title.to_owned(), "PDF");
+    (doc, tab)
+}
+
+/// 兼容合成模式入口：按文献优先打开本地文件，缺失时回退示例 PDF。
+pub fn open_reader_for_paper(paper: &PaperSnapshot, seq: usize) -> (LoadedReaderDoc, ReaderTabView) {
+    let tab_id = format!("tab_{}_{seq}", paper.id.as_str());
+    let local_path = paper.attachments.iter().find(|a| !a.path.is_empty()).map(|a| a.path.as_str())
+        .or_else(|| (!paper.pdf_path.is_empty()).then_some(paper.pdf_path.as_str()));
+    if let Some(p) = local_path && let Ok(pair) = open_real_reader_tab(paper, Path::new(p), &tab_id, &paper.title) {
+        return pair;
+    }
+    open_synthetic_reader_tab(paper, &tab_id, &paper.title)
 }
 
 /// 生成单篇文献的四套学术引文预览（APA / GB/T 7714 / MLA / BibTeX）。
@@ -189,16 +192,12 @@ pub fn export_papers_text(papers: &[PaperSnapshot], format: ExportFormat) -> Str
     }
 }
 
-/// 初始化全文检索存储（真实库优先只读直连 `litboard.sqlite`，否则构建内存索引）。
+/// 初始化可写全文检索存储（不长持 `litboard.sqlite` 句柄，避免阻塞 Windows 备份恢复）。
 pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -> Option<FulltextStore> {
-    if let Some(dir) = library_dir {
-        let sqlite = dir.join("litboard.sqlite");
-        if sqlite.exists() && let Ok(conn) = Connection::open_with_flags(&sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            let store = FulltextStore::from_connection(conn, true);
-            if store.stats().is_ok_and(|s| s.entries > 0) { return Some(store); }
-        }
-    }
     let store = FulltextStore::open_in_memory().ok()?;
+    if let Some(dir) = library_dir && copy_existing_sqlite_fulltext(&dir.join("litboard.sqlite"), &store) > 0 {
+        return Some(store);
+    }
     for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()).take(200) {
         let _ = store.put(&FulltextEntry {
             paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()),
@@ -208,6 +207,23 @@ pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -
         });
     }
     Some(store)
+}
+
+/// 短暂只读打开 `litboard.sqlite` 载入已有 `pdf_text` 记录后立即释放文件锁。
+fn copy_existing_sqlite_fulltext(sqlite: &Path, dst: &FulltextStore) -> usize {
+    if !sqlite.exists() { return 0; }
+    let Ok(conn) = Connection::open_with_flags(sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return 0 };
+    let src = FulltextStore::from_connection(conn, true);
+    let Ok(mut stmt) = src.connection().prepare("SELECT paper_id, attachment_id FROM pdf_text") else { return 0 };
+    let pairs: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))
+        .ok().map(|rows| rows.flatten().collect()).unwrap_or_default();
+    pairs.into_iter().filter(|(pid, aid)| {
+        src.get(pid, aid, false).ok().flatten().is_some_and(|rec| dst.put(&FulltextEntry {
+            paper_id: rec.paper_id, attachment_id: rec.attachment_id, fingerprint: rec.fingerprint,
+            method: rec.method, pages: rec.pages, updated_at: 0,
+        }).is_ok())
+    }).count()
 }
 
 /// 通过 `litboard-search` 执行全文检索，返回命中论文 ID 集合与状态文案。
@@ -270,20 +286,12 @@ fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
 
 /// 返回权限模式中文标签。
 pub fn permission_mode_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Auto => "权限：自动批准",
-        PermissionMode::Ask => "权限：询问确认",
-        PermissionMode::Full => "权限：完全访问",
-    }
+    match mode { PermissionMode::Auto => "权限：自动批准", PermissionMode::Ask => "权限：询问确认", PermissionMode::Full => "权限：完全访问" }
 }
 
 /// 循环切换三档权限模式。
 pub fn next_permission_mode(mode: PermissionMode) -> PermissionMode {
-    match mode {
-        PermissionMode::Auto => PermissionMode::Ask,
-        PermissionMode::Ask => PermissionMode::Full,
-        PermissionMode::Full => PermissionMode::Auto,
-    }
+    match mode { PermissionMode::Auto => PermissionMode::Ask, PermissionMode::Ask => PermissionMode::Full, PermissionMode::Full => PermissionMode::Auto }
 }
 
 /// 生成待发送多模态附件的 UI 展示胶囊（识别图片、文本、PDF 与大小）。
@@ -291,10 +299,8 @@ pub fn describe_agent_attachment(path: &Path) -> AgentAttachmentChipView {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_owned();
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let kind = match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片",
-        "txt" | "md" | "json" | "csv" => "文本",
-        "pdf" => "PDF",
-        _ => "文件",
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片", "txt" | "md" | "json" | "csv" => "文本",
+        "pdf" => "PDF", _ => "文件",
     }.to_owned();
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let size_label = if bytes >= 1024 { format!("{} KB", bytes / 1024) } else { format!("{bytes} B") };

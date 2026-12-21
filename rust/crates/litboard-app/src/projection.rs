@@ -39,24 +39,23 @@ pub fn project_paper_row(p: &PaperSnapshot) -> PaperRowView {
         || !p.pdf_file_name.is_empty()
         || p.attachments.iter().any(|a| a.kind == "pdf" && !a.path.is_empty());
     let has_online_link = !p.url.is_empty() || !p.oa_url.is_empty() || !p.doi.is_empty();
+    let primary_pdf_id = p.attachments.iter().find(|a| a.kind == "pdf").map(|a| a.id.as_str());
     let attachments = p.attachments.iter().map(|a| PaperAttachmentView {
-        id: a.id.as_str().to_owned(),
-        kind: a.kind.clone(),
-        file_name: a.file_name.clone(),
-        path: a.path.clone(),
-        is_local: !a.path.is_empty(),
+        id: a.id.as_str().to_owned(), kind: a.kind.clone(), file_name: a.file_name.clone(),
+        path: a.path.clone(), cloud_name: a.cloud_name.clone(), is_local: !a.path.is_empty(),
+        is_primary: primary_pdf_id == Some(a.id.as_str()),
     }).collect();
     let annotations = p.pdf_annotations.iter().map(|a| PaperAnnotationView {
-        id: a.id.clone(),
-        kind: a.kind.clone(),
-        color_hex: parse_hex_color(&a.color).unwrap_or(0xf59e0b),
+        id: a.id.clone(), kind: a.kind.clone(), color_hex: parse_hex_color(&a.color).unwrap_or(0xf59e0b),
         page_label: a.position.page_index.map(|i| format!("第 {} 页", i + 1)).unwrap_or_else(|| "EPUB".into()),
-        text: a.text.clone(),
-        comment: a.comment.clone(),
+        text: a.text.clone(), comment: a.comment.clone(),
     }).collect();
     PaperRowView {
         id: p.id.clone(), citekey: p.key.clone(), title: p.title.clone(),
         authors: p.authors.join(", "), year: p.year, venue: p.venue.clone(),
+        entry_type: p.entry_type.clone(), volume: p.volume.clone(), issue: p.issue.clone(),
+        pages: p.pages.clone(), language: p.language.clone(), publisher: p.publisher.clone(),
+        issn: p.issn.clone(), isbn: p.isbn.clone(), url: p.url.clone(),
         journal_rank: rank, status: p.status.clone(), rating: p.rating.clamp(0, 5) as u8,
         doi: p.doi.clone(), abstract_text: p.abstract_text.clone(), notes: p.notes.clone(),
         tags: p.tags.clone(), folder_ids: p.folder_ids.clone(),
@@ -188,7 +187,7 @@ fn collect_annotation_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<Entity
             }
             let page = a.position.page_index.map(|i| format!("P.{}", i + 1)).unwrap_or_else(|| "EPUB".into());
             out.push(EntityHitView {
-                paper_id: p.id.clone(), paper_title: p.title.clone(), badge: page,
+                paper_id: p.id.clone(), attachment_id: None, paper_title: p.title.clone(), badge: page,
                 title: a.kind.clone(), snippet: if a.comment.is_empty() { a.text.clone() } else { format!("{} — {}", a.text, a.comment) },
             });
         }
@@ -204,7 +203,7 @@ fn collect_note_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitVie
         }
         let Ok(pid) = litboard_types::PaperId::new(n.paper_id.clone()) else { continue };
         out.push(EntityHitView {
-            paper_id: pid,
+            paper_id: pid, attachment_id: None,
             paper_title: titles.get(n.paper_id.as_str()).copied().unwrap_or("主题笔记").to_owned(),
             badge: "笔记".into(), title: n.title.clone(), snippet: n.content.clone(),
         });
@@ -219,8 +218,9 @@ fn collect_attachment_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<Entity
                 continue;
             }
             out.push(EntityHitView {
-                paper_id: p.id.clone(), paper_title: p.title.clone(),
-                badge: a.kind.to_uppercase(), title: a.file_name.clone(), snippet: a.path.clone(),
+                paper_id: p.id.clone(), attachment_id: Some(a.id.as_str().to_owned()),
+                paper_title: p.title.clone(), badge: a.kind.to_uppercase(),
+                title: a.file_name.clone(), snippet: a.path.clone(),
             });
         }
     }

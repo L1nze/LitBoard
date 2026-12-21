@@ -8,6 +8,7 @@ mod agent_actions;
 mod agent_commands;
 pub mod agent_runtime;
 pub mod app_settings;
+pub mod attachment_ops;
 pub mod cred_vault;
 mod folder_ops;
 mod governance_extra_ops;
@@ -27,6 +28,7 @@ pub mod live_update;
 pub mod live_word;
 pub mod live_word_transport;
 pub mod ocr_ort_bridge;
+pub mod pdf_direct_import;
 pub mod projection;
 mod reader_ops;
 pub mod reader_services;
@@ -125,7 +127,7 @@ mod tests {
         state.dispatch(UiAction::SavePaperEdits(EditPaperDraft {
             paper_id: Some(id.clone()), title: "Updated Paper".into(), authors: "Chen, Wei".into(),
             year: "2025".into(), venue: "Nature".into(), doi: "10.1000/r".into(),
-            tags: "Rust, SQLite".into(), notes: "核心结论".into(),
+            tags: "Rust, SQLite".into(), notes: "核心结论".into(), ..EditPaperDraft::default()
         }));
         let fx_cite = state.dispatch(UiAction::CopyFormattedCitation(id.clone(), CitationStyle::Gbt7714));
         assert!(fx_cite.clipboard.is_some());

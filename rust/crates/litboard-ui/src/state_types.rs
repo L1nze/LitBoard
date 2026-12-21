@@ -178,14 +178,18 @@ pub struct LibraryStatsView {
 pub struct PaperAttachmentView {
     /// 附件标识。
     pub id: String,
-    /// 类型（`pdf` / `epub` / `file`）。
+    /// 类型（`pdf` / `epub` / `snapshot` / `other`）。
     pub kind: String,
     /// 文件名。
     pub file_name: String,
     /// 本机路径。
     pub path: String,
+    /// 云端对象名（未下载到本机时展示云端提示）。
+    pub cloud_name: String,
     /// 是否本地可读。
     pub is_local: bool,
+    /// 是否为主 PDF 附件。
+    pub is_primary: bool,
 }
 
 /// 单条 PDF/EPUB 批注投影。
@@ -223,6 +227,8 @@ pub struct PaperNoteView {
 pub struct EntityHitView {
     /// 所属文献标识。
     pub paper_id: PaperId,
+    /// 可选关联附件标识（附件结果视图点击直达）。
+    pub attachment_id: Option<String>,
     /// 所属文献标题。
     pub paper_title: String,
     /// 类型或页码徽标。
@@ -232,17 +238,29 @@ pub struct EntityHitView {
     /// 摘要片段。
     pub snippet: String,
 }
-/// 右侧文献详情行内编辑草稿。
+/// 右侧文献详情完整 16 字段编辑草稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditPaperDraft {
     #[doc = "正在编辑的文献 ID。"] pub paper_id: Option<PaperId>,
     #[doc = "标题草稿。"] pub title: String,
     #[doc = "作者草稿（逗号或分号分隔）。"] pub authors: String,
     #[doc = "年份草稿。"] pub year: String,
+    #[doc = "条目类型草稿（`article` 等 12 类）。"] pub entry_type: String,
     #[doc = "期刊或会议草稿。"] pub venue: String,
+    #[doc = "卷号草稿。"] pub volume: String,
+    #[doc = "期号草稿。"] pub issue: String,
+    #[doc = "页码草稿。"] pub pages: String,
+    #[doc = "语种草稿。"] pub language: String,
+    #[doc = "出版商草稿。"] pub publisher: String,
+    #[doc = "ISSN 草稿。"] pub issn: String,
+    #[doc = "ISBN 草稿。"] pub isbn: String,
     #[doc = "DOI 草稿。"] pub doi: String,
+    #[doc = "原文链接 URL 草稿。"] pub url: String,
+    #[doc = "Citekey 引用键草稿。"] pub citekey: String,
+    #[doc = "摘要草稿。"] pub abstract_text: String,
     #[doc = "标签草稿（逗号分隔）。"] pub tags: String,
     #[doc = "阅读笔记草稿。"] pub notes: String,
+    #[doc = "是否展开更多元数据折叠区。"] pub more_expanded: bool,
 }
 
 /// 快速添加/手动录入文献草稿。
