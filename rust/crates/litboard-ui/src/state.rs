@@ -14,7 +14,33 @@ use crate::state_types::{
 };
 use crate::theme::{ThemePreset, UiAppearance, UiLanguage};
 use cpui::Sort;
-use std::collections::BTreeSet;
+use litboard_types::PaperId;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 阅读器右侧工作台交互草稿状态（行内评论编辑、批注标签、多选批注与内嵌笔记面板）。
+#[derive(Debug, Clone, Default)]
+pub struct ReaderWorkbenchState {
+    /// 正在行内编辑评论的批注 ID。
+    pub editing_comment_id: Option<String>,
+    /// 行内评论编辑草稿。
+    pub editing_comment_draft: String,
+    /// 正在输入新标签的批注 ID。
+    pub tag_input_id: Option<String>,
+    /// 新增批注标签输入草稿。
+    pub tag_input_draft: String,
+    /// 勾选待批量加入笔记的批注 ID 集合。
+    pub selected_annotation_ids: BTreeSet<String>,
+    /// 内嵌笔记面板当前选中的笔记 ID。
+    pub active_note_id: Option<String>,
+    /// 内嵌笔记正文编辑草稿。
+    pub note_draft_content: String,
+    /// 内嵌笔记是否处于 Markdown 预览模式（否则为编辑态）。
+    pub note_preview_mode: bool,
+    /// 是否展开新建笔记标题输入行。
+    pub note_new_open: bool,
+    /// 新建笔记标题草稿。
+    pub note_new_title: String,
+}
 
 /// 主界面持有的纯视图投影状态。
 #[derive(Debug, Clone)]
@@ -28,6 +54,10 @@ pub struct UiViewState {
     #[doc = "是否开启全文检索。"] pub fulltext_enabled: bool,
     #[doc = "全文检索状态提示。"] pub fulltext_status: String,
     #[doc = "展开的目录集合。"] pub expanded_folders: BTreeSet<String>,
+    #[doc = "表格中展开附件子行的文献 ID 集合。"] pub expanded_paper_ids: BTreeSet<PaperId>,
+    #[doc = "按批注 ID 索引的批注标签映射（由后端投影实时同步）。"] pub annotation_tags: BTreeMap<String, Vec<String>>,
+    #[doc = "按批注 ID 索引的 1 基页码映射（供批注点击跳页）。"] pub annotation_pages: BTreeMap<String, usize>,
+    #[doc = "阅读器右侧工作台交互草稿与内嵌笔记状态。"] pub reader_workbench: ReaderWorkbenchState,
     #[doc = "目录列表。"] pub folders: Vec<FolderItemView>,
     #[doc = "常用标签汇总。"] pub tags: Vec<TagSummaryView>,
     #[doc = "统计仪表盘数据。"] pub stats: LibraryStatsView,

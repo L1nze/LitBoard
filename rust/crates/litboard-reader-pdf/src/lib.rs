@@ -4,6 +4,7 @@
 
 mod annotations;
 mod export;
+mod outline;
 mod search;
 mod text_selection;
 mod viewport;
@@ -12,6 +13,7 @@ pub use annotations::{
     AnnotationWriteSummary, merge_annotations_by_fingerprint, write_annotations_to_pdf,
 };
 pub use export::{PngExportItem, PngPageImage, encode_rgba_to_png, render_page_to_png, render_pages_to_png};
+pub use outline::OutlineItem;
 pub use search::{PageSearchIndex, build_page_search_index, fold_search_text, run_page_search};
 pub use text_selection::{PdfSelection, select_between_points, select_fragments, select_in_rect};
 pub use viewport::{BitmapCacheKey, BitmapLru, PdfViewport};
@@ -131,6 +133,18 @@ impl<B: PdfBackend> PdfDocument<B> {
             annotations,
             skip_ink_and_snapshot,
         )
+    }
+
+    /// 提取扁平结构化大纲条目（统一归一化为 0 基目标页与层级深度）。
+    pub fn outline_items(&self) -> Vec<OutlineItem> {
+        let nodes = self.outline().unwrap_or_default();
+        let one_based = self.backend_info().name.contains("pdfium");
+        outline::flatten_outline_items(&nodes, one_based, self.page_count)
+    }
+
+    /// 渲染指定 0 基页的低分辨率缩略图（默认适配约 120px 宽侧栏）。
+    pub fn render_thumbnail(&self, page_index: usize, max_width_px: u32) -> Result<PageBitmap, ReaderError> {
+        outline::render_thumbnail_bitmap(self, page_index, max_width_px)
     }
 
     /// 导出单个 1 基页为 PNG（对齐 `renderPageToPng`）。

@@ -10,7 +10,7 @@ use litboard_ui::{
     PaperAttachmentView, PaperNoteView, PaperRowView, ResultViewMode, StatusFilter, TagSummaryView,
     YearBucketView,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 /// 视图筛选参数包。
 pub struct FilterParams<'a> {
@@ -26,8 +26,8 @@ pub struct FilterParams<'a> {
     pub year: Option<i64>,
     /// 原始搜索词（支持 `litboard-query` 语法）。
     pub query: &'a str,
-    /// 可选全文检索命中论文 ID 集合。
-    pub fulltext_ids: Option<&'a HashSet<String>>,
+    /// 可选全文检索命中论文与 1 基页码映射。
+    pub fulltext_pages: Option<&'a HashMap<String, Vec<usize>>>,
     /// 表格排序配置。
     pub sort: Option<Sort>,
 }
@@ -35,15 +35,12 @@ pub struct FilterParams<'a> {
 /// 将单篇领域文献快照投影为表格与详情共用视图行。
 pub fn project_paper_row(p: &PaperSnapshot) -> PaperRowView {
     let rank = p.journal_rank.as_ref().map(format_rank).unwrap_or_default();
-    let has_local_pdf = !p.pdf_path.is_empty()
-        || !p.pdf_file_name.is_empty()
-        || p.attachments.iter().any(|a| a.kind == "pdf" && !a.path.is_empty());
+    let has_local_pdf = !p.pdf_path.is_empty() || !p.pdf_file_name.is_empty() || p.attachments.iter().any(|a| a.kind == "pdf" && !a.path.is_empty());
     let has_online_link = !p.url.is_empty() || !p.oa_url.is_empty() || !p.doi.is_empty();
     let primary_pdf_id = p.attachments.iter().find(|a| a.kind == "pdf").map(|a| a.id.as_str());
     let attachments = p.attachments.iter().map(|a| PaperAttachmentView {
         id: a.id.as_str().to_owned(), kind: a.kind.clone(), file_name: a.file_name.clone(),
-        path: a.path.clone(), cloud_name: a.cloud_name.clone(), is_local: !a.path.is_empty(),
-        is_primary: primary_pdf_id == Some(a.id.as_str()),
+        path: a.path.clone(), cloud_name: a.cloud_name.clone(), is_local: !a.path.is_empty(), is_primary: primary_pdf_id == Some(a.id.as_str()),
     }).collect();
     let annotations = p.pdf_annotations.iter().map(|a| PaperAnnotationView {
         id: a.id.clone(), kind: a.kind.clone(), color_hex: parse_hex_color(&a.color).unwrap_or(0xf59e0b),
@@ -51,16 +48,13 @@ pub fn project_paper_row(p: &PaperSnapshot) -> PaperRowView {
         text: a.text.clone(), comment: a.comment.clone(),
     }).collect();
     PaperRowView {
-        id: p.id.clone(), citekey: p.key.clone(), title: p.title.clone(),
-        authors: p.authors.join(", "), year: p.year, venue: p.venue.clone(),
-        entry_type: p.entry_type.clone(), volume: p.volume.clone(), issue: p.issue.clone(),
-        pages: p.pages.clone(), language: p.language.clone(), publisher: p.publisher.clone(),
-        issn: p.issn.clone(), isbn: p.isbn.clone(), url: p.url.clone(),
-        journal_rank: rank, status: p.status.clone(), rating: p.rating.clamp(0, 5) as u8,
-        doi: p.doi.clone(), abstract_text: p.abstract_text.clone(), notes: p.notes.clone(),
-        tags: p.tags.clone(), folder_ids: p.folder_ids.clone(),
-        has_local_pdf, has_online_link, attachments, annotations,
-        deleted: p.deleted_at.is_some(), last_read_at: p.last_read_at,
+        id: p.id.clone(), citekey: p.key.clone(), title: p.title.clone(), authors: p.authors.join(", "), year: p.year,
+        venue: p.venue.clone(), entry_type: p.entry_type.clone(), volume: p.volume.clone(), issue: p.issue.clone(),
+        pages: p.pages.clone(), language: p.language.clone(), publisher: p.publisher.clone(), issn: p.issn.clone(),
+        isbn: p.isbn.clone(), url: p.url.clone(), journal_rank: rank, status: p.status.clone(), rating: p.rating.clamp(0, 5) as u8,
+        doi: p.doi.clone(), abstract_text: p.abstract_text.clone(), notes: p.notes.clone(), tags: p.tags.clone(),
+        folder_ids: p.folder_ids.clone(), has_local_pdf, has_online_link, attachments, annotations,
+        fulltext_hit_pages: Vec::new(), deleted: p.deleted_at.is_some(), last_read_at: p.last_read_at,
         added_at: p.added_at, updated_at: p.updated_at,
     }
 }
@@ -137,7 +131,7 @@ pub fn compute_stats(ws: &WorkspaceSnapshot) -> LibraryStatsView {
 /// 按全部筛选条件、查询 AST、全文命中与排序条件构建可见文献行。
 pub fn filter_and_sort_papers(ws: &WorkspaceSnapshot, params: &FilterParams<'_>) -> Vec<PaperRowView> {
     let q = params.query.trim();
-    let parsed = (!q.is_empty() && params.fulltext_ids.is_none()).then(|| parse_query(q).ok()).flatten();
+    let parsed = (!q.is_empty() && params.fulltext_pages.is_none()).then(|| parse_query(q).ok()).flatten();
     let q_lower = q.to_lowercase();
     let ctx = QueryContext { folders: &ws.folders, notes: &ws.notes };
     let mut matched: Vec<&PaperSnapshot> = ws.papers.iter().filter(|p| {
@@ -146,15 +140,19 @@ pub fn filter_and_sort_papers(ws: &WorkspaceSnapshot, params: &FilterParams<'_>)
             && params.folder.is_none_or(|f| p.folder_ids.iter().any(|id| id == f))
             && params.tag.is_none_or(|t| p.tags.iter().any(|x| x == t))
             && params.year.is_none_or(|y| p.year == Some(y))
-            && matches_search(p, q, &q_lower, parsed.as_ref(), &ctx, params.fulltext_ids)
+            && matches_search(p, q, &q_lower, parsed.as_ref(), &ctx, params.fulltext_pages)
     }).collect();
     if params.scope == LibraryScope::Recent && params.sort.is_none() {
         matched.sort_by_key(|a| std::cmp::Reverse(a.last_read_at));
     }
-    let mut rows: Vec<PaperRowView> = matched.into_iter().map(project_paper_row).collect();
-    if let Some(sort) = params.sort {
-        apply_sort(&mut rows, sort);
-    }
+    let mut rows: Vec<PaperRowView> = matched.into_iter().map(|p| {
+        let mut row = project_paper_row(p);
+        if let Some(ft_map) = params.fulltext_pages && let Some(pages) = ft_map.get(p.id.as_str()) {
+            row.fulltext_hit_pages = pages.clone();
+        }
+        row
+    }).collect();
+    if let Some(sort) = params.sort { apply_sort(&mut rows, sort); }
     rows
 }
 
@@ -247,22 +245,12 @@ fn matches_status(p: &PaperSnapshot, status: StatusFilter) -> bool {
 
 /// 判断文献是否命中全文检索或 `litboard-query` AST。
 fn matches_search(
-    p: &PaperSnapshot,
-    raw: &str,
-    lower: &str,
-    ast: Option<&litboard_query::QueryAst>,
-    ctx: &QueryContext<'_>,
-    ft_ids: Option<&HashSet<String>>,
+    p: &PaperSnapshot, raw: &str, lower: &str, ast: Option<&litboard_query::QueryAst>,
+    ctx: &QueryContext<'_>, ft_pages: Option<&HashMap<String, Vec<usize>>>,
 ) -> bool {
-    if raw.is_empty() {
-        return true;
-    }
-    if let Some(ids) = ft_ids {
-        return ids.contains(p.id.as_str());
-    }
-    if let Some(parsed) = ast {
-        return matches_query(parsed, p, ctx);
-    }
+    if raw.is_empty() { return true; }
+    if let Some(map) = ft_pages { return map.contains_key(p.id.as_str()); }
+    if let Some(parsed) = ast { return matches_query(parsed, p, ctx); }
     p.title.to_lowercase().contains(lower)
         || p.authors.iter().any(|a| a.to_lowercase().contains(lower))
         || p.venue.to_lowercase().contains(lower)

@@ -1,7 +1,7 @@
 //! 中间主工作区辅助视图：批注/笔记/附件命中列表、空状态新手引导卡、底栏与键盘导航。
 
 use crate::state::{PaperRowView, UiAction, UiViewState};
-use crate::state_types::{CitationStyle, ResultViewMode};
+use crate::state_types::{CitationStyle, FolderItemView, ResultViewMode};
 use crate::theme::UiPalette;
 use cpui::{IconName, Key, Ui};
 
@@ -171,31 +171,44 @@ pub(crate) fn handle_table_keyboard(ui: &Ui<'_>, state: &mut UiViewState, action
     }
 }
 
-/// 为表格单行绑定 Winc 风格右键上下文菜单（阅读、附件、状态切换、复制引文与删除/恢复）。
+/// 为表格单行绑定 Winc 风格右键上下文菜单（阅读、附件、归入文件夹、状态、引文与删除/恢复）。
 pub(crate) fn render_row_context_menu(
-    ui: &mut Ui<'_>,
-    row_resp: &cpui::Response,
-    paper: &PaperRowView,
-    in_trash: bool,
-    actions: &mut Vec<UiAction>,
+    ui: &mut Ui<'_>, row_resp: &cpui::Response, paper: &PaperRowView,
+    folders: &[FolderItemView], in_trash: bool, actions: &mut Vec<UiAction>,
 ) {
     ui.context_menu(row_resp).children(|ui| {
         render_row_open_and_attach_items(ui, paper, in_trash, actions);
-        let next_st = if paper.status == "reading" { "unread" } else { "reading" };
-        let st_lbl = if paper.status == "reading" { "标记为未读" } else { "标记为在读" };
-        if ui.menu_item(st_lbl).icon(IconName::Check).clicked() {
-            actions.push(UiAction::SetPaperStatus(paper.id.clone(), next_st.into()));
+        if !in_trash {
+            ui.submenu("归入文件夹").icon(IconName::Folder).children(|ui| {
+                render_folder_submenu_items(ui, paper, folders, "", 0, actions);
+            });
         }
+        let (next_st, st_lbl) = if paper.status == "reading" { ("unread", "标记为未读") } else { ("reading", "标记为在读") };
+        if ui.menu_item(st_lbl).icon(IconName::Check).clicked() { actions.push(UiAction::SetPaperStatus(paper.id.clone(), next_st.into())); }
         ui.menu_separator();
-        if ui.menu_item("复制国标引文 (GB/T 7714)").icon(IconName::Quote).clicked() {
-            actions.push(UiAction::CopyFormattedCitation(paper.id.clone(), CitationStyle::Gbt7714));
-        }
-        if ui.menu_item("复制引用键").icon(IconName::Copy).clicked() {
-            actions.push(UiAction::CopyCitation(paper.citekey.clone()));
-        }
+        if ui.menu_item("复制国标引文 (GB/T 7714)").icon(IconName::Quote).clicked() { actions.push(UiAction::CopyFormattedCitation(paper.id.clone(), CitationStyle::Gbt7714)); }
+        if ui.menu_item("复制引用键").icon(IconName::Copy).clicked() { actions.push(UiAction::CopyCitation(paper.citekey.clone())); }
         ui.menu_separator();
         render_row_trash_items(ui, paper, in_trash, actions);
     });
+}
+
+/// 递归渲染「归入文件夹」层级子菜单项（含层级缩进与原生右侧 `✓` 勾选指示）。
+fn render_folder_submenu_items(
+    ui: &mut Ui<'_>, paper: &PaperRowView, folders: &[FolderItemView],
+    parent_id: &str, depth: usize, actions: &mut Vec<UiAction>,
+) {
+    if depth == 0 && folders.is_empty() { ui.menu_item("暂无文件夹").disabled(true); return; }
+    if depth > 8 { return; }
+    for folder in folders.iter().filter(|f| f.parent_id == parent_id) {
+        let indent = "  ".repeat(depth);
+        let in_folder = paper.folder_ids.iter().any(|id| id == &folder.id);
+        let label = format!("{indent}{}", folder.name);
+        if ui.menu_item(label).icon(IconName::Folder).checked(in_folder).clicked() {
+            actions.push(UiAction::TogglePaperFolder(paper.id.clone(), folder.id.clone()));
+        }
+        render_folder_submenu_items(ui, paper, folders, &folder.id, depth + 1, actions);
+    }
 }
 
 /// 渲染文献行右键菜单的打开阅读、附件管理与单篇全文索引菜单项。

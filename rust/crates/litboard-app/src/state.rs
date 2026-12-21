@@ -291,7 +291,7 @@ impl AppState {
             UiAction::Reader(act) => self.dispatch_reader(act, fx),
             UiAction::ConfirmQuit => { self.housekeeping.force_quit_confirmed = true; self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
-            other => self.dispatch_attachment_action(other, fx),
+            other => self.dispatch_p1_or_attachment(other, fx),
         }
     }
 }

@@ -7,10 +7,15 @@ use crate::center_views::{
 };
 use crate::governance_bars::render_bulk_action_bar;
 use crate::governance_types::GovAction;
+use crate::paper_row::{
+    TableDisplayModel, TableDisplayRow, format_fulltext_badge, format_ts_date,
+    handle_table_selection, render_attachment_subrow,
+};
 use crate::state::{PaperRowView, UiAction, UiViewState};
-use crate::state_types::{LibraryScope, ResultViewMode, StatusFilter};
+use crate::state_types::{FolderItemView, LibraryScope, ResultViewMode, StatusFilter};
 use crate::theme::{UiPalette, rank_chip_colors};
 use cpui::{Align, IconName, TableColumn, Ui};
+use litboard_types::PaperId;
 
 /// 渲染智能检索与状态/结果视图筛选条。
 pub(crate) fn render_filter_bar(
@@ -129,22 +134,10 @@ pub(crate) fn render_table_card(
         });
 }
 
-/// 渲染虚拟化可排序可调列宽的文献表格（支持多选勾选、拖拽归类与右键上下文菜单）。
-fn render_papers_body(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    if state.visible_papers.is_empty() {
-        render_empty_state(ui, state, palette, actions);
-        return;
-    }
-    if !state.gov.any_dialog_open() {
-        handle_table_keyboard(ui, state, actions);
-    }
+/// 构建默认 8 列与动态扩展列配置（保持前 8 列排序下标不变）。
+fn build_table_columns(extra_cols: (bool, bool, bool, bool)) -> Vec<TableColumn<'static>> {
     let mut columns = vec![
-        TableColumn::new("PDF").w(50).align(Align::Center),
+        TableColumn::new("PDF").w(66).align(Align::Center),
         TableColumn::new("标题").w_fill().sortable().resizable(),
         TableColumn::new("状态").w(54).sortable(),
         TableColumn::new("作者").w(96).sortable().resizable(),
@@ -153,64 +146,58 @@ fn render_papers_body(
         TableColumn::new("分区").w(60).sortable(),
         TableColumn::new("评分").w(58).sortable(),
     ];
-    let extra_cols = (state.gov.show_col_tags, state.gov.show_col_added, state.gov.show_col_updated, state.gov.show_col_doi);
     if extra_cols.0 { columns.push(TableColumn::new("标签").w(100).resizable()); }
     if extra_cols.1 { columns.push(TableColumn::new("添加时间").w(82)); }
     if extra_cols.2 { columns.push(TableColumn::new("修改时间").w(82)); }
     if extra_cols.3 { columns.push(TableColumn::new("DOI").w(116).resizable()); }
-    let prev_row = state.selected_row;
-    let in_trash = state.scope == LibraryScope::Trash;
-    let is_dark = state.theme_preset.is_dark();
-    let checked_ids = &state.gov.checked_ids;
-    let resp = ui
-        .table(&columns, state.visible_papers.len())
-        .row_height(30)
-        .h_fill()
-        .selected(&mut state.selected_row)
-        .sort(&mut state.table_sort)
-        .show(|row, idx| {
-            let paper = &state.visible_papers[idx];
-            let row_resp = row.response();
-            let is_alt = idx % 2 == 1 && prev_row != Some(idx);
-            let checked = checked_ids.contains(&paper.id);
-            render_table_row(row, paper, palette, &row_resp, (is_alt, in_trash, is_dark, checked), extra_cols, actions);
-        });
-    if state.selected_row != prev_row {
-        state.detail_editing = false;
-        actions.push(UiAction::SelectPaper(state.selected_paper().map(|p| p.id.clone())));
-    }
-    if let Some(idx) = resp.activated()
-        && let Some(paper) = state.visible_papers.get(idx)
-    {
-        actions.push(UiAction::OpenPaperReader(paper.id.clone()));
-    }
+    columns
 }
 
-/// 填充单行文献矩阵单元格（默认 8 列 + 动态可选扩展列，保持前 8 列排序索引不变）。
+/// 渲染虚拟化可排序可调列宽的文献表格（支持多选勾选、附件展开子行、拖拽归类与右键菜单）。
+fn render_papers_body(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    if state.visible_papers.is_empty() { render_empty_state(ui, state, palette, actions); return; }
+    if !state.gov.any_dialog_open() { handle_table_keyboard(ui, state, actions); }
+    let extra_cols = (state.gov.show_col_tags, state.gov.show_col_added, state.gov.show_col_updated, state.gov.show_col_doi);
+    let columns = build_table_columns(extra_cols);
+    let display = TableDisplayModel::build(&state.visible_papers, &state.expanded_paper_ids);
+    let mut display_sel = state.selected_row.and_then(|pi| display.paper_to_display(pi));
+    let (prev_disp, in_trash, is_dark) = (display_sel, state.scope == LibraryScope::Trash, state.theme_preset.is_dark());
+    let (checked_ids, expanded_ids, folders) = (&state.gov.checked_ids, &state.expanded_paper_ids, &state.folders);
+    let mut toggle_expand: Option<PaperId> = None;
+    let resp = ui.table(&columns, display.len()).row_height(30).h_fill().selected(&mut display_sel).sort(&mut state.table_sort).show(|row, d_idx| match display.get(d_idx) {
+        Some(TableDisplayRow::Paper(pi)) => {
+            let (p, row_resp) = (&state.visible_papers[pi], row.response());
+            let flags = (pi % 2 == 1 && state.selected_row != Some(pi), in_trash, is_dark, checked_ids.contains(&p.id));
+            render_table_row(row, p, palette, &row_resp, flags, extra_cols, folders, expanded_ids.contains(&p.id), &mut toggle_expand, actions);
+        }
+        Some(TableDisplayRow::Attachment { paper_idx, att_idx }) => {
+            let p = &state.visible_papers[paper_idx];
+            if let Some(att) = p.attachments.get(att_idx) { render_attachment_subrow(row, &p.id, att, palette, extra_cols, actions); }
+        }
+        None => {}
+    });
+    if let Some(pid) = toggle_expand && !state.expanded_paper_ids.remove(&pid) { state.expanded_paper_ids.insert(pid); }
+    handle_table_selection(state, &display, prev_disp, display_sel, resp.activated(), actions);
+}
+
+/// 填充单行文献矩阵单元格（支持附件展开箭头、全文命中页徽标与右键文件夹归类菜单）。
 #[allow(clippy::too_many_arguments)]
 fn render_table_row(
-    row: &mut cpui::TableRow<'_, '_>,
-    p: &PaperRowView,
-    palette: &UiPalette,
-    row_resp: &cpui::Response,
-    flags: (bool, bool, bool, bool),
-    extra_cols: (bool, bool, bool, bool),
-    actions: &mut Vec<UiAction>,
+    row: &mut cpui::TableRow<'_, '_>, p: &PaperRowView, palette: &UiPalette, row_resp: &cpui::Response,
+    flags: (bool, bool, bool, bool), extra_cols: (bool, bool, bool, bool), folders: &[FolderItemView],
+    is_expanded: bool, toggle_expand: &mut Option<PaperId>, actions: &mut Vec<UiAction>,
 ) {
     let (is_alt, in_trash, is_dark, mut checked) = flags;
     let stripe_w = row_resp.rect().w.max(960.0);
     row.cell(|ui| {
-        ui.row().w_fill().h(30).gap(0).center().children(|ui| {
-            if is_alt {
-                ui.column().absolute().left(-12).top(0).w(stripe_w).h(30).bg(palette.row_alt);
-            }
-            if ui.checkbox(&mut checked, "").changed() {
-                actions.push(UiAction::Governance(GovAction::ToggleCheckPaper(p.id.clone())));
-            }
+        ui.row().w_fill().h(30).gap(1).center().children(|ui| {
+            if is_alt { ui.column().absolute().left(-12).top(0).w(stripe_w).h(30).bg(palette.row_alt); }
+            if ui.checkbox(&mut checked, "").changed() { actions.push(UiAction::Governance(GovAction::ToggleCheckPaper(p.id.clone()))); }
+            if !p.attachments.is_empty() && ui.button(if is_expanded { "⌄" } else { "›" }).ghost().small().tooltip("展开/收起附件列表").clicked() { *toggle_expand = Some(p.id.clone()); }
             render_pdf_badge(ui, p, palette);
         });
     });
-    row.text(&p.title).truncate();
+    render_title_cell(row, p, palette, actions);
     row.cell(|ui| render_status_dot(ui, &p.status, palette));
     row.text(&p.authors).muted().truncate();
     row.text(p.year.map(|y| y.to_string()).unwrap_or_default()).muted().tabular_nums(true);
@@ -219,7 +206,7 @@ fn render_table_row(
     row.cell(|ui| {
         render_rating_stars(ui, p.rating, palette);
         ui.drag_source(row_resp, || DragPaper { paper_id: p.id.clone(), title: p.title.clone() });
-        render_row_context_menu(ui, row_resp, p, in_trash, actions);
+        render_row_context_menu(ui, row_resp, p, folders, in_trash, actions);
     });
     if extra_cols.0 { row.text(p.tags.join(", ")).muted().truncate(); }
     if extra_cols.1 { row.text(format_ts_date(p.added_at)).muted().tabular_nums(true); }
@@ -227,22 +214,25 @@ fn render_table_row(
     if extra_cols.3 { row.text(&p.doi).muted().truncate(); }
 }
 
-/// 将 Unix 毫秒时间戳格式化为简短 `YYYY-MM-DD` 日期串。
-fn format_ts_date(ms: i64) -> String {
-    if ms <= 0 {
-        return "—".into();
+/// 渲染标题单元格（全文检索命中时在右侧追加可点击 `全文 ×N（第 1,3 页）` 胶囊且不挤压后续列）。
+fn render_title_cell(row: &mut cpui::TableRow<'_, '_>, p: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    if p.fulltext_hit_pages.is_empty() {
+        row.text(&p.title).truncate();
+        return;
     }
-    let days = (ms / 86_400_000) + 719_468;
-    let era = days.div_euclid(146_097);
-    let doe = days.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let yr = if m <= 2 { y + 1 } else { y };
-    format!("{yr:04}-{m:02}-{d:02}")
+    let badge = format_fulltext_badge(&p.fulltext_hit_pages);
+    let target_page = p.fulltext_hit_pages[0].saturating_sub(1);
+    row.cell(|ui| {
+        ui.row().w_fill().gap(6).items_center().overflow_hidden().children(|ui| {
+            ui.text(&p.title).w_fill().truncate();
+            let (_, pill) = ui.row().px(6).py(1).rounded(999).bg(palette.accent_soft).children_with_response(|ui| {
+                ui.text(badge).text_size(11).text_color(palette.accent_text).font_semibold();
+            });
+            if pill.clicked() {
+                actions.push(UiAction::OpenPaperAtPage { paper_id: p.id.clone(), page_index: target_page });
+            }
+        });
+    });
 }
 
 /// 渲染 PDF 本地/在线图标状态（严格对齐发布版 `.attachment-state`）。
