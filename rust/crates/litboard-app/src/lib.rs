@@ -28,6 +28,7 @@ pub mod live_word;
 pub mod live_word_transport;
 pub mod ocr_ort_bridge;
 pub mod projection;
+pub mod reader_note_export;
 mod reader_ops;
 pub mod reader_services;
 pub mod research_bridge;
@@ -48,6 +49,7 @@ mod state_init;
 pub mod synthetic;
 pub mod tools_bridge;
 mod webdav_client;
+pub mod zotero_cloud_job;
 
 pub use runner::LitBoardApp;
 pub use screenshot::export_visual_screenshots;

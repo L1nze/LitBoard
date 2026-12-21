@@ -1,8 +1,6 @@
 //! 后端专业能力桥接：引文生成、多格式导出、SQLite 全文检索、AI 会话存储与 PDF/EPUB 阅读器。
 
-use crate::reader_services::{
-    project_page_ann_overlays, project_paper_annotations, render_doc_cpui_bitmap,
-};
+use crate::reader_services::{detect_scanned_no_text, project_page_ann_overlays, project_paper_annotations, render_doc_cpui_bitmap};
 use litboard_agent::{PermissionMode, SessionDocument, SessionStore};
 use litboard_citation::{export_bibtex, export_csl_json, export_ris, format_gbt7714};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
@@ -11,7 +9,7 @@ use litboard_reader_core::{ReaderDocument, SearchOptions};
 use litboard_reader_epub::EpubDocument;
 use litboard_reader_pdf::{PdfDocument, select_in_rect};
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
-use litboard_ui::reader_types::ReaderToolMode;
+use litboard_ui::reader_types::{ReaderPaperTheme, ReaderToolMode};
 use litboard_ui::{
     AgentAttachmentChipView, AgentMessageView, AgentPanelState, AgentSessionSummaryView,
     AgentToolCallView, CitationStyle, ExportFormat, ReaderTabView,
@@ -72,18 +70,12 @@ impl LoadedReaderDoc {
             f64::from(norm_bp[3]) / 10_000.0 * ph,
         ];
         let sel = select_in_rect(&geom, rect);
-        if sel.text.trim().is_empty() {
-            return None;
-        }
-        Some((sel.text, sel.pdf_rects))
+        (!sel.text.trim().is_empty()).then_some((sel.text, sel.pdf_rects))
     }
 
     /// 在指定 0 基页内返回检索词命中的精确 PDF 坐标高亮矩形列表。
     pub fn search_page_rects(&self, page: usize, query: &str) -> Vec<[f64; 4]> {
-        match self {
-            Self::Pdf(pdf, _) => pdf.search_page_rects(page, query).unwrap_or_default(),
-            Self::Epub(_) => Vec::new(),
-        }
+        match self { Self::Pdf(pdf, _) => pdf.search_page_rects(page, query).unwrap_or_default(), Self::Epub(_) => Vec::new() }
     }
 
     /// 在文档内执行检索并返回摘要片段列表。
@@ -101,12 +93,15 @@ pub fn open_reader_for_paper(paper: &PaperSnapshot, seq: usize) -> (LoadedReader
         .or_else(|| (!paper.pdf_path.is_empty()).then_some(paper.pdf_path.as_str()));
     let (doc, kind) = load_or_synthesize_doc(paper, local_path);
     let page_bitmap = render_doc_cpui_bitmap(&doc, 0, 100);
+    let is_scanned_no_text = detect_scanned_no_text(&doc);
     let tab = ReaderTabView {
         id: format!("tab_{}_{seq}", paper.id.as_str()),
         paper_id: paper.id.clone(), title: paper.title.clone(), kind: kind.to_owned(),
         page_index: 0, page_count: doc.page_count().max(1), page_bounds: doc.page_bounds(0),
         page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap,
-        pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100,
+        second_page_bitmap: None, pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100,
+        rotation_deg: 0, paper_theme: ReaderPaperTheme::Original, spread_two_page: false,
+        is_scanned_no_text, ocr_banner_dismissed: false,
         tool_mode: ReaderToolMode::TextSelect, drag_anchor_norm: None, drag_current_norm: None,
         selection_rects: Vec::new(), search_hit_rects: Vec::new(),
         page_ann_overlays: project_page_ann_overlays(paper, 0),
@@ -270,32 +265,19 @@ fn project_agent_messages(doc: SessionDocument) -> Vec<AgentMessageView> {
 
 /// 返回权限模式中文标签。
 pub fn permission_mode_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Auto => "权限：自动批准",
-        PermissionMode::Ask => "权限：询问确认",
-        PermissionMode::Full => "权限：完全访问",
-    }
+    match mode { PermissionMode::Auto => "权限：自动批准", PermissionMode::Ask => "权限：询问确认", PermissionMode::Full => "权限：完全访问" }
 }
 
 /// 循环切换三档权限模式。
 pub fn next_permission_mode(mode: PermissionMode) -> PermissionMode {
-    match mode {
-        PermissionMode::Auto => PermissionMode::Ask,
-        PermissionMode::Ask => PermissionMode::Full,
-        PermissionMode::Full => PermissionMode::Auto,
-    }
+    match mode { PermissionMode::Auto => PermissionMode::Ask, PermissionMode::Ask => PermissionMode::Full, PermissionMode::Full => PermissionMode::Auto }
 }
 
 /// 生成待发送多模态附件的 UI 展示胶囊（识别图片、文本、PDF 与大小）。
 pub fn describe_agent_attachment(path: &Path) -> AgentAttachmentChipView {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_owned();
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    let kind = match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片",
-        "txt" | "md" | "json" | "csv" => "文本",
-        "pdf" => "PDF",
-        _ => "文件",
-    }.to_owned();
+    let kind = match ext.as_str() { "png" | "jpg" | "jpeg" | "webp" | "gif" => "图片", "txt" | "md" | "json" | "csv" => "文本", "pdf" => "PDF", _ => "文件" }.to_owned();
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let size_label = if bytes >= 1024 { format!("{} KB", bytes / 1024) } else { format!("{bytes} B") };
     AgentAttachmentChipView { name, kind, size_label }

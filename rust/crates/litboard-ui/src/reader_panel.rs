@@ -237,38 +237,45 @@ fn render_translate_result_box(
     });
 }
 
-/// 渲染当前文献已持久化的批注列表（每条均支持「加入笔记」一键摘录）。
-fn render_annotations_list_card(
-    ui: &mut Ui<'_>,
-    tab: &ReaderTabView,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
+/// 渲染当前文献已持久化的批注列表（支持整篇生成笔记、导出 Word 与单条加入笔记）。
+fn render_annotations_list_card(ui: &mut Ui<'_>, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
-    ui.text(format_args!("本篇批注 ({})", tab.annotations.len())).text_sm().font_semibold().muted();
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        ui.text(format_args!("本篇批注 ({})", tab.annotations.len())).text_sm().font_semibold().muted();
+        ui.spacer();
+        if ui.button("整篇生成笔记").outline().small().disabled(tab.annotations.is_empty()).tooltip("汇总全部批注生成一篇笔记").clicked() {
+            actions.push(UiAction::Reader(ReaderAction::AllAnnotationsToNote { tab_id: tab.id.clone() }));
+        }
+        if ui.button("导出 Word").ghost().small().tooltip("将本篇笔记与批注导出为 .docx").clicked() {
+            actions.push(UiAction::Reader(ReaderAction::RequestExportNoteDocx { tab_id: tab.id.clone() }));
+        }
+    });
     if tab.annotations.is_empty() {
         ui.text("暂无批注，可在左侧 PDF 划词后点击「新建批注」。").text_sm().muted();
         return;
     }
     for ann in &tab.annotations {
-        ui.column().w_fill().p(8).gap(4).rounded(7).bg(palette.surface_2).border(1, border).children(|ui| {
-            ui.row().w_fill().gap(5).items_center().children(|ui| {
-                ui.column().size(8, 8).rounded(999).bg(Color::hex(ann.color_hex));
-                ui.text(format_args!("{} · {}", ann.page_label, ann.kind)).text_sm().muted();
-                ui.spacer();
-                if ui.button("加入笔记").ghost().small().clicked() {
-                    actions.push(UiAction::Reader(ReaderAction::ExcerptToNote {
-                        paper_id: tab.paper_id.clone(),
-                        text: ann.text.clone(),
-                        comment: ann.comment.clone(),
-                        create_new_note: false,
-                    }));
-                }
-            });
-            ui.text(&ann.text).text_sm();
-            if !ann.comment.is_empty() {
-                ui.text(&ann.comment).text_sm().muted();
+        render_single_annotation_card(ui, tab, ann, palette, border, actions);
+    }
+}
+
+/// 渲染单条批注卡片（色点、页码/类型、一键加入笔记按钮与正文/评论）。
+fn render_single_annotation_card(
+    ui: &mut Ui<'_>, tab: &ReaderTabView, ann: &crate::state_types::PaperAnnotationView,
+    palette: &UiPalette, border: Color, actions: &mut Vec<UiAction>,
+) {
+    ui.column().w_fill().p(8).gap(4).rounded(7).bg(palette.surface_2).border(1, border).children(|ui| {
+        ui.row().w_fill().gap(5).items_center().children(|ui| {
+            ui.column().size(8, 8).rounded(999).bg(Color::hex(ann.color_hex));
+            ui.text(format_args!("{} · {}", ann.page_label, ann.kind)).text_sm().muted();
+            ui.spacer();
+            if ui.button("加入笔记").ghost().small().clicked() {
+                actions.push(UiAction::Reader(ReaderAction::ExcerptToNote {
+                    paper_id: tab.paper_id.clone(), text: ann.text.clone(), comment: ann.comment.clone(), create_new_note: false,
+                }));
             }
         });
-    }
+        ui.text(&ann.text).text_sm();
+        if !ann.comment.is_empty() { ui.text(&ann.comment).text_sm().muted(); }
+    });
 }

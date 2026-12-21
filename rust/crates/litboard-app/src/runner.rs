@@ -22,6 +22,8 @@ pub struct LitBoardApp {
     waker_slot: Option<SharedWaker>,
     /// 后台线程在 `update` 中产生的待弹出提示。
     pending_toasts: Vec<String>,
+    /// 待导出阅读笔记 `.docx` 的阅读标签页 ID。
+    pending_note_docx_tab: Option<String>,
 }
 
 impl LitBoardApp {
@@ -31,7 +33,8 @@ impl LitBoardApp {
         let mut state = AppState::with_synthetic_count(count);
         state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         state.set_settings_waker(Arc::clone(&waker_slot));
-        Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new() }
+        state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
+        Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new(), pending_note_docx_tab: None }
     }
 
     /// 以真实本地配置与 SQLite 目录创建应用实例。
@@ -40,7 +43,8 @@ impl LitBoardApp {
         let mut state = AppState::open_library(config_dir, library_dir)?;
         state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         state.set_settings_waker(Arc::clone(&waker_slot));
-        Ok(Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new() })
+        state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
+        Ok(Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new(), pending_note_docx_tab: None })
     }
 
     /// 绑定单实例监听通道与共享唤醒器以在 `update` 中唤醒并应用深链。
@@ -51,6 +55,7 @@ impl LitBoardApp {
     ) -> Self {
         self.state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         self.state.set_settings_waker(Arc::clone(&waker_slot));
+        self.state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
         self.second_instance_rx = Some(rx);
         self.waker_slot = Some(waker_slot);
         self
@@ -118,11 +123,13 @@ impl LitBoardApp {
             ui.show_file_dialog("graph-export-html", dlg);
         }
         if fx.open_docx_export_dialog {
-            let dlg = FileDialog::save_file()
-                .title("导出 Word（带可刷新引文）")
-                .file_name("litboard-citations.docx")
-                .filter("Word 文档", &["docx"]);
+            let dlg = FileDialog::save_file().title("导出 Word（带可刷新引文）").file_name("litboard-citations.docx").filter("Word 文档", &["docx"]);
             ui.show_file_dialog("export-word-docx", dlg);
+        }
+        if let Some(tab_id) = fx.open_note_docx_tab_id {
+            self.pending_note_docx_tab = Some(tab_id);
+            let dlg = FileDialog::save_file().title("导出阅读笔记为 Word 文档").file_name("litboard-reading-notes.docx").filter("Word 文档", &["docx"]);
+            ui.show_file_dialog("note-export-docx", dlg);
         }
         if let Some(msg) = fx.toast {
             ui.toast(msg);
@@ -165,13 +172,17 @@ impl LitBoardApp {
             ));
             self.apply_effects(ui, fx);
         }
-        if let Some(paths) = ui.file_dialog_result("export-word-docx")
-            && let Some(first) = paths.first()
-        {
+        if let Some(paths) = ui.file_dialog_result("export-word-docx") && let Some(first) = paths.first() {
             let p = first.to_string_lossy().into_owned();
-            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
-                litboard_ui::IntegrationAction::ExportWordDocxTo(p),
-            ));
+            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(litboard_ui::IntegrationAction::ExportWordDocxTo(p)));
+            self.apply_effects(ui, fx);
+        }
+        if let Some(paths) = ui.file_dialog_result("note-export-docx")
+            && let Some(first) = paths.first()
+            && let Some(tab_id) = self.pending_note_docx_tab.take().or_else(|| self.state.view.active_tab_id.clone())
+        {
+            let path = first.to_string_lossy().into_owned();
+            let fx = self.state.dispatch(litboard_ui::UiAction::Reader(litboard_ui::ReaderAction::ExportNoteDocxTo { tab_id, path }));
             self.apply_effects(ui, fx);
         }
         if let Some(paths) = ui.file_dialog_result("import-files") {
@@ -204,6 +215,7 @@ impl App for LitBoardApp {
             ui.toast(toast);
         }
         self.pending_toasts.extend(self.state.poll_background_integrations());
+        if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
         for msg in self.pending_toasts.drain(..) {
             ui.toast(msg);
         }
@@ -239,6 +251,7 @@ impl App for LitBoardApp {
         }
         let _ = self.state.poll_agent_events();
         self.pending_toasts.extend(self.state.poll_background_integrations());
+        if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
         let mut received = Vec::new();
         if let Some(rx) = &self.second_instance_rx {
             while let Ok(msg) = rx.try_recv() {

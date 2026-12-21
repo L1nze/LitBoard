@@ -14,6 +14,47 @@ pub enum ReaderToolMode {
     FormulaCrop,
 }
 
+/// 阅读器纸面底色主题（保留原色 / 护眼羊皮纸 / 夜间柔和反相）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReaderPaperTheme {
+    /// 保留 PDF 原始纸面与图文色彩。
+    #[default]
+    Original,
+    /// 护眼羊皮纸暖色纸面。
+    Sepia,
+    /// 夜间柔和反相深色纸面。
+    NightInvert,
+}
+
+impl ReaderPaperTheme {
+    /// 循环切换下一档阅读纸面底色。
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Original => Self::Sepia,
+            Self::Sepia => Self::NightInvert,
+            Self::NightInvert => Self::Original,
+        }
+    }
+
+    /// 返回阅读底色按钮展示文案。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Original => "保留原色",
+            Self::Sepia => "羊皮纸",
+            Self::NightInvert => "夜间",
+        }
+    }
+
+    /// 返回纸面外框底色十六进制 RGB。
+    pub const fn paper_bg_hex(self) -> u32 {
+        match self {
+            Self::Original => 0xffffff,
+            Self::Sepia => 0xf6eedb,
+            Self::NightInvert => 0x1e2028,
+        }
+    }
+}
+
 /// 当前 PDF 页面叠加绘制的单条批注几何投影（PDF 坐标系左下原点）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReaderAnnotOverlay {
@@ -40,17 +81,29 @@ pub struct ReaderTabView {
     pub page_index: usize,
     /// 总页数或总章节数。
     pub page_count: usize,
-    /// 当前页 PDF 逻辑边界 `[x0, y0, x1, y1]`（点单位，供画布与 PDF 坐标互转）。
+    /// 当前页 PDF 逻辑边界 `[x0, y0, x1, y1]`（点单位）。
     pub page_bounds: [f64; 4],
     /// 当前页抽取的纯文本内容。
     pub page_text: String,
-    /// 当前页光栅化后的 RGBA 位图（`None` 时自动回退文本视图）。
+    /// 当前页光栅化后的 RGBA 位图（`None` 时回退文本视图）。
     pub page_bitmap: Option<Bitmap>,
-    /// 缺少 `pdfium.dll` 降级时的显式中文提示（正常加载 PDFium 时为 `None`）。
+    /// 双页并排模式下的右页（`page_index + 1`）位图。
+    pub second_page_bitmap: Option<Bitmap>,
+    /// 缺少 `pdfium.dll` 降级时的显式中文提示。
     pub pdfium_notice: Option<String>,
     /// 缩放百分比（50–250，默认 100）。
     pub zoom_pct: u16,
-    /// 是否处于「图文画面」位图渲染模式（否则为「纯文本选词」模式）。
+    /// 顺时针旋转角度（0 / 90 / 180 / 270）。
+    pub rotation_deg: u16,
+    /// 当前阅读纸面底色主题。
+    pub paper_theme: ReaderPaperTheme,
+    /// 是否启用双页并排阅读模式。
+    pub spread_two_page: bool,
+    /// 是否检测为疑似缺少文本层的扫描件 PDF。
+    pub is_scanned_no_text: bool,
+    /// 用户是否主动关闭了扫描件 OCR 提示横幅。
+    pub ocr_banner_dismissed: bool,
+    /// 是否处于「图文画面」位图渲染模式。
     pub bitmap_mode: bool,
     /// 画布鼠标拖拽模式（划词选字 / 框选识公式）。
     pub tool_mode: ReaderToolMode,
@@ -72,7 +125,7 @@ pub struct ReaderTabView {
     pub search_query: String,
     /// 文内搜索命中摘要。
     pub search_hits: Vec<String>,
-    /// 当前选区/摘录文本草稿（供新建批注、摘录进笔记或翻译共用）。
+    /// 当前选区/摘录文本草稿。
     pub excerpt_text: String,
     /// 新建批注或摘录附加评论草稿。
     pub excerpt_comment: String,
@@ -88,13 +141,13 @@ pub struct ReaderTabView {
     pub vlm_status: String,
     /// 从设置中心同步的当前翻译服务商显示标签。
     pub translator_provider_label: String,
-    /// 划词后是否自动触发翻译（双向同步设置中心）。
+    /// 划词后是否自动触发翻译。
     pub auto_translate: bool,
     /// 是否已完成首次设置中心同步。
     pub settings_synced: bool,
     /// 划词翻译目标语言（`zh-CN` / `en`）。
     pub translate_target_lang: String,
-    /// 可选翻译 API Key 覆盖项（留空自动读取设置中心加密凭据）。
+    /// 可选翻译 API Key 覆盖项。
     pub translate_api_key: String,
     /// 最近一次翻译结果正文。
     pub translate_result: String,
@@ -113,109 +166,67 @@ pub struct ReaderTabView {
 /// 阅读器交互动作集合（挂载于 `UiAction::Reader`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReaderAction {
-    /// 同步设置中心翻译服务商、目标语种与自动翻译开关到阅读器。
-    SyncSettings {
-        /// 标签 ID。
-        tab_id: String,
-    },
-    /// 跳转到指定 1 基页码并刷新位图、批注与搜索高亮叠加层。
-    JumpToPage {
-        /// 标签 ID。
-        tab_id: String,
-        /// 目标 1 基页码。
-        page_1based: usize,
-    },
+    /// 同步设置中心翻译服务商、目标语种与阅读进度。
+    SyncSettings { #[doc = "标签 ID。"] tab_id: String },
+    /// 跳转到指定 1 基页码并刷新位图、批注与检索叠加层。
+    JumpToPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "目标 1 基页码。"] page_1based: usize },
     /// 在文档中执行检索并更新摘要与当前页高亮坐标。
-    SearchInPage {
-        /// 标签 ID。
-        tab_id: String,
-        /// 检索关键词。
-        query: String,
-    },
+    SearchInPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "检索关键词。"] query: String },
     /// 调整缩放百分比（50–250）并重渲染页面位图。
-    SetZoom {
-        /// 标签 ID。
-        tab_id: String,
-        /// 目标缩放百分比。
-        zoom_pct: u16,
-    },
+    SetZoom { #[doc = "标签 ID。"] tab_id: String, #[doc = "目标缩放百分比。"] zoom_pct: u16 },
     /// 切换「图文画面」与「纯文本选词」视图模式。
-    ToggleViewMode {
-        /// 标签 ID。
-        tab_id: String,
-        /// `true` 为图文画面，`false` 为纯文本选词。
-        bitmap_mode: bool,
-    },
-    /// 在 PDF 渲染画布上拖拽框选划词（归一化坐标万分比 `0..=10000`，顶左原点）。
-    SelectRectOnPage {
-        /// 标签 ID。
-        tab_id: String,
-        /// 选区归一化矩形 `[x0, y0, x1, y1]`（单位 `1/10000`）。
-        norm_rect_bp: [u16; 4],
-    },
-    /// 框选 PDF 页面区域并调用设置中心多模态 VLM 精确识别公式与图表。
-    CropRecognizeFormula {
-        /// 标签 ID。
-        tab_id: String,
-        /// 框选归一化矩形 `[x0, y0, x1, y1]`（单位 `1/10000`）。
-        norm_rect_bp: [u16; 4],
-    },
+    ToggleViewMode { #[doc = "标签 ID。"] tab_id: String, #[doc = "是否图文模式。"] bitmap_mode: bool },
+    /// 顺时针旋转页面 90° 并重绘当前页位图。
+    RotateClockwise { #[doc = "标签 ID。"] tab_id: String },
+    /// 循环切换阅读底色（保留原色 / 羊皮纸 / 夜间）。
+    CyclePaperTheme { #[doc = "标签 ID。"] tab_id: String },
+    /// 设为适合宽度缩放比例（125%）并重绘。
+    FitWidth { #[doc = "标签 ID。"] tab_id: String },
+    /// 切换单页 / 双页并排阅读模式。
+    ToggleSpreadMode { #[doc = "标签 ID。"] tab_id: String },
+    /// 使用系统默认外部程序打开当前文档。
+    OpenExternalReader { #[doc = "标签 ID。"] tab_id: String },
+    /// 关闭扫描件自动 OCR 提示横幅。
+    DismissOcrBanner { #[doc = "标签 ID。"] tab_id: String },
+    /// 在 PDF 渲染画布上拖拽框选划词（万分比坐标）。
+    SelectRectOnPage { #[doc = "标签 ID。"] tab_id: String, #[doc = "归一化矩形。"] norm_rect_bp: [u16; 4] },
+    /// 框选 PDF 页面区域并调用多模态 VLM 识别公式与图表。
+    CropRecognizeFormula { #[doc = "标签 ID。"] tab_id: String, #[doc = "归一化矩形。"] norm_rect_bp: [u16; 4] },
     /// 切换划词自动翻译开关并同步到应用设置。
-    ToggleAutoTranslate {
-        /// 标签 ID。
-        tab_id: String,
-        /// 是否启用划词自动翻译。
-        enabled: bool,
-    },
-    /// 在当前页创建高亮/下划线/笔记批注并持久化到 SQLite（可选写回 PDF）。
+    ToggleAutoTranslate { #[doc = "标签 ID。"] tab_id: String, #[doc = "是否启用自动翻译。"] enabled: bool },
+    /// 在当前页创建批注并持久化到 SQLite（可选写回 PDF）。
     CreateAnnotation {
-        /// 标签 ID。
-        tab_id: String,
-        /// 批注类型（`highlight` / `underline` / `note`）。
-        kind: String,
-        /// 批注十六进制色值。
-        color_hex: u32,
-        /// 摘录正文。
-        text: String,
-        /// 评论备注。
-        comment: String,
-        /// 是否尝试写回本地 PDF。
-        write_back_pdf: bool,
+        #[doc = "标签 ID。"] tab_id: String,
+        #[doc = "批注类型。"] kind: String,
+        #[doc = "批注色值。"] color_hex: u32,
+        #[doc = "摘录正文。"] text: String,
+        #[doc = "评论备注。"] comment: String,
+        #[doc = "是否写回 PDF。"] write_back_pdf: bool,
     },
-    /// 将选中段落或批注一键摘录进当前文献笔记（追加或新建关联笔记）。
+    /// 将选中段落或批注一键摘录进当前文献笔记。
     ExcerptToNote {
-        /// 关联文献 ID。
-        paper_id: PaperId,
-        /// 摘录正文。
-        text: String,
-        /// 附加评论。
-        comment: String,
-        /// `true` 新建独立关联笔记，`false` 追加到主笔记。
-        create_new_note: bool,
+        #[doc = "文献 ID。"] paper_id: PaperId,
+        #[doc = "摘录正文。"] text: String,
+        #[doc = "附加评论。"] comment: String,
+        #[doc = "是否新建独立笔记。"] create_new_note: bool,
     },
+    /// 将当前文献全部批注汇总生成一篇结构化 Markdown 笔记。
+    AllAnnotationsToNote { #[doc = "标签 ID。"] tab_id: String },
+    /// 请求弹出阅读笔记导出 Word `.docx` 保存对话框。
+    RequestExportNoteDocx { #[doc = "标签 ID。"] tab_id: String },
+    /// 将当前文献阅读笔记与批注导出为指定路径的 `.docx` 文档。
+    ExportNoteDocxTo { #[doc = "标签 ID。"] tab_id: String, #[doc = "目标文件路径。"] path: String },
     /// 调用设置中心打通的翻译服务翻译选中文本。
     TranslateSelection {
-        /// 标签 ID。
-        tab_id: String,
-        /// 待翻译文本。
-        text: String,
-        /// 目标语言（如 `zh-CN` / `en`）。
-        target_lang: String,
-        /// 可选 API Key 覆盖（留空走设置中心凭据）。
-        api_key: String,
+        #[doc = "标签 ID。"] tab_id: String,
+        #[doc = "待翻译文本。"] text: String,
+        #[doc = "目标语言。"] target_lang: String,
+        #[doc = "可选 API Key。"] api_key: String,
     },
     /// 复制译文、公式或摘录文本到剪贴板。
     CopyText(String),
     /// 触发本页或全文 OCR 识别并回写 `FulltextStore`。
-    RunOcr {
-        /// 标签 ID。
-        tab_id: String,
-        /// `true` 识别全文，`false` 仅识别当前页。
-        full_document: bool,
-    },
+    RunOcr { #[doc = "标签 ID。"] tab_id: String, #[doc = "是否识别全文。"] full_document: bool },
     /// 取消当前正在运行的 OCR 任务。
-    CancelOcr {
-        /// 标签 ID。
-        tab_id: String,
-    },
+    CancelOcr { #[doc = "标签 ID。"] tab_id: String },
 }
