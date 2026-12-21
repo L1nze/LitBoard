@@ -141,7 +141,7 @@ pub(crate) fn render_table_card(
 /// 构建默认 8 列与动态扩展列配置（保持前 8 列排序下标不变）。
 fn build_table_columns(extra_cols: (bool, bool, bool, bool)) -> Vec<TableColumn<'static>> {
     let mut columns = vec![
-        TableColumn::new("PDF").w(66).align(Align::Center),
+        TableColumn::new("PDF").w(68).align(Align::Center),
         TableColumn::new("标题").w_fill().sortable().resizable(),
         TableColumn::new("状态").w(54).sortable(),
         TableColumn::new("作者").w(96).sortable().resizable(),
@@ -194,11 +194,15 @@ fn render_table_row(
     let (is_alt, in_trash, is_dark, mut checked) = flags;
     let stripe_w = row_resp.rect().w.max(960.0);
     row.cell(|ui| {
-        ui.row().w_fill().h(30).gap(1).center().children(|ui| {
+        ui.row().w_fill().h(30).gap(2).items_center().children(|ui| {
             if is_alt { ui.column().absolute().left(-12).top(0).w(stripe_w).h(30).bg(palette.row_alt); }
-            if ui.checkbox(&mut checked, "").changed() { actions.push(UiAction::Governance(GovAction::ToggleCheckPaper(p.id.clone()))); }
-            if !p.attachments.is_empty() && ui.button(if is_expanded { "⌄" } else { "›" }).ghost().small().tooltip("展开/收起附件列表").clicked() { *toggle_expand = Some(p.id.clone()); }
-            render_pdf_badge(ui, p, palette);
+            ui.row().w(20).h(30).center().children(|ui| {
+                if ui.checkbox(&mut checked, "").changed() { actions.push(UiAction::Governance(GovAction::ToggleCheckPaper(p.id.clone()))); }
+            });
+            ui.row().w(16).h(30).center().children(|ui| {
+                if !p.attachments.is_empty() && ui.button(if is_expanded { "⌄" } else { "›" }).ghost().small().tooltip("展开/收起附件列表").clicked() { *toggle_expand = Some(p.id.clone()); }
+            });
+            ui.row().w(18).h(30).center().children(|ui| { render_pdf_badge(ui, p, palette); });
         });
     });
     render_title_cell(row, p, palette, actions);

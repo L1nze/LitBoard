@@ -257,9 +257,10 @@ pub(crate) fn render_attachment_subrow(
     };
     let name = if att.file_name.trim().is_empty() { &att.path } else { &att.file_name };
     row.cell(|ui| {
-        ui.row().w_fill().h(30).gap(4).center().children(|ui| {
-            ui.text("↳").text_sm().muted();
-            ui.icon(icon).size(13).text_color(palette.accent_text);
+        ui.row().w_fill().h(30).gap(2).items_center().children(|ui| {
+            ui.row().w(20).h(30).children(|_| {});
+            ui.row().w(16).h(30).center().children(|ui| { ui.text("↳").text_sm().muted(); });
+            ui.row().w(18).h(30).center().children(|ui| { ui.icon(icon).size(13).text_color(palette.accent_text); });
         });
     });
     row.cell(|ui| {
