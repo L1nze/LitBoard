@@ -36,8 +36,17 @@ impl LitBoardApp {
 
     /// 以真实本地配置与 SQLite 目录创建应用实例。
     pub fn open_library(config_dir: &std::path::Path, library_dir: &std::path::Path) -> Result<Self, String> {
+        Self::open_library_with_bootstrap(config_dir, library_dir, None)
+    }
+
+    /// 以真实配置、库目录及可选引导目录创建应用实例。
+    pub fn open_library_with_bootstrap(
+        config_dir: &std::path::Path,
+        library_dir: &std::path::Path,
+        bootstrap_dir: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         let waker_slot: SharedWaker = Arc::new(Mutex::new(None));
-        let mut state = AppState::open_library(config_dir, library_dir)?;
+        let mut state = AppState::open_library_with_bootstrap(config_dir, library_dir, bootstrap_dir)?;
         state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         state.set_settings_waker(Arc::clone(&waker_slot));
         Ok(Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new() })
@@ -211,6 +220,7 @@ impl App for LitBoardApp {
         let bg_fx = self.state.poll_background_jobs();
         self.apply_effects(ui, bg_fx);
         self.state.maybe_trigger_auto_sync();
+        self.state.run_periodic_housekeeping();
         let prev_sort = self.state.view.table_sort;
         let actions = render_workspace(ui, &mut self.state.view);
         if self.state.view.table_sort != prev_sort {
@@ -223,6 +233,10 @@ impl App for LitBoardApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        if self.state.settings_rt.bg.in_flight > 0 && !self.state.housekeeping.force_quit_confirmed {
+            self.state.view.close_confirm_open = true;
+            return false;
+        }
         match self.state.lifecycle.on_close_requested() {
             CloseDecision::AllowClose => true,
             CloseDecision::ConfirmDiscard => {

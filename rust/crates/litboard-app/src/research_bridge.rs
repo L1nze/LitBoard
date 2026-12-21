@@ -12,16 +12,20 @@ use litboard_ui::{
     GraphColorMode, GraphEdgeView, GraphNodeView, compute_graph_layout,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// 单张多模态图片最大允许大小（8 MiB，对齐发布版限制）。
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// 初始化线程安全 `SharedResearchDb`（真实库落盘 `<library_dir>/research/`，合成模式从当前文献生成带引文边的调研种子）。
-pub fn init_research_db(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -> Option<Arc<SharedResearchDb>> {
-    let db = match library_dir {
-        Some(dir) => SharedResearchDb::open(&dir.join("research")).ok()?,
+/// 初始化线程安全调研库句柄（优先配置目录，合成模式用内存）。
+pub fn init_research_db(
+    config_dir: Option<&Path>,
+    library_dir: Option<&Path>,
+    ws: &WorkspaceSnapshot,
+) -> Option<Arc<SharedResearchDb>> {
+    let db = match resolve_research_dir(config_dir, library_dir) {
+        Some(dir) => SharedResearchDb::open(&dir).ok()?,
         None => {
             let mem = SharedResearchDb::open_in_memory().ok()?;
             seed_research_works_from_workspace(&mem, ws);
@@ -29,6 +33,26 @@ pub fn init_research_db(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -> O
         }
     };
     Some(Arc::new(db))
+}
+
+/// 解析调研库磁盘目录（优先配置目录，回退旧库目录）。
+fn resolve_research_dir(config_dir: Option<&Path>, library_dir: Option<&Path>) -> Option<PathBuf> {
+    match (config_dir, library_dir) {
+        (Some(cfg), Some(lib)) => {
+            let cfg_dir = cfg.join("research");
+            let lib_dir = lib.join("research");
+            if cfg_dir.join("research.db").is_file() {
+                Some(cfg_dir)
+            } else if lib_dir.join("research.db").is_file() {
+                Some(lib_dir)
+            } else {
+                Some(cfg_dir)
+            }
+        }
+        (Some(cfg), None) => Some(cfg.join("research")),
+        (None, Some(lib)) => Some(lib.join("research")),
+        (None, None) => None,
+    }
 }
 
 /// 将工作区前 24 篇活跃文献投影为含 3 个研究簇与跨簇桥接边的 `ResearchWork` 种子。

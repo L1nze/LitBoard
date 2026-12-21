@@ -2,7 +2,10 @@
 
 use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
+use crate::auto_housekeeping::HousekeepingState;
 use crate::cred_vault::ProtectedFileCredentialStore;
+use crate::data_bootstrap::ensure_pre_rust_backup;
+use crate::legacy_electron_cfg::migrate_electron_config_if_needed;
 use crate::live_dispatch::IntegrationRuntime;
 use crate::reader_services::{FallbackOcrEngine, TranslateClient, UreqTranslateClient};
 use crate::research_bridge::init_research_db;
@@ -56,7 +59,9 @@ pub struct AppState {
     #[doc = "合成模式重做栈。"] pub(crate) memory_redo: Vec<WorkspaceSnapshot>,
     #[doc = "全文检索引擎（线程安全共享）。"] pub(crate) fulltext: Option<Arc<SharedFulltextStore>>,
     #[doc = "调研库双库句柄（`research.db`，供 AI 调研发现与纯 Rust 引文图视图共享）。"] pub research_db: Option<Arc<SharedResearchDb>>,
+    #[doc = "本地配置目录（含 `settings.json` 与 `research/research.db`）。"] pub(crate) config_dir: Option<PathBuf>,
     #[doc = "本地文献库目录（供下载 OA PDF 附件落盘）。"] pub(crate) library_dir: Option<PathBuf>,
+    #[doc = "自动维护与退出守卫状态。"] pub(crate) housekeeping: HousekeepingState,
     #[doc = "AI 会话磁盘存储（`litboard-agent`）。"] pub(crate) agent_store: SessionStore,
     #[doc = "后台非阻塞流式 Agent 运行时桥接器。"] pub(crate) agent_bridge: AgentBridge,
     #[doc = "当前 AI 权限模式。"] pub(crate) permission_mode: PermissionMode,
@@ -79,46 +84,48 @@ pub struct AppState {
 impl AppState {
     /// 打开真实本地配置目录与 SQLite 文献库目录初始化应用状态。
     pub fn open_library(config_dir: &Path, library_dir: &Path) -> Result<Self, String> {
+        Self::open_library_with_bootstrap(config_dir, library_dir, None)
+    }
+
+    /// 打开真实目录并接入首次备份、Electron 迁移与自动维护。
+    pub fn open_library_with_bootstrap(config_dir: &Path, library_dir: &Path, bootstrap_dir: Option<&Path>) -> Result<Self, String> {
+        ensure_pre_rust_backup(library_dir)?;
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
-        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace())
-            .map(|s| Arc::new(SharedFulltextStore::new(s)));
-        let research_db = init_research_db(Some(library_dir), svc.workspace());
-        let agent_store = SessionStore::at_workspace_root(config_dir);
+        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace()).map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let research_db = init_research_db(Some(config_dir), Some(library_dir), svc.workspace());
         let credentials: Box<dyn CredentialStore> = Box::new(ProtectedFileCredentialStore::open(config_dir));
+        let _ = migrate_electron_config_if_needed(config_dir, library_dir, bootstrap_dir, credentials.as_ref());
         let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(config_dir.to_path_buf(), library_dir.to_path_buf());
-        let integrations = IntegrationRuntime::new(Some(config_dir), Some(library_dir));
         let mut state = Self::new_inner(
-            Some(svc), empty_workspace(), fulltext, research_db, Some(library_dir.to_path_buf()),
-            agent_store, credentials, view, rt, integrations,
+            Some(svc), empty_workspace(), fulltext, research_db, Some(config_dir.to_path_buf()),
+            Some(library_dir.to_path_buf()), SessionStore::at_workspace_root(config_dir), credentials, view, rt,
+            IntegrationRuntime::new(Some(config_dir), Some(library_dir)),
         );
+        state.housekeeping.bootstrap_dir = bootstrap_dir.map(Path::to_path_buf);
         state.ocr_engine = crate::ocr_ort_bridge::create_default_ocr_engine(config_dir);
         state.hydrate_settings_from_disk();
+        state.run_startup_housekeeping();
         state.refresh_agent_panel(None);
         state.rebuild_projection();
         Ok(state)
     }
 
-    /// 使用指定数量合成文献初始化应用状态（50k 大库基准跳过全文本建索引以保毫秒级启动）。
+    /// 使用指定数量合成文献初始化应用状态（50k 大库跳过全文本建索引）。
     pub fn with_synthetic_count(count: usize) -> Self {
         let credentials: Box<dyn CredentialStore> = Box::new(MemoryCredentialStore::new());
         let ws = build_synthetic_workspace(count);
-        let fulltext = (count <= 500)
-            .then(|| init_fulltext_store(None, &ws))
-            .flatten()
-            .map(|s| Arc::new(SharedFulltextStore::new(s)));
-        let research_db = (count <= 500).then(|| init_research_db(None, &ws)).flatten();
+        let fulltext = (count <= 500).then(|| init_fulltext_store(None, &ws)).flatten().map(|s| Arc::new(SharedFulltextStore::new(s)));
+        let research_db = (count <= 500).then(|| init_research_db(None, None, &ws)).flatten();
         let seq = SYNTH_AGENT_SEQ.fetch_add(1, Ordering::Relaxed);
         let demo_root = std::env::temp_dir().join(format!("litboard-agent-demo-{}-{seq}", std::process::id()));
-        let agent_store = SessionStore::at_workspace_root(&demo_root);
         let view = default_view_state(credentials.backend_name());
-        let rt = SettingsRuntime::new(demo_root.clone(), demo_root);
-        let integrations = IntegrationRuntime::new(None, None);
-        let mut state = Self::new_inner(None, ws, fulltext, research_db, None, agent_store, credentials, view, rt, integrations);
-        if count <= 500 {
-            state.hydrate_settings_from_disk();
-            state.refresh_agent_panel(None);
-        }
+        let rt = SettingsRuntime::new(demo_root.clone(), demo_root.clone());
+        let mut state = Self::new_inner(
+            None, ws, fulltext, research_db, None, None, SessionStore::at_workspace_root(&demo_root),
+            credentials, view, rt, IntegrationRuntime::new(None, None),
+        );
+        if count <= 500 { state.hydrate_settings_from_disk(); state.refresh_agent_panel(None); }
         state.rebuild_projection();
         state
     }
@@ -126,26 +133,18 @@ impl AppState {
     /// 组装内部字段的统一构造器。
     #[allow(clippy::too_many_arguments)]
     fn new_inner(
-        library: Option<WorkspaceService>,
-        memory_ws: WorkspaceSnapshot,
-        fulltext: Option<Arc<SharedFulltextStore>>,
-        research_db: Option<Arc<SharedResearchDb>>,
-        library_dir: Option<PathBuf>,
-        agent_store: SessionStore,
-        credentials: Box<dyn CredentialStore>,
-        view: UiViewState,
-        settings_rt: SettingsRuntime,
-        integrations: IntegrationRuntime,
+        library: Option<WorkspaceService>, memory_ws: WorkspaceSnapshot, fulltext: Option<Arc<SharedFulltextStore>>,
+        research_db: Option<Arc<SharedResearchDb>>, config_dir: Option<PathBuf>, library_dir: Option<PathBuf>,
+        agent_store: SessionStore, credentials: Box<dyn CredentialStore>, view: UiViewState,
+        settings_rt: SettingsRuntime, integrations: IntegrationRuntime,
     ) -> Self {
         Self {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
-            fulltext, research_db, library_dir, agent_store, agent_bridge: AgentBridge::default(),
-            permission_mode: PermissionMode::Auto,
+            fulltext, research_db, config_dir, library_dir, housekeeping: HousekeepingState::default(),
+            agent_store, agent_bridge: AgentBridge::default(), permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
             translate_client: Arc::new(UreqTranslateClient::default()),
-            ocr_engine: Arc::new(FallbackOcrEngine),
-            ocr_cancel_token: None,
-            integrations,
+            ocr_engine: Arc::new(FallbackOcrEngine), ocr_cancel_token: None, integrations,
             view, settings: AppSettings::default(), settings_rt,
             lifecycle: WindowLifecycleState::default(), credentials,
             update_status: UpdateStatus::Idle, next_request_seq: 1, command_log: Vec::new(),
@@ -214,13 +213,14 @@ impl AppState {
             UiAction::SetLanguage(lang) => { self.view.language = lang; fx.language = Some(lang); }
             UiAction::OpenSettings => { self.view.settings_open = true; }
             UiAction::CloseSettings => self.view.settings_open = false,
-            UiAction::Settings(act) => self.dispatch_settings_action(act, &mut fx),
+            UiAction::Settings(act) => self.dispatch_settings_with_hooks(act, &mut fx),
             UiAction::ToggleLeftSidebar => self.view.left_sidebar_collapsed = !self.view.left_sidebar_collapsed,
             UiAction::ToggleRightSidebar => self.view.right_sidebar_collapsed = !self.view.right_sidebar_collapsed,
             UiAction::SetRightPanel(tab) => { self.view.right_panel = tab; self.view.right_sidebar_collapsed = false; }
             UiAction::Integration(act) => self.dispatch_integration(act, &mut fx),
             other => self.dispatch_extended(other, &mut fx),
         }
+        self.sync_auto_bib_if_needed();
         fx
     }
 
@@ -269,7 +269,7 @@ impl AppState {
             UiAction::Agent(cmd) => self.dispatch_agent_action(cmd, fx),
             UiAction::Governance(act) => self.dispatch_governance(act, fx),
             UiAction::Reader(act) => self.dispatch_reader(act, fx),
-            UiAction::ConfirmQuit => { self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
+            UiAction::ConfirmQuit => { self.housekeeping.force_quit_confirmed = true; self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
             _ => {}
         }

@@ -1,8 +1,9 @@
-//! LitBoard 原生桌面应用可执行入口（支持 `--smoke`、`--screenshot <dir>` 与 `--library-dir <dir>`）。
+//! LitBoard 原生桌面入口（支持 `--demo`、`--smoke`、`--screenshot`、`--config-dir`、`--library-dir`）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+use litboard_app::data_bootstrap::{default_user_data_dir, resolve_startup_data_paths};
 use litboard_app::{LitBoardApp, export_visual_screenshots, run_headless_smoke};
 use litboard_platform::{AcquireOutcome, WindowConfig, acquire_or_forward, parse_litboard_url};
 use litboard_ui::install_translations;
@@ -37,10 +38,7 @@ fn run_desktop(args: &[String]) -> Result<(), String> {
         AcquireOutcome::ForwardedToPrimary => return Ok(()),
     };
     install_translations();
-    let base_app = match parse_flag_value(args, "--library-dir") {
-        Some(dir) => LitBoardApp::open_library(Path::new(&dir), Path::new(&dir))?,
-        None => LitBoardApp::with_synthetic_count(36),
-    };
+    let base_app = open_desktop_app(args)?;
     let mut app = base_app.with_second_instance_bridge(rx, waker_slot);
     for target in args.iter().filter_map(|a| parse_litboard_url(a)) {
         app.state.apply_deep_link(&target);
@@ -49,44 +47,53 @@ fn run_desktop(args: &[String]) -> Result<(), String> {
     cpui::run(options, app).map_err(|e| format!("{e:?}"))
 }
 
+/// 按命令行参数打开演示工作区、指定目录或默认 Electron 数据目录。
+fn open_desktop_app(args: &[String]) -> Result<LitBoardApp, String> {
+    if args.iter().any(|a| a == "--demo") {
+        return Ok(LitBoardApp::with_synthetic_count(36));
+    }
+    let cfg_arg = parse_flag_value(args, "--config-dir");
+    let lib_arg = parse_flag_value(args, "--library-dir");
+    match (cfg_arg, lib_arg) {
+        (Some(cfg), Some(lib)) => LitBoardApp::open_library(Path::new(&cfg), Path::new(&lib)),
+        (None, Some(lib)) => LitBoardApp::open_library(Path::new(&lib), Path::new(&lib)),
+        (Some(cfg), None) => LitBoardApp::open_library(Path::new(&cfg), Path::new(&cfg)),
+        (None, None) => {
+            let default_dir = default_user_data_dir();
+            let paths = resolve_startup_data_paths(&default_dir);
+            let _ = std::fs::create_dir_all(&paths.config_dir);
+            let _ = std::fs::create_dir_all(&paths.library_dir);
+            LitBoardApp::open_library_with_bootstrap(
+                &paths.config_dir,
+                &paths.library_dir,
+                Some(&paths.bootstrap_dir),
+            )
+        }
+    }
+}
+
 /// 读取命令行 `--flag <value>` 对应参数值。
 fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// 程序主入口：分发 `--screenshot`、`--smoke` 与桌面 GUI 启动。
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if let Some(dir) = parse_flag_value(&args, "--screenshot") {
         return match export_visual_screenshots(Path::new(&dir)) {
-            Ok(paths) => {
-                for p in paths {
-                    println!("{}", p.display());
-                }
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("screenshot failed: {err}");
-                ExitCode::FAILURE
-            }
+            Ok(paths) => { paths.iter().for_each(|p| println!("{}", p.display())); ExitCode::SUCCESS }
+            Err(err) => { eprintln!("screenshot failed: {err}"); ExitCode::FAILURE }
         };
     }
     if args.iter().any(|a| a == "--smoke") {
         return match run_headless_smoke() {
-            Ok(report) => {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("smoke failed: {err}");
-                ExitCode::FAILURE
-            }
+            Ok(rep) => { println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()); ExitCode::SUCCESS }
+            Err(err) => { eprintln!("smoke failed: {err}"); ExitCode::FAILURE }
         };
     }
     match run_desktop(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("litboard-app error: {err}");
-            ExitCode::FAILURE
-        }
+        Err(err) => { eprintln!("litboard-app error: {err}"); ExitCode::FAILURE }
     }
 }
