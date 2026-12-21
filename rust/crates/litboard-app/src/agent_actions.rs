@@ -258,22 +258,6 @@ impl AppState {
         }
     }
 
-    /// 生成中向 Steering 队列追加补充要求（不打断当前流；若已空闲则直接发送）。
-    fn enqueue_agent_steering(&mut self, text: String, fx: &mut DispatchEffects) {
-        let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() { return; }
-        if !self.agent_bridge.is_running() {
-            self.start_agent_turn(&trimmed, fx);
-            return;
-        }
-        if self.view.agent.pending_steering.len() >= 8 {
-            fx.toast = Some("排队补充要求已达上限（8 条）".into());
-            return;
-        }
-        self.view.agent.pending_steering.push(trimmed);
-        fx.toast = Some(format!("已加入排队（共 {} 条，当前轮结束后自动接续）", self.view.agent.pending_steering.len()));
-    }
-
     /// 从当前会话指定消息下标分叉创建独立子会话并切换过去。
     fn fork_agent_session_at(&mut self, msg_idx: usize, fx: &mut DispatchEffects) {
         let Some(sid) = self.view.agent.active_session_id.clone() else { return };

@@ -3,20 +3,21 @@
 pub use crate::live_word_transport::{MockWordTransport, PowerShellWordTransport};
 use crate::cred_vault::atomic_write_bytes;
 use crate::live_word_transport::{fetch_csl_http, friendly_word_error, sanitize_csl_style_id};
+#[path = "word_refresh.rs"]
+mod word_refresh;
+use word_refresh::{collect_cited_papers, convert_fields_from_zotero};
 use litboard_citation::{
     CslStyle, format_csl_bibliography_rtf, format_csl_citation, format_csl_citation_rtf,
     parse_csl_xml, preset_csl_style,
 };
 use litboard_integrations::{
     CitationFieldPayload, CitationItemPayload, DocumentFieldSnapshot, WordBridgeTransport,
-    WordCommand, WordWireResponse, convert_zotero_field_code, format_citation_field_code,
-    parse_citation_field_code,
+    WordCommand, WordWireResponse, parse_citation_field_code,
 };
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_net::{UrlPolicy, validate_url};
 use litboard_ui::{WordDocView, WordStyleOption, WordViewState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -202,7 +203,10 @@ impl LiveWordService {
     pub fn unlink_copy(&mut self) -> Result<String, String> {
         let doc_id = self.ensure_writable_doc()?;
         let resp = self.invoke_raw(&doc_id, WordCommand::Unlink { document_id: doc_id.clone() })?;
-        let msg = format!("已解除引文关联并保存副本：{}", if resp.result.is_empty() { "已完成解除关联" } else { &resp.result });
+        if resp.result.trim().is_empty() || resp.result.eq_ignore_ascii_case(&doc_id) {
+            return self.fail("Word 未确认副本保存路径，请检查源文档及目录权限。");
+        }
+        let msg = format!("已解除引文关联并保存副本：{}", resp.result);
         self.set_ok(msg.clone());
         Ok(msg)
     }
@@ -268,13 +272,15 @@ impl LiveWordService {
     fn fail<T>(&mut self, msg: &str) -> Result<T, String> { Err(self.record_err(msg.to_owned())) }
 }
 
-/// 将文档引文域按 CSL 规则批量渲染为 RTF 引文结果、参考文献与回写域指令。
+/// 渲染引文并保留跳过域的位置。
 fn build_rtf_refresh_payload(
     fields: &[DocumentFieldSnapshot], ws: &WorkspaceSnapshot, csl: &CslStyle,
 ) -> (Vec<String>, Vec<String>, Vec<String>, usize, usize) {
     let (mut order, mut results, mut codes, mut ok_n, mut fail_n) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
     for f in fields {
-        let Ok(payload) = parse_citation_field_code(&f.code) else { fail_n += 1; continue; };
+        let Ok(payload) = parse_citation_field_code(&f.code) else {
+            results.push(String::new()); codes.push(String::new()); fail_n += 1; continue;
+        };
         let (mut papers, mut nums) = (Vec::new(), Vec::new());
         for item in &payload.items {
             if let Some(p) = ws.papers.iter().find(|p| p.id.as_str() == item.paper_id) {
@@ -282,36 +288,11 @@ fn build_rtf_refresh_payload(
                 papers.push(p); nums.push(pos + 1);
             }
         }
-        results.push(format_csl_citation_rtf(csl, &papers, &nums));
+        if papers.is_empty() { results.push(f.current_text.clone()); }
+        else { results.push(format_csl_citation_rtf(csl, &papers, &nums)); }
         codes.push(serde_json::to_string(&payload).unwrap_or_default());
         ok_n += 1;
     }
     let bib_papers: Vec<&PaperSnapshot> = order.iter().filter_map(|id| ws.papers.iter().find(|p| p.id.as_str() == id)).collect();
     (results, format_csl_bibliography_rtf(csl, &bib_papers), codes, ok_n, fail_n)
-}
-
-/// 按首次出现顺序从引文域提取文献引用切片。
-fn collect_cited_papers<'a>(fields: &[DocumentFieldSnapshot], ws: &'a WorkspaceSnapshot) -> Vec<&'a PaperSnapshot> {
-    let mut out = Vec::new();
-    for f in fields {
-        if let Ok(payload) = parse_citation_field_code(&f.code) {
-            for item in payload.items {
-                if let Some(p) = ws.papers.iter().find(|p| p.id.as_str() == item.paper_id) && !out.iter().any(|x: &&PaperSnapshot| x.id == p.id) { out.push(p); }
-            }
-        }
-    }
-    out
-}
-
-/// 批量转换文档快照中的 Zotero 引文域为 LitBoard 域。
-fn convert_fields_from_zotero(fields: Vec<DocumentFieldSnapshot>, ws: &WorkspaceSnapshot) -> (usize, Vec<DocumentFieldSnapshot>) {
-    let zmap: BTreeMap<&str, String> = ws.papers.iter().filter(|p| p.deleted_at.is_none() && !p.zotero_key.is_empty())
-        .map(|p| (p.zotero_key.as_str(), p.id.as_str().to_owned())).collect();
-    let mut converted = 0usize;
-    let out = fields.into_iter().map(|f| {
-        if let Ok(payload) = convert_zotero_field_code(&f.code, |k| zmap.get(k).cloned()) && let Ok(code) = format_citation_field_code(&payload) {
-            converted += 1; DocumentFieldSnapshot { code, current_text: f.current_text }
-        } else { f }
-    }).collect();
-    (converted, out)
 }

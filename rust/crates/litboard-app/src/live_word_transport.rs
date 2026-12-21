@@ -1,5 +1,7 @@
 //! Word 写作底层传输后端：经 UTF-8 JSON 临时文件传参的 Windows PowerShell COM 桥接与内存 Mock 实现。
 
+#[path = "word_copy.rs"]
+mod word_copy;
 use crate::live_word::WordDocInfo;
 use litboard_integrations::{IntegrationError, WordBridgeTransport, WordCommand, WordWireResponse};
 use serde::Serialize;
@@ -22,6 +24,7 @@ pub struct PsWordPayload {
     #[doc = "目标文档完整路径或名称。"] pub document_id: String,
     #[doc = "引文域 JSON 载荷文本。"] pub payload_json: String,
     #[doc = "渲染引文文本。"] pub rendered_text: String,
+    #[doc = "逐域回写的引文载荷。"] pub codes: Vec<String>,
     #[doc = "批量刷新结果列表。"] pub results: Vec<String>,
     #[doc = "参考文献条目列表。"] pub entries: Vec<String>,
 }
@@ -36,14 +39,14 @@ pub fn encode_word_payload_json(
         .map_err(|e| IntegrationError::WordBridge(format!("编码 Word 参数 JSON 失败：{e}")))
 }
 
-/// 将 `WordCommand` 映射为结构化 `PsWordPayload`。
+/// 构造结构化 Word 命令载荷。
 fn build_word_payload(document_id: &str, command: &WordCommand) -> PsWordPayload {
     let mut p = PsWordPayload {
         op: String::new(),
         document_id: document_id.to_owned(),
         payload_json: String::new(),
         rendered_text: String::new(),
-        results: Vec::new(),
+        results: Vec::new(), codes: Vec::new(),
         entries: Vec::new(),
     };
     match command {
@@ -53,7 +56,8 @@ fn build_word_payload(document_id: &str, command: &WordCommand) -> PsWordPayload
         WordCommand::Insert { payload_json, rendered_text } => {
             p.op = "insert".into(); p.payload_json = payload_json.clone(); p.rendered_text = rendered_text.clone();
         }
-        WordCommand::Apply { document_id, results, bibliography, .. } => {
+        WordCommand::Apply { document_id, results, bibliography, codes, .. } => {
+            p.codes = codes.clone();
             p.op = "apply".into(); p.document_id = document_id.clone();
             p.results = results.clone(); p.entries = bibliography.clone();
         }
@@ -113,6 +117,7 @@ function Set-RangeRtfOrText($rng, [string]$val) {
     finally { if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
   } else { $rng.Text = $val }
 }
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $p = Get-Content -LiteralPath $env:LITBOARD_WORD_JSON -Raw -Encoding UTF8 | ConvertFrom-Json
 try { $w = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') } catch { Write-Error 'WORD_NOT_RUNNING'; exit 1 }
 if ($p.op -eq 'ping') { Write-Output 'PONG'; exit 0 }
@@ -134,27 +139,38 @@ if ($p.op -eq 'insert') {
   $f = $w.Selection.Fields.Add($w.Selection.Range, -1, $code, $false)
   Set-RangeRtfOrText $f.Result ([string]$p.renderedText); $u.EndCustomRecord(); Write-Output 'OK'
 } elseif ($p.op -eq 'apply') {
-  $u.StartCustomRecord('LitBoard Refresh'); $i = 0; $rs = @($p.results)
-  foreach ($f in $d.Fields) { if ($f.Code.Text -match 'LitBoard\.Citation\.1|ZOTERO_ITEM' -and $i -lt $rs.Count) { Set-RangeRtfOrText $f.Result ([string]$rs[$i]); $i++ } }
-  $u.EndCustomRecord(); Write-Output 'APPLIED'
+  $rs = @($p.results); $cs = @($p.codes)
+  $fields = @($d.Fields | Where-Object { $_.Code.Text -match 'LitBoard\.Citation\.1|ZOTERO_ITEM' })
+  if ($rs.Count -ne $fields.Count -or $cs.Count -ne $fields.Count) { throw 'FIELDS_CHANGED' }
+  $u.StartCustomRecord('LitBoard Refresh')
+  try {
+    for ($i = 0; $i -lt $fields.Count; $i++) {
+      $f = $fields[$i]
+      if ($cs[$i]) { $f.Code.Text = ' ADDIN LitBoard.Citation.1 "' + $cs[$i] + '" ' }
+      if ($rs[$i]) { Set-RangeRtfOrText $f.Result ([string]$rs[$i]) }
+    }
+  } finally { $u.EndCustomRecord() }
+  Write-Output 'APPLIED'
 } elseif ($p.op -eq 'bib') {
   $u.StartCustomRecord('LitBoard Bib'); $r = $d.Content; $r.Collapse(0)
   $es = @($p.entries); $isRtf = ($es.Count -gt 0 -and ($es[0] -match '\\i |\\super |\\uc0\\u|\\tab '))
   if ($isRtf) { Set-RangeRtfOrText $r ('{\rtf1\ansi\deff0 ' + ($es -join '\par ') + '}') } else { $r.InsertAfter("`r`n" + ($es -join "`r`n")) }
   $u.EndCustomRecord(); Write-Output 'BIB_OK'
 } elseif ($p.op -eq 'unlink') {
-  $u.StartCustomRecord('LitBoard Unlink')
-  foreach ($f in @($d.Fields)) { if ($f.Code.Text -match 'LitBoard\.') { $f.Unlink() } }
-  $u.EndCustomRecord(); Write-Output ($d.Name + '_unlinked.docx')
+  Unlink-CitationCopy $w $d
 }"#;
 
-/// 写入 UTF-8 JSON 临时文件并调用静态 PowerShell COM 脚本执行 Word 命令。
+/// 以静态脚本及独立参数文件调用 Word。
 #[cfg(target_os = "windows")]
 fn run_powershell_word_command(document_id: &str, command: &WordCommand) -> Result<WordWireResponse, IntegrationError> {
     let json = encode_word_payload_json(document_id, command)?;
     let guard = TempJsonGuard::create(&json)?;
+    use base64::Engine;
+    let script = format!("{}{}", word_copy::COPY_SCRIPT, PS_WORD_BRIDGE_SCRIPT);
+    let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", PS_WORD_BRIDGE_SCRIPT])
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .env("LITBOARD_WORD_JSON", &guard.0)
         .output()
         .map_err(|e| IntegrationError::WordBridge(format!("无法启动 PowerShell COM 桥：{e}")))?;
@@ -190,7 +206,7 @@ impl MockWordTransport {
         let entry = self.fields_by_doc.entry(doc_id).or_default();
         for (i, text) in results.into_iter().enumerate() {
             if let Some(slot) = entry.get_mut(i) {
-                slot.1 = text;
+                if !text.is_empty() { slot.1 = text; }
                 if let Some(c) = codes.get(i).filter(|s| !s.is_empty()) {
                     slot.0 = format!(" ADDIN LitBoard.Citation.1 \"{c}\"");
                 }
@@ -202,6 +218,7 @@ impl MockWordTransport {
 }
 
 impl WordBridgeTransport for MockWordTransport {
+    /// 执行模拟 Word 指令。
     fn invoke(&mut self, document_id: &str, command: WordCommand) -> Result<WordWireResponse, IntegrationError> {
         match command {
             WordCommand::Ping => Ok(wire_ok("PONG".into(), false)),
@@ -223,11 +240,7 @@ impl WordBridgeTransport for MockWordTransport {
                 self.last_bibliography = entries;
                 Ok(wire_ok("BIB_UPDATED".into(), false))
             }
-            WordCommand::Unlink { document_id } => {
-                self.fields_by_doc.entry(document_id.clone()).or_default().clear();
-                self.unlinked_docs.push(document_id.clone());
-                Ok(wire_ok(format!("{document_id}_unlinked.docx"), false))
-            }
+            WordCommand::Unlink { document_id } => Ok(self.unlink_copy(&document_id)),
         }
     }
 }
@@ -258,7 +271,9 @@ pub(crate) fn fetch_csl_http(url: &str) -> Result<String, String> {
 
 /// 将底层 COM/协议错误码转换为易懂中文引导提示。
 pub(crate) fn friendly_word_error(raw: &str) -> String {
-    if raw.contains("WORD_NOT_RUNNING") { "未检测到运行中的 Microsoft Word（请先打开 Word 桌面版文档后再试）。".into() }
+    if raw.contains("SAVE_SOURCE_FIRST") { "请先在 Word 中保存当前文档，再生成解除关联副本。".into() }
+    else if raw.contains("COPY_EXISTS") { "副本已存在，请移走已有副本后重试。".into() }
+    else if raw.contains("WORD_NOT_RUNNING") { "未检测到运行中的 Microsoft Word（请先打开 Word 桌面版文档后再试）。".into() }
     else if raw.contains("DOC_READONLY") { "文档处于只读或受保护视图，无法修改；请先点击「启用编辑」或另存为副本。".into() }
     else if raw.contains("DOC_NOT_FOUND") { "目标文档已关闭或未找到，请点击「检测 Word」刷新列表。".into() }
     else { raw.to_owned() }

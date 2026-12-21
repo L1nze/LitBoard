@@ -1,5 +1,9 @@
 //! 后台非阻塞流式 Agent 桥接：独立线程运行多协议 SSE、完整调研工具链与 `SharedWaker` 驱动重绘。
 
+#[path = "agent_checkpoint.rs"]
+mod agent_checkpoint;
+pub use agent_checkpoint::session_store_for;
+use agent_checkpoint::{TurnEvents, WorkerEvent};
 use crate::agent_commands::{
     AgentProviderState, compose_user_body, wait_approval_signal, wake_cpui,
 };
@@ -27,7 +31,9 @@ use std::thread;
 struct ActiveAgentRun {
     session_id: String,
     cancel: CancelToken,
-    events_rx: Receiver<AgentRunEvent>,
+    events_rx: Receiver<WorkerEvent>,
+    turn_id: String,
+    history_len: usize,
     approval_tx: Sender<bool>,
     outcome_rx: Receiver<Result<AgentTurnOutcome, String>>,
 }
@@ -84,47 +90,53 @@ impl AppState {
         self.sync_advanced_notes();
     }
 
-    /// 持久化用户消息与多模态附件，并启动真实非阻塞后台流式对话（生成中自动入排队，未配密钥给指引）。
-    pub(crate) fn start_agent_turn(&mut self, prompt: &str, fx: &mut DispatchEffects) {
-        if self.agent_bridge.active_run.is_some() {
-            let trimmed = prompt.trim().to_owned();
-            if !trimmed.is_empty() && self.view.agent.pending_steering.len() < 8 {
-                self.view.agent.pending_steering.push(trimmed);
-                fx.toast = Some("已加入排队（当前生成结束后自动接续）".into());
-            }
+    /// 统一检查显式排队及生成中发送的权限。
+    pub(crate) fn enqueue_agent_steering(&mut self, text: String, fx: &mut DispatchEffects) {
+        if !self.settings.allow_steering || !self.view.settings.allow_steering {
+            self.view.agent.pending_steering.clear();
+            fx.toast = Some("已关闭生成中排队，请在设置中启用".into());
             return;
         }
-        let Some(sid) = self.view.agent.active_session_id.clone() else { return };
-        let (saved_notes, media) = self.persist_pending_attachments(&sid);
-        let Ok(mut doc) = self.agent_store.read(&sid) else { return };
-        let user_text = compose_user_body(prompt, &saved_notes);
-        doc.messages.push(ChatMessage { role: "user".into(), content: user_text.clone(), ..Default::default() });
-        if !self.agent_bridge.provider.is_ready() {
-            let msg = format!(
-                "尚未配置 **{}**（`{}`）的 API Key。请点击上方「打开设置」或左下角服务商菜单填入密钥，或切换至本机 Ollama 后再发送。",
-                self.agent_bridge.provider.display_provider(), self.agent_bridge.provider.model
-            );
-            doc.messages.push(ChatMessage { role: "error".into(), content: msg, ..Default::default() });
-            let _ = self.agent_store.commit(&sid, doc);
-            self.refresh_agent_panel(Some(&sid));
-            fx.toast = Some("未配置 API Key，请先配置服务商".into());
+        let trimmed = text.trim();
+        if trimmed.is_empty() { return; }
+        if !self.agent_bridge.is_running() { self.start_agent_turn(trimmed, fx); return; }
+        if self.view.agent.pending_steering.len() >= 8 {
+            fx.toast = Some("排队补充要求已达上限（8 条）".into());
             return;
         }
-        let mut history = doc.messages.clone();
-        if !media.is_empty() && let Some(last) = history.last_mut() { last.media = media; }
-        self.enrich_history_with_context(&mut history);
-        let _ = self.agent_store.commit(&sid, doc);
-        self.refresh_agent_panel(Some(&sid));
-        self.spawn_agent_worker(&sid, history);
+        self.view.agent.pending_steering.push(trimmed.into());
+        fx.toast = Some(format!("已加入排队（共 {} 条，当前轮结束后自动接续）", self.view.agent.pending_steering.len()));
     }
 
-    /// 在独立后台线程启动真实 `LiveHttpClient` + `AgentRuntime` 与全套调研工具，主线程 0 阻塞。
-    fn spawn_agent_worker(&mut self, sid: &str, history: Vec<ChatMessage>) {
+    /// 用户输入落盘后才开始请求。
+    pub(crate) fn start_agent_turn(&mut self, prompt: &str, fx: &mut DispatchEffects) {
+        if self.agent_bridge.is_running() {
+            self.enqueue_agent_steering(prompt.to_owned(), fx);
+            return;
+        }
+        let Some(sid) = self.view.agent.active_session_id.clone() else {
+            fx.toast = Some(self.session_failure("请检查会话目录权限".into())); return;
+        };
+        match self.begin_turn(&sid, prompt) {
+            Ok(turn) => {
+                self.refresh_agent_panel(Some(&sid));
+                if let Some((cfg, history)) = turn { self.spawn_agent_worker(cfg, history); }
+                else { fx.toast = Some("未配置 API Key，请先配置服务商".into()); }
+            }
+            Err(e) => {
+                self.view.agent.draft_input = prompt.into();
+                fx.toast = Some(self.session_failure(e));
+            }
+        }
+    }
+
+    /// 启动后台对话与工具执行线程。
+    fn spawn_agent_worker(&mut self, cfg: AgentRuntimeConfig, history: Vec<ChatMessage>) {
         let cancel = CancelToken::new();
         let (ev_tx, ev_rx) = mpsc::channel();
         let (app_tx, app_rx) = mpsc::channel::<bool>();
         let (out_tx, out_rx) = mpsc::channel();
-        let cfg = self.build_runtime_config(sid);
+        let (session_id, turn_id, history_len) = (cfg.session_id.clone(), cfg.turn_id.clone(), history.len());
         let ws = Arc::new(self.workspace_ref().clone());
         self.ensure_fulltext_loaded();
         let (ft, rdb, store) = (self.fulltext.clone(), self.research_db.clone(), self.agent_store.clone());
@@ -135,7 +147,7 @@ impl AppState {
             wake_cpui(&waker);
         });
         self.agent_bridge.active_run = Some(ActiveAgentRun {
-            session_id: sid.to_owned(), cancel, events_rx: ev_rx, approval_tx: app_tx, outcome_rx: out_rx,
+            session_id, turn_id, history_len, cancel, events_rx: ev_rx, approval_tx: app_tx, outcome_rx: out_rx,
         });
         self.reset_streaming_view();
     }
@@ -150,26 +162,24 @@ impl AppState {
         self.view.agent.status_text = "连接模型中…".into();
     }
 
-    /// 非阻塞轮询后台流式事件通道，逐帧更新流式文本、工具卡片、计划进度条、引文图与完成落盘。
+    /// 先取得终态再排空队列，避免丢失末尾事件。
     pub fn poll_agent_events(&mut self) -> Option<String> {
+        let outcome = self.agent_bridge.active_run.as_ref().and_then(|r| r.outcome_rx.try_recv().ok());
         let mut drained = Vec::new();
         if let Some(run) = &self.agent_bridge.active_run {
             while let Ok(ev) = run.events_rx.try_recv() { drained.push(ev); }
         }
-        let (mut toast, mut terminal) = (None, false);
-        for ev in drained {
-            if let Some(t) = self.apply_single_run_event(ev, &mut terminal) { toast = Some(t); }
+        let mut toast = None;
+        for (ev, ack) in drained {
+            if let Some(t) = self.apply_single_run_event(ev) { toast = Some(t); }
+            if let Some(tx) = ack { let _ = tx.send(()); }
         }
-        if let Some(out) = self.agent_bridge.active_run.as_ref().and_then(|r| r.outcome_rx.try_recv().ok()) {
-            self.finalize_active_run(out, &mut toast);
-        } else if terminal {
-            self.view.agent.is_streaming = false;
-        }
+        if let Some(out) = outcome { self.finalize_active_run(out, &mut toast); }
         toast
     }
 
-    /// 将单条 `AgentRunEvent` 投影到 UI 视图，并在收到放行领域命令或引文图时立即同步。
-    fn apply_single_run_event(&mut self, ev: AgentRunEvent, terminal: &mut bool) -> Option<String> {
+    /// 投影流式事件并同步领域命令。
+    fn apply_single_run_event(&mut self, ev: AgentRunEvent) -> Option<String> {
         match ev {
             AgentRunEvent::TextDelta(t) => { self.view.agent.streaming_text.push_str(&t); self.view.agent.status_text = "流式生成中…".into(); }
             AgentRunEvent::ReasoningDelta(r) => { self.view.agent.streaming_reasoning.push_str(&r); self.view.agent.status_text = "推理思考中…".into(); }
@@ -184,9 +194,8 @@ impl AppState {
             }
             AgentRunEvent::DomainCommandEmitted { command, .. } => return self.apply_agent_domain_command(command),
             AgentRunEvent::UsageUpdate { prompt_tokens, completion_tokens, total_tokens } => {
-                self.view.agent.prompt_tokens = prompt_tokens;
-                self.view.agent.completion_tokens = completion_tokens;
-                self.view.agent.total_tokens = total_tokens;
+                let panel = &mut self.view.agent;
+                (panel.prompt_tokens, panel.completion_tokens, panel.total_tokens) = (prompt_tokens, completion_tokens, total_tokens);
             }
             AgentRunEvent::PlanUpdated(plan) => self.view.agent.plan = Some(project_plan_to_view(&plan)),
             AgentRunEvent::CitationGraphBuilt(graph) => {
@@ -195,8 +204,8 @@ impl AppState {
                     self.view.graph_view = project_citation_graph(&graph, db, "AI 调研引文网络");
                 }
             }
-            AgentRunEvent::Finished | AgentRunEvent::Cancelled => *terminal = true,
-            AgentRunEvent::Failed(err) => { *terminal = true; self.view.agent.status_text = format!("失败：{err}"); }
+            AgentRunEvent::Finished | AgentRunEvent::Cancelled => {}
+            AgentRunEvent::Failed(err) => self.view.agent.status_text = format!("失败：{err}"),
         }
         None
     }
@@ -205,38 +214,6 @@ impl AppState {
     fn mark_tool_finished(&mut self, id: &str, summary: String) {
         if let Some(t) = self.view.agent.streaming_tools.iter_mut().find(|t| t.id == id) { (t.summary, t.finished) = (summary, true); }
         if self.view.agent.pending_approval.as_ref().is_some_and(|a| a.id == id) { self.view.agent.pending_approval = None; }
-    }
-
-    /// 回收已结束的后台线程并将最终消息序列持久化至 `SessionStore`；正常结束时自动接续排队要求。
-    fn finalize_active_run(&mut self, outcome: Result<AgentTurnOutcome, String>, toast: &mut Option<String>) {
-        let Some(run) = self.agent_bridge.active_run.take() else { return };
-        let sid = run.session_id;
-        let mut can_drain_steering = false;
-        if let Ok(mut doc) = self.agent_store.read(&sid) {
-            match outcome {
-                Ok(out) => {
-                    can_drain_steering = !out.aborted && out.error_text.is_none();
-                    doc.messages.extend(out.generated_messages);
-                    if let Some(err) = out.error_text {
-                        doc.messages.push(ChatMessage { role: "error".into(), content: err, ..Default::default() });
-                    }
-                    let _ = self.agent_store.commit(&sid, doc);
-                    if out.aborted { *toast = Some("已停止生成（保留已输出内容）".into()); }
-                }
-                Err(err) => {
-                    doc.messages.push(ChatMessage { role: "error".into(), content: format!("请求失败：{err}"), ..Default::default() });
-                    let _ = self.agent_store.commit(&sid, doc);
-                    *toast = Some(format!("AI 请求失败：{err}"));
-                }
-            }
-        }
-        self.refresh_agent_panel(Some(&sid));
-        if can_drain_steering && !self.view.agent.pending_steering.is_empty() {
-            let next_prompt = self.view.agent.pending_steering.remove(0);
-            let mut fx = DispatchEffects::default();
-            self.start_agent_turn(&next_prompt, &mut fx);
-            if toast.is_none() { *toast = fx.toast; }
-        }
     }
 
     /// 落盘待发送多模态附件并编码图片为 Base64 `MessageMedia`。
@@ -249,7 +226,7 @@ impl AppState {
         (notes, media)
     }
 
-    /// 组装本轮多步 `AgentRuntimeConfig`（携带当前未静音的实时阅读上下文前言）。
+    /// 组装本轮运行配置和阅读上下文。
     fn build_runtime_config(&mut self, sid: &str) -> AgentRuntimeConfig {
         let focus = self.build_agent_context_preamble();
         AgentRuntimeConfig {
@@ -258,7 +235,7 @@ impl AppState {
                 base_url: self.agent_bridge.provider.base_url.clone(),
                 api_key: self.agent_bridge.provider.api_key.clone(),
                 explicit_dialect: self.agent_bridge.provider.explicit_dialect,
-                user_agent: "LitBoard-Rust/0.2".into(),
+                user_agent: concat!("LitBoard-Rust/", env!("CARGO_PKG_VERSION")).into(),
             },
             model: self.agent_bridge.provider.model.clone(),
             reasoning_effort: self.agent_bridge.provider.reasoning_effort.api_value(),
@@ -269,9 +246,9 @@ impl AppState {
     }
 }
 
-/// 后台工作线程入口：装配主库 + 调研库 + 计划 + 会话文件 + OA 下载全套工具并驱动 `AgentRuntime`。
+/// 装配后台调研工具和写入检查点。
 #[allow(clippy::too_many_arguments)]
-fn run_worker_turn(cfg: AgentRuntimeConfig, history: Vec<ChatMessage>, ws: Arc<litboard_model::WorkspaceSnapshot>, ft: Option<Arc<litboard_search::SharedFulltextStore>>, rdb: Option<Arc<litboard_research::SharedResearchDb>>, store: litboard_agent::SessionStore, cancel: CancelToken, ev_tx: Sender<AgentRunEvent>, app_rx: Receiver<bool>, waker: Option<SharedWaker>) -> Result<AgentTurnOutcome, String> {
+fn run_worker_turn(cfg: AgentRuntimeConfig, history: Vec<ChatMessage>, ws: Arc<litboard_model::WorkspaceSnapshot>, ft: Option<Arc<litboard_search::SharedFulltextStore>>, rdb: Option<Arc<litboard_research::SharedResearchDb>>, store: litboard_agent::SessionStore, cancel: CancelToken, ev_tx: Sender<WorkerEvent>, app_rx: Receiver<bool>, waker: Option<SharedWaker>) -> Result<AgentTurnOutcome, String> {
     let mut reg = build_local_tool_registry(Arc::clone(&ws), ft.clone());
     let mut defs = local_tool_definitions();
     let plan_slot: SharedPlanState = Arc::new(Mutex::new(None));
@@ -288,9 +265,13 @@ fn run_worker_turn(cfg: AgentRuntimeConfig, history: Vec<ChatMessage>, ws: Arc<l
         defs.extend(research_tool_definitions());
     }
     register_plan_tools(&mut reg, Arc::clone(&plan_slot), Arc::clone(&transcript_slot));
-    register_session_file_tools(&mut reg, store);
+    register_session_file_tools(&mut reg, store.clone());
     register_download_tools(&mut reg);
     let mut rt = AgentRuntime::new(LiveHttpClient::for_llm(), Arc::new(SystemClock));
+    let mut events = TurnEvents { cfg: &cfg, store: &store, registry: &reg, transcript: transcript_slot.clone(),
+        tx: ev_tx, waker, cancel: &cancel, history_len: history.len(), failure: None };
     let tool_set = AgentToolSet { registry: &reg, definitions: &defs, plan_slot: Some(plan_slot), transcript_slot: Some(transcript_slot), graph_slot: Some(graph_slot) };
-    rt.run_turn(&cfg, &history, tool_set, &cancel, &mut |ev| { let _ = ev_tx.send(ev); wake_cpui(&waker); }, &mut |_, _, _, tok| wait_approval_signal(&app_rx, tok)).map_err(|e| e.to_string())
+    let result = rt.run_turn(&cfg, &history, tool_set, &cancel, &mut |ev| events.emit(ev), &mut |_, _, _, tok| wait_approval_signal(&app_rx, tok));
+    if let Some(e) = events.failure { return Err(format!("检查点失败，本轮已停止：{e}")); }
+    result.map_err(|e| e.to_string())
 }

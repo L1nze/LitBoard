@@ -1,12 +1,14 @@
 //! 非阻塞 WebDAV 云同步、三态逐项冲突对照、Zotero 两步向导与 15 分钟自动同步动作分发器。
 
 use crate::actions_library::now_millis;
-use crate::app_settings::save_settings_atomic;
+#[path = "sync_commit.rs"]
+mod sync_commit;
+pub(crate) use sync_commit::Revision;
 use crate::settings_bg::{BgJobResult, RunSyncOutcome};
-use crate::settings_ops::{import_zotero_with_options_op, scan_zotero_preview_op};
-use crate::settings_projection::project_settings_view;
+#[path = "sync_zotero.rs"]
+mod sync_zotero;
 use crate::settings_webdav::{
-    WebDavClient, apply_portable_config_to_app, apply_resolved_sync_plan,
+    WebDavClient, apply_resolved_sync_plan,
     build_mirror_plan_from_remote, build_sync_plan_from_remote, build_webdav_options,
     build_webdav_sync_env, execute_mirror_plan, export_conflicts_json, inspect_remote_summary,
     test_webdav_login,
@@ -15,13 +17,11 @@ use crate::state::{AppState, DispatchEffects};
 use litboard_net::CancelToken;
 use litboard_platform::ClipboardAction;
 use litboard_sync::{
-    ConflictChoice, FullSyncCommitResult, SyncError, SyncMode, SyncPlan, WebDavRequest,
-    WebDavResponse, WebDavTransport, save_sync_base, save_sync_pins,
+    ConflictChoice, SyncError, SyncMode, SyncPlan, WebDavRequest, WebDavResponse, WebDavTransport,
 };
 use litboard_ui::settings_actions::SyncItemMetaView;
 use litboard_ui::{SettingsAction, SyncDialogMode};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,9 +38,9 @@ impl AppState {
         self.settings_rt.bg.auto_sync_interval = interval;
     }
 
-    /// 检查是否达到 15 分钟自动同步间隔；满足条件时在后台静默核对一次。
+    /// 空闲时触发定时同步。
     pub fn maybe_trigger_auto_sync(&mut self) {
-        if !self.settings.auto_sync || self.settings_rt.bg.in_flight > 0 { return; }
+        if self.view.sync_dialogs.remote_plan_open || !self.settings.auto_sync || self.settings_rt.bg.in_flight > 0 { return; }
         if self.settings_rt.bg.last_auto_sync.elapsed() < self.settings_rt.bg.auto_sync_interval { return; }
         self.settings_rt.bg.last_auto_sync = Instant::now();
         if build_webdav_options(&self.settings, self.credentials.as_ref()).is_err() { return; }
@@ -53,7 +53,7 @@ impl AppState {
         self.view.sync_dialogs.item_meta = build_sync_item_meta_map(plan);
     }
 
-    /// 处理云同步、远端三态冲突对照与 Zotero 两步预览向导动作。
+    /// 分发云同步和导入向导动作。
     pub(crate) fn dispatch_cloud_settings_action(&mut self, action: SettingsAction, fx: &mut DispatchEffects) {
         match action {
             SettingsAction::ScanZoteroPreview => self.handle_scan_zotero_preview(fx),
@@ -62,7 +62,7 @@ impl AppState {
             }
             SettingsAction::CancelZoteroPreview => { self.view.settings.zotero_preview = None; }
             SettingsAction::TestWebDav => self.handle_test_webdav(fx),
-            SettingsAction::RunSyncNow => { self.save_settings_now(fx); self.spawn_run_sync(false); }
+            SettingsAction::RunSyncNow => { if self.save_settings_checked(fx) { self.spawn_run_sync(false); } }
             SettingsAction::StopSync => self.handle_stop_sync(fx),
             SettingsAction::InspectRemote => self.handle_inspect_remote(fx),
             SettingsAction::PrepareRemoteRestore => self.handle_prepare_sync_plan(SyncMode::Restore, SyncDialogMode::Restore, fx),
@@ -75,37 +75,6 @@ impl AppState {
             SettingsAction::ApplyRemotePlan => self.handle_apply_remote_plan(fx),
             SettingsAction::ExportConflictsJson => self.handle_export_conflicts_json(fx),
             _ => {}
-        }
-    }
-
-    /// 两步向导第 1 步：只读扫描 Zotero 库填充预览卡片。
-    fn handle_scan_zotero_preview(&mut self, fx: &mut DispatchEffects) {
-        let dir = PathBuf::from(self.view.settings.zotero_dir.trim());
-        match scan_zotero_preview_op(&dir, self.workspace_ref()) {
-            Ok(preview) => {
-                let msg = format!("扫描完成：预计新增 {} 篇，重复 {} 篇，附件 {} 份", preview.new_count, preview.dup_count, preview.att_count);
-                self.view.settings.zotero_preview = Some(preview);
-                self.view.settings.zotero_status = msg.clone();
-                fx.toast = Some(msg);
-            }
-            Err(err) => {
-                self.view.settings.zotero_preview = None;
-                self.view.settings.zotero_status = format!("扫描失败：{err}");
-            }
-        }
-    }
-
-    /// 两步向导第 2 步：按勾选选项确认导入并清空预览卡片。
-    fn handle_confirm_zotero_import(&mut self, import_tags: bool, import_folders: bool, import_notes: bool, fx: &mut DispatchEffects) {
-        let dir = PathBuf::from(self.view.settings.zotero_dir.trim());
-        match import_zotero_with_options_op(&dir, self.library.as_mut(), &mut self.memory_ws, import_tags, import_folders, import_notes, now_millis()) {
-            Ok(msg) => {
-                self.view.settings.zotero_preview = None;
-                self.rebuild_projection();
-                self.view.settings.zotero_status = msg.clone();
-                fx.toast = Some(msg);
-            }
-            Err(err) => { self.view.settings.zotero_status = format!("导入失败：{err}"); }
         }
     }
 
@@ -162,9 +131,10 @@ impl AppState {
         self.settings_rt.bg.spawn(move |cancel| BgJobResult::WebDavTest(test_webdav_login(&mut BgTransport::new(override_tr, cancel), &env)));
     }
 
-    /// 后台非阻塞执行一次双向核对（`silent=true` 用于 15 分钟自动同步）。
+    /// 后台执行手动或自动同步。
     pub(crate) fn spawn_run_sync(&mut self, silent: bool) {
         let env = match self.make_sync_env() { Ok(e) => e, Err(e) => { if !silent { self.view.settings.remote_status = format!("同步失败：{e}"); } return; } };
+        if !self.begin_sync(false) { return; }
         self.view.settings.sync_running = true;
         self.view.sync_status = "正在后台同步云端…".into();
         if !silent { self.view.settings.remote_status = "正在后台双向同步，可继续使用软件…".into(); }
@@ -191,10 +161,11 @@ impl AppState {
 
     /// 后台生成「对比本机与云端」或「从云端恢复」对照计划。
     fn handle_prepare_sync_plan(&mut self, mode: SyncMode, dialog_mode: SyncDialogMode, fx: &mut DispatchEffects) {
-        self.save_settings_now(fx);
+        if !self.save_settings_checked(fx) { return; }
         let env = match self.make_sync_env() { Ok(e) => e, Err(e) => { self.view.settings.remote_status = format!("生成对照计划失败：{e}"); return; } };
         let (local, base, pins) = (self.workspace_ref().clone(), self.settings_rt.sync_base.clone(), self.settings_rt.sync_pins.clone());
         let override_tr = self.settings_rt.webdav_override.clone();
+        if !self.begin_sync(false) { return; }
         self.view.sync_dialogs.skipped_ids.clear();
         self.view.sync_dialogs.item_meta.clear();
         self.view.settings.remote_status = "正在后台生成同步对照计划…".into();
@@ -206,18 +177,20 @@ impl AppState {
 
     /// 后台生成「以本机为准整理云端」计划。
     fn handle_prepare_mirror(&mut self, fx: &mut DispatchEffects) {
-        self.save_settings_now(fx);
+        if !self.save_settings_checked(fx) { return; }
         let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) { Ok(o) => o, Err(e) => { self.view.settings.remote_status = format!("生成整理计划失败：{e}"); return; } };
+        if !self.begin_sync(false) { return; }
         let (local, plan_id, override_tr) = (self.workspace_ref().clone(), format!("plan_{}", now_millis()), self.settings_rt.webdav_override.clone());
         self.view.settings.remote_status = "正在后台生成云端整理预览…".into();
         self.settings_rt.bg.spawn(move |cancel| BgJobResult::MirrorPlanReady(build_mirror_plan_from_remote(&mut BgTransport::new(override_tr, cancel), &opts, &local, &plan_id).map(Box::new)));
     }
 
-    /// 后台提交三态对照决议：立即收起弹窗转入无感后台写入，不阻塞前台操作。
+    /// 校验并异步提交冲突决议。
     fn handle_apply_remote_plan(&mut self, fx: &mut DispatchEffects) {
         if self.view.sync_dialogs.mode == SyncDialogMode::Mirror { self.apply_active_mirror_plan(fx); return; }
         let Some(plan) = self.settings_rt.active_sync_plan.clone() else { return };
         let env = match self.make_sync_env() { Ok(e) => e, Err(e) => { self.view.sync_dialogs.plan_status = format!("提交失败：{e}"); return; } };
+        if !self.begin_sync(true) { return; }
         let mut choices = BTreeMap::new();
         for item in &self.view.sync_dialogs.conflicts {
             if let Some(use_local) = item.choice_local {
@@ -242,6 +215,7 @@ impl AppState {
     fn apply_active_mirror_plan(&mut self, fx: &mut DispatchEffects) {
         let Some(plan) = self.settings_rt.active_mirror_plan.clone() else { return };
         let opts = match build_webdav_options(&self.settings, self.credentials.as_ref()) { Ok(o) => o, Err(e) => { self.view.sync_dialogs.plan_status = format!("整理失败：{e}"); return; } };
+        if !self.begin_sync(true) { return; }
         let (local, confirm, archive, override_tr) = (self.workspace_ref().clone(), self.view.sync_dialogs.mirror_confirm, self.view.sync_dialogs.mirror_cleanup, self.settings_rt.webdav_override.clone());
         self.view.settings.sync_running = true;
         self.view.sync_dialogs.remote_plan_open = false;
@@ -250,27 +224,6 @@ impl AppState {
         self.view.sync_status = "正在后台整理云端…".into();
         fx.toast = Some("已转入后台整理云端".into());
         self.settings_rt.bg.spawn(move |cancel| BgJobResult::ApplyMirrorDone(execute_mirror_plan(&mut BgTransport::new(override_tr, cancel), &opts, &plan, &local, confirm, archive, now_millis())));
-    }
-
-    /// 将已应用的同步结果写入本机工作区、持久化基线与 pins，并合并加密便携配置。
-    pub(crate) fn commit_applied_sync(&mut self, commit: FullSyncCommitResult, fx: &mut DispatchEffects) {
-        if let Some(svc) = &mut self.library { let _ = svc.replace_all(commit.applied.local_workspace.clone()); } else { self.memory_ws = commit.applied.local_workspace.clone(); }
-        let _ = save_sync_base(&self.settings_rt.config_dir, &commit.applied.cloud_workspace);
-        let _ = save_sync_pins(&self.settings_rt.config_dir, &commit.applied.pins);
-        self.settings_rt.sync_base = Some(commit.applied.cloud_workspace);
-        self.settings_rt.sync_pins = commit.applied.pins;
-        if let Some(merged) = commit.portable_merged {
-            apply_portable_config_to_app(&mut self.settings, self.credentials.as_ref(), &merged);
-            let _ = save_settings_atomic(&self.settings_rt.config_dir, &self.settings);
-            self.view.settings = project_settings_view(&self.settings, self.credentials.as_ref(), &self.view.settings);
-        }
-        self.rebuild_projection();
-        let a = &commit.assets;
-        let note = if a.uploaded + a.downloaded + a.failures.len() > 0 { format!("，附件 上传{}/下载{}/失败{}", a.uploaded, a.downloaded, a.failures.len()) } else { String::new() };
-        let msg = format!("云同步完成（当前 {} 篇文献{note}）", self.workspace_ref().papers.len());
-        self.view.settings.remote_status = msg.clone();
-        self.view.sync_status = msg.clone();
-        fx.toast = Some(msg);
     }
 
     /// 导出冲突对照或报告 JSON 到剪贴板。

@@ -75,8 +75,11 @@ impl AppState {
 
     /// 将持久化偏好与 AI 默认模型投影到主界面状态。
     fn apply_loaded_prefs_to_view(&mut self) {
+        self.view.update_status_text = format!("v{}", crate::live_update::APP_CURRENT_VERSION);
+        self.sync_session_root();
         self.view.theme_preset = preset_from_theme_id(&self.settings.theme_preset);
-        self.view.appearance = appearance_from_str(&self.settings.appearance);
+        self.view.appearance = if self.settings.theme_preset == "auto" { litboard_ui::UiAppearance::System }
+            else { appearance_from_str(&self.settings.appearance) };
         self.view.language = language_from_id(&self.settings.language);
         self.sync_settings_ai_to_agent_bridge();
         self.sync_settings_integrations_to_runtime();
@@ -98,7 +101,7 @@ impl AppState {
             SettingsAction::OpenFolder(key) => self.handle_open_folder(&key, fx),
             SettingsAction::DetectZotero => self.handle_detect_zotero(fx),
             SettingsAction::ImportZotero => self.handle_import_zotero(fx),
-            SettingsAction::MigrateZoteroCloud => self.handle_migrate_zotero_cloud(fx),
+            SettingsAction::MigrateZoteroCloud => self.start_zotero_cloud_migration(fx),
             SettingsAction::CreateBackup => self.handle_create_backup(fx),
             SettingsAction::RefreshBackups => self.handle_refresh_backups(),
             SettingsAction::RestoreBackup(id) => self.handle_restore_backup(&id, fx),
@@ -110,27 +113,29 @@ impl AppState {
         }
     }
 
-    /// 将当前视图设置与非空凭据草稿立即落盘。
-    pub(crate) fn save_settings_now(&mut self, fx: &mut DispatchEffects) {
-        if let Err(err) = sync_view_to_settings(&mut self.settings, &mut self.view.settings, self.credentials.as_ref()) {
-            self.view.settings.save_status = format!("凭据保存失败：{err}");
-            return;
+    /// 保存设置和凭据，失败时向调用者报告。
+    pub(crate) fn save_settings_checked(&mut self, fx: &mut DispatchEffects) -> bool {
+        let result = sync_view_to_settings(&mut self.settings, &mut self.view.settings, self.credentials.as_ref())
+            .map_err(|err| format!("凭据保存失败：{err}"))
+            .and_then(|_| save_settings_atomic(&self.settings_rt.config_dir, &self.settings).map_err(|e| format!("保存失败：{e}")));
+        if let Err(err) = result {
+            self.view.settings.save_status = err.clone();
+            fx.toast = Some(err);
+            return false;
         }
-        match save_settings_atomic(&self.settings_rt.config_dir, &self.settings) {
-            Ok(()) => {
-                self.view.settings.save_status = "设置已自动保存".into();
-                self.sync_settings_ai_to_agent_bridge();
+        self.view.settings.save_status = "设置已自动保存".into();
+        if !self.settings.allow_steering { self.view.agent.pending_steering.clear(); }
+        if !self.view.settings_open { self.sync_session_root(); }
+        self.sync_settings_ai_to_agent_bridge();
         self.sync_settings_integrations_to_runtime();
-                self.refresh_embed_source_hint();
-            }
-            Err(err) => {
-                self.view.settings.save_status = format!("保存失败：{err}");
-                fx.toast = Some(self.view.settings.save_status.clone());
-            }
-        }
+        self.refresh_embed_source_hint();
+        true
     }
 
-    /// 应用原生目录/文件选择框回传路径并立即保存。
+    /// 将设置草稿立即落盘。
+    pub(crate) fn save_settings_now(&mut self, fx: &mut DispatchEffects) { self.save_settings_checked(fx); }
+
+    /// 应用目录或文件选择结果并保存。
     pub fn apply_picked_settings_path(&mut self, key: &str, path: &Path) -> DispatchEffects {
         let s = path.to_string_lossy().into_owned();
         match key {
@@ -143,7 +148,7 @@ impl AppState {
             _ => {}
         }
         let mut fx = DispatchEffects::default();
-        self.save_settings_now(&mut fx);
+        if self.save_settings_checked(&mut fx) && key == "agent" { self.sync_session_root(); }
         fx
     }
 
@@ -175,10 +180,9 @@ impl AppState {
     fn handle_open_folder(&mut self, key: &str, fx: &mut DispatchEffects) {
         let path = if key == "backup" {
             PathBuf::from(self.view.settings.backup_dir.trim())
-        } else if !self.view.settings.agent_session_root.trim().is_empty() {
-            PathBuf::from(self.view.settings.agent_session_root.trim())
         } else {
-            self.settings_rt.config_dir.join("sessions")
+            self.sync_session_root();
+            self.agent_store.sessions_root().to_owned()
         };
         if let Err(err) = open_folder_in_explorer(&path) { fx.toast = Some(err); }
     }
@@ -201,11 +205,6 @@ impl AppState {
             Ok(msg) => { self.rebuild_projection(); self.view.settings.zotero_status = msg.clone(); fx.toast = Some(msg); }
             Err(err) => { self.view.settings.zotero_status = format!("导入失败：{err}"); }
         }
-    }
-
-    /// 启动非阻塞 Zotero 云端 WebDAV `.zip` PDF 附件迁移后台任务。
-    fn handle_migrate_zotero_cloud(&mut self, fx: &mut DispatchEffects) {
-        self.start_zotero_cloud_migration(fx);
     }
 
     /// 执行完整备份（带路径防嵌套校验）。

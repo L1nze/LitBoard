@@ -126,16 +126,21 @@ fn render_pending_attachment_chips(ui: &mut Ui<'_>, state: &UiViewState, actions
     });
 }
 
-/// 渲染行内提问输入框与紧凑发送/排队/停止图标按钮（生成中按回车自动排队）。
+/// 渲染提问和受设置控制的排队按钮。
 fn render_composer_input_and_submit(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
     let trimmed = state.agent.draft_input.trim().to_owned();
     let has_payload = !trimmed.is_empty() || !state.agent.pending_attachments.is_empty();
-    let placeholder = if state.agent.is_streaming { "生成中可输入补充要求，回车加入排队…" } else { "向 AI 提问，或拖入图片/PDF…" };
+    let allow = state.settings.allow_steering;
+    let placeholder = match (state.agent.is_streaming, allow) {
+        (true, false) => "已关闭排队，可先起草下一条消息…",
+        (true, true) => "生成中可输入补充要求，回车加入排队…",
+        _ => "向 AI 提问，或拖入图片/PDF…",
+    };
     ui.row().w_fill().gap(4).items_center().children(|ui| {
         let resp = ui.text_input(&mut state.agent.draft_input).placeholder(placeholder).w_fill().small().response();
         if state.agent.is_streaming {
-            let queue_click = ui.button("加入队列").icon(IconName::Plus).icon_only().outline().small().tooltip("加入排队（当前轮结束后接续发送）").clicked();
-            if (queue_click || resp.submitted()) && !trimmed.is_empty() {
+            let queue_click = ui.button("加入队列").disabled(!allow).icon(IconName::Plus).icon_only().outline().small().tooltip("加入排队（当前轮结束后接续发送）").clicked();
+            if allow && (queue_click || resp.submitted()) && !trimmed.is_empty() {
                 state.agent.draft_input.clear();
                 actions.push(UiAction::Agent(AgentAction::EnqueueSteering(trimmed)));
             }
@@ -149,7 +154,7 @@ fn render_composer_input_and_submit(ui: &mut Ui<'_>, state: &mut UiViewState, ac
     });
 }
 
-/// 渲染输入框下方的单行精简控制条（附件 / 模型与推理 / 权限 / 压缩 / Token）。
+/// 渲染附件、服务及权限工具栏。
 fn render_composer_controls(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
     let effort = state.agent.reasoning_effort.label();
     let model_btn = if effort == "默认" { format!("{} ▾", state.agent.model_name) } else { format!("{} · {effort} ▾", state.agent.model_name) };
@@ -162,6 +167,9 @@ fn render_composer_controls(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &
             state.agent.provider_picker_open = !state.agent.provider_picker_open;
         }
         ui.spacer();
+        if ui.button("向量索引").icon(IconName::Layers).icon_only().ghost().small().tooltip("配置和构建向量索引").clicked() {
+            state.integrations.embedding_open = true;
+        }
         if ui.button(short_perm).ghost().small().clicked() {
             actions.push(UiAction::CycleAgentPermissionMode);
         }
