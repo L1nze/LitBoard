@@ -203,16 +203,9 @@ impl AppState {
         }
     }
 
-    /// 校验并提示 Zotero 云端 PDF 迁移入口状态。
+    /// 启动非阻塞 Zotero 云端 WebDAV `.zip` PDF 附件迁移后台任务。
     fn handle_migrate_zotero_cloud(&mut self, fx: &mut DispatchEffects) {
-        if self.settings.webdav_user.trim().is_empty() {
-            self.view.settings.zotero_status = "请先在「云同步」配置 WebDAV 凭据后再迁移云端 PDF".into();
-            return;
-        }
-        let sub = self.view.settings.zotero_webdav_folder.trim();
-        let msg = format!("已就绪 Zotero 云附件迁移（子目录：{sub}）");
-        self.view.settings.zotero_status = msg.clone();
-        fx.toast = Some(msg);
+        self.start_zotero_cloud_migration(fx);
     }
 
     /// 执行完整备份（带路径防嵌套校验）。

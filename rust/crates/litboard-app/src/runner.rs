@@ -24,6 +24,8 @@ pub struct LitBoardApp {
     pending_toasts: Vec<String>,
     /// 待接收原生多选文件框回传的目标文献 ID。
     pending_attach_paper_id: Option<litboard_types::PaperId>,
+    /// 待导出阅读笔记 `.docx` 的阅读标签页 ID。
+    pending_note_docx_tab: Option<String>,
 }
 
 impl LitBoardApp {
@@ -33,7 +35,11 @@ impl LitBoardApp {
         let mut state = AppState::with_synthetic_count(count);
         state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         state.set_settings_waker(Arc::clone(&waker_slot));
-        Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new(), pending_attach_paper_id: None }
+        state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
+        Self {
+            state, second_instance_rx: None, waker_slot: Some(waker_slot),
+            pending_toasts: Vec::new(), pending_attach_paper_id: None, pending_note_docx_tab: None,
+        }
     }
 
     /// 以真实本地配置与 SQLite 目录创建应用实例。
@@ -51,7 +57,11 @@ impl LitBoardApp {
         let mut state = AppState::open_library_with_bootstrap(config_dir, library_dir, bootstrap_dir)?;
         state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         state.set_settings_waker(Arc::clone(&waker_slot));
-        Ok(Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new(), pending_attach_paper_id: None })
+        state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
+        Ok(Self {
+            state, second_instance_rx: None, waker_slot: Some(waker_slot),
+            pending_toasts: Vec::new(), pending_attach_paper_id: None, pending_note_docx_tab: None,
+        })
     }
 
     /// 绑定单实例监听通道与共享唤醒器以在 `update` 中唤醒并应用深链。
@@ -62,6 +72,7 @@ impl LitBoardApp {
     ) -> Self {
         self.state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         self.state.set_settings_waker(Arc::clone(&waker_slot));
+        self.state.set_zotero_cloud_waker(Arc::clone(&waker_slot));
         self.second_instance_rx = Some(rx);
         self.waker_slot = Some(waker_slot);
         self
@@ -78,123 +89,82 @@ impl LitBoardApp {
             .themes(litboard_light_theme(), litboard_dark_theme())
     }
 
-    /// 将单次动作产生的副作用桥接到 CPUI 控件接口（保证主题预设与明暗外观始终一致）。
-    fn apply_effects(&mut self, ui: &mut Ui<'_>, fx: DispatchEffects) {
+    /// 将单次动作产生的副作用桥接到 CPUI 控件接口。
+    fn apply_effects(&mut self, ui: &mut Ui<'_>, mut fx: DispatchEffects) {
         if let Some(preset) = fx.theme_preset {
-            let app = if preset.is_dark() { cpui::Appearance::Dark } else { cpui::Appearance::Light };
-            ui.set_appearance(app);
+            ui.set_appearance(if preset.is_dark() { cpui::Appearance::Dark } else { cpui::Appearance::Light });
             ui.set_theme(theme_for_preset(preset));
         } else if let Some(app) = fx.appearance {
             ui.set_themes(litboard_light_theme(), litboard_dark_theme());
             ui.set_appearance(app.to_cpui());
         }
-        if let Some(lang) = fx.language {
-            ui.set_language(lang.tag());
-        }
-        if let Some(pct) = fx.font_scale_pct {
-            ui.set_text_scale(TextScale::Fixed(f32::from(pct) / 100.0));
-        }
+        if let Some(lang) = fx.language { ui.set_language(lang.tag()); }
+        if let Some(pct) = fx.font_scale_pct { ui.set_text_scale(TextScale::Fixed(f32::from(pct) / 100.0)); }
+        if let Some(ClipboardAction::CopyText(text)) = fx.clipboard.take() { ui.copy_text(text); }
+        let (toast, quit) = (fx.toast.take(), fx.should_quit);
+        self.apply_dialog_effects(ui, fx);
+        if let Some(msg) = toast { ui.toast(msg); }
+        if quit { ui.quit(); }
+    }
+
+    /// 弹出动作请求的各类原生文件与目录选择对话框。
+    fn apply_dialog_effects(&mut self, ui: &mut Ui<'_>, fx: DispatchEffects) {
         if let Some(key) = fx.settings_file_dialog {
-            let dlg = if key == "bib" {
-                FileDialog::save_file().title("选择自动同步 .bib 路径").file_name("litboard.bib")
-            } else {
-                FileDialog::open_folder().title("选择目录")
-            };
+            let dlg = if key == "bib" { FileDialog::save_file().title("选择自动同步 .bib 路径").file_name("litboard.bib") } else { FileDialog::open_folder().title("选择目录") };
             ui.show_file_dialog(format!("settings-pick-{key}"), dlg);
         }
-        if let Some(ClipboardAction::CopyText(text)) = fx.clipboard {
-            ui.copy_text(text);
-        }
         if let Some(req) = fx.file_dialog {
-            let key = match req {
-                DialogRequest::PickFolder => "import-folder",
-                _ => "import-files",
-            };
+            let key = match req { DialogRequest::PickFolder => "import-folder", _ => "import-files" };
             ui.show_file_dialog(key, build_file_dialog(req));
         }
         if fx.open_agent_attach_dialog {
-            let dlg = FileDialog::open_files()
-                .title("选择图片、TXT 或参考文档")
-                .filter("多模态附件", &["png", "jpg", "jpeg", "webp", "txt", "md", "pdf", "json", "csv"]);
-            ui.show_file_dialog("agent-attach", dlg);
+            ui.show_file_dialog("agent-attach", FileDialog::open_files().title("选择图片、TXT 或参考文档").filter("多模态附件", &["png", "jpg", "jpeg", "webp", "txt", "md", "pdf", "json", "csv"]));
         }
-        if fx.open_csl_dialog {
-            let dlg = FileDialog::open_file().title("导入自定义 CSL 引文样式").filter("CSL 样式", &["csl"]);
-            ui.show_file_dialog("word-csl-file", dlg);
-        }
-        if fx.open_graph_export_dialog {
-            let dlg = FileDialog::save_file()
-                .title("导出离线引文网络 HTML 快照")
-                .file_name("litboard-citation-graph.html");
-            ui.show_file_dialog("graph-export-html", dlg);
-        }
-        if fx.open_docx_export_dialog {
-            let dlg = FileDialog::save_file()
-                .title("导出 Word（带可刷新引文）")
-                .file_name("litboard-citations.docx")
-                .filter("Word 文档", &["docx"]);
-            ui.show_file_dialog("export-word-docx", dlg);
-        }
-        if let Some(pid) = fx.attach_files_for_paper {
-            self.pending_attach_paper_id = Some(pid);
-            let dlg = FileDialog::open_files().title("添加附件到文献");
-            ui.show_file_dialog("attach-paper-files", dlg);
-        }
-        if let Some(msg) = fx.toast {
-            ui.toast(msg);
-        }
-        if fx.should_quit {
-            ui.quit();
+        if fx.open_csl_dialog { ui.show_file_dialog("word-csl-file", FileDialog::open_file().title("导入自定义 CSL 引文样式").filter("CSL 样式", &["csl"])); }
+        if fx.open_graph_export_dialog { ui.show_file_dialog("graph-export-html", FileDialog::save_file().title("导出离线引文网络 HTML 快照").file_name("litboard-citation-graph.html")); }
+        if fx.open_docx_export_dialog { ui.show_file_dialog("export-word-docx", FileDialog::save_file().title("导出 Word（带可刷新引文）").file_name("litboard-citations.docx").filter("Word 文档", &["docx"])); }
+        if let Some(pid) = fx.attach_files_for_paper { self.pending_attach_paper_id = Some(pid); ui.show_file_dialog("attach-paper-files", FileDialog::open_files().title("添加附件到文献")); }
+        if let Some(tab_id) = fx.open_note_docx_tab_id {
+            self.pending_note_docx_tab = Some(tab_id);
+            ui.show_file_dialog("note-export-docx", FileDialog::save_file().title("导出阅读笔记为 Word 文档").file_name("litboard-reading-notes.docx").filter("Word 文档", &["docx"]));
         }
     }
 
-    /// 接收原生文件或文件夹对话框回传并触发真实导入或设置路径更新。
+    /// 接收设置、导出与 AI 附件类文件对话框回传。
     fn poll_file_dialogs(&mut self, ui: &mut Ui<'_>) {
         for key in ["config", "library", "agent", "zotero", "backup", "bib"] {
-            if let Some(paths) = ui.file_dialog_result(format!("settings-pick-{key}"))
-                && let Some(path) = paths.first()
-            {
+            if let Some(paths) = ui.file_dialog_result(format!("settings-pick-{key}")) && let Some(path) = paths.first() {
                 let fx = self.state.apply_picked_settings_path(key, path);
                 self.apply_effects(ui, fx);
             }
         }
         if let Some(paths) = ui.file_dialog_result("agent-attach") {
-            let str_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let fx = self.state.dispatch(litboard_ui::UiAction::AttachAgentPaths(str_paths));
+            let fx = self.state.dispatch(litboard_ui::UiAction::AttachAgentPaths(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()));
             self.apply_effects(ui, fx);
         }
-        if let Some(paths) = ui.file_dialog_result("word-csl-file")
-            && let Some(first) = paths.first()
+        for (dlg_key, make_act) in [
+            ("word-csl-file", litboard_ui::IntegrationAction::SetCustomCslPath as fn(String) -> litboard_ui::IntegrationAction),
+            ("graph-export-html", litboard_ui::IntegrationAction::ExportGraphHtmlTo),
+            ("export-word-docx", litboard_ui::IntegrationAction::ExportWordDocxTo),
+        ] {
+            if let Some(paths) = ui.file_dialog_result(dlg_key) && let Some(first) = paths.first() {
+                let fx = self.state.dispatch(litboard_ui::UiAction::Integration(make_act(first.to_string_lossy().into_owned())));
+                self.apply_effects(ui, fx);
+            }
+        }
+        self.poll_import_dialogs(ui);
+    }
+
+    /// 接收阅读笔记导出、单篇挂附件及批量导入类对话框回传。
+    fn poll_import_dialogs(&mut self, ui: &mut Ui<'_>) {
+        if let Some(paths) = ui.file_dialog_result("note-export-docx") && let Some(first) = paths.first()
+            && let Some(tab_id) = self.pending_note_docx_tab.take().or_else(|| self.state.view.active_tab_id.clone())
         {
-            let p = first.to_string_lossy().into_owned();
-            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
-                litboard_ui::IntegrationAction::SetCustomCslPath(p),
-            ));
+            let fx = self.state.dispatch(litboard_ui::UiAction::Reader(litboard_ui::ReaderAction::ExportNoteDocxTo { tab_id, path: first.to_string_lossy().into_owned() }));
             self.apply_effects(ui, fx);
         }
-        if let Some(paths) = ui.file_dialog_result("graph-export-html")
-            && let Some(first) = paths.first()
-        {
-            let p = first.to_string_lossy().into_owned();
-            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
-                litboard_ui::IntegrationAction::ExportGraphHtmlTo(p),
-            ));
-            self.apply_effects(ui, fx);
-        }
-        if let Some(paths) = ui.file_dialog_result("export-word-docx")
-            && let Some(first) = paths.first()
-        {
-            let p = first.to_string_lossy().into_owned();
-            let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
-                litboard_ui::IntegrationAction::ExportWordDocxTo(p),
-            ));
-            self.apply_effects(ui, fx);
-        }
-        if let Some(paths) = ui.file_dialog_result("attach-paper-files")
-            && let Some(paper_id) = self.pending_attach_paper_id.take()
-        {
-            let str_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            let fx = self.state.dispatch(litboard_ui::UiAction::AttachFilesToPaper { paper_id, paths: str_paths });
+        if let Some(paths) = ui.file_dialog_result("attach-paper-files") && let Some(paper_id) = self.pending_attach_paper_id.take() {
+            let fx = self.state.dispatch(litboard_ui::UiAction::AttachFilesToPaper { paper_id, paths: paths.iter().map(|p| p.to_string_lossy().into_owned()).collect() });
             self.apply_effects(ui, fx);
         }
         if let Some(paths) = ui.file_dialog_result("import-files") {
@@ -202,16 +172,9 @@ impl LitBoardApp {
             self.state.view.status_banner = Some(summary.clone());
             ui.toast(summary);
         }
-        if let Some(paths) = ui.file_dialog_result("import-folder")
-            && let Some(dir) = paths.first()
-            && let Some(svc) = &mut self.state.library
-        {
-            let now = crate::actions_library::now_millis();
-            let msg = match svc.import_folder_tree(dir, now) {
-                Ok(stats) => {
-                    let _ = svc.save_incremental();
-                    format!("文件夹导入完成：新增 {} 篇", stats.added)
-                }
+        if let Some(paths) = ui.file_dialog_result("import-folder") && let Some(dir) = paths.first() && let Some(svc) = &mut self.state.library {
+            let msg = match svc.import_folder_tree(dir, crate::actions_library::now_millis()) {
+                Ok(stats) => { let _ = svc.save_incremental(); format!("文件夹导入完成：新增 {} 篇", stats.added) }
                 Err(e) => format!("文件夹导入失败：{e}"),
             };
             self.state.rebuild_projection();
@@ -227,6 +190,7 @@ impl App for LitBoardApp {
             ui.toast(toast);
         }
         self.pending_toasts.extend(self.state.poll_background_integrations());
+        if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
         for msg in self.pending_toasts.drain(..) {
             ui.toast(msg);
         }
@@ -267,6 +231,7 @@ impl App for LitBoardApp {
         }
         let _ = self.state.poll_agent_events();
         self.pending_toasts.extend(self.state.poll_background_integrations());
+        if let Some(msg) = self.state.poll_zotero_cloud_job() { self.pending_toasts.push(msg); }
         let mut received = Vec::new();
         if let Some(rx) = &self.second_instance_rx {
             while let Ok(msg) = rx.try_recv() {

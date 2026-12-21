@@ -8,12 +8,14 @@ use crate::cred_vault::ProtectedFileCredentialStore;
 use crate::data_bootstrap::ensure_pre_rust_backup;
 use crate::legacy_electron_cfg::migrate_electron_config_if_needed;
 use crate::live_dispatch::IntegrationRuntime;
-use crate::reader_services::{FallbackOcrEngine, TranslateClient, UreqTranslateClient};
+use crate::reader_note_export::ExternalOpenHook;
+use crate::reader_services::{FallbackOcrEngine, SavedReadPos, TranslateClient, UreqTranslateClient};
 use crate::research_bridge::init_research_db;
 use crate::settings_dispatch::SettingsRuntime;
 use crate::state_init::{default_view_state, empty_workspace};
 use crate::synthetic::build_synthetic_workspace;
 use crate::tools_bridge::{LoadedReaderDoc, init_fulltext_store};
+use crate::zotero_cloud_job::ZoteroCloudJobRuntime;
 use litboard_agent::{PermissionMode, SessionStore};
 use litboard_library::WorkspaceService;
 use litboard_model::WorkspaceSnapshot;
@@ -49,6 +51,7 @@ pub struct DispatchEffects {
     #[doc = "需要打开离线引文网络 HTML 快照保存框。"] pub open_graph_export_dialog: bool,
     #[doc = "需要打开可刷新引文 Word `.docx` 保存框。"] pub open_docx_export_dialog: bool,
     #[doc = "需要为指定文献弹出本地多附件选择框。"] pub attach_files_for_paper: Option<litboard_types::PaperId>,
+    #[doc = "需要打开阅读笔记 Word `.docx` 保存框（标签 ID）。"] pub open_note_docx_tab_id: Option<String>,
     #[doc = "需要展示的轻提示文案。"] pub toast: Option<String>,
     #[doc = "是否确认退出应用。"] pub should_quit: bool,
 }
@@ -69,11 +72,14 @@ pub struct AppState {
     #[doc = "当前 AI 权限模式。"] pub(crate) permission_mode: PermissionMode,
     #[doc = "待随下一条 AI 消息发送的多模态本地附件路径。"] pub(crate) pending_agent_files: Vec<std::path::PathBuf>,
     #[doc = "已打开的 PDF/EPUB 阅读器句柄表。"] pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
+    #[doc = "内存模式阅读进度回退表（`readpos:<paper_id>`）。"] pub(crate) memory_readpos: HashMap<String, SavedReadPos>,
+    #[doc = "可注入的外部打开文件钩子（无头测试替身）。"] pub(crate) external_open_hook: Option<ExternalOpenHook>,
     #[doc = "可注入的纯 Rust 划词翻译客户端。"] pub(crate) translate_client: Arc<dyn TranslateClient>,
     #[doc = "可注入的 OCR 引擎（用于 `litboard-ocr` 批次识别）。"] pub(crate) ocr_engine: Arc<dyn OcrEngine>,
     #[doc = "当前活跃 OCR 任务的协作取消令牌。"] pub(crate) ocr_cancel_token: Option<OcrCancelToken>,
     #[doc = "可注入的外部程序打开与文件管理器定位启动器。"] pub(crate) os_launcher: Arc<dyn OsAttachmentLauncher>,
     #[doc = "外部集成运行时（浏览器扩展桥、Word 写作、在线补全与引文图）。"] pub(crate) integrations: IntegrationRuntime,
+    #[doc = "Zotero 云端 PDF 后台迁移运行时。"] pub(crate) zotero_cloud: ZoteroCloudJobRuntime,
     #[doc = "投射给 `litboard-ui` 的纯视图状态。"] pub view: UiViewState,
     #[doc = "持久化应用设置（4 大分组）。"] pub settings: AppSettings,
     #[doc = "设置中心运行时与云同步计划缓存。"] pub(crate) settings_rt: SettingsRuntime,
@@ -148,9 +154,11 @@ impl AppState {
             fulltext, research_db, config_dir, library_dir, housekeeping: HousekeepingState::default(),
             agent_store, agent_bridge: AgentBridge::default(), permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
+            memory_readpos: HashMap::new(), external_open_hook: None,
             translate_client: Arc::new(UreqTranslateClient::default()),
             ocr_engine: Arc::new(FallbackOcrEngine), ocr_cancel_token: None,
             os_launcher: Arc::new(NativeOsLauncher), integrations,
+            zotero_cloud: ZoteroCloudJobRuntime::default(),
             view, settings: AppSettings::default(), settings_rt,
             lifecycle: WindowLifecycleState::default(), credentials,
             update_status: UpdateStatus::Idle, next_request_seq: 1, command_log: Vec::new(),
@@ -251,11 +259,11 @@ impl AppState {
             UiAction::CopyFormattedCitation(pid, style) => self.copy_formatted_citation(&pid, style, fx),
             UiAction::CheckUpdates => self.run_update_check(fx),
             UiAction::LoadDemoData => self.handle_load_demo(fx),
-            UiAction::OpenPaperReader(pid) => self.open_paper_reader(&pid, fx),
+            UiAction::OpenPaperReader(pid) => { self.open_paper_reader(&pid, fx); self.on_reader_opened(&pid); }
             UiAction::SelectTab(id) => self.view.active_tab_id = id,
             UiAction::CloseReaderTab(id) => self.close_reader_tab(&id),
-            UiAction::ReaderPrevPage(id) => self.step_reader_page(&id, -1),
-            UiAction::ReaderNextPage(id) => self.step_reader_page(&id, 1),
+            UiAction::ReaderPrevPage(id) => { self.step_reader_page(&id, -1); self.after_reader_page_changed(&id); }
+            UiAction::ReaderNextPage(id) => { self.step_reader_page(&id, 1); self.after_reader_page_changed(&id); }
             UiAction::ReaderSearch(id, q) => self.search_in_reader(&id, &q),
             UiAction::SetPaperStatus(pid, st) => self.handle_set_status(&pid, st, fx),
             UiAction::SetPaperRating(pid, r) => self.handle_set_rating(&pid, r, fx),

@@ -42,6 +42,21 @@ pub(crate) fn render_interactive_pdf_page(
     }
 }
 
+/// 渲染双页并排模式下的右侧辅助页纸面位图与页码注脚。
+pub(crate) fn render_secondary_pdf_page(
+    ui: &mut Ui<'_>,
+    bitmap: &Bitmap,
+    size: (f32, f32),
+    paper_bg: Color,
+    border: Color,
+    pages: (usize, usize),
+) {
+    ui.column().p(6).gap(4).rounded(8).bg(paper_bg).border(1, border).shadow_sm().children(|ui| {
+        ui.image(bitmap).size(size.0, size.1);
+        ui.text(format_args!("第 {} / {} 页（双页并排）", pages.0, pages.1)).text_sm().muted();
+    });
+}
+
 /// 处理画布鼠标悬停光标、按下起拖、实时框选与松手分发精确划词或公式识图动作。
 fn handle_canvas_pointer(
     ui: &mut Ui<'_>,

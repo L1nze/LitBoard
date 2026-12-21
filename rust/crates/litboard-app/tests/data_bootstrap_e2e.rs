@@ -221,6 +221,7 @@ fn auto_bib_sync_24h_backup_and_inflight_close_guard() {
         paper_id: Some(pid.clone()), title: "Updated AutoBib Title".into(),
         authors: "Lin, Ze".into(), year: "2026".into(), venue: "Nature".into(),
         doi: "10.1000/seed".into(), tags: "Rust".into(), notes: String::new(),
+        ..EditPaperDraft::default()
     }));
     let bib_text = fs::read_to_string(&bib_path).expect("read auto bib");
     assert!(bib_text.contains("Updated AutoBib Title"), "auto .bib should reflect edited title");

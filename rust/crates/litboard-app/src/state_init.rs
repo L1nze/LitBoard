@@ -267,12 +267,22 @@ impl AppState {
         self.view.gov.all_active_refs = all_refs;
     }
 
-    /// 按真实库与合成模式刷新可见文献行中各附件的本机存在标记。
+    /// 刷新真实库当前选中文献（及小规模可见列表）中各附件的本机存在标记，避免大库全量磁盘探测。
     pub(crate) fn refresh_attachment_local_flags(&mut self) {
-        let is_real = self.library.is_some();
-        for row in &mut self.view.visible_papers {
+        if self.library.is_none() {
+            return;
+        }
+        if self.view.visible_papers.len() <= 128 {
+            for row in &mut self.view.visible_papers {
+                for att in &mut row.attachments {
+                    att.is_local = !att.path.is_empty() && std::path::Path::new(&att.path).exists();
+                }
+            }
+        } else if let Some(idx) = self.view.selected_row
+            && let Some(row) = self.view.visible_papers.get_mut(idx)
+        {
             for att in &mut row.attachments {
-                att.is_local = !att.path.is_empty() && (!is_real || std::path::Path::new(&att.path).exists());
+                att.is_local = !att.path.is_empty() && std::path::Path::new(&att.path).exists();
             }
         }
     }

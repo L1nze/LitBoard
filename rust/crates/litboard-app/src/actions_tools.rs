@@ -107,6 +107,7 @@ impl AppState {
                 self.open_docs.insert(tab_id.to_owned(), doc);
                 self.view.reader_tabs.push(tab);
                 self.view.active_tab_id = Some(tab_id.to_owned());
+                self.restore_readpos_and_touch_recent(tab_id);
                 fx.toast = Some(format!("已打开阅读：{title}"));
             }
             Err(err) => fx.toast = Some(err),
