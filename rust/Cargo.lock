@@ -1836,12 +1836,16 @@ dependencies = [
 name = "litboard-integrations"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "hmac",
  "litboard-protocol",
  "litboard-types",
  "miniz_oxide 0.9.1",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
 ]
 

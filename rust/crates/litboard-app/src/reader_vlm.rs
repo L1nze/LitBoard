@@ -243,45 +243,24 @@ impl UreqIntegrationsTransport {
 
 impl HttpTransport for UreqIntegrationsTransport {
     fn send(&mut self, request: HttpRequest) -> Result<HttpResponse, IntegrationError> {
-        if request.url.starts_with("https://translate.litboard.local/") {
-            return dispatch_free_mymemory(&self.agent, &request.body);
-        }
         let mut req = self.agent.request(&request.method, &request.url);
         for (k, v) in &request.headers { req = req.set(k, v); }
-        let resp = req.send_bytes(&request.body).map_err(|e| IntegrationError::Http(e.to_string()))?;
-        let status = resp.status();
-        let text = resp.into_string().map_err(|e| IntegrationError::Http(e.to_string()))?;
-        Ok(HttpResponse { status, headers: BTreeMap::new(), body: text.into_bytes() })
-    }
-}
-
-/// 将免费翻译路由按 ≤420 字符分块转发至 MyMemory API，规避 500 字符上限报错。
-fn dispatch_free_mymemory(agent: &ureq::Agent, body: &[u8]) -> Result<HttpResponse, IntegrationError> {
-    let val: Value = serde_json::from_slice(body).unwrap_or_default();
-    let text = val.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    let pair = if val.get("target").and_then(Value::as_str).unwrap_or("zh").starts_with("en") { "zh-CN|en" } else { "en|zh-CN" };
-    let mut parts = Vec::new();
-    for chunk in split_translate_chunks(text, 420) {
-        let resp = agent.get("https://api.mymemory.translated.net/get").query("q", &chunk).query("langpair", pair)
-            .call().map_err(|e| IntegrationError::Http(e.to_string()))?;
-        let raw: Value = resp.into_json().map_err(|e| IntegrationError::Http(e.to_string()))?;
-        if let Some(t) = raw.pointer("/responseData/translatedText").and_then(Value::as_str) { parts.push(t.trim().to_owned()); }
-    }
-    let merged = json!({ "responseData": { "translatedText": parts.join("\n") } }).to_string();
-    Ok(HttpResponse { status: 200, headers: BTreeMap::new(), body: merged.into_bytes() })
-}
-
-/// 按自然句边界或空白将长文本切分为不超过 `max_chars` 的片段。
-fn split_translate_chunks(text: &str, max_chars: usize) -> Vec<String> {
-    if text.chars().count() <= max_chars { return vec![text.to_owned()]; }
-    let (mut chunks, mut cur) = (Vec::new(), String::new());
-    for word in text.split_whitespace() {
-        if !cur.is_empty() && cur.chars().count() + word.chars().count() + 1 > max_chars {
-            chunks.push(std::mem::take(&mut cur));
+        let outcome = if request.method.eq_ignore_ascii_case("GET") && request.body.is_empty() {
+            req.call()
+        } else {
+            req.send_bytes(&request.body)
+        };
+        match outcome {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.into_string().map_err(|e| IntegrationError::Http(e.to_string()))?;
+                Ok(HttpResponse { status, headers: BTreeMap::new(), body: text.into_bytes() })
+            }
+            Err(ureq::Error::Status(status, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                Ok(HttpResponse { status, headers: BTreeMap::new(), body: text.into_bytes() })
+            }
+            Err(ureq::Error::Transport(err)) => Err(IntegrationError::Http(err.to_string())),
         }
-        if !cur.is_empty() { cur.push(' '); }
-        cur.push_str(word);
     }
-    if !cur.is_empty() { chunks.push(cur); }
-    chunks
 }

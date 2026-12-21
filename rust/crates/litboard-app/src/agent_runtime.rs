@@ -125,6 +125,7 @@ impl AppState {
         let (out_tx, out_rx) = mpsc::channel();
         let cfg = self.build_runtime_config(sid);
         let ws = Arc::new(self.workspace_ref().clone());
+        self.ensure_fulltext_loaded();
         let (ft, rdb, store) = (self.fulltext.clone(), self.research_db.clone(), self.agent_store.clone());
         let (waker, cancel_bg) = (self.agent_bridge.waker.clone(), cancel.clone());
         thread::spawn(move || {

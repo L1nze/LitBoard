@@ -241,6 +241,7 @@ impl AppState {
         normalize_paper(&mut paper);
         let indexed_att = paper.attachments.iter().find(|a| a.id == att.id).cloned().unwrap_or(att);
         self.upsert_paper_and_persist(paper);
+        self.ensure_fulltext_loaded();
         index_attachment_pages(self.fulltext.as_ref(), paper_id.as_str(), &indexed_att, Some(pages), now);
     }
 
@@ -263,6 +264,7 @@ impl AppState {
         normalize_paper(&mut paper);
         let indexed_att = paper.attachments.first().cloned().unwrap_or(att);
         self.upsert_paper_and_persist(paper);
+        self.ensure_fulltext_loaded();
         index_attachment_pages(self.fulltext.as_ref(), id.as_str(), &indexed_att, Some(pages), now);
         1
     }

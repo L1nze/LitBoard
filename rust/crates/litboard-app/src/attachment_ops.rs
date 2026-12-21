@@ -193,6 +193,7 @@ impl AppState {
         let to_index: Vec<AttachmentSnapshot> = added.iter()
             .filter_map(|a| paper.attachments.iter().find(|cur| cur.id == a.id).cloned()).collect();
         self.upsert_paper_and_persist(paper);
+        self.ensure_fulltext_loaded();
         for att in &to_index {
             index_attachment_pages(self.fulltext.as_ref(), pid.as_str(), att, None, now);
         }
@@ -254,6 +255,7 @@ impl AppState {
     /// 为单篇文献的全部本地 PDF/EPUB 附件构建全文索引。
     pub(crate) fn handle_build_paper_fulltext(&mut self, pid: &PaperId, fx: &mut DispatchEffects) {
         let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
+        self.ensure_fulltext_loaded();
         let now = now_millis();
         let count: usize = paper.attachments.iter()
             .map(|a| index_attachment_pages(self.fulltext.as_ref(), pid.as_str(), a, None, now)).sum();

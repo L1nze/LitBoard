@@ -100,14 +100,13 @@ impl AppState {
     pub fn open_library_with_bootstrap(config_dir: &Path, library_dir: &Path, bootstrap_dir: Option<&Path>) -> Result<Self, String> {
         ensure_pre_rust_backup(library_dir)?;
         let svc = WorkspaceService::open(config_dir, library_dir).map_err(|e| e.to_string())?;
-        let fulltext = init_fulltext_store(Some(library_dir), svc.workspace()).map(|s| Arc::new(SharedFulltextStore::new(s)));
         let research_db = init_research_db(Some(config_dir), Some(library_dir), svc.workspace());
         let credentials: Box<dyn CredentialStore> = Box::new(ProtectedFileCredentialStore::open(config_dir));
         let _ = migrate_electron_config_if_needed(config_dir, library_dir, bootstrap_dir, credentials.as_ref());
         let view = default_view_state(credentials.backend_name());
         let rt = SettingsRuntime::new(config_dir.to_path_buf(), library_dir.to_path_buf());
         let mut state = Self::new_inner(
-            Some(svc), empty_workspace(), fulltext, research_db, Some(config_dir.to_path_buf()),
+            Some(svc), empty_workspace(), None, research_db, Some(config_dir.to_path_buf()),
             Some(library_dir.to_path_buf()), SessionStore::at_workspace_root(config_dir), credentials, view, rt,
             IntegrationRuntime::new(Some(config_dir), Some(library_dir)),
         );
@@ -164,6 +163,13 @@ impl AppState {
             update_status: UpdateStatus::Idle, next_request_seq: 1, command_log: Vec::new(),
         }
     }
+    /// 按需懒加载全文检索内存索引（启动时零耗时，首次检索/导入/OCR 时自动初始化）。
+    pub(crate) fn ensure_fulltext_loaded(&mut self) {
+        if self.fulltext.is_some() { return; }
+        let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+        self.fulltext = init_fulltext_store(self.library_dir.as_deref(), ws).map(|s| Arc::new(SharedFulltextStore::new(s)));
+    }
+
     /// 返回当前生效工作区快照只读引用。
     pub(crate) fn workspace_ref(&self) -> &WorkspaceSnapshot {
         self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace)

@@ -1,9 +1,13 @@
-//! 划词翻译适配：多服务商请求构造、文本分块与 200 条 LRU 结果缓存。
+//! 划词翻译适配：真实多服务商请求构造、文本分块与 200 条 LRU 结果缓存。
 
-use crate::{HttpRequest, HttpTransport, IntegrationError};
+#[path = "translation_providers.rs"]
+pub mod providers;
+
+use crate::{HttpTransport, IntegrationError};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+
+pub use providers::{cnki_encrypt_words, google_tk};
 
 const CACHE_LIMIT: usize = 200;
 
@@ -28,12 +32,14 @@ pub enum TranslationProvider {
 }
 
 impl TranslationProvider {
-    /// 单次最大字符限制与分块大小。
+    /// 单次最大字符限制与分块大小（严格对齐 Electron `js/translate.js` FREE_SERVICES）。
     pub const fn limits(self) -> (usize, usize) {
         match self {
-            Self::Google | Self::Tencent | Self::Volc => (5000, 1200),
-            Self::Cnki => (2000, 800),
-            Self::MyMemory => (1500, 450),
+            Self::Google => (10000, 1400),
+            Self::Tencent => (10000, 2000),
+            Self::Volc => (10000, 4000),
+            Self::Cnki => (4000, 750),
+            Self::MyMemory => (4000, 450),
             Self::Aliyun => (5000, 5000),
             Self::OpenAiCompatible => (12000, 12000),
         }
@@ -179,12 +185,7 @@ impl TranslationService {
         let chunks = split_translation_chunks(text, chunk_len);
         let mut out = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            let http_req = build_http_request(req, &chunk);
-            let resp = transport.send(http_req)?;
-            if !resp.is_success() {
-                return Err(IntegrationError::Http(format!("翻译请求失败（HTTP {}）", resp.status)));
-            }
-            out.push(parse_translation_response(req.provider, resp.text()?)?);
+            out.push(providers::translate_chunk_via_provider(transport, req, &chunk)?);
         }
         Ok(out.join("").trim().to_owned())
     }
@@ -210,63 +211,4 @@ impl TranslationService {
             }
         }
     }
-}
-
-/// 构造具体服务商的 HTTP 请求。
-fn build_http_request(req: &TranslationRequest, chunk: &str) -> HttpRequest {
-    let target_code = match req.target {
-        TargetLang::Zh => "zh",
-        TargetLang::En => "en",
-    };
-    let mut headers = BTreeMap::new();
-    headers.insert("Content-Type".into(), "application/json".into());
-    if req.provider == TranslationProvider::OpenAiCompatible {
-        headers.insert("Authorization".into(), format!("Bearer {}", req.api_key));
-        let target_label = if req.target == TargetLang::En { "English" } else { "Simplified Chinese" };
-        let body = json!({
-            "model": if req.model.is_empty() { "gpt-4o-mini" } else { &req.model },
-            "temperature": 0.2,
-            "messages": [
-                { "role": "system", "content": format!("Translate into {target_label}. Return only the translation.") },
-                { "role": "user", "content": chunk }
-            ]
-        });
-        return HttpRequest {
-            method: "POST".into(),
-            url: if req.endpoint.is_empty() { "https://api.openai.com/v1/chat/completions".into() } else { req.endpoint.clone() },
-            headers,
-            body: serde_json::to_vec(&body).unwrap_or_default(),
-        };
-    }
-    let body = json!({ "provider": req.provider, "target": target_code, "text": chunk });
-    let url = if req.endpoint.is_empty() {
-        format!("https://translate.litboard.local/{:?}", req.provider).to_ascii_lowercase()
-    } else {
-        req.endpoint.clone()
-    };
-    HttpRequest { method: "POST".into(), url, headers, body: serde_json::to_vec(&body).unwrap_or_default() }
-}
-
-/// 解析各服务商 JSON 译文响应。
-fn parse_translation_response(provider: TranslationProvider, body: &str) -> Result<String, IntegrationError> {
-    let val: Value = serde_json::from_str(body)
-        .map_err(|e| IntegrationError::Decode(format!("翻译响应非有效 JSON：{e}")))?;
-    let extracted = match provider {
-        TranslationProvider::OpenAiCompatible => val
-            .pointer("/choices/0/message/content")
-            .and_then(Value::as_str),
-        TranslationProvider::Aliyun => val
-            .pointer("/Data/Translated")
-            .or_else(|| val.pointer("/Data/translated"))
-            .and_then(Value::as_str),
-        _ => val
-            .get("translation")
-            .or_else(|| val.pointer("/responseData/translatedText"))
-            .and_then(Value::as_str),
-    };
-    let text = extracted.map(str::trim).unwrap_or("");
-    if text.is_empty() {
-        return Err(IntegrationError::Decode("翻译服务未返回有效译文".into()));
-    }
-    Ok(text.to_owned())
 }

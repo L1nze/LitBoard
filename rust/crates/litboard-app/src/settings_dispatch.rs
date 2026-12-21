@@ -240,10 +240,20 @@ impl AppState {
         }
     }
 
-    /// 计算全文索引统计文案。
+    /// 计算全文索引统计文案（未加载内存索引时直接查 `litboard.sqlite` 轻量行数，零启动开销）。
     fn fulltext_stats_text(&self) -> String {
         let ws = self.workspace_ref();
-        self.fulltext.as_ref().map_or_else(|| fulltext_stats_op(None, ws), |s| s.with_store(|f| fulltext_stats_op(Some(f), ws)))
+        if let Some(s) = &self.fulltext {
+            return s.with_store(|f| fulltext_stats_op(Some(f), ws));
+        }
+        if let Some(dir) = &self.library_dir
+            && let Ok(conn) = rusqlite::Connection::open_with_flags(dir.join("litboard.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            && let Ok(indexed) = conn.query_row("SELECT COUNT(*) FROM pdf_text", [], |r| r.get::<_, i64>(0))
+        {
+            let total = ws.papers.iter().filter(|p| p.deleted_at.is_none()).count();
+            return format!("已索引 {indexed} 份附件（库内活跃文献 {total} 篇，按需载入）");
+        }
+        fulltext_stats_op(None, ws)
     }
 
     /// 刷新全文索引统计数字。

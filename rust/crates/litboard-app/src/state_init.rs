@@ -224,9 +224,10 @@ impl AppState {
         self.sync_integrations_projection();
     }
 
-    /// 全文检索开启时调用 `FulltextStore` 查询命中 ID 集合。
+    /// 全文检索开启时按需初始化并调用 `FulltextStore` 查询命中 ID 集合。
     pub(crate) fn compute_fulltext_ids(&mut self) -> Option<HashSet<String>> {
         if !self.view.fulltext_enabled { self.view.fulltext_status.clear(); return None; }
+        self.ensure_fulltext_loaded();
         let Some(store) = &self.fulltext else {
             self.view.fulltext_status = "全文索引未就绪".into();
             return Some(HashSet::new());
