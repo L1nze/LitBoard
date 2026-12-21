@@ -78,8 +78,10 @@ impl AppState {
         (panel.prompt_tokens, panel.completion_tokens, panel.total_tokens) = (prev.prompt_tokens, prev.completion_tokens, prev.total_tokens);
         (panel.plan, panel.plan_expanded) = (prev.plan.clone(), prev.plan_expanded);
         (panel.latest_graph_summary, panel.pending_steering) = (prev.latest_graph_summary.clone(), prev.pending_steering.clone());
+        (panel.muted_context_chips, panel.notes_extra) = (prev.muted_context_chips.clone(), prev.notes_extra.clone());
         self.agent_bridge.provider.sync_to_view(&mut panel);
         self.view.agent = panel;
+        self.sync_advanced_notes();
     }
 
     /// 持久化用户消息与多模态附件，并启动真实非阻塞后台流式对话（生成中自动入排队，未配密钥给指引）。
@@ -109,9 +111,8 @@ impl AppState {
             return;
         }
         let mut history = doc.messages.clone();
-        if !media.is_empty() && let Some(last) = history.last_mut() {
-            last.media = media;
-        }
+        if !media.is_empty() && let Some(last) = history.last_mut() { last.media = media; }
+        self.enrich_history_with_context(&mut history);
         let _ = self.agent_store.commit(&sid, doc);
         self.refresh_agent_panel(Some(&sid));
         self.spawn_agent_worker(&sid, history);
@@ -202,13 +203,8 @@ impl AppState {
 
     /// 标记指定工具卡片完成并清除其对应的待审批条。
     fn mark_tool_finished(&mut self, id: &str, summary: String) {
-        if let Some(t) = self.view.agent.streaming_tools.iter_mut().find(|t| t.id == id) {
-            t.summary = summary;
-            t.finished = true;
-        }
-        if self.view.agent.pending_approval.as_ref().is_some_and(|a| a.id == id) {
-            self.view.agent.pending_approval = None;
-        }
+        if let Some(t) = self.view.agent.streaming_tools.iter_mut().find(|t| t.id == id) { (t.summary, t.finished) = (summary, true); }
+        if self.view.agent.pending_approval.as_ref().is_some_and(|a| a.id == id) { self.view.agent.pending_approval = None; }
     }
 
     /// 回收已结束的后台线程并将最终消息序列持久化至 `SessionStore`；正常结束时自动接续排队要求。
@@ -253,9 +249,9 @@ impl AppState {
         (notes, media)
     }
 
-    /// 组装本轮多步 `AgentRuntimeConfig`（携带当前选中文献上下文提示）。
+    /// 组装本轮多步 `AgentRuntimeConfig`（携带当前未静音的实时阅读上下文前言）。
     fn build_runtime_config(&mut self, sid: &str) -> AgentRuntimeConfig {
-        let focus = self.view.selected_paper().map(|p| format!("当前选中文献：{} (ID: {})", p.title, p.id.as_str())).unwrap_or_default();
+        let focus = self.build_agent_context_preamble();
         AgentRuntimeConfig {
             session_id: sid.to_owned(), turn_id: format!("turn_{}", self.next_seq()),
             provider: ProviderConfig {
