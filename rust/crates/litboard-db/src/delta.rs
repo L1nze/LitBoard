@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 /// 仅携带发生变更的实体的增量载荷，避免大库全量克隆与全库重签。
 #[derive(Debug, Default, Clone)]
 pub struct WorkspaceDelta {
+    /// 由撤销移除且需校验基线的实体。
+    pub removed: Vec<crate::RemovedId>,
     /// 待写入或校验的文献集合。
     pub papers: Vec<PaperSnapshot>,
     /// 待写入或校验的笔记集合。
@@ -32,7 +34,7 @@ pub struct WorkspaceDelta {
 impl WorkspaceDelta {
     /// 判断增量批次是否不含任何实体。
     pub fn is_empty(&self) -> bool {
-        self.papers.is_empty()
+        self.removed.is_empty() && self.papers.is_empty()
             && self.notes.is_empty()
             && self.folders.is_empty()
             && self.saved_searches.is_empty()
@@ -40,7 +42,7 @@ impl WorkspaceDelta {
     }
 }
 
-/// 在 `BEGIN IMMEDIATE` 事务内执行按实体目标化的增量裁决与写入。
+/// 在写事务内提交变更及删除。
 pub(crate) fn apply_delta_tx(
     conn: &Connection,
     delta: &WorkspaceDelta,
@@ -49,6 +51,8 @@ pub(crate) fn apply_delta_tx(
     rcpt: &mut SaveReceipt,
     now: i64,
 ) -> Result<(), DbError> {
+    crate::removals::apply(conn, &delta.removed, base, rcpt)?;
+    if let Some(sigs) = cache.as_deref_mut() { crate::forget(sigs, &rcpt.removed); }
     apply_delta_papers(conn, &delta.papers, base, cache.as_deref_mut(), rcpt, now)?;
     apply_delta_notes(conn, &delta.notes, base, cache.as_deref_mut(), rcpt)?;
     apply_delta_folders(conn, &delta.folders, base, cache.as_deref_mut(), rcpt, now)?;

@@ -1,5 +1,8 @@
 //! 文献库写操作与持久化实现：增删改、恢复、目录创建、笔记写入、导入与撤销重做。
 
+#[path = "paper_edits.rs"]
+mod paper_edits;
+use paper_edits::{apply_edit_draft_fields, split_list};
 use crate::state::{AppState, DispatchEffects};
 use crate::synthetic::build_synthetic_workspace;
 use litboard_import::{import_bibtex, import_json, import_ris};
@@ -17,7 +20,7 @@ pub(crate) fn now_millis() -> i64 {
 }
 
 impl AppState {
-    /// 新增文献（支持 DOI/标题快捷输入与完整手工录入）并持久化。
+    /// 新增文献并在保存成功后清除草稿。
     pub(crate) fn handle_add_paper(&mut self, draft: AddPaperDraft, fx: &mut DispatchEffects) {
         let raw_title = if !draft.title.trim().is_empty() { draft.title.trim() } else { draft.quick_input.trim() };
         if raw_title.is_empty() {
@@ -35,12 +38,12 @@ impl AppState {
         p.added_at = now;
         p.updated_at = now;
         normalize_paper(&mut p);
-        self.upsert_paper_and_persist(p);
+        if !self.persist_paper_action(p, fx) { return; }
         self.view.add_draft = AddPaperDraft::default();
         fx.toast = Some("已添加新文献".into());
     }
 
-    /// 保存右侧完整 16 字段编辑（含空标题拦截、citekey 钉住与碰撞拒绝）。
+    /// 校验并保存右侧文献编辑内容。
     pub(crate) fn handle_save_edits(&mut self, draft: EditPaperDraft, fx: &mut DispatchEffects) {
         let Some(pid) = draft.paper_id.clone() else { return };
         if draft.title.trim().is_empty() {
@@ -57,7 +60,7 @@ impl AppState {
         }
         apply_edit_draft_fields(&mut paper, &draft, new_key, now_millis());
         self.view.reader_workbench.detail_notes_paper_id = None;
-        self.upsert_paper_and_persist(paper);
+        if !self.persist_paper_action(paper, fx) { self.view.detail_editing = true; return; }
         fx.toast = Some("文献信息已保存".into());
     }
 
@@ -68,13 +71,13 @@ impl AppState {
         })
     }
 
-    /// 更新指定文献的阅读状态（`unread` / `reading`）。
+    /// 更新阅读状态。
     pub(crate) fn handle_set_status(&mut self, pid: &PaperId, status: String, fx: &mut DispatchEffects) {
         let Some(mut p) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
         p.status = status;
         p.updated_at = now_millis();
         normalize_paper(&mut p);
-        self.upsert_paper_and_persist(p);
+        if !self.persist_paper_action(p, fx) { return; }
         fx.toast = Some("阅读状态已更新".into());
     }
 
@@ -83,7 +86,7 @@ impl AppState {
         let Some(mut p) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
         p.rating = i64::from(rating.min(5));
         p.updated_at = now_millis();
-        self.upsert_paper_and_persist(p);
+        if !self.persist_paper_action(p, fx) { return; }
         fx.toast = Some(format!("已设为 {rating} 星"));
     }
 
@@ -92,7 +95,7 @@ impl AppState {
         let Some(mut p) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
         if let Some(pos) = p.folder_ids.iter().position(|f| f == &folder_id) { p.folder_ids.remove(pos); } else { p.folder_ids.push(folder_id); }
         p.updated_at = now_millis();
-        self.upsert_paper_and_persist(p);
+        if !self.persist_paper_action(p, fx) { return; }
         fx.toast = Some("文件夹归属已更新".into());
     }
 
@@ -101,12 +104,12 @@ impl AppState {
         let Some(mut p) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
         if !p.folder_ids.iter().any(|f| f == &folder_id) {
             p.folder_ids.push(folder_id); p.updated_at = now_millis();
-            self.upsert_paper_and_persist(p);
+            if !self.persist_paper_action(p, fx) { return; }
             fx.toast = Some("已拖入目标文件夹".into());
         }
     }
 
-    /// 新建文件夹并真实写入 `WorkspaceService`。
+    /// 新建并保存文件夹。
     pub(crate) fn handle_create_folder(&mut self, name: String, parent_id: String, fx: &mut DispatchEffects) {
         let trimmed = name.trim();
         if trimmed.is_empty() { return; }
@@ -116,7 +119,8 @@ impl AppState {
             sort_index: self.workspace_ref().folders.len() as i64, updated_at: now, deleted_at: None,
         };
         if let Some(svc) = &mut self.library {
-            svc.upsert_folder(folder); let _ = svc.save_incremental(); self.sync_undo_flags(true, false);
+            svc.upsert_folder(folder);
+            if !self.persist_action(fx) { return; }
         } else {
             self.push_memory_undo(); self.memory_ws.folders.push(folder);
             self.memory_ws = normalize_workspace(self.memory_ws.clone()); self.mark_memory_dirty();
@@ -138,8 +142,7 @@ impl AppState {
         };
         if let Some(svc) = &mut self.library {
             svc.upsert_note(note);
-            let _ = svc.save_incremental();
-            self.sync_undo_flags(true, false);
+            if !self.persist_action(fx) { return; }
         } else {
             self.push_memory_undo();
             self.memory_ws.notes.push(note);
@@ -155,9 +158,8 @@ impl AppState {
         self.record_command("library:delete-paper", id.as_str());
         let now = now_millis();
         if let Some(svc) = &mut self.library {
-            svc.soft_delete_paper(id.as_str(), now);
-            let _ = svc.save_incremental();
-            self.sync_undo_flags(true, false);
+            if !svc.soft_delete_paper(id.as_str(), now) { fx.toast = Some("文献不存在".into()); return; }
+            if !self.persist_action(fx) { return; }
         } else {
             self.push_memory_undo();
             if let Some(p) = self.memory_ws.papers.iter_mut().find(|p| &p.id == id) {
@@ -175,14 +177,18 @@ impl AppState {
         let Some(mut p) = self.workspace_ref().papers.iter().find(|p| &p.id == id).cloned() else { return };
         p.deleted_at = None;
         p.updated_at = now_millis();
-        self.upsert_paper_and_persist(p);
+        if !self.persist_paper_action(p, fx) { return; }
         fx.toast = Some("已从回收站恢复文献".into());
     }
 
     /// 彻底永久删除回收站文献。
     pub(crate) fn handle_purge_paper(&mut self, id: &PaperId, fx: &mut DispatchEffects) {
         if let Some(svc) = &mut self.library {
-            let _ = svc.permanent_delete_paper(id.as_str());
+            if let Err(err) = svc.permanent_delete_paper(id.as_str()) {
+                fx.toast = Some(self.report_library_error("永久删除", err));
+                return;
+            }
+            self.sync_undo_flags(false, false);
         } else {
             self.memory_ws.papers.retain(|p| &p.id != id);
             self.memory_ws.notes.retain(|n| n.paper_id != id.as_str());
@@ -199,7 +205,7 @@ impl AppState {
         }
         let added = if let Some(svc) = &mut self.library {
             let stats = svc.import_bibtex_text(text);
-            let _ = svc.save_incremental();
+            if !self.persist_action(fx) { return; }
             stats.added
         } else {
             self.push_memory_undo();
@@ -211,17 +217,16 @@ impl AppState {
         fx.toast = Some(format!("BibTeX 导入完成：新增 {added} 篇"));
     }
 
-    /// 从本地文件列表批量导入 `.pdf` / `.epub` / `.bib` / `.ris` / `.json`。
+    /// 导入本地文件并返回实际保存结果。
     pub fn import_local_files(&mut self, paths: &[std::path::PathBuf]) -> String {
         let mut total_added = 0usize;
         for path in paths {
             total_added += self.import_single_file(path);
         }
-        if let Some(svc) = &mut self.library {
-            let _ = svc.save_incremental();
-        }
+        let result = self.retry_library_save();
         self.rebuild_projection();
         self.refresh_attachment_local_flags();
+        if let Err(err) = result { return err; }
         format!("已处理 {} 个文件，新增 {} 篇文献", paths.len(), total_added)
     }
 
@@ -252,6 +257,7 @@ impl AppState {
     /// 离线一键补全当前库中缺失的引用键与默认字段。
     pub(crate) fn handle_quick_enrich(&mut self, fx: &mut DispatchEffects) {
         let updated_count = self.enrich_missing_fields_offline();
+        if self.has_unsaved_library_changes() { fx.toast = self.view.status_banner.clone(); return; }
         self.rebuild_projection();
         fx.toast = Some(format!("元数据规范化补全完成（更新 {updated_count} 篇）"));
     }
@@ -259,7 +265,11 @@ impl AppState {
     /// 载入 36 篇演示示例文献（空库引导或菜单触发）。
     pub(crate) fn handle_load_demo(&mut self, fx: &mut DispatchEffects) {
         let demo = build_synthetic_workspace(36);
-        if let Some(svc) = &mut self.library { let _ = svc.replace_all(demo); } else { self.memory_ws = demo; }
+        if !self.persist_action(fx) { return; }
+        if let Some(svc) = &mut self.library {
+            if let Err(e) = svc.replace_all(demo) { fx.toast = Some(self.report_library_error("载入示例", e)); return; }
+            self.sync_undo_flags(false, false);
+        } else { self.memory_ws = demo; }
         self.rebuild_projection();
         fx.toast = Some("已载入 36 篇学术示例文献".into());
     }
@@ -268,7 +278,7 @@ impl AppState {
     pub(crate) fn handle_undo_redo(&mut self, is_undo: bool, fx: &mut DispatchEffects) {
         let ok = if let Some(svc) = &mut self.library {
             let changed = if is_undo { svc.undo() } else { svc.redo() };
-            if changed { let _ = svc.save_incremental(); }
+            if changed && !self.persist_action(fx) { return; }
             changed
         } else {
             self.apply_memory_undo_redo(is_undo)
@@ -278,37 +288,4 @@ impl AppState {
             fx.toast = Some(if is_undo { "已撤销上一步操作" } else { "已重做操作" }.into());
         }
     }
-}
-
-/// 将完整 16 字段编辑草稿写入文献快照并执行规范化。
-fn apply_edit_draft_fields(paper: &mut PaperSnapshot, draft: &EditPaperDraft, new_key: &str, now: i64) {
-    paper.title = draft.title.trim().to_owned();
-    paper.authors = split_list(&draft.authors);
-    paper.creators.clear();
-    let next_year = draft.year.trim().parse::<i64>().ok();
-    if next_year != paper.year {
-        paper.year = next_year;
-        paper.date = next_year.map(|y| y.to_string()).unwrap_or_default();
-    }
-    let et = draft.entry_type.trim();
-    paper.entry_type = if et.is_empty() { "article".into() } else { et.to_owned() };
-    paper.venue = draft.venue.trim().to_owned();
-    paper.volume = draft.volume.trim().to_owned(); paper.issue = draft.issue.trim().to_owned();
-    paper.pages = draft.pages.trim().to_owned(); paper.language = draft.language.trim().to_owned();
-    paper.publisher = draft.publisher.trim().to_owned(); paper.issn = draft.issn.trim().to_owned();
-    paper.isbn = draft.isbn.trim().to_owned(); paper.doi = draft.doi.trim().to_owned();
-    paper.url = draft.url.trim().to_owned(); paper.abstract_text = draft.abstract_text.trim().to_owned();
-    paper.tags = split_list(&draft.tags); paper.notes = draft.notes.clone();
-    if !new_key.is_empty() && new_key != paper.key {
-        paper.key = new_key.to_owned(); paper.key_pinned = true;
-    } else if new_key.is_empty() {
-        paper.key.clear(); paper.key_pinned = false;
-    }
-    paper.updated_at = now;
-    normalize_paper(paper);
-}
-
-/// 按中英文逗号或分号拆分作者或标签列表。
-fn split_list(raw: &str) -> Vec<String> {
-    raw.split([',', '，', ';', '；']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }

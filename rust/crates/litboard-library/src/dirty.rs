@@ -45,9 +45,10 @@ impl DirtyTracker {
             && self.tag_colors.is_empty()
     }
 
-    /// 从当前工作区抽取仅含脏实体的 `WorkspaceDelta`。
+    /// 提取变更实体与明确移除的主键。
     pub fn build_delta(&self, ws: &WorkspaceSnapshot) -> WorkspaceDelta {
-        WorkspaceDelta {
+        let mut delta = WorkspaceDelta {
+            removed: Vec::new(),
             papers: ws.papers.iter().filter(|p| self.papers.contains(p.id.as_str())).cloned().collect(),
             notes: ws.notes.iter().filter(|n| self.notes.contains(&n.id)).cloned().collect(),
             folders: ws.folders.iter().filter(|f| self.folders.contains(&f.id)).cloned().collect(),
@@ -58,10 +59,16 @@ impl DirtyTracker {
                 .cloned()
                 .collect(),
             tag_color_records: ws.tag_color_records.iter().filter(|r| self.tag_colors.contains(&r.tag)).cloned().collect(),
-        }
+        };
+        delta.removed.extend(missing("papers", &self.papers, delta.papers.iter().map(|p| p.id.as_str())));
+        delta.removed.extend(missing("notes", &self.notes, delta.notes.iter().map(|n| n.id.as_str())));
+        delta.removed.extend(missing("folders", &self.folders, delta.folders.iter().map(|f| f.id.as_str())));
+        delta.removed.extend(missing("savedSearches", &self.saved_searches, delta.saved_searches.iter().map(|s| s.id.as_str())));
+        delta.removed.extend(missing("tagColorRecords", &self.tag_colors, delta.tag_color_records.iter().map(|r| r.tag.as_str())));
+        delta
     }
 
-    /// 根据保存回执仅清除无冲突实体的脏标记。
+    /// 保留所有未成功提交的冲突标记。
     pub fn clear_committed(&mut self, rcpt: &SaveReceipt) {
         if rcpt.conflicts.is_empty() {
             self.clear_all();
@@ -73,22 +80,25 @@ impl DirtyTracker {
         self.folders.retain(|id| conflicted.contains(&("folders", id.as_str())));
         self.saved_searches.retain(|id| conflicted.contains(&("savedSearches", id.as_str())));
         self.tag_colors.retain(|id| conflicted.contains(&("tagColorRecords", id.as_str())));
-        self.full_dirty = false;
     }
 }
 
-/// 将保存回执中实际写入的无冲突签名合并进基线，防止后续编辑产生伪自冲突。
-pub(crate) fn merge_receipt_signatures(base: &mut WorkspaceSignatures, rcpt: &SaveReceipt, is_full: bool) {
-    if is_full && rcpt.conflicts.is_empty() {
-        *base = rcpt.signatures.clone();
-        return;
-    }
+/// 从脏主键中筛出撤销后消失的行。
+fn missing<'a>(name: &'static str, ids: &HashSet<String>, live: impl Iterator<Item = &'a str>) -> Vec<litboard_db::RemovedId> {
+    let present: HashSet<_> = live.collect();
+    ids.iter().filter(|id| !present.contains(id.as_str())).map(|id| (name, id.clone())).collect()
+}
+
+/// 合并已提交签名并移除删除记录。
+pub(crate) fn merge_receipt_signatures(base: &mut WorkspaceSignatures, rcpt: &SaveReceipt) {
+    litboard_db::forget(base, &rcpt.removed);
+    let next = &rcpt.signatures;
     let conflicted: HashSet<(&str, &str)> = rcpt.conflicts.iter().map(|c| (c.collection, c.id.as_str())).collect();
-    merge_map(&mut base.papers, &rcpt.signatures.papers, "papers", &conflicted);
-    merge_map(&mut base.notes, &rcpt.signatures.notes, "notes", &conflicted);
-    merge_map(&mut base.folders, &rcpt.signatures.folders, "folders", &conflicted);
-    merge_map(&mut base.saved_searches, &rcpt.signatures.saved_searches, "savedSearches", &conflicted);
-    merge_map(&mut base.tag_color_records, &rcpt.signatures.tag_color_records, "tagColorRecords", &conflicted);
+    merge_map(&mut base.papers, &next.papers, "papers", &conflicted);
+    merge_map(&mut base.notes, &next.notes, "notes", &conflicted);
+    merge_map(&mut base.folders, &next.folders, "folders", &conflicted);
+    merge_map(&mut base.saved_searches, &next.saved_searches, "savedSearches", &conflicted);
+    merge_map(&mut base.tag_color_records, &next.tag_color_records, "tagColorRecords", &conflicted);
 }
 
 /// 合并单个集合的无冲突签名。
@@ -105,14 +115,10 @@ fn merge_map(
     }
 }
 
-/// 归一化单篇新增或编辑的文献，仅在引用键冲突或产生迁移笔记时回退全量检查。
-pub(crate) fn normalize_upserted_paper(ws: &mut WorkspaceSnapshot, idx: usize, dirty: &mut DirtyTracker) {
-    let active_folders: HashSet<String> = ws
-        .folders
-        .iter()
-        .filter(|f| f.deleted_at.is_none())
-        .map(|f| f.id.clone())
-        .collect();
+/// 归一化单篇文献并记录联动变更。
+pub(crate) fn normalize_upserted_paper(ws: &mut WorkspaceSnapshot, idx: usize, dirty: &mut DirtyTracker,
+    undo: &mut Vec<(String, Option<PaperSnapshot>)>) {
+    let active_folders: HashSet<_> = ws.folders.iter().filter(|f| f.deleted_at.is_none()).map(|f| &f.id).collect();
     let paper = &mut ws.papers[idx];
     let pid = paper.id.as_str().to_owned();
     let has_legacy_notes = !paper.notes.trim().is_empty();
@@ -120,15 +126,8 @@ pub(crate) fn normalize_upserted_paper(ws: &mut WorkspaceSnapshot, idx: usize, d
     paper.folder_ids.retain(|fid| active_folders.contains(fid));
     paper.related_ids.retain(|rid| !rid.trim().is_empty() && rid != pid.as_str());
     let key_lc = paper.key.trim().to_ascii_lowercase();
-    let key_ok = !key_lc.is_empty()
-        && !ws
-            .papers
-            .iter()
-            .enumerate()
-            .any(|(i, other)| i != idx && other.key.trim().eq_ignore_ascii_case(&key_lc));
-    if !key_ok {
-        assign_citation_keys(&mut ws.papers);
-        dirty.mark_full();
+    if key_lc.is_empty() || ws.papers.iter().enumerate().any(|(i, p)| i != idx && p.key.eq_ignore_ascii_case(&key_lc)) {
+        reassign_keys(ws, idx, dirty, undo);
     }
     if has_legacy_notes {
         let prev_notes = ws.notes.len();
@@ -190,36 +189,25 @@ pub(crate) fn remap_colliding_folders(
     }
 }
 
-/// 供需要全量重归一的目录变更调用。
+/// 就地移交所有权，避免复制整库。
 pub(crate) fn renormalize_full(ws: &mut WorkspaceSnapshot, dirty: &mut DirtyTracker) {
-    *ws = normalize_workspace(ws.clone());
+    let empty = WorkspaceSnapshot {
+        papers: Vec::new(), folders: Vec::new(), notes: Vec::new(), saved_searches: Vec::new(),
+        tag_colors: BTreeMap::new(), tag_color_records: Vec::new(),
+    };
+    *ws = normalize_workspace(std::mem::replace(ws, empty));
     dirty.mark_full();
 }
 
-/// 比较撤销/重做前后两个工作区差异并仅标脏受影响实体，避免大库回退全量重签。
-pub(crate) fn mark_workspace_diff(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot, dirty: &mut DirtyTracker) {
-    if before.papers.len() != after.papers.len()
-        || before.notes.len() != after.notes.len()
-        || before.folders.len() != after.folders.len()
-        || before.saved_searches.len() != after.saved_searches.len()
-        || before.tag_color_records.len() != after.tag_color_records.len()
-    {
-        dirty.mark_full();
-        return;
-    }
-    for (a, b) in before.papers.iter().zip(&after.papers) {
-        if a != b { dirty.papers.insert(b.id.as_str().to_owned()); }
-    }
-    for (a, b) in before.notes.iter().zip(&after.notes) {
-        if a != b { dirty.notes.insert(b.id.clone()); }
-    }
-    for (a, b) in before.folders.iter().zip(&after.folders) {
-        if a != b { dirty.folders.insert(b.id.clone()); }
-    }
-    for (a, b) in before.saved_searches.iter().zip(&after.saved_searches) {
-        if a != b { dirty.saved_searches.insert(b.id.clone()); }
-    }
-    for (a, b) in before.tag_color_records.iter().zip(&after.tag_color_records) {
-        if a != b { dirty.tag_colors.insert(b.tag.clone()); }
+/// 仅在引用键碰撞时保存其他受影响文献。
+fn reassign_keys(ws: &mut WorkspaceSnapshot, idx: usize, dirty: &mut DirtyTracker,
+    undo: &mut Vec<(String, Option<PaperSnapshot>)>) {
+    let old: Vec<_> = ws.papers.iter().map(|p| p.key.clone()).collect();
+    assign_citation_keys(&mut ws.papers);
+    for (i, (p, key)) in ws.papers.iter().zip(old).enumerate() {
+        if i != idx && p.key != key {
+            dirty.papers.insert(p.id.as_str().into());
+            undo.push((p.id.as_str().into(), Some(PaperSnapshot { key, ..p.clone() })));
+        }
     }
 }

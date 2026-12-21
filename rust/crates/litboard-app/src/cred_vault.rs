@@ -44,70 +44,88 @@ pub fn cred_translator_key(provider: &str) -> String {
 #[derive(Debug, Serialize, Deserialize)]
 struct VaultEnvelope {
     version: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     nonce_b64: String,
     cipher_b64: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     mac_hex: String,
 }
 
 /// 落盘到 `<config_dir>/.litboard-credentials.vault` 的受保护凭据库。
 pub struct ProtectedFileCredentialStore {
     vault_path: PathBuf,
-    machine_salt: [u8; 32],
-    entries: Mutex<BTreeMap<String, String>>,
+    entries: Mutex<Result<BTreeMap<String, String>, String>>,
 }
 
 impl ProtectedFileCredentialStore {
-    /// 打开或初始化独立凭据文件，自动恢复重启前已保存凭据。
+    /// 读取失败时保留错误并禁止覆盖旧凭据。
     pub fn open(config_dir: &Path) -> Self {
         let vault_path = config_dir.join(".litboard-credentials.vault");
-        let machine_salt = derive_machine_salt(&vault_path);
-        let loaded = read_vault(&vault_path, &machine_salt).unwrap_or_default();
-        Self { vault_path, machine_salt, entries: Mutex::new(loaded) }
+        let loaded = read_vault(&vault_path);
+        Self { vault_path, entries: Mutex::new(loaded) }
     }
 
-    /// 将当前内存凭据表加密后以 temp+rename 原子写入独立凭据文件。
+    /// 在新目录重新保护现有凭据。
+    pub(crate) fn relocated(&self, config: &Path) -> Result<Self, String> {
+        let next = Self::open(config);
+        let guard = self.entries.lock().map_err(|_| "凭据锁不可用")?;
+        let entries = guard.as_ref().map_err(Clone::clone)?;
+        if !entries.is_empty() { next.persist(entries).map_err(|e| e.to_string())?; }
+        Ok(Self { vault_path: next.vault_path, entries: Mutex::new(Ok(entries.clone())) })
+    }
+
+    /// 原子提交后才发布新的内存凭据。
+    fn update(&self, key: &str, secret: Option<&str>) -> Result<(), PlatformError> {
+        let mut guard = self.entries.lock().map_err(|_| PlatformError::Credential("凭据锁不可用".into()))?;
+        let current = guard.as_mut().map_err(|e| PlatformError::Credential(e.clone()))?;
+        let mut next = current.clone();
+        if let Some(value) = secret { next.insert(key.to_owned(), value.to_owned()); } else { next.remove(key); }
+        self.persist(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    /// 先加密再写入独立凭据文件。
     fn persist(&self, map: &BTreeMap<String, String>) -> Result<(), PlatformError> {
         if let Some(parent) = self.vault_path.parent() {
             fs::create_dir_all(parent).map_err(|e| PlatformError::Credential(e.to_string()))?;
         }
         let plain = serde_json::to_vec(map).map_err(|e| PlatformError::Credential(e.to_string()))?;
-        let nonce = make_nonce(&self.vault_path, plain.len());
-        let cipher = xor_keystream(&plain, &self.machine_salt, &nonce);
-        let mac_hex = compute_mac(&self.machine_salt, &nonce, &cipher);
+        #[cfg(windows)]
         let env = VaultEnvelope {
-            version: 1,
-            nonce_b64: B64.encode(nonce),
-            cipher_b64: B64.encode(&cipher),
-            mac_hex,
+            version: 2, nonce_b64: String::new(), mac_hex: String::new(),
+            cipher_b64: B64.encode(crate::legacy_dpapi::vault_dpapi(&plain, true).map_err(PlatformError::Credential)?),
         };
+        #[cfg(not(windows))]
+        let env = legacy_envelope(&self.vault_path, &plain);
         let bytes = serde_json::to_vec_pretty(&env).map_err(|e| PlatformError::Credential(e.to_string()))?;
         atomic_write_bytes(&self.vault_path, &bytes).map_err(PlatformError::Credential)
     }
 }
 
 impl CredentialStore for ProtectedFileCredentialStore {
+    /// 返回凭据后端名称。
     fn backend_name(&self) -> &'static str {
         "protected-vault-file"
     }
 
+    /// 读取已提交的凭据。
     fn get(&self, key: &str) -> Result<Option<String>, PlatformError> {
         let guard = self.entries.lock().map_err(|_| PlatformError::Credential("lock poisoned".into()))?;
-        Ok(guard.get(key).cloned())
+        Ok(guard.as_ref().map_err(|e| PlatformError::Credential(e.clone()))?.get(key).cloned())
     }
 
+    /// 保存凭据并升级旧版信封。
     fn set(&self, key: &str, secret: &str) -> Result<(), PlatformError> {
         if key.trim().is_empty() {
             return Err(PlatformError::Credential("credential key must not be empty".into()));
         }
-        let mut guard = self.entries.lock().map_err(|_| PlatformError::Credential("lock poisoned".into()))?;
-        guard.insert(key.to_owned(), secret.to_owned());
-        self.persist(&guard)
+        self.update(key, Some(secret))
     }
 
+    /// 持久删除指定凭据。
     fn delete(&self, key: &str) -> Result<(), PlatformError> {
-        let mut guard = self.entries.lock().map_err(|_| PlatformError::Credential("lock poisoned".into()))?;
-        guard.remove(key);
-        self.persist(&guard)
+        self.update(key, None)
     }
 }
 
@@ -116,7 +134,7 @@ pub fn has_credential(store: &dyn CredentialStore, key: &str) -> bool {
     store.get(key).ok().flatten().is_some_and(|v| !v.is_empty())
 }
 
-/// 原子写文件（同目录临时文件 + rename，兼容 Windows 覆盖语义）。
+/// 同目录原子替换，失败时保留原文件。
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
@@ -125,25 +143,27 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = path.with_file_name(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| format!("write temp failed: {e}"))?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("atomic rename failed: {err}"));
-        }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("atomic rename failed: {err}"));
     }
     Ok(())
 }
 
 /// 读取并校验磁盘凭据信封。
-fn read_vault(path: &Path, salt: &[u8; 32]) -> Result<BTreeMap<String, String>, String> {
+fn read_vault(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    if !path.try_exists().map_err(|e| e.to_string())? { return Ok(BTreeMap::new()); }
     let raw = fs::read(path).map_err(|e| e.to_string())?;
     let env: VaultEnvelope = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-    if env.version != 1 {
-        return Err("unsupported vault version".into());
-    }
-    let nonce = B64.decode(&env.nonce_b64).map_err(|e| e.to_string())?;
     let cipher = B64.decode(&env.cipher_b64).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if env.version == 2 {
+        let plain = crate::legacy_dpapi::vault_dpapi(&cipher, false)?;
+        return serde_json::from_slice(&plain).map_err(|e| e.to_string());
+    }
+    if env.version != 1 { return Err("unsupported vault version".into()); }
+    let salt = &derive_machine_salt(path);
+    let nonce = B64.decode(&env.nonce_b64).map_err(|e| e.to_string())?;
     if compute_mac(salt, &nonce, &cipher) != env.mac_hex {
         return Err("vault mac mismatch".into());
     }
@@ -163,7 +183,18 @@ fn derive_machine_salt(path: &Path) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// 生成单次写入使用的 16 字节扰动 nonce。
+/// 非视窗平台保留旧格式。
+#[cfg(any(not(windows), test))]
+fn legacy_envelope(path: &Path, plain: &[u8]) -> VaultEnvelope {
+    let salt = derive_machine_salt(path);
+    let nonce = make_nonce(path, plain.len());
+    let cipher = xor_keystream(plain, &salt, &nonce);
+    let mac_hex = compute_mac(&salt, &nonce, &cipher);
+    VaultEnvelope { version: 1, nonce_b64: B64.encode(nonce), cipher_b64: B64.encode(cipher), mac_hex }
+}
+
+/// 生成旧版凭据随机量。
+#[cfg(any(not(windows), test))]
 fn make_nonce(path: &Path, len: usize) -> [u8; 16] {
     let mut h = Sha256::new();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -202,4 +233,23 @@ fn compute_mac(salt: &[u8; 32], nonce: &[u8], cipher: &[u8]) -> String {
     h.update(cipher);
     let d = h.finalize();
     d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 验证旧库升级时已有条目不会丢失。
+#[cfg(all(windows, test))]
+#[test]
+fn upgrade_legacy_vault() {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let cfg = std::env::temp_dir().join(format!("litboard-vault-v1-{stamp}"));
+    let path = cfg.join(".litboard-credentials.vault");
+    let env = legacy_envelope(&path, br#"{"old":"value"}"#);
+    atomic_write_bytes(&path, &serde_json::to_vec(&env).unwrap()).unwrap();
+    let store = ProtectedFileCredentialStore::open(&cfg);
+    store.set("new", "new-value").unwrap();
+    let env: VaultEnvelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(env.version, 2);
+    let reopened = ProtectedFileCredentialStore::open(&cfg);
+    assert_eq!(reopened.get("old").unwrap().as_deref(), Some("value"));
+    assert_eq!(reopened.get("new").unwrap().as_deref(), Some("new-value"));
+    fs::remove_dir_all(cfg).unwrap();
 }

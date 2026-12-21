@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::data_bootstrap::default_user_data_dir;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
@@ -63,14 +62,13 @@ fn classify_ciphertexts(encrypted: &BTreeMap<String, String>) -> ClassifiedSecre
     (v10_items, raw_slots, jobs)
 }
 
-/// 从候选目录的 `Local State` 提取 `os_crypt.encrypted_key`（剥离 `DPAPI` 前缀）。
+/// 仅读取调用方明确指定的密钥目录。
 fn collect_local_state_keys(
     config_dir: &Path,
     bootstrap_dir: Option<&Path>,
     jobs: &mut BTreeMap<String, String>,
 ) -> Vec<String> {
-    let default_dir = default_user_data_dir();
-    let candidates = [Some(config_dir), bootstrap_dir, Some(default_dir.as_path())];
+    let candidates = [Some(config_dir), bootstrap_dir];
     let mut keys = Vec::new();
     for (idx, dir) in candidates.into_iter().flatten().enumerate() {
         let Ok(text) = fs::read_to_string(dir.join("Local State")) else { continue };
@@ -105,7 +103,36 @@ pub(crate) fn decrypt_v10_with_keys(blob: &[u8], keys: &[[u8; 32]]) -> Option<St
     None
 }
 
-/// 在 Windows 上通过单次无黑框 PowerShell 批量执行 DPAPI `Unprotect` 并以 Base64 返回原始字节。
+/// 通过本机系统组件保护或解封凭据。
+#[cfg(windows)]
+pub(crate) fn vault_dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let action = if protect { "Protect" } else { "Unprotect" };
+    let script = format!("$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security;\
+        $b=[Convert]::FromBase64String([Console]::In.ReadToEnd());\
+        $out=[Security.Cryptography.ProtectedData]::{action}($b,$null,'CurrentUser');\
+        [Console]::Write([Convert]::ToBase64String($out))");
+    let mut child = Command::new(system_powershell()?)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .creation_flags(0x0800_0000).spawn().map_err(|e| e.to_string())?;
+    let write = child.stdin.take().ok_or("凭据管道不可用")?.write_all(B64.encode(input).as_bytes());
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    write.map_err(|e| e.to_string())?;
+    if !output.status.success() || output.stdout.is_empty() { return Err(format!("DPAPI {action} 失败")); }
+    B64.decode(output.stdout).map_err(|e| e.to_string())
+}
+
+/// 固定系统程序位置，避免搜索当前目录。
+#[cfg(windows)]
+fn system_powershell() -> Result<std::path::PathBuf, String> {
+    let root = std::env::var_os("SystemRoot").ok_or("缺少系统目录")?;
+    Ok(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+}
+
+/// 使用系统凭据保护服务批量解封。
 #[cfg(windows)]
 fn unprotect_dpapi_bytes_batch(jobs: &BTreeMap<String, String>) -> BTreeMap<String, Vec<u8>> {
     use std::io::Write;
@@ -121,8 +148,9 @@ fn unprotect_dpapi_bytes_batch(jobs: &BTreeMap<String, String>) -> BTreeMap<Stri
     );
     if jobs.is_empty() { return BTreeMap::new(); }
     let Ok(payload) = serde_json::to_vec(jobs) else { return BTreeMap::new(); };
-    let Ok(mut child) = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PS])
+    let Ok(ps) = system_powershell() else { return BTreeMap::new() };
+    let Ok(mut child) = Command::new(ps)
+        .args(["-NoProfile", "-NonInteractive", "-Command", PS])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW).spawn()
     else { return BTreeMap::new(); };

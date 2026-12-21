@@ -1,5 +1,8 @@
 //! 应用状态构造器、初始视图投影与合成模式撤销/持久化辅助函数。
 
+#[path = "save_feedback.rs"]
+mod save_feedback;
+
 use crate::governance_extra_ops::project_saved_searches;
 use crate::governance_scan::{project_all_active_refs, project_selected_related};
 use crate::projection::{
@@ -56,12 +59,13 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
 }
 
 impl AppState {
-    /// 将文献更新写入真实库或内存快照并刷新视图。
-    pub(crate) fn upsert_paper_and_persist(&mut self, paper: PaperSnapshot) {
+    /// 保存文献并向调用者报告提交状态。
+    pub(crate) fn upsert_paper_and_persist(&mut self, paper: PaperSnapshot) -> bool {
         if let Some(svc) = &mut self.library {
             svc.upsert_paper(paper);
-            let _ = svc.save_incremental();
-            self.sync_undo_flags(true, false);
+            let saved = self.retry_library_save().is_ok();
+            self.rebuild_projection();
+            return saved;
         } else {
             self.push_memory_undo();
             if let Some(slot) = self.memory_ws.papers.iter_mut().find(|p| p.id == paper.id) {
@@ -73,23 +77,18 @@ impl AppState {
             self.mark_memory_dirty();
         }
         self.rebuild_projection();
+        true
     }
 
-    /// 离线规范化补全缺失字段并返回更新篇数。
+    /// 离线规范化并统计已成功保存的文献。
     pub(crate) fn enrich_missing_fields_offline(&mut self) -> usize {
-        let list: Vec<PaperSnapshot> = self
-            .workspace_ref()
-            .papers
-            .iter()
-            .filter(|p| p.deleted_at.is_none())
-            .cloned()
-            .collect();
+        let list: Vec<_> = self.workspace_ref().papers.iter().filter(|p| p.deleted_at.is_none()).cloned().collect();
         let mut updated = 0usize;
         for mut p in list {
             let before = p.clone();
             normalize_paper(&mut p);
             if p != before {
-                self.upsert_paper_and_persist(p);
+                if !self.upsert_paper_and_persist(p) { break; }
                 updated += 1;
             }
         }
