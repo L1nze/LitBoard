@@ -191,3 +191,100 @@ impl WebDavPacer {
         RateLimitPause { reason: reason.to_owned(), resume_at: self.state.resume_at }
     }
 }
+
+/// 返回当前 Unix 毫秒时间戳。
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// 判断目标 URL 是否指向本机回环地址。
+pub fn is_localhost_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(h) = authority.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// 判断 503 响应是否为坚果云限流形态（正文含限流标记或带 `Retry-After`）。
+pub fn is_jianguoyun_rate_limit_503(resp: &crate::webdav_types::WebDavResponse) -> bool {
+    if resp.header("retry-after").is_some_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    let body = String::from_utf8_lossy(&resp.body).to_ascii_lowercase();
+    let collapsed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    collapsed.contains("too many requests")
+        || collapsed.contains("blocked temporarily")
+        || compact.contains("toomanyrequests")
+        || compact.contains("blockedtemporarily")
+}
+
+/// 带节流器与 429/503 识别的 WebDAV 传输包装器。
+pub struct PacedTransport<T> {
+    inner: T,
+    pacer: WebDavPacer,
+    enforce_localhost_sleep: bool,
+    sleep_enabled: bool,
+}
+
+impl<T> PacedTransport<T> {
+    /// 使用指定节流器包装底层 WebDAV 传输。
+    pub fn new(inner: T, pacer: WebDavPacer) -> Self {
+        Self { inner, pacer, enforce_localhost_sleep: false, sleep_enabled: true }
+    }
+
+    /// 测试开关：是否对本机回环 URL 也执行真实间隔休眠。
+    pub fn with_localhost_sleep(mut self, enabled: bool) -> Self {
+        self.enforce_localhost_sleep = enabled;
+        self
+    }
+
+    /// 控制是否执行真实线程休眠（内存桩测试可关闭休眠仍保留预算计数与限流判定）。
+    pub fn with_sleep_enabled(mut self, enabled: bool) -> Self {
+        self.sleep_enabled = enabled;
+        self
+    }
+
+    /// 返回当前可持久化的限流状态快照。
+    pub fn pacer_state(&self) -> PacerState {
+        self.pacer.state()
+    }
+
+    /// 返回当前节流器统计信息。
+    pub fn pacer_stats(&self) -> PacerStats {
+        self.pacer.stats()
+    }
+
+    /// 拆箱取回底层传输实例。
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+}
+
+impl<T: crate::webdav_types::WebDavTransport> crate::webdav_types::WebDavTransport
+    for PacedTransport<T>
+{
+    fn execute(
+        &mut self,
+        request: crate::webdav_types::WebDavRequest,
+    ) -> Result<crate::webdav_types::WebDavResponse, crate::SyncError> {
+        let now_ms = unix_now_ms();
+        let local = is_localhost_url(&request.url);
+        let wait_ms = self.pacer.acquire(now_ms).map_err(crate::SyncError::RateLimited)?;
+        if self.sleep_enabled && wait_ms > 0 && (!local || self.enforce_localhost_sleep) {
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        }
+        let resp = self.inner.execute(request)?;
+        crate::webdav::check_rate_limit(&resp, Some(&mut self.pacer), unix_now_ms())?;
+        Ok(resp)
+    }
+}

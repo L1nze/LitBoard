@@ -6,7 +6,7 @@ use crate::settings_probes::BackfillReport;
 use crate::settings_webdav::{populate_mirror_dialog, populate_plan_dialog};
 use crate::state::{AppState, DispatchEffects};
 use litboard_net::CancelToken;
-use litboard_sync::{AppliedSyncPlan, CloudMirrorPlan, MirrorApplyResult, SyncPlan};
+use litboard_sync::{CloudMirrorPlan, FullSyncCommitResult, MirrorApplyResult, SyncPlan};
 use litboard_ui::SyncDialogMode;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -16,8 +16,8 @@ pub const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// 「立即同步」后台执行结果。
 pub enum RunSyncOutcome {
-    /// 无冲突并已自动写回远端。
-    Applied(Box<AppliedSyncPlan>),
+    /// 无冲突并已自动写回远端（含附件与加密配置同步结果）。
+    Applied(Box<FullSyncCommitResult>),
     /// 存在冲突或批量删除保护，需弹出对照窗口。
     NeedsResolution(Box<SyncPlan>),
 }
@@ -45,7 +45,7 @@ pub enum BgJobResult {
     /// 云端整理计划已生成。
     MirrorPlanReady(Result<Box<CloudMirrorPlan>, String>),
     /// 对照决议应用完成。
-    ApplySyncDone(Result<Box<AppliedSyncPlan>, String>),
+    ApplySyncDone(Result<Box<FullSyncCommitResult>, String>),
     /// 云端整理执行完成。
     ApplyMirrorDone(Result<MirrorApplyResult, String>),
     /// 划词翻译真实探测完成。
@@ -206,14 +206,14 @@ impl AppState {
     }
 
     /// 处理同步对照提交完成事件。
-    fn on_apply_sync_done(&mut self, res: Result<AppliedSyncPlan, String>, fx: &mut DispatchEffects) {
+    fn on_apply_sync_done(&mut self, res: Result<FullSyncCommitResult, String>, fx: &mut DispatchEffects) {
         self.view.settings.sync_running = false;
         match res {
-            Ok(applied) => {
+            Ok(commit) => {
                 self.view.sync_dialogs.report_items = self.view.sync_dialogs.conflicts.clone();
                 self.view.sync_dialogs.remote_plan_open = false;
                 self.settings_rt.active_sync_plan = None;
-                self.commit_applied_sync(applied, fx);
+                self.commit_applied_sync(commit, fx);
             }
             Err(e) => { self.view.sync_dialogs.plan_status = format!("提交失败：{e}"); }
         }
@@ -224,6 +224,9 @@ impl AppState {
         self.view.settings.sync_running = false;
         match res {
             Ok(r) => {
+                let ws = self.workspace_ref().clone();
+                self.settings_rt.sync_base = Some(ws.clone());
+                let _ = litboard_sync::save_sync_base(&self.settings_rt.config_dir, &ws);
                 self.view.sync_dialogs.remote_plan_open = false;
                 self.settings_rt.active_mirror_plan = None;
                 let msg = format!("云端整理完成：归档多余附件 {} 项（目录：{}）", r.moved, r.archive_path);

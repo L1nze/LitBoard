@@ -44,11 +44,13 @@ pub struct SettingsRuntime {
 }
 
 impl SettingsRuntime {
-    /// 按配置目录与文献库目录构造运行时上下文。
+    /// 按配置目录与文献库目录构造运行时上下文，并从磁盘加载持久化的同步基线与保留表。
     pub fn new(config_dir: PathBuf, library_dir: PathBuf) -> Self {
+        let sync_base = litboard_sync::load_sync_base(&config_dir);
+        let sync_pins = litboard_sync::load_sync_pins(&config_dir);
         Self {
             config_dir, library_dir, active_sync_plan: None, active_mirror_plan: None,
-            sync_base: None, sync_pins: PinMap::new(), webdav_override: None,
+            sync_base, sync_pins, webdav_override: None,
             bg: BgRuntime::new(), endpoints: ServiceEndpoints::default(),
         }
     }
