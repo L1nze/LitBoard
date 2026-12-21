@@ -1,5 +1,6 @@
 //! LitBoard 原生桌面应用可执行入口（支持 `--smoke`、`--screenshot <dir>` 与 `--library-dir <dir>`）。
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 use litboard_app::{LitBoardApp, export_visual_screenshots, run_headless_smoke};
