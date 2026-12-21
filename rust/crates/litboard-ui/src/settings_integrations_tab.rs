@@ -78,7 +78,50 @@ fn render_mcp_card(
     });
 }
 
-/// 渲染划词翻译服务商、目标语言、模型与自动翻译卡片。
+/// 划词翻译服务商动态表单元数据（严格对齐 Electron `js/app/settings-sections.js`）。
+struct TranslatorFieldMeta {
+    is_free: bool,
+    uses_model: bool,
+    cred_label: &'static str,
+    model_placeholder: &'static str,
+    key_placeholder: &'static str,
+    help_note: &'static str,
+}
+
+/// 根据服务商标识计算模型与凭据控件的启用态、标签及说明文案。
+fn translator_field_meta(provider: &str, has_saved_key: bool) -> TranslatorFieldMeta {
+    match provider {
+        "volc" | "tencent" | "cnki" | "google" | "mymemory" => TranslatorFieldMeta {
+            is_free: true, uses_model: false, cred_label: "凭据",
+            model_placeholder: "免费接口无需模型", key_placeholder: "免费接口无需凭据",
+            help_note: match provider {
+                "volc" => "火山翻译：免费接口，无需凭据与模型即可直接划词翻译。",
+                "tencent" => "腾讯交互翻译：免费接口，无需凭据与模型。",
+                "cnki" => "CNKI 学术翻译：免费学术词典与句段翻译，无需凭据与模型。",
+                "google" => "谷歌翻译：免费接口，无需凭据与模型（需可直连或系统代理）。",
+                _ => "MyMemory：免费公开翻译接口，无需凭据与模型。",
+            },
+        },
+        "aliyun" => TranslatorFieldMeta {
+            is_free: false, uses_model: false, cred_label: "AccessKey ID@AccessKey Secret",
+            model_placeholder: "机器翻译无需模型",
+            key_placeholder: if has_saved_key { "已保存（留空则保持原 AK/SK）" } else { "输入 AccessKey ID@AccessKey Secret" },
+            help_note: "阿里云机器翻译：使用 AccessKey ID@AccessKey Secret 鉴权，机器翻译无需模型名。",
+        },
+        _ => TranslatorFieldMeta {
+            is_free: false, uses_model: true, cred_label: "API Key",
+            model_placeholder: "留空使用服务商默认模型",
+            key_placeholder: if has_saved_key { "已保存（留空则保持原 Key）" } else { "输入服务商 API Key" },
+            help_note: match provider {
+                "deepseek" => "DeepSeek：大模型学术翻译，留空模型名使用服务商默认模型。",
+                "qwen" => "Qwen (DashScope)：通义千问翻译，留空模型名使用服务商默认模型。",
+                _ => "OpenAI：大模型学术翻译，留空模型名使用服务商默认模型。",
+            },
+        },
+    }
+}
+
+/// 渲染划词翻译服务商、目标语言、动态禁用模型/凭据与帮助说明卡片。
 fn render_translator_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -87,14 +130,10 @@ fn render_translator_card(
 ) {
     settings_card(ui, "划词翻译", palette, |ui| {
         let providers = [
-            ("volc".to_owned(), "火山翻译（免费）"),
-            ("tencent".to_owned(), "腾讯交互翻译（免费）"),
-            ("google".to_owned(), "谷歌翻译（免费）"),
-            ("cnki".to_owned(), "CNKI 学术翻译（免费）"),
-            ("mymemory".to_owned(), "MyMemory（免费）"),
-            ("qwen".to_owned(), "Qwen (DashScope Key)"),
-            ("aliyun".to_owned(), "阿里云机器翻译 (AK/SK)"),
-            ("openai".to_owned(), "OpenAI"),
+            ("volc".to_owned(), "火山翻译（免费）"), ("tencent".to_owned(), "腾讯交互翻译（免费）"),
+            ("google".to_owned(), "谷歌翻译（免费）"), ("cnki".to_owned(), "CNKI 学术翻译（免费）"),
+            ("mymemory".to_owned(), "MyMemory（免费）"), ("qwen".to_owned(), "Qwen (DashScope Key)"),
+            ("aliyun".to_owned(), "阿里云机器翻译 (AK/SK)"), ("openai".to_owned(), "OpenAI"),
             ("deepseek".to_owned(), "DeepSeek"),
         ];
         let targets = [("zh".to_owned(), "简体中文"), ("en".to_owned(), "English")];
@@ -108,20 +147,45 @@ fn render_translator_card(
                 actions.push(UiAction::Settings(SettingsAction::SaveNow));
             }
         });
-        ui.row().w_fill().gap(8).children(|ui| {
-            ui.column().w_fill().children(|ui| {
-                setting_text_field(ui, "模型（可选）", &mut state.settings.translator_model, "留空使用默认模型", actions);
-            });
-            ui.column().w_fill().children(|ui| {
-                setting_secret_field(ui, "API Key", &mut state.settings.translator_key_draft, state.settings.has_translator_key, actions);
-            });
-        });
+        let meta = translator_field_meta(&state.settings.translator_provider, state.settings.has_translator_key);
+        render_translator_dynamic_inputs(ui, state, &meta, actions);
+        ui.text(meta.help_note).text_sm().muted();
         setting_check_row(ui, &mut state.settings.translator_auto, "划选内容后自动翻译", "在阅读器划选文本后立即翻译。", actions);
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if ui.button("测试连接").outline().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::TestTranslator));
-            }
+            if ui.button("测试连接").outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::TestTranslator)); }
             inline_status(ui, &state.settings.translator_test_status, palette);
+        });
+    });
+}
+
+/// 渲染划词翻译动态启用/禁用的模型与凭据输入框行。
+fn render_translator_dynamic_inputs(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    meta: &TranslatorFieldMeta,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.row().w_fill().gap(8).children(|ui| {
+        ui.column().w_fill().gap(3).children(|ui| {
+            ui.text("模型（可选）").text_sm().muted();
+            if ui.text_input(&mut state.settings.translator_model)
+                .placeholder(meta.model_placeholder).disabled(!meta.uses_model).w_fill().small().changed()
+            {
+                actions.push(UiAction::Settings(SettingsAction::SaveNow));
+            }
+        });
+        ui.column().w_fill().gap(3).children(|ui| {
+            let tag = if meta.is_free { "免凭据" } else if state.settings.has_translator_key { "已加密保存" } else { "未配置" };
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text(meta.cred_label).text_sm().muted();
+                ui.spacer();
+                ui.text(tag).text_sm().muted();
+            });
+            if ui.text_input(&mut state.settings.translator_key_draft)
+                .password().revealable().placeholder(meta.key_placeholder).disabled(meta.is_free).w_fill().small().changed()
+            {
+                actions.push(UiAction::Settings(SettingsAction::SaveNow));
+            }
         });
     });
 }

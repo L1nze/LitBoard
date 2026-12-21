@@ -3,6 +3,7 @@
 use crate::cred_vault::atomic_write_bytes;
 use litboard_ui::{ThemePreset, UiAppearance, UiLanguage};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -114,6 +115,12 @@ pub struct AppSettings {
     pub language: String,
     /// 界面字体缩放百分比（85–130）。
     pub font_scale_pct: u16,
+    /// 全局快捷键：切换仅搜索含 PDF 附件（默认 `Ctrl+Shift+P`）。
+    pub shortcut_pdf_only: String,
+    /// 全局快捷键：打开按 bibkey 检索弹窗（默认 `Ctrl+Shift+B`）。
+    pub shortcut_bibkey: String,
+    /// Word 写作按文档路径记忆的 CSL 样式标识。
+    pub word_doc_styles: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -136,6 +143,8 @@ impl Default for AppSettings {
             embed_provider: String::new(), embed_base_url: String::new(), embed_model: String::new(),
             theme_preset: "light-linear".into(), appearance: "light".into(),
             language: "zh-CN".into(), font_scale_pct: 100,
+            shortcut_pdf_only: "Ctrl+Shift+P".into(), shortcut_bibkey: "Ctrl+Shift+B".into(),
+            word_doc_styles: BTreeMap::new(),
         }
     }
 }
@@ -158,6 +167,8 @@ pub fn load_settings(config_dir: &Path, library_dir: &Path) -> AppSettings {
     }
     cfg.backup_keep_limit = cfg.backup_keep_limit.clamp(1, 100);
     cfg.font_scale_pct = cfg.font_scale_pct.clamp(85, 130);
+    if cfg.shortcut_pdf_only.trim().is_empty() { cfg.shortcut_pdf_only = "Ctrl+Shift+P".into(); }
+    if cfg.shortcut_bibkey.trim().is_empty() { cfg.shortcut_bibkey = "Ctrl+Shift+B".into(); }
     cfg
 }
 

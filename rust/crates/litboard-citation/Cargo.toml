@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 litboard-model = { path = "../litboard-model" }
 litboard-types = { path = "../litboard-types" }
+quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

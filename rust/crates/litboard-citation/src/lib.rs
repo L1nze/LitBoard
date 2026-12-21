@@ -4,11 +4,18 @@
 
 pub mod bibtex;
 pub mod csl;
+pub mod csl_xml;
 pub mod ris;
+pub mod rtf;
 
 pub use bibtex::{export_bibtex, parse_bibtex};
 pub use csl::{JsonImportPayload, export_csl_json, format_gbt7714, parse_json_import};
+pub use csl_xml::{
+    CslCitationFormat, CslStyle, format_csl_bibliography, format_csl_bibliography_rtf,
+    format_csl_citation, format_csl_citation_rtf, parse_csl_xml, preset_csl_style,
+};
 pub use ris::{export_ris, parse_ris};
+pub use rtf::{html_or_csl_to_rtf, html_or_csl_to_rtf_fragment};
 
 #[cfg(test)]
 mod tests {

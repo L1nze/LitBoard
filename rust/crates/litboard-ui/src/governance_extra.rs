@@ -209,39 +209,39 @@ fn render_related_picker_dialog(
     });
 }
 
-/// 渲染键盘快捷键速查弹窗（对齐发布版快捷键表）。
+/// 渲染键盘快捷键速查弹窗（完整展示文献库单键与自定义组合键绑定）。
 fn render_shortcuts_dialog(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
     ui.key("overlay-shortcuts", |ui| {
         sync_dialog_flag(ui, "shortcuts-help", state.gov.shortcuts_open);
+        let pdf_sc = state.settings.shortcut_pdf_only.clone();
+        let bib_sc = state.settings.shortcut_bibkey.clone();
         ui.dialog("shortcuts-help").title("键盘快捷键速查").children(|ui| {
-            ui.column().w(440).gap(6).children(|ui| {
-                for (key, desc) in [
-                    ("↑ / ↓", "切换上一篇 / 下一篇文献"),
-                    ("Enter", "打开当前文献快速详情抽屉"),
-                    ("双击行", "在顶层阅读标签页打开 PDF / EPUB"),
-                    ("x", "勾选或取消勾选当前行（批量操作）"),
-                    ("?", "打开本键盘快捷键速查弹窗"),
-                    ("Ctrl + Z / Y", "撤销 / 重做最近一次文献库变更"),
-                    ("Esc", "关闭当前弹窗或详情抽屉"),
-                ] {
-                    ui.row().w_fill().px(8).py(5).gap(10).items_center().rounded(6).bg(palette.surface_2).children(|ui| {
-                        ui.row().w(104).px(6).py(2).rounded(5).bg(palette.card_bg).children(|ui| {
-                            ui.text(key).text_sm().mono().font_semibold();
+            ui.column().w(460).gap(6).children(|ui| {
+                let rows = [
+                    ("/", "聚焦顶部文献检索框"), ("j / k 或 ↑ / ↓", "向下 / 向上切换选中文献"),
+                    ("Shift + ↑ / ↓", "连续区间多选文献行"), ("x", "勾选或取消勾选当前行"),
+                    ("s", "切换当前文献未读 / 在读状态"), ("n", "打开「添加文献」弹窗"),
+                    ("e", "启动后台批量元数据补全"), ("Delete", "将当前或已选文献移入回收站"),
+                    ("Ctrl + A", "全选当前筛选可见文献"), ("?", "打开本键盘快捷键速查弹窗"),
+                    (pdf_sc.as_str(), "切换仅筛选含 PDF 附件文献（可在设置修改）"),
+                    (bib_sc.as_str(), "打开按 bibkey 检索弹窗（可在设置修改）"),
+                    ("Enter / 双击行", "打开详情抽屉 / 顶层标签页阅读 PDF"),
+                    ("Ctrl + Z / Y", "撤销 / 重做最近一次文献库变更"), ("Esc", "关闭当前弹窗或详情抽屉"),
+                ];
+                ui.scroll().w_fill().max_h(340).gap(5).children(|ui| {
+                    for (key, desc) in rows {
+                        ui.row().w_fill().px(8).py(4).gap(10).items_center().rounded(6).bg(palette.surface_2).children(|ui| {
+                            ui.row().w(122).px(6).py(2).rounded(5).bg(palette.card_bg).children(|ui| { ui.text(key).text_sm().mono().font_semibold(); });
+                            ui.text(desc).text_sm();
                         });
-                        ui.text(desc).text_sm();
-                    });
-                }
-                ui.row().w_fill().justify_end().pt(4).children(|ui| {
-                    if ui.button("关闭").primary().small().clicked() {
-                        ui.close_dialog("shortcuts-help");
-                        state.gov.shortcuts_open = false;
                     }
+                });
+                ui.row().w_fill().justify_end().pt(4).children(|ui| {
+                    if ui.button("关闭").primary().small().clicked() { ui.close_dialog("shortcuts-help"); state.gov.shortcuts_open = false; }
                 });
             });
         });
-        if ui.dialog_dismissed("shortcuts-help") {
-            state.gov.shortcuts_open = false;
-        }
+        if ui.dialog_dismissed("shortcuts-help") { state.gov.shortcuts_open = false; }
     });
 }
 

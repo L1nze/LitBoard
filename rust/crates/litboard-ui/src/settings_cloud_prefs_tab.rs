@@ -92,7 +92,7 @@ fn render_remote_recovery_card(
     });
 }
 
-/// 渲染「偏好」分组（多套亮暗主题、外观、语言、字体缩放 85–130% 与更新检查）。
+/// 渲染「偏好」分组（多套亮暗主题、外观、语言、快捷键自定义与字体缩放）。
 pub(crate) fn render_prefs_tab(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -100,7 +100,35 @@ pub(crate) fn render_prefs_tab(
     actions: &mut Vec<UiAction>,
 ) {
     render_theme_and_lang_card(ui, state, palette, actions);
+    render_shortcuts_prefs_card(ui, state, palette, actions);
     render_font_and_system_card(ui, state, palette, actions);
+}
+
+/// 渲染文献库全局快捷键自定义卡片（仅看 PDF 筛选与 bibkey 检索快捷键）。
+fn render_shortcuts_prefs_card(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    settings_card(ui, "快捷键自定义", palette, |ui| {
+        ui.text("使用 + 连接修饰键与按键（如 Ctrl+Shift+P），留空将在下次启动恢复默认。").text_sm().muted();
+        ui.row().w_fill().gap(8).children(|ui| {
+            ui.column().w_fill().children(|ui| {
+                setting_text_field(ui, "仅搜索有 PDF 附件", &mut state.settings.shortcut_pdf_only, "Ctrl+Shift+P", actions);
+            });
+            ui.column().w_fill().children(|ui| {
+                setting_text_field(ui, "按 bibkey 检索", &mut state.settings.shortcut_bibkey, "Ctrl+Shift+B", actions);
+            });
+        });
+        ui.row().w_fill().justify_end().children(|ui| {
+            if ui.button("恢复默认快捷键").outline().small().clicked() {
+                state.settings.shortcut_pdf_only = "Ctrl+Shift+P".into();
+                state.settings.shortcut_bibkey = "Ctrl+Shift+B".into();
+                actions.push(UiAction::Settings(SettingsAction::SaveNow));
+            }
+        });
+    });
 }
 
 /// 渲染界面主题风格（兼容 Electron 10 套 + Auto）、外观模式与界面语言卡片。

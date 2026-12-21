@@ -1,5 +1,7 @@
 //! 云同步对照弹窗状态 DTO 与设置中心纯意图动作枚举。
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// 远端同步对照弹窗模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncDialogMode {
@@ -31,6 +33,15 @@ pub struct SyncConflictItemView {
     pub choice_local: Option<bool>,
 }
 
+/// 单条同步冲突项的附加展示元数据（标题、本机/云端更新时间与差异字段列表）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncItemMetaView {
+    #[doc = "条目可读标题。"] pub title: String,
+    #[doc = "本机最近更新时间文本。"] pub local_updated_at: String,
+    #[doc = "云端最近更新时间文本。"] pub remote_updated_at: String,
+    #[doc = "差异字段列表。"] pub diff_fields: Vec<String>,
+}
+
 /// 云端同步对照与冲突报告双弹窗的纯视图状态。
 #[derive(Debug, Clone, Default)]
 pub struct SyncDialogsState {
@@ -46,6 +57,10 @@ pub struct SyncDialogsState {
     pub filter: String,
     /// 冲突条目列表。
     pub conflicts: Vec<SyncConflictItemView>,
+    /// 被用户显式选择「跳过」的冲突唯一键集合。
+    pub skipped_ids: BTreeSet<String>,
+    /// 按冲突唯一键索引的条目元数据（标题、更新时间与差异字段）。
+    pub item_meta: BTreeMap<String, SyncItemMetaView>,
     /// Mirror 模式云端多余文件列表。
     pub mirror_extras: Vec<String>,
     /// Mirror 模式缺失附件列表。
@@ -85,6 +100,16 @@ pub enum SettingsAction {
     DetectZotero,
     /// 导入 Zotero 本地 SQLite 文献库。
     ImportZotero,
+    /// 两步向导第 1 步：只读扫描 Zotero SQLite 生成预览卡片。
+    ScanZoteroPreview,
+    /// 两步向导第 2 步：按用户勾选选项确认导入 Zotero 文献库。
+    ConfirmZoteroImport {
+        #[doc = "是否导入标签。"] import_tags: bool,
+        #[doc = "是否导入文件夹。"] import_folders: bool,
+        #[doc = "是否导入笔记。"] import_notes: bool,
+    },
+    /// 取消并清空当前 Zotero 扫描预览卡片。
+    CancelZoteroPreview,
     /// 导入 Zotero 云端 PDF。
     MigrateZoteroCloud,
     /// 立即创建完整备份。
@@ -124,6 +149,16 @@ pub enum SettingsAction {
         /// 冲突唯一键。
         conflict_id: String,
         /// `true` 采用本机，`false` 采用云端。
+        use_local: bool,
+    },
+    /// 单条冲突选择「跳过」（本次保留双方原状）。
+    SetConflictSkip {
+        /// 冲突唯一键。
+        conflict_id: String,
+    },
+    /// 批量将全部冲突项设为本机或云端。
+    SetAllConflicts {
+        /// `true` 全部采用本机，`false` 全部采用云端。
         use_local: bool,
     },
     /// 批量设置未决项为本机或云端。

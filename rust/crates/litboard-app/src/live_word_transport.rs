@@ -1,9 +1,10 @@
 //! Word 写作底层传输后端：经 UTF-8 JSON 临时文件传参的 Windows PowerShell COM 桥接与内存 Mock 实现。
 
-use crate::live_word::{WordDocInfo, friendly_word_error};
+use crate::live_word::WordDocInfo;
 use litboard_integrations::{IntegrationError, WordBridgeTransport, WordCommand, WordWireResponse};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Duration;
 #[cfg(target_os = "windows")]
 use std::fs;
 #[cfg(target_os = "windows")]
@@ -102,9 +103,16 @@ impl Drop for TempJsonGuard {
     }
 }
 
-/// 静态无插值 PowerShell COM 脚本：通过 `$env:LITBOARD_WORD_JSON` 读取 UTF-8 JSON 并安全分派。
+/// 静态无插值 PowerShell COM 脚本：通过 `$env:LITBOARD_WORD_JSON` 读取 UTF-8 JSON 并安全分派（支持 RTF 富文本域写入）。
 #[cfg(target_os = "windows")]
 const PS_WORD_BRIDGE_SCRIPT: &str = r#"$ErrorActionPreference='Stop'
+function Set-RangeRtfOrText($rng, [string]$val) {
+  if ($val -like '{\rtf*') {
+    $tmp = [System.IO.Path]::ChangeExtension([System.IO.Path]::GetTempFileName(), '.rtf')
+    try { [System.IO.File]::WriteAllText($tmp, $val, [System.Text.Encoding]::ASCII); $rng.Text = ''; $rng.InsertFile($tmp) }
+    finally { if (Test-Path $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+  } else { $rng.Text = $val }
+}
 $p = Get-Content -LiteralPath $env:LITBOARD_WORD_JSON -Raw -Encoding UTF8 | ConvertFrom-Json
 try { $w = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') } catch { Write-Error 'WORD_NOT_RUNNING'; exit 1 }
 if ($p.op -eq 'ping') { Write-Output 'PONG'; exit 0 }
@@ -124,14 +132,16 @@ if ($p.op -eq 'insert') {
   $d.Activate(); $u.StartCustomRecord('LitBoard Insert')
   $code = ' ADDIN LitBoard.Citation.1 "' + $p.payloadJson + '" '
   $f = $w.Selection.Fields.Add($w.Selection.Range, -1, $code, $false)
-  $f.Result.Text = [string]$p.renderedText; $u.EndCustomRecord(); Write-Output 'OK'
+  Set-RangeRtfOrText $f.Result ([string]$p.renderedText); $u.EndCustomRecord(); Write-Output 'OK'
 } elseif ($p.op -eq 'apply') {
   $u.StartCustomRecord('LitBoard Refresh'); $i = 0; $rs = @($p.results)
-  foreach ($f in $d.Fields) { if ($f.Code.Text -match 'LitBoard\.Citation\.1|ZOTERO_ITEM' -and $i -lt $rs.Count) { $f.Result.Text = [string]$rs[$i]; $i++ } }
+  foreach ($f in $d.Fields) { if ($f.Code.Text -match 'LitBoard\.Citation\.1|ZOTERO_ITEM' -and $i -lt $rs.Count) { Set-RangeRtfOrText $f.Result ([string]$rs[$i]); $i++ } }
   $u.EndCustomRecord(); Write-Output 'APPLIED'
 } elseif ($p.op -eq 'bib') {
   $u.StartCustomRecord('LitBoard Bib'); $r = $d.Content; $r.Collapse(0)
-  $r.InsertAfter("`r`n" + ((@($p.entries)) -join "`r`n")); $u.EndCustomRecord(); Write-Output 'BIB_OK'
+  $es = @($p.entries); $isRtf = ($es.Count -gt 0 -and ($es[0] -match '\\i |\\super |\\uc0\\u|\\tab '))
+  if ($isRtf) { Set-RangeRtfOrText $r ('{\rtf1\ansi\deff0 ' + ($es -join '\par ') + '}') } else { $r.InsertAfter("`r`n" + ($es -join "`r`n")) }
+  $u.EndCustomRecord(); Write-Output 'BIB_OK'
 } elseif ($p.op -eq 'unlink') {
   $u.StartCustomRecord('LitBoard Unlink')
   foreach ($f in @($d.Fields)) { if ($f.Code.Text -match 'LitBoard\.') { $f.Unlink() } }
@@ -228,4 +238,28 @@ fn wire_ok(result: String, legacy: bool) -> WordWireResponse {
 
 fn wire_err(error: String, legacy: bool) -> WordWireResponse {
     WordWireResponse { ok: false, request_id: String::new(), session_id: String::new(), result: String::new(), error, legacy }
+}
+
+/// 校验并规范化 Zotero CSL 样式 ID（严禁路径穿越与非法字符）。
+pub(crate) fn sanitize_csl_style_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim().trim_end_matches(".csl");
+    let valid = !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !valid { return Err("无效的 CSL 样式 ID（仅允许字母、数字、短横线与下划线）".into()); }
+    Ok(id.to_owned())
+}
+
+/// 发起带超时的 HTTPS 请求下载 `.csl` XML 文本。
+pub(crate) fn fetch_csl_http(url: &str) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).build();
+    let resp = agent.get(url).set("Accept", "application/xml, text/xml, */*").call()
+        .map_err(|e| format!("拉取在线 CSL 样式失败：{e}"))?;
+    resp.into_string().map_err(|e| format!("读取在线 CSL 响应失败：{e}"))
+}
+
+/// 将底层 COM/协议错误码转换为易懂中文引导提示。
+pub(crate) fn friendly_word_error(raw: &str) -> String {
+    if raw.contains("WORD_NOT_RUNNING") { "未检测到运行中的 Microsoft Word（请先打开 Word 桌面版文档后再试）。".into() }
+    else if raw.contains("DOC_READONLY") { "文档处于只读或受保护视图，无法修改；请先点击「启用编辑」或另存为副本。".into() }
+    else if raw.contains("DOC_NOT_FOUND") { "目标文档已关闭或未找到，请点击「检测 Word」刷新列表。".into() }
+    else { raw.to_owned() }
 }

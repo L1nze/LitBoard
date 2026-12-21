@@ -94,7 +94,7 @@ fn render_agent_session_card(
     });
 }
 
-/// 渲染 Zotero 只读导入与云端 PDF 迁移卡片。
+/// 渲染 Zotero 只读导入（支持两步扫描预览向导 + 兼容一键导入）与云端 PDF 迁移卡片。
 fn render_zotero_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -105,17 +105,53 @@ fn render_zotero_card(
         setting_text_field(ui, "Zotero 云附件子目录", &mut state.settings.zotero_webdav_folder, "zotero", actions);
         path_picker_row(ui, "本机数据目录", &mut state.settings.zotero_dir, "zotero", actions);
         ui.flow().w_fill().gap(6).children(|ui| {
-            if ui.button("自动检测").outline().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::DetectZotero));
+            if ui.button("自动检测").outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::DetectZotero)); }
+            if ui.button("扫描预览（两步向导）").primary().small().clicked() { actions.push(UiAction::Settings(SettingsAction::ScanZoteroPreview)); }
+            if ui.button("直接导入").outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::ImportZotero)); }
+            if ui.button("导入 Zotero 云端 PDF").outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::MigrateZoteroCloud)); }
+        });
+        render_zotero_preview_card(ui, state, palette, actions);
+        inline_status(ui, &state.settings.zotero_status, palette);
+    });
+}
+
+/// 渲染 Zotero 两步向导第 2 步预览卡片（统计摘要、示例标题与导入开关）。
+fn render_zotero_preview_card(
+    ui: &mut Ui<'_>,
+    state: &mut UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(preview) = state.settings.zotero_preview.as_mut() else { return };
+    let border = ui.theme().border;
+    ui.column().w_fill().p(8).gap(6).rounded(7).bg(palette.surface_2).border(1, border).children(|ui| {
+        ui.text(format_args!(
+            "扫描预览：预计新增 {} 篇 · 已存在/补全 {} 篇 · 附件 {} 份 · 文件夹 {} 个 · 笔记 {} 条",
+            preview.new_count, preview.dup_count, preview.att_count, preview.folder_count, preview.note_count
+        )).text_sm().font_semibold();
+        if !preview.sample_titles.is_empty() {
+            ui.text("示例文献：").text_sm().muted();
+            for title in preview.sample_titles.iter().take(4) {
+                ui.text(format_args!("• {title}")).text_sm().truncate();
             }
-            if ui.button("导入 Zotero 文献库").primary().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::ImportZotero));
+        }
+        ui.flow().w_fill().gap(10).children(|ui| {
+            ui.checkbox(&mut preview.import_tags, "导入标签");
+            ui.checkbox(&mut preview.import_folders, "导入文件夹");
+            ui.checkbox(&mut preview.import_notes, "导入笔记");
+        });
+        ui.row().w_fill().gap(8).justify_end().children(|ui| {
+            if ui.button("取消预览").ghost().small().clicked() {
+                actions.push(UiAction::Settings(SettingsAction::CancelZoteroPreview));
             }
-            if ui.button("导入 Zotero 云端 PDF").outline().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::MigrateZoteroCloud));
+            if ui.button("确认导入").primary().small().clicked() {
+                actions.push(UiAction::Settings(SettingsAction::ConfirmZoteroImport {
+                    import_tags: preview.import_tags,
+                    import_folders: preview.import_folders,
+                    import_notes: preview.import_notes,
+                }));
             }
         });
-        inline_status(ui, &state.settings.zotero_status, palette);
     });
 }
 
