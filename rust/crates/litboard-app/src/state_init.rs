@@ -7,7 +7,7 @@ use crate::projection::{
     project_paper_notes, project_tags,
 };
 use crate::reader_services::project_annotations_for_paper;
-use crate::state::AppState;
+use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::{build_citation_previews, run_fulltext_search};
 use litboard_library::WorkspaceService;
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_paper, normalize_workspace};
@@ -265,5 +265,35 @@ impl AppState {
         self.view.citation_previews = cites;
         self.view.gov.selected_related = related;
         self.view.gov.all_active_refs = all_refs;
+    }
+
+    /// 按真实库与合成模式刷新可见文献行中各附件的本机存在标记。
+    pub(crate) fn refresh_attachment_local_flags(&mut self) {
+        let is_real = self.library.is_some();
+        for row in &mut self.view.visible_papers {
+            for att in &mut row.attachments {
+                att.is_local = !att.path.is_empty() && (!is_real || std::path::Path::new(&att.path).exists());
+            }
+        }
+    }
+
+    /// 应用策展主题预设并同步外观标志。
+    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
+        self.view.theme_preset = preset;
+        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
+        fx.theme_preset = Some(preset);
+    }
+
+    /// 应用亮暗外观并切换对应 Linear 浅白或 Cursor 曜石暗预设。
+    pub(crate) fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
+        self.view.appearance = app;
+        let preset = match app {
+            UiAppearance::Dark => ThemePreset::ObsidianDark,
+            UiAppearance::Light => ThemePreset::LinearLight,
+            UiAppearance::System => self.view.theme_preset,
+        };
+        self.view.theme_preset = preset;
+        fx.appearance = Some(app);
+        fx.theme_preset = Some(preset);
     }
 }

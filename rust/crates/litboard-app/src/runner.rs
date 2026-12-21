@@ -22,6 +22,8 @@ pub struct LitBoardApp {
     waker_slot: Option<SharedWaker>,
     /// 后台线程在 `update` 中产生的待弹出提示。
     pending_toasts: Vec<String>,
+    /// 待接收原生多选文件框回传的目标文献 ID。
+    pending_attach_paper_id: Option<litboard_types::PaperId>,
 }
 
 impl LitBoardApp {
@@ -31,7 +33,7 @@ impl LitBoardApp {
         let mut state = AppState::with_synthetic_count(count);
         state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         state.set_settings_waker(Arc::clone(&waker_slot));
-        Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new() }
+        Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new(), pending_attach_paper_id: None }
     }
 
     /// 以真实本地配置与 SQLite 目录创建应用实例。
@@ -49,7 +51,7 @@ impl LitBoardApp {
         let mut state = AppState::open_library_with_bootstrap(config_dir, library_dir, bootstrap_dir)?;
         state.agent_bridge.set_waker(Arc::clone(&waker_slot));
         state.set_settings_waker(Arc::clone(&waker_slot));
-        Ok(Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new() })
+        Ok(Self { state, second_instance_rx: None, waker_slot: Some(waker_slot), pending_toasts: Vec::new(), pending_attach_paper_id: None })
     }
 
     /// 绑定单实例监听通道与共享唤醒器以在 `update` 中唤醒并应用深链。
@@ -133,6 +135,11 @@ impl LitBoardApp {
                 .filter("Word 文档", &["docx"]);
             ui.show_file_dialog("export-word-docx", dlg);
         }
+        if let Some(pid) = fx.attach_files_for_paper {
+            self.pending_attach_paper_id = Some(pid);
+            let dlg = FileDialog::open_files().title("添加附件到文献");
+            ui.show_file_dialog("attach-paper-files", dlg);
+        }
         if let Some(msg) = fx.toast {
             ui.toast(msg);
         }
@@ -181,6 +188,13 @@ impl LitBoardApp {
             let fx = self.state.dispatch(litboard_ui::UiAction::Integration(
                 litboard_ui::IntegrationAction::ExportWordDocxTo(p),
             ));
+            self.apply_effects(ui, fx);
+        }
+        if let Some(paths) = ui.file_dialog_result("attach-paper-files")
+            && let Some(paper_id) = self.pending_attach_paper_id.take()
+        {
+            let str_paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let fx = self.state.dispatch(litboard_ui::UiAction::AttachFilesToPaper { paper_id, paths: str_paths });
             self.apply_effects(ui, fx);
         }
         if let Some(paths) = ui.file_dialog_result("import-files") {

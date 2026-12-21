@@ -26,6 +26,7 @@ pub enum FolderDropMode {
 
 /// 界面发出的纯意图动作，由 `litboard-app` 统一分发执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum UiAction {
     /// 切换顶层导航范围（全部/未分类/最近阅读/回收站）。
     SelectScope(LibraryScope),
@@ -111,6 +112,52 @@ pub enum UiAction {
     LoadDemoData,
     /// 双击或点击附件打开阅读标签页。
     OpenPaperReader(PaperId),
+    /// 按精确附件 ID 打开内置阅读器或外部默认程序。
+    OpenAttachment {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 附件标识。
+        attachment_id: String,
+    },
+    /// 用系统默认外部程序打开指定或主附件。
+    OpenAttachmentExternal {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 可选附件标识（空则取主附件）。
+        attachment_id: Option<String>,
+    },
+    /// 在系统文件管理器中定位指定或主附件。
+    RevealAttachmentInFolder {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 可选附件标识（空则取主附件）。
+        attachment_id: Option<String>,
+    },
+    /// 请求弹出原生多选文件框为指定文献添加附件。
+    RequestAttachFilesToPaper(PaperId),
+    /// 将选中的本地文件路径收纳为文献受管附件。
+    AttachFilesToPaper {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 源文件路径列表。
+        paths: Vec<String>,
+    },
+    /// 将指定 PDF 附件设为文献主 PDF。
+    SetPrimaryAttachment {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 附件标识。
+        attachment_id: String,
+    },
+    /// 从文献解除附件关联（不删除磁盘文件，可撤销）。
+    RemoveAttachment {
+        /// 文献标识。
+        paper_id: PaperId,
+        /// 附件标识。
+        attachment_id: String,
+    },
+    /// 提取单篇文献全部本地 PDF/EPUB 写入全文索引。
+    BuildPaperFulltext(PaperId),
     /// 切换顶层标签页（`None` 为文献库，`Some(id)` 为阅读标签）。
     SelectTab(Option<String>),
     /// 关闭指定阅读标签页。

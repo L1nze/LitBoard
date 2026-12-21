@@ -33,6 +33,22 @@ pub(crate) fn render_entity_hits_body(
                         });
                         ui.text(&hit.title).font_semibold().truncate();
                         ui.spacer();
+                        if state.result_view == ResultViewMode::Attachments
+                            && let Some(att_id) = &hit.attachment_id
+                        {
+                            if ui.button("打开附件").link().small().clicked() {
+                                actions.push(UiAction::OpenAttachment {
+                                    paper_id: hit.paper_id.clone(),
+                                    attachment_id: att_id.clone(),
+                                });
+                            }
+                            if ui.button("定位文件夹").link().small().clicked() {
+                                actions.push(UiAction::RevealAttachmentInFolder {
+                                    paper_id: hit.paper_id.clone(),
+                                    attachment_id: Some(att_id.clone()),
+                                });
+                            }
+                        }
                         if ui.button("定位文献").link().small().clicked() {
                             actions.push(UiAction::SetResultView(ResultViewMode::Papers));
                             actions.push(UiAction::SelectPaper(Some(hit.paper_id.clone())));
@@ -155,7 +171,7 @@ pub(crate) fn handle_table_keyboard(ui: &Ui<'_>, state: &mut UiViewState, action
     }
 }
 
-/// 为表格单行绑定 Winc 风格右键上下文菜单（阅读、抽屉、状态切换、复制引文与删除/恢复）。
+/// 为表格单行绑定 Winc 风格右键上下文菜单（阅读、附件、状态切换、复制引文与删除/恢复）。
 pub(crate) fn render_row_context_menu(
     ui: &mut Ui<'_>,
     row_resp: &cpui::Response,
@@ -164,13 +180,7 @@ pub(crate) fn render_row_context_menu(
     actions: &mut Vec<UiAction>,
 ) {
     ui.context_menu(row_resp).children(|ui| {
-        if ui.menu_item("打开阅读标签").icon(IconName::FileOpen).clicked() {
-            actions.push(UiAction::OpenPaperReader(paper.id.clone()));
-        }
-        if ui.menu_item("快速详情抽屉").icon(IconName::PanelRight).clicked() {
-            actions.push(UiAction::SelectPaper(Some(paper.id.clone())));
-            actions.push(UiAction::ToggleDetailDrawer(true));
-        }
+        render_row_open_and_attach_items(ui, paper, in_trash, actions);
         let next_st = if paper.status == "reading" { "unread" } else { "reading" };
         let st_lbl = if paper.status == "reading" { "标记为未读" } else { "标记为在读" };
         if ui.menu_item(st_lbl).icon(IconName::Check).clicked() {
@@ -184,15 +194,62 @@ pub(crate) fn render_row_context_menu(
             actions.push(UiAction::CopyCitation(paper.citekey.clone()));
         }
         ui.menu_separator();
-        if in_trash {
-            if ui.menu_item("恢复文献").icon(IconName::Undo).clicked() {
-                actions.push(UiAction::RestorePaper(paper.id.clone()));
-            }
-            if ui.menu_item("彻底删除").icon(IconName::Trash).danger().clicked() {
-                actions.push(UiAction::PurgePaper(paper.id.clone()));
-            }
-        } else if ui.menu_item("移入回收站").icon(IconName::Trash).danger().clicked() {
-            actions.push(UiAction::ConfirmDeletePaper(paper.id.clone()));
-        }
+        render_row_trash_items(ui, paper, in_trash, actions);
     });
+}
+
+/// 渲染文献行右键菜单的打开阅读、附件管理与单篇全文索引菜单项。
+fn render_row_open_and_attach_items(
+    ui: &mut Ui<'_>,
+    paper: &PaperRowView,
+    in_trash: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    if ui.menu_item("打开阅读标签").icon(IconName::FileOpen).clicked() {
+        actions.push(UiAction::OpenPaperReader(paper.id.clone()));
+    }
+    if ui.menu_item("快速详情抽屉").icon(IconName::PanelRight).clicked() {
+        actions.push(UiAction::SelectPaper(Some(paper.id.clone())));
+        actions.push(UiAction::ToggleDetailDrawer(true));
+    }
+    if !in_trash {
+        if ui.menu_item("外部程序打开").icon(IconName::ExternalLink).clicked() {
+            actions.push(UiAction::OpenAttachmentExternal {
+                paper_id: paper.id.clone(),
+                attachment_id: None,
+            });
+        }
+        if ui.menu_item("打开所在位置").icon(IconName::FolderOpen).clicked() {
+            actions.push(UiAction::RevealAttachmentInFolder {
+                paper_id: paper.id.clone(),
+                attachment_id: None,
+            });
+        }
+        if ui.menu_item("添加附件…").icon(IconName::Paperclip).clicked() {
+            actions.push(UiAction::RequestAttachFilesToPaper(paper.id.clone()));
+        }
+        if ui.menu_item("构建全文索引").icon(IconName::FileSearch).clicked() {
+            actions.push(UiAction::BuildPaperFulltext(paper.id.clone()));
+        }
+    }
+    ui.menu_separator();
+}
+
+/// 渲染文献行右键菜单的回收站恢复或移入回收站菜单项。
+fn render_row_trash_items(
+    ui: &mut Ui<'_>,
+    paper: &PaperRowView,
+    in_trash: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    if in_trash {
+        if ui.menu_item("恢复文献").icon(IconName::Undo).clicked() {
+            actions.push(UiAction::RestorePaper(paper.id.clone()));
+        }
+        if ui.menu_item("彻底删除").icon(IconName::Trash).danger().clicked() {
+            actions.push(UiAction::PurgePaper(paper.id.clone()));
+        }
+    } else if ui.menu_item("移入回收站").icon(IconName::Trash).danger().clicked() {
+        actions.push(UiAction::ConfirmDeletePaper(paper.id.clone()));
+    }
 }

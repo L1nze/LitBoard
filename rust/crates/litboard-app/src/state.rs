@@ -2,6 +2,7 @@
 
 use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
+use crate::attachment_ops::{NativeOsLauncher, OsAttachmentLauncher};
 use crate::auto_housekeeping::HousekeepingState;
 use crate::cred_vault::ProtectedFileCredentialStore;
 use crate::data_bootstrap::ensure_pre_rust_backup;
@@ -47,6 +48,7 @@ pub struct DispatchEffects {
     #[doc = "需要打开自定义 CSL 样式文件选择框。"] pub open_csl_dialog: bool,
     #[doc = "需要打开离线引文网络 HTML 快照保存框。"] pub open_graph_export_dialog: bool,
     #[doc = "需要打开可刷新引文 Word `.docx` 保存框。"] pub open_docx_export_dialog: bool,
+    #[doc = "需要为指定文献弹出本地多附件选择框。"] pub attach_files_for_paper: Option<litboard_types::PaperId>,
     #[doc = "需要展示的轻提示文案。"] pub toast: Option<String>,
     #[doc = "是否确认退出应用。"] pub should_quit: bool,
 }
@@ -70,6 +72,7 @@ pub struct AppState {
     #[doc = "可注入的纯 Rust 划词翻译客户端。"] pub(crate) translate_client: Arc<dyn TranslateClient>,
     #[doc = "可注入的 OCR 引擎（用于 `litboard-ocr` 批次识别）。"] pub(crate) ocr_engine: Arc<dyn OcrEngine>,
     #[doc = "当前活跃 OCR 任务的协作取消令牌。"] pub(crate) ocr_cancel_token: Option<OcrCancelToken>,
+    #[doc = "可注入的外部程序打开与文件管理器定位启动器。"] pub(crate) os_launcher: Arc<dyn OsAttachmentLauncher>,
     #[doc = "外部集成运行时（浏览器扩展桥、Word 写作、在线补全与引文图）。"] pub(crate) integrations: IntegrationRuntime,
     #[doc = "投射给 `litboard-ui` 的纯视图状态。"] pub view: UiViewState,
     #[doc = "持久化应用设置（4 大分组）。"] pub settings: AppSettings,
@@ -108,6 +111,7 @@ impl AppState {
         state.run_startup_housekeeping();
         state.refresh_agent_panel(None);
         state.rebuild_projection();
+        state.refresh_attachment_local_flags();
         Ok(state)
     }
 
@@ -127,6 +131,7 @@ impl AppState {
         );
         if count <= 500 { state.hydrate_settings_from_disk(); state.refresh_agent_panel(None); }
         state.rebuild_projection();
+        state.refresh_attachment_local_flags();
         state
     }
 
@@ -144,7 +149,8 @@ impl AppState {
             agent_store, agent_bridge: AgentBridge::default(), permission_mode: PermissionMode::Auto,
             pending_agent_files: Vec::new(), open_docs: HashMap::new(),
             translate_client: Arc::new(UreqTranslateClient::default()),
-            ocr_engine: Arc::new(FallbackOcrEngine), ocr_cancel_token: None, integrations,
+            ocr_engine: Arc::new(FallbackOcrEngine), ocr_cancel_token: None,
+            os_launcher: Arc::new(NativeOsLauncher), integrations,
             view, settings: AppSettings::default(), settings_rt,
             lifecycle: WindowLifecycleState::default(), credentials,
             update_status: UpdateStatus::Idle, next_request_seq: 1, command_log: Vec::new(),
@@ -221,6 +227,7 @@ impl AppState {
             other => self.dispatch_extended(other, &mut fx),
         }
         self.sync_auto_bib_if_needed();
+        self.refresh_attachment_local_flags();
         fx
     }
 
@@ -271,27 +278,7 @@ impl AppState {
             UiAction::Reader(act) => self.dispatch_reader(act, fx),
             UiAction::ConfirmQuit => { self.housekeeping.force_quit_confirmed = true; self.lifecycle.confirm_discard(); self.view.dirty = false; self.view.close_confirm_open = false; fx.should_quit = true; }
             UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; }
-            _ => {}
+            other => self.dispatch_attachment_action(other, fx),
         }
-    }
-
-    /// 应用策展主题预设并同步外观标志。
-    pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
-        self.view.theme_preset = preset;
-        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
-        fx.theme_preset = Some(preset);
-    }
-
-    /// 应用亮暗外观并切换对应 Linear 浅白或 Cursor 曜石暗预设。
-    pub(crate) fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
-        self.view.appearance = app;
-        let preset = match app {
-            UiAppearance::Dark => ThemePreset::ObsidianDark,
-            UiAppearance::Light => ThemePreset::LinearLight,
-            UiAppearance::System => self.view.theme_preset,
-        };
-        self.view.theme_preset = preset;
-        fx.appearance = Some(app);
-        fx.theme_preset = Some(preset);
     }
 }

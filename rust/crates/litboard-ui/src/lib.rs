@@ -8,6 +8,7 @@ mod ai_panel_composer;
 pub mod ai_state;
 mod center;
 mod center_views;
+mod detail_edit_full;
 mod dialogs;
 mod dialogs_extra;
 mod governance_actions;
