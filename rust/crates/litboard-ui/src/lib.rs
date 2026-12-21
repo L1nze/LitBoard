@@ -57,6 +57,7 @@ mod sync_dialogs;
 pub mod theme;
 mod theme_specs;
 mod topbar;
+pub mod windows_shortcuts;
 
 use cpui::{IconName, Ui};
 pub use governance_types::{
@@ -125,6 +126,7 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
         };
     }
     let palette = UiPalette::for_preset(state.theme_preset);
+    windows_shortcuts::handle_windows_global_shortcuts(ui, state, &mut actions);
     ui.column().fill().bg(palette.shell_bg).children(|ui| {
         topbar::render_winc_titlebar(ui, state, &palette, &mut actions);
         render_status_banner(ui, state, &palette);

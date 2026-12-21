@@ -17,7 +17,6 @@ const SAMPLE_VENUES: [&str; 6] = [
     "ACL Findings",
 ];
 
-const SAMPLE_RANKS: [&str; 6] = ["Q1 · Top", "Q1", "CCF-A", "T1", "Q1 · Top", "CCF-B"];
 const SAMPLE_TAGS: [&str; 6] = ["Rust", "架构", "本地优先", "阅读器", "检索", "CPUI"];
 
 /// 生成演示与基准共用的嵌套目录树视图。
@@ -91,11 +90,13 @@ fn make_paper_snapshot(idx: usize, rich: bool) -> PaperSnapshot {
         SAMPLE_TAGS[(idx + 2) % SAMPLE_TAGS.len()].to_owned(),
     ];
     p.folder_ids = if rich && idx == 35 { Vec::new() } else { vec!["f_root".into(), folder.into()] };
-    p.journal_rank = Some(JournalRankSnapshot {
-        abbr: String::new(),
-        jcr: SAMPLE_RANKS[idx % SAMPLE_RANKS.len()].to_owned(),
-        cas: String::new(), cas_top: String::new(), xr: String::new(), xr_top: String::new(),
-        beihe: String::new(), imf: Some(12.4), jci: None, updated_at: Some(1),
+    p.journal_rank = Some(match idx % 6 {
+        0 => JournalRankSnapshot { abbr: String::new(), jcr: "Q1".into(), cas: "1区".into(), cas_top: "中科院 Top".into(), xr: "1区".into(), xr_top: "Top".into(), beihe: String::new(), imf: Some(18.8), jci: Some(2.9), updated_at: Some(1) },
+        1 => JournalRankSnapshot { abbr: String::new(), jcr: "Q1".into(), cas: "2区".into(), cas_top: String::new(), xr: "2区".into(), xr_top: String::new(), beihe: String::new(), imf: Some(6.2), jci: Some(1.3), updated_at: Some(1) },
+        2 => JournalRankSnapshot { abbr: String::new(), jcr: String::new(), cas: String::new(), cas_top: String::new(), xr: String::new(), xr_top: String::new(), beihe: "北核".into(), imf: None, jci: None, updated_at: Some(1) },
+        3 => JournalRankSnapshot { abbr: String::new(), jcr: "Q2".into(), cas: "2区".into(), cas_top: String::new(), xr: "2区".into(), xr_top: String::new(), beihe: "北核".into(), imf: Some(3.8), jci: None, updated_at: Some(1) },
+        4 => JournalRankSnapshot { abbr: String::new(), jcr: "Q1".into(), cas: "1区".into(), cas_top: "中科院 Top".into(), xr: "1区".into(), xr_top: "Top".into(), beihe: String::new(), imf: Some(20.8), jci: Some(3.4), updated_at: Some(1) },
+        _ => JournalRankSnapshot { abbr: String::new(), jcr: "Q1".into(), cas: "3区".into(), cas_top: String::new(), xr: "3区".into(), xr_top: String::new(), beihe: String::new(), imf: Some(3.7), jci: Some(0.95), updated_at: Some(1) },
     });
     if !idx.is_multiple_of(4) {
         p.pdf_file_name = format!("{}.pdf", p.key);

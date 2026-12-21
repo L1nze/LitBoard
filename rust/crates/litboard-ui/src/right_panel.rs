@@ -196,10 +196,15 @@ fn render_rank_and_rating_row(
     actions: &mut Vec<UiAction>,
 ) {
     ui.row().w_fill().gap(6).items_center().children(|ui| {
-        if !paper.journal_rank.is_empty() {
-            let (bg, border, fg) = rank_chip_colors(&paper.journal_rank, is_dark);
-            ui.row().px(6).py(2).rounded(6).bg(bg).border(1, border).children(|ui| {
-                ui.text(&paper.journal_rank).text_size(11).text_color(fg).font_semibold();
+        let tokens: Vec<&str> = paper.journal_rank.split(" | ").map(str::trim).filter(|s| !s.is_empty()).collect();
+        if !tokens.is_empty() {
+            ui.flow().gap(4).children(|ui| {
+                for chip in tokens {
+                    let (bg, border, fg) = rank_chip_colors(chip, is_dark);
+                    ui.row().px(6).py(2).rounded(6).bg(bg).border(1, border).children(|ui| {
+                        ui.text(chip).text_size(11).text_color(fg).font_semibold();
+                    });
+                }
             });
         }
         ui.spacer();

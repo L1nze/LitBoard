@@ -3,7 +3,7 @@
 pub use crate::palette::{UiPalette, rank_chip_colors, tag_tint};
 use crate::theme_specs::spec_for;
 use cpui::i18n::Translations;
-use cpui::{Appearance, Color, Theme};
+use cpui::{Appearance, Color, MotionEffect, Theme};
 
 /// 视觉主题预设（内置 6 套高口碑现代主题作为主推循环，同时完整兼容经典主题）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -227,7 +227,8 @@ pub fn theme_for_preset(preset: ThemePreset) -> Theme {
         danger_foreground: Color::hex(s.on_accent),
         ring: Color::hex(s.accent).alpha(0.25),
         selection: Color::hex(s.accent).alpha(if s.is_dark { 0.24 } else { 0.14 }),
-        ..base.with_font_size(13).with_radius(7.0).compact()
+        motion: 0.065,
+        ..base.with_font_size(13).with_radius(7.0).compact().with_motion_effect(MotionEffect::Scroll, false)
     }
 }
 

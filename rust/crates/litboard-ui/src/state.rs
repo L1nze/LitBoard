@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct ReaderWorkbenchState {
     /// `/` 快捷键触发的单次聚焦搜索框标记（避免失焦后反复抢焦）。
     pub focus_search_requested: bool,
+    /// 当前是否处于 `F11` 全屏状态。
+    pub window_fullscreen: bool,
     /// 左侧阅读器导航分页（页面缩略图 / 文档大纲）。
     pub sidebar_tab: crate::reader_sidebar::ReaderSidebarTab,
     /// 按标签 ID 缓存的结构化可点击 PDF 大纲条目。

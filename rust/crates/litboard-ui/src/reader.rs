@@ -17,7 +17,7 @@ use cpui::{Color, IconName, Key, Rect, Shortcut, Ui};
 use reader_canvas::{ReaderPageRow, build_page_rows, render_continuous_rows};
 use std::time::Duration;
 
-const ZOOM_SETTLE_SECS: f64 = 0.160;
+const ZOOM_SETTLE_SECS: f64 = 0.100;
 
 /// 渲染当前激活的交互式阅读标签页（支持连续多页滚动、两段式缩放与悬浮划词弹层）。
 pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {

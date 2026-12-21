@@ -34,7 +34,7 @@ pub struct FilterParams<'a> {
 
 /// 将单篇领域文献快照投影为表格与详情共用视图行。
 pub fn project_paper_row(p: &PaperSnapshot) -> PaperRowView {
-    let rank = p.journal_rank.as_ref().map(format_rank).unwrap_or_default();
+    let rank = format_paper_rank(p);
     let has_local_pdf = !p.pdf_path.is_empty() || !p.pdf_file_name.is_empty() || p.attachments.iter().any(|a| a.kind == "pdf" && !a.path.is_empty());
     let has_online_link = !p.url.is_empty() || !p.oa_url.is_empty() || !p.doi.is_empty();
     let primary_pdf_id = p.attachments.iter().find(|a| a.kind == "pdf").map(|a| a.id.as_str());
@@ -180,9 +180,7 @@ pub fn project_paper_notes(ws: &WorkspaceSnapshot, paper_id: &str) -> Vec<PaperN
 fn collect_annotation_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitView>) {
     for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()) {
         for a in &p.pdf_annotations {
-            if !q.is_empty() && !a.text.to_lowercase().contains(q) && !a.comment.to_lowercase().contains(q) {
-                continue;
-            }
+            if !q.is_empty() && !a.text.to_lowercase().contains(q) && !a.comment.to_lowercase().contains(q) { continue; }
             let page = a.position.page_index.map(|i| format!("P.{}", i + 1)).unwrap_or_else(|| "EPUB".into());
             out.push(EntityHitView {
                 paper_id: p.id.clone(), attachment_id: None, paper_title: p.title.clone(), badge: page,
@@ -196,14 +194,11 @@ fn collect_annotation_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<Entity
 fn collect_note_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitView>) {
     let titles: HashMap<&str, &str> = ws.papers.iter().map(|p| (p.id.as_str(), p.title.as_str())).collect();
     for n in ws.notes.iter().filter(|n| n.deleted_at.is_none()) {
-        if !q.is_empty() && !n.title.to_lowercase().contains(q) && !n.content.to_lowercase().contains(q) {
-            continue;
-        }
+        if !q.is_empty() && !n.title.to_lowercase().contains(q) && !n.content.to_lowercase().contains(q) { continue; }
         let Ok(pid) = litboard_types::PaperId::new(n.paper_id.clone()) else { continue };
         out.push(EntityHitView {
-            paper_id: pid, attachment_id: None,
+            paper_id: pid, attachment_id: None, badge: "笔记".into(), title: n.title.clone(), snippet: n.content.clone(),
             paper_title: titles.get(n.paper_id.as_str()).copied().unwrap_or("主题笔记").to_owned(),
-            badge: "笔记".into(), title: n.title.clone(), snippet: n.content.clone(),
         });
     }
 }
@@ -212,13 +207,10 @@ fn collect_note_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitVie
 fn collect_attachment_hits(ws: &WorkspaceSnapshot, q: &str, out: &mut Vec<EntityHitView>) {
     for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()) {
         for a in &p.attachments {
-            if !q.is_empty() && !a.file_name.to_lowercase().contains(q) && !p.title.to_lowercase().contains(q) {
-                continue;
-            }
+            if !q.is_empty() && !a.file_name.to_lowercase().contains(q) && !p.title.to_lowercase().contains(q) { continue; }
             out.push(EntityHitView {
                 paper_id: p.id.clone(), attachment_id: Some(a.id.as_str().to_owned()),
-                paper_title: p.title.clone(), badge: a.kind.to_uppercase(),
-                title: a.file_name.clone(), snippet: a.path.clone(),
+                paper_title: p.title.clone(), badge: a.kind.to_uppercase(), title: a.file_name.clone(), snippet: a.path.clone(),
             });
         }
     }
@@ -236,11 +228,7 @@ fn matches_scope(p: &PaperSnapshot, scope: LibraryScope) -> bool {
 
 /// 判断文献是否符合阅读状态筛选。
 fn matches_status(p: &PaperSnapshot, status: StatusFilter) -> bool {
-    match status {
-        StatusFilter::All => true,
-        StatusFilter::Unread => p.status != "reading",
-        StatusFilter::Reading => p.status == "reading",
-    }
+    match status { StatusFilter::All => true, StatusFilter::Unread => p.status != "reading", StatusFilter::Reading => p.status == "reading" }
 }
 
 /// 判断文献是否命中全文检索或 `litboard-query` AST。
@@ -265,7 +253,7 @@ fn apply_sort(rows: &mut [PaperRowView], sort: Sort) {
             3 => a.authors.cmp(&b.authors),
             4 => a.year.cmp(&b.year),
             5 => a.venue.cmp(&b.venue),
-            6 => a.journal_rank.cmp(&b.journal_rank),
+            6 => rank_quality_score(&a.journal_rank).cmp(&rank_quality_score(&b.journal_rank)),
             7 => a.rating.cmp(&b.rating),
             _ => a.id.cmp(&b.id),
         };
@@ -273,12 +261,42 @@ fn apply_sort(rows: &mut [PaperRowView], sort: Sort) {
     });
 }
 
-/// 格式化期刊分区简短胶囊标签。
-fn format_rank(r: &litboard_model::JournalRankSnapshot) -> String {
-    if !r.jcr.is_empty() { r.jcr.clone() }
-    else if !r.cas.is_empty() { r.cas.clone() }
-    else if !r.xr.is_empty() { r.xr.clone() }
-    else { r.beihe.clone() }
+/// 格式化期刊多级分区标签（对齐发布版：北核 / 中科院或新锐分区 / Top / JCR / IF / 预印本）。
+fn format_paper_rank(p: &PaperSnapshot) -> String {
+    if let Some(r) = &p.journal_rank {
+        let mut chips = Vec::new();
+        if !r.beihe.trim().is_empty() { chips.push("北核".to_owned()); }
+        let tier = if !r.cas.trim().is_empty() { r.cas.trim() } else { r.xr.trim() };
+        if !tier.is_empty() { chips.push(tier.trim_start_matches("中科院").trim_start_matches("新锐").trim().to_owned()); }
+        if !r.cas_top.trim().is_empty() || !r.xr_top.trim().is_empty() { chips.push("Top".to_owned()); }
+        let jcr = r.jcr.trim();
+        if !jcr.is_empty() {
+            chips.push(if jcr.to_ascii_uppercase().starts_with("JCR") { jcr.to_owned() } else { format!("JCR {jcr}") });
+        }
+        if let Some(imf) = r.imf.filter(|&v| v > 0.0) {
+            let s = format!("{imf:.1}");
+            chips.push(format!("IF {}", s.strip_suffix(".0").unwrap_or(&s)));
+        }
+        return chips.join(" | ");
+    }
+    let (doi, venue) = (p.doi.to_ascii_lowercase(), p.venue.to_ascii_lowercase());
+    let is_arxiv = doi.contains("arxiv") || doi.contains("10.48550")
+        || p.entry_type.eq_ignore_ascii_case("preprint")
+        || venue == "arxiv" || venue.contains("arxiv preprint") || venue.contains("arxiv.org");
+    if is_arxiv { "预印本".into() } else { String::new() }
+}
+
+/// 计算期刊分区综合排序分值（Top > 北核 > 1区 > 2区 > 3区 > 4区 > JCR Q1..Q4）。
+fn rank_quality_score(rank: &str) -> i32 {
+    if rank.is_empty() { return -1; }
+    let u = rank.to_ascii_uppercase();
+    let mut s = if u.contains("TOP") { 100 } else { 0 };
+    if rank.contains("北核") { s += 50; }
+    s += if rank.contains("1区") || u.contains("CCF-A") { 40 }
+        else if rank.contains("2区") || u.contains("CCF-B") { 30 }
+        else if rank.contains("3区") || u.contains("CCF-C") { 20 }
+        else if rank.contains("4区") { 10 } else { 0 };
+    s + if u.contains("Q1") { 4 } else if u.contains("Q2") { 3 } else if u.contains("Q3") { 2 } else if u.contains("Q4") { 1 } else { 0 }
 }
 
 /// 将 `#rrggbb` 十六进制色串解析为 `u32`。

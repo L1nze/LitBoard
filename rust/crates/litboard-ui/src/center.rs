@@ -143,11 +143,11 @@ fn build_table_columns(extra_cols: (bool, bool, bool, bool)) -> Vec<TableColumn<
     let mut columns = vec![
         TableColumn::new("PDF").w(68).align(Align::Center),
         TableColumn::new("标题").w_fill().sortable().resizable(),
-        TableColumn::new("状态").w(54).sortable(),
-        TableColumn::new("作者").w(96).sortable().resizable(),
-        TableColumn::new("年份").w(44).align(Align::End).sortable(),
-        TableColumn::new("期刊 / 会议").w(108).sortable().resizable(),
-        TableColumn::new("分区").w(60).sortable(),
+        TableColumn::new("状态").w(50).sortable(),
+        TableColumn::new("作者").w(84).sortable().resizable(),
+        TableColumn::new("年份").w(42).align(Align::End).sortable(),
+        TableColumn::new("期刊 / 会议").w(96).sortable().resizable(),
+        TableColumn::new("分区").w(122).sortable().resizable(),
         TableColumn::new("评分").w(58).sortable(),
     ];
     if extra_cols.0 { columns.push(TableColumn::new("标签").w(100).resizable()); }
@@ -265,16 +265,20 @@ fn render_status_dot(ui: &mut Ui<'_>, status: &str, palette: &UiPalette) {
     });
 }
 
-/// 渲染期刊分区语义胶囊（严格对齐发布版 `.rank-chip` 分级色彩）。
+/// 渲染期刊多级分区语义胶囊（支持 `1区` / `Top` / `JCR Q1` / `北核` / `IF` 并列着色展示）。
 fn render_rank_pill(ui: &mut Ui<'_>, rank: &str, is_dark: bool) {
-    if rank.is_empty() {
-        ui.text("—").text_sm().muted();
-        return;
-    }
-    let (bg, border, fg) = rank_chip_colors(rank, is_dark);
-    ui.row().px(6).py(1).rounded(6).bg(bg).border(1, border).children(|ui| {
-        ui.text(rank).text_size(11).text_color(fg).font_semibold();
+    let tokens: Vec<&str> = rank.split(" | ").map(str::trim).filter(|s| !s.is_empty()).collect();
+    if tokens.is_empty() { ui.text("—").text_sm().muted(); return; }
+    let has_non_if = tokens.iter().filter(|t| !t.starts_with("IF ")).count() >= 2;
+    let (_, resp) = ui.row().gap(2).items_center().children_with_response(|ui| {
+        for chip in tokens.iter().copied().filter(|t| !(has_non_if && t.starts_with("IF "))).take(3) {
+            let (bg, border, fg) = rank_chip_colors(chip, is_dark);
+            ui.row().px(4).py(1).rounded(4).bg(bg).border(1, border).children(|ui| {
+                ui.text(chip).text_size(10).text_color(fg).font_semibold();
+            });
+        }
     });
+    ui.tooltip(&resp, rank.replace(" | ", " · "));
 }
 
 /// 渲染 5 级星级评分文本（零堆分配常量查找表）。

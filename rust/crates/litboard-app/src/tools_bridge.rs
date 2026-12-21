@@ -72,7 +72,7 @@ impl LoadedReaderDoc {
         let p0 = [f64::from(start_bp[0]) / 10_000.0 * pw, f64::from(start_bp[1]) / 10_000.0 * ph];
         let p1 = [f64::from(end_bp[0]) / 10_000.0 * pw, f64::from(end_bp[1]) / 10_000.0 * ph];
         let sel = select_between_points(&geom, p0, p1);
-        (!sel.text.trim().is_empty()).then_some((sel.text, sel.pdf_rects))
+        Some(litboard_integrations::normalize_text_for_translation(&sel.text)).filter(|s| !s.is_empty()).map(|s| (s, sel.pdf_rects))
     }
 
     /// 将画布归一化拖拽矩形（万分比 `0..=10000`，顶左原点）反算为 PDF 点并命中字符级选区。
@@ -86,7 +86,7 @@ impl LoadedReaderDoc {
             f64::from(norm_bp[2]) / 10_000.0 * pw, f64::from(norm_bp[3]) / 10_000.0 * ph,
         ];
         let sel = select_in_rect(&geom, rect);
-        (!sel.text.trim().is_empty()).then_some((sel.text, sel.pdf_rects))
+        Some(litboard_integrations::normalize_text_for_translation(&sel.text)).filter(|s| !s.is_empty()).map(|s| (s, sel.pdf_rects))
     }
 
     /// 在指定 0 基页内返回检索词命中的精确 PDF 坐标高亮矩形列表。

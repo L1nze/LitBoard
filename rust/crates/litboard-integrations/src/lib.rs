@@ -18,7 +18,7 @@ use std::fmt;
 pub use journal::{JournalQuery, JournalRankProvider, JournalRankService};
 pub use translation::{
     TargetLang, TranslationProvider, TranslationRequest, TranslationResult, TranslationService,
-    split_translation_chunks,
+    normalize_text_for_translation, split_translation_chunks,
 };
 pub use word::{
     BibliographyFieldPayload, CitationFieldPayload, CitationItemPayload, WORD_PROTOCOL_VERSION,

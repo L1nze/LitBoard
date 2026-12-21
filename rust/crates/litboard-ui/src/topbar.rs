@@ -202,6 +202,7 @@ fn render_winc_tab_item(
                 ui.text(label).text_sm().text_color(text_fg).font_semibold();
                 if closable { closed = render_inline_tab_close(ui, palette); }
             });
+        if closable && resp.middle_clicked() { closed = true; }
         return (resp.clicked() && !closed, closed);
     }
     let (_, resp) = ui.row().h(28).px(10).gap(5).items_center().rounded(8)
@@ -211,6 +212,7 @@ fn render_winc_tab_item(
             ui.text(label).text_sm().text_color(text_fg);
             if closable { closed = render_inline_tab_close(ui, palette); }
         });
+    if closable && resp.middle_clicked() { closed = true; }
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     (resp.clicked() && !closed, closed)
 }

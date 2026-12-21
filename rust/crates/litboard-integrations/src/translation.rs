@@ -89,6 +89,55 @@ pub struct TranslationResult {
     pub from_cache: bool,
 }
 
+/// 整理 PDF 划词文本为自然整句段落：合并单行软折行、修复英文断词连字符、保留空行分段。
+pub fn normalize_text_for_translation(raw: &str) -> String {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut cur_lines: Vec<&str> = Vec::new();
+    for line in unified.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !cur_lines.is_empty() {
+                paragraphs.push(join_pdf_paragraph_lines(&cur_lines));
+                cur_lines.clear();
+            }
+        } else {
+            cur_lines.push(trimmed);
+        }
+    }
+    if !cur_lines.is_empty() {
+        paragraphs.push(join_pdf_paragraph_lines(&cur_lines));
+    }
+    paragraphs.join("\n\n")
+}
+
+/// 将同一自然段内的视觉折行拼接为流畅整句（自动去英文断行连字符、中文直连、英文补空格）。
+fn join_pdf_paragraph_lines(lines: &[&str]) -> String {
+    let mut out = String::new();
+    for line in lines {
+        let clean: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() { continue; }
+        if out.is_empty() { out.push_str(&clean); continue; }
+        let next_first = clean.chars().next();
+        let hyphen_break = out.ends_with('-')
+            && out.chars().rev().nth(1).is_some_and(|c| c.is_ascii_alphabetic())
+            && next_first.is_some_and(|c| c.is_ascii_lowercase());
+        if hyphen_break || out.ends_with('\u{00ad}') {
+            out.pop();
+        } else if !is_cjk_join(out.chars().last(), next_first) {
+            out.push(' ');
+        }
+        out.push_str(&clean);
+    }
+    out
+}
+
+/// 判断跨行边界两侧是否均为中日韩表意字符或全角标点（无需插入空格）。
+fn is_cjk_join(prev: Option<char>, next: Option<char>) -> bool {
+    let is_cjk = |c: char| matches!(c as u32, 0x3000..=0x303F | 0x3040..=0x30FF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF);
+    prev.is_some_and(is_cjk) && next.is_some_and(is_cjk)
+}
+
 /// 按字符上限切分文本，优先在换行与句末标点处断开。
 pub fn split_translation_chunks(text: &str, max_chars: usize) -> Vec<String> {
     let limit = max_chars.max(1);
@@ -133,11 +182,11 @@ impl TranslationService {
         transport: &mut T,
         req: &TranslationRequest,
     ) -> Result<TranslationResult, IntegrationError> {
-        let trimmed = req.text.trim();
-        if trimmed.is_empty() {
+        let normalized = normalize_text_for_translation(&req.text);
+        if normalized.is_empty() {
             return Err(IntegrationError::InvalidInput("请选择需要翻译的文字".into()));
         }
-        let key = format!("{:?}|{:?}|{trimmed}", req.provider, req.target);
+        let key = format!("{:?}|{:?}|{normalized}", req.provider, req.target);
         if let Some(cached) = self.cache_get(&key) {
             return Ok(TranslationResult {
                 provider: req.provider,
@@ -145,7 +194,7 @@ impl TranslationService {
                 from_cache: true,
             });
         }
-        let translated = self.request_remote(transport, req, trimmed)?;
+        let translated = self.request_remote(transport, req, &normalized)?;
         self.cache_put(key, translated.clone());
         Ok(TranslationResult {
             provider: req.provider,
@@ -210,5 +259,20 @@ impl TranslationService {
                 self.entries.remove(&oldest);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::normalize_text_for_translation;
+
+    #[test]
+    fn joins_pdf_soft_line_breaks_dehyphenates_and_preserves_paragraphs() {
+        let raw = "The medium supports two\ndifferent types of un-\nbounded sound waves.\n\n基于深度学习\n的载荷识别方法。";
+        let norm = normalize_text_for_translation(raw);
+        assert_eq!(
+            norm,
+            "The medium supports two different types of unbounded sound waves.\n\n基于深度学习的载荷识别方法。"
+        );
     }
 }

@@ -138,22 +138,29 @@ pub fn tag_tint(name: &str, custom_hex: Option<u32>, is_dark: bool) -> (Color, C
     }
 }
 
-/// 按期刊分区语义返回柔和磨砂 `(底色, 边框色, 文字色)`，保持清晰识别且不突兀。
+/// 按期刊分区语义返回柔和磨砂 `(底色, 边框色, 文字色)`，区分 Top / 北核 / 中科院 / JCR / IF。
 pub fn rank_chip_colors(rank: &str, is_dark: bool) -> (Color, Color, Color) {
     let upper = rank.to_ascii_uppercase();
     let (light, dark) = if upper.contains("TOP") {
-        ((0xc95555, 0xa83838), (0xe87b7b, 0xf3aaaa))
-    } else if upper.contains("Q1") || upper.contains("CCF-A") || upper.contains("T1") || rank.contains("1区") {
+        ((0xdc2626, 0xb91c1c), (0xf87171, 0xfca5a5))
+    } else if rank.contains("北核") {
+        ((0x7c3aed, 0x6d28d9), (0xa78bfa, 0xc4b5fd))
+    } else if upper.starts_with("JCR") {
+        if upper.contains("Q1") { ((0x0d9488, 0x0f766e), (0x2dd4bf, 0x5eead4)) }
+        else if upper.contains("Q2") { ((0x0284c7, 0x0369a1), (0x38bdf8, 0x7dd3fc)) }
+        else if upper.contains("Q3") { ((0xc48a2c, 0x996818), (0xe0ac55, 0xf0cc8b)) }
+        else { ((0x64748b, 0x475569), (0x94a3b8, 0xcbd5e1)) }
+    } else if rank.contains("1区") || upper.contains("CCF-A") || upper.contains("T1") || upper.contains("Q1") {
         ((0x2d8a65, 0x1e6b4c), (0x4cb88c, 0x8ad9b7))
-    } else if upper.contains("Q2") || upper.contains("CCF-B") || rank.contains("2区") {
+    } else if rank.contains("2区") || upper.contains("CCF-B") || upper.contains("Q2") {
         ((0x4a72c4, 0x31549e), (0x6d93e3, 0xa3bdf0))
-    } else if upper.contains("Q3") || upper.contains("CCF-C") || rank.contains("3区") {
+    } else if rank.contains("3区") || upper.contains("CCF-C") || upper.contains("Q3") {
         ((0xc48a2c, 0x996818), (0xe0ac55, 0xf0cc8b))
     } else {
         ((0x64748b, 0x475569), (0x94a3b8, 0xcbd5e1))
     };
     let (base_hex, fg_hex) = if is_dark { dark } else { light };
     let base = Color::hex(base_hex);
-    let (bg_a, bd_a) = if is_dark { (0.14, 0.22) } else { (0.10, 0.20) };
+    let (bg_a, bd_a) = if is_dark { (0.15, 0.26) } else { (0.11, 0.24) };
     (base.alpha(bg_a), base.alpha(bd_a), Color::hex(fg_hex))
 }
