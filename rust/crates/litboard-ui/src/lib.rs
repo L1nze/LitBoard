@@ -11,6 +11,7 @@ mod center_views;
 mod detail_edit_full;
 mod dialogs;
 mod dialogs_extra;
+pub mod epub_reader;
 mod governance_actions;
 mod governance_bars;
 mod governance_dialogs;

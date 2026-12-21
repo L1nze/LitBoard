@@ -1,5 +1,8 @@
 //! 升级版右侧 AI 助手面板：顶栏、历史会话搜索与批量删除、流式消息与工具/推理折叠卡片。
 
+#[path = "ai_context_chips.rs"]
+mod ai_context_chips;
+
 use crate::ai_panel_composer::{
     render_ai_composer, render_approval_bar, render_collapsible_reasoning,
     render_plan_progress_bar, render_provider_picker, render_tool_card,
@@ -7,7 +10,7 @@ use crate::ai_panel_composer::{
 use crate::ai_state::{
     AgentAction, AgentMessageView, AgentSessionSummaryView, AgentToolCallView,
 };
-use crate::markdown::render_markdown;
+use crate::markdown::render_markdown_interactive;
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::{CursorIcon, IconName, Ui};
@@ -15,6 +18,7 @@ use cpui::{CursorIcon, IconName, Ui};
 /// 渲染升级版右侧 AI 助手面板（对齐 Electron 发布版全链路交互）。
 pub(crate) fn render_ai_panel(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     render_ai_header(ui, state, palette, actions);
+    ai_context_chips::render_context_chips(ui, state, palette, actions);
     if state.agent.history_open { render_ai_history_panel(ui, state, palette, actions); }
     render_ai_messages(ui, state, palette, actions);
     if let Some(plan) = state.agent.plan.clone() { render_plan_progress_bar(ui, state, &plan, palette); }
@@ -167,7 +171,7 @@ fn render_ai_messages(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPale
         if !state.agent.api_key_configured { render_missing_key_banner(ui, state, palette, actions); }
         if messages.is_empty() && !streaming { render_empty_suggestions(ui, state, palette, actions); return; }
         for (idx, msg) in messages.iter().enumerate() { render_message_card(ui, state, idx, msg, palette, actions); }
-        if streaming { render_streaming_card(ui, state, &stream_text, &stream_reason, &stream_tools, &status_text, palette); }
+        if streaming { render_streaming_card(ui, state, &stream_text, &stream_reason, &stream_tools, &status_text, palette, actions); }
     });
 }
 
@@ -232,11 +236,12 @@ fn render_message_card(
                 for tool in &msg.tool_calls { render_tool_card(ui, state, tool, palette); }
             });
         }
-        if !msg.content.is_empty() { render_markdown(ui, &msg.content, palette); }
+        if !msg.content.is_empty() { render_markdown_interactive(ui, &msg.content, palette, actions); }
     });
 }
 
 /// 渲染实时流式生成中的助手消息气泡（带流式光标与动态状态指示）。
+#[allow(clippy::too_many_arguments)]
 fn render_streaming_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -245,6 +250,7 @@ fn render_streaming_card(
     tools: &[AgentToolCallView],
     status: &str,
     palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
 ) {
     let border = ui.theme().accent;
     ui.column().w_fill().p(8).gap(4).rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
@@ -262,6 +268,6 @@ fn render_streaming_card(
             });
         }
         let body = if text.is_empty() { "正在思考… ▌".to_owned() } else { format!("{text} ▌") };
-        render_markdown(ui, &body, palette);
+        render_markdown_interactive(ui, &body, palette, actions);
     });
 }

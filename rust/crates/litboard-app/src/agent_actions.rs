@@ -5,6 +5,7 @@ use crate::cred_vault::{
     CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT, CRED_S2, cred_ai_provider_key,
 };
 use crate::live_enrich::EnrichCredentials;
+use crate::note_advanced_ops::StaleActionMode;
 use crate::research_bridge::build_view_from_research_db;
 use crate::state::{AppState, DispatchEffects};
 use litboard_agent::{ApiDialect, compact_session_with_archive};
@@ -95,6 +96,15 @@ impl AppState {
             AgentAction::ClearSteering => self.view.agent.pending_steering.clear(),
             AgentAction::OpenCitationGraph => self.open_citation_graph(fx),
             AgentAction::CollectGraphWork(wid) => self.collect_single_research_work(&wid, fx),
+            AgentAction::ToggleContextChip(key) => self.toggle_context_chip(&key, fx),
+            AgentAction::JumpToLitboardLink(url) => self.jump_to_litboard_link(&url, fx),
+            AgentAction::SyncAdvancedNotes => self.sync_advanced_notes(),
+            AgentAction::CreateTopicNote { title, content } => self.handle_create_topic_note(title, content, fx),
+            AgentAction::UpdateNote { note_id, title, content } => self.handle_update_note(&note_id, title, content, fx),
+            AgentAction::DeleteNote(note_id) => self.handle_delete_note(&note_id, fx),
+            AgentAction::AdoptStaleExcerpt { note_id, annotation_id } => self.handle_stale_excerpt_action(&note_id, &annotation_id, StaleActionMode::Adopt, fx),
+            AgentAction::KeepStaleExcerpt { note_id, annotation_id } => self.handle_stale_excerpt_action(&note_id, &annotation_id, StaleActionMode::Keep, fx),
+            AgentAction::RemoveStaleExcerpt { note_id, annotation_id } => self.handle_stale_excerpt_action(&note_id, &annotation_id, StaleActionMode::Remove, fx),
         }
     }
 
