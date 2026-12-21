@@ -17,6 +17,7 @@ mod governance_extra_ops;
 mod governance_merge;
 mod governance_ops;
 pub mod governance_scan;
+mod legacy_dpapi;
 pub mod legacy_electron_cfg;
 pub mod live_bridge;
 mod live_bridge_backend;

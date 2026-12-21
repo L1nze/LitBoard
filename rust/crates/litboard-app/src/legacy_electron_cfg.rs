@@ -6,6 +6,7 @@ use crate::cred_vault::{
     CRED_TINYFISH, CRED_WEBDAV_PASS, cred_ai_provider_key, cred_translator_key,
 };
 use crate::data_bootstrap::{LOCATOR_FILE, resolve_startup_data_paths};
+use crate::legacy_dpapi::decrypt_electron_secrets;
 use litboard_platform::CredentialStore;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
@@ -31,7 +32,7 @@ pub fn migrate_electron_config_if_needed(
         return Ok(false);
     }
     let (cfg, encrypted) = build_migrated_settings(config_dir, library_dir, locator_root, integ.as_ref(), &db_prefs);
-    for (slot, secret) in decrypt_dpapi_batch(&encrypted) {
+    for (slot, secret) in decrypt_electron_secrets(&encrypted, config_dir, bootstrap_dir) {
         if !secret.is_empty() { let _ = credentials.set(&slot, &secret); }
     }
     save_settings_atomic(config_dir, &cfg)?;
@@ -223,37 +224,6 @@ fn collect_secret_slots(raw: &Value, cfg: &AppSettings, out: &mut BTreeMap<Strin
         out.entry(cred_ai_provider_key(&cfg.active_provider_id)).or_insert_with(|| b64.to_owned());
     }
 }
-
-/// 在 Windows 上通过单次无窗口 PowerShell 批量解密 DPAPI 密文。
-#[cfg(windows)]
-fn decrypt_dpapi_batch(encrypted: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const PS: &str = concat!(
-        "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
-        "Add-Type -AssemblyName System.Security;$in=ConvertFrom-Json ([Console]::In.ReadToEnd());$out=@{};",
-        "foreach($p in $in.PSObject.Properties){try{$b=[Convert]::FromBase64String([string]$p.Value);",
-        "$u=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser');",
-        "$out[$p.Name]=[Text.Encoding]::UTF8.GetString($u)}catch{}};ConvertTo-Json $out -Compress"
-    );
-    if encrypted.is_empty() { return BTreeMap::new(); }
-    let Ok(payload) = serde_json::to_vec(encrypted) else { return BTreeMap::new(); };
-    let Ok(mut child) = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PS])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW).spawn()
-    else { return BTreeMap::new(); };
-    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(&payload); }
-    let Ok(output) = child.wait_with_output() else { return BTreeMap::new(); };
-    if !output.status.success() { return BTreeMap::new(); }
-    serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap_or_default()
-}
-
-/// 非 Windows 平台跳过 DPAPI 解密。
-#[cfg(not(windows))]
-fn decrypt_dpapi_batch(_encrypted: &BTreeMap<String, String>) -> BTreeMap<String, String> { BTreeMap::new() }
 
 /// 映射 Electron `agentApiDialect` 到 Rust 协议名。
 fn map_dialect(dialect: &str, base_url: &str) -> String {

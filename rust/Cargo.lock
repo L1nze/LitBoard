@@ -1727,6 +1727,7 @@ dependencies = [
 name = "litboard-app"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "base64 0.22.1",
  "cpui",
  "litboard-agent",
@@ -4490,6 +4491,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
