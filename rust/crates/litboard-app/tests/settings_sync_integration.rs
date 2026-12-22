@@ -124,7 +124,7 @@ fn backup_nesting_guard_restore_fulltext_zotero_mcp_and_data_move() {
         tag_colors: Default::default(), tag_color_records: vec![],
     }, &bib_path).expect("export bib");
     let mcp = generate_mcp_config_json(&lib);
-    assert!(mcp.contains("litboard-mcp") && mcp.contains("litboard.sqlite"));
+    assert!(mcp.contains("\"--mcp\"") && mcp.contains("litboard.sqlite"));
 
     // 受管配置目录搬移
     fs::create_dir_all(cfg.join("attachments")).expect("att");

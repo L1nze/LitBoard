@@ -162,17 +162,22 @@ fn render_history_bulk_bar(
     });
 }
 
-/// 渲染消息流：配置提示卡、空会话引导芯片、历史消息气泡与实时流式输出气泡。
+/// 渲染历史消息与流式输出。
 fn render_ai_messages(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let (messages, streaming) = (state.agent.messages.clone(), state.agent.is_streaming);
     let (stream_text, stream_reason) = (state.agent.streaming_text.clone(), state.agent.streaming_reasoning.clone());
     let (stream_tools, status_text) = (state.agent.streaming_tools.clone(), state.agent.status_text.clone());
-    ui.scroll().fill().p(10).gap(8).children(|ui| {
-        if !state.agent.api_key_configured { render_missing_key_banner(ui, state, palette, actions); }
-        if messages.is_empty() && !streaming { render_empty_suggestions(ui, state, palette, actions); return; }
-        for (idx, msg) in messages.iter().enumerate() { render_message_card(ui, state, idx, msg, palette, actions); }
-        if streaming { render_streaming_card(ui, state, &stream_text, &stream_reason, &stream_tools, &status_text, palette, actions); }
+    let (_, area) = ui.key("agent-messages", |ui| {
+        let scroll = ui.scroll().fill().p(10).gap(8);
+        let scroll = if state.agent.message_scroll.auto_scroll_bottom { scroll.stick_to_end() } else { scroll };
+        scroll.children_with_response(|ui| {
+            if !state.agent.api_key_configured { render_missing_key_banner(ui, state, palette, actions); }
+            if messages.is_empty() && !streaming { render_empty_suggestions(ui, state, palette, actions); return; }
+            for (idx, msg) in messages.iter().enumerate() { render_message_card(ui, state, idx, msg, palette, actions); }
+            if streaming { render_streaming_card(ui, state, &stream_text, &stream_reason, &stream_tools, &status_text, palette, actions); }
+        })
     });
+    crate::ai_state::ai_message_scroll::update(ui, &area, &mut state.agent);
 }
 
 /// 渲染未配置服务商 API Key 时的清晰引导卡片（一键打开设置或展开快捷配置）。

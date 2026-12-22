@@ -18,6 +18,7 @@ litboard-core = { path = "../litboard-core" }
 litboard-import = { path = "../litboard-import" }
 litboard-integrations = { path = "../litboard-integrations" }
 litboard-library = { path = "../litboard-library" }
+litboard-mcp = { path = "../litboard-mcp" }
 litboard-model = { path = "../litboard-model" }
 litboard-net = { path = "../litboard-net" }
 litboard-ocr = { path = "../litboard-ocr" }

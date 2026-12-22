@@ -9,6 +9,7 @@ pub mod convert;
 pub mod download_tools;
 pub mod error;
 pub mod extra_tools;
+pub mod file_tools;
 pub mod local_tools;
 mod local_tools_schema;
 pub mod messages;

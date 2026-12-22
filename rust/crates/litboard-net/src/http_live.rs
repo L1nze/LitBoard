@@ -4,7 +4,8 @@ use crate::cancel::{CancelToken, Clock, SystemClock, TimeoutGuard};
 use crate::client::{DnsResolver, HttpClient, SafeHttpConfig};
 use crate::error::NetError;
 use crate::http_live_io::{
-    advance_redirect, collect_headers, find_header, method_str, read_bounded_bytes, read_sse_lines,
+    advance_redirect, collect_headers, dispatch_request_cancellable, find_header,
+    read_bounded_bytes, read_sse_lines,
 };
 use crate::throttle::{HostThrottle, HostThrottlePolicy, parse_retry_after_secs};
 use crate::types::{HttpRequest, HttpResponse, SseStream, SseStreamMeta};
@@ -17,8 +18,10 @@ use std::time::Duration;
 
 /// 默认连接超时（毫秒）。
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
-/// 流式读取单次分片超时，用于低延迟响应 `CancelToken` 中断。
-const STREAM_POLL_SLICE_MS: u64 = 350;
+/// 默认请求体写入超时（毫秒）。
+const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
+/// 默认单次读超时下限（毫秒），避免慢首包或思考模型被误判超时。
+const MIN_READ_TIMEOUT_MS: u64 = 30_000;
 /// 错误响应摘要读取上限（字节）。
 const ERROR_SNIPPET_BYTES: usize = 4096;
 
@@ -68,10 +71,12 @@ impl LiveHttpClient {
         throttle: HostThrottle,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let read_ms = config.default_timeout_ms.max(MIN_READ_TIMEOUT_MS);
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
-            .timeout_read(Duration::from_millis(STREAM_POLL_SLICE_MS))
+            .timeout_write(Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS))
+            .timeout_read(Duration::from_millis(read_ms))
             .build();
         Self { agent, dns, throttle, clock, config }
     }
@@ -116,7 +121,7 @@ impl LiveHttpClient {
             let parsed = self.verify_target(&current.url)?;
             let host_key = parsed.host_key();
             let _permit = self.throttle.acquire(&host_key, self.clock.as_ref(), cancel)?;
-            let resp = self.dispatch_once(&current, cancel)?;
+            let resp = self.dispatch_once(&current, cancel, guard)?;
             let status = resp.status();
             let headers = collect_headers(&resp);
             if (300..400).contains(&status) {
@@ -134,24 +139,14 @@ impl LiveHttpClient {
         Err(NetError::TooManyRedirects(self.config.max_redirects))
     }
 
-    /// 通过 `ureq` 发出单跳请求并将非 2xx 状态响应统一转为 `ureq::Response` 处理。
-    fn dispatch_once(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<ureq::Response, NetError> {
-        let mut builder = self.agent.request(method_str(req.method), &req.url);
-        for (k, v) in &req.headers {
-            builder = builder.set(k, v);
-        }
-        let result = match &req.body {
-            Some(bytes) => builder.send_bytes(bytes),
-            None => builder.call(),
-        };
-        match result {
-            Ok(resp) => Ok(resp),
-            Err(ureq::Error::Status(_, resp)) => Ok(resp),
-            Err(ureq::Error::Transport(t)) => {
-                cancel.check()?;
-                Err(NetError::Transport(t.to_string()))
-            }
-        }
+    /// 通过 `ureq` 发出单跳请求（支持慢首包完整超时与 `CancelToken` 及时中断）。
+    fn dispatch_once(
+        &self,
+        req: &HttpRequest,
+        cancel: &CancelToken,
+        guard: &TimeoutGuard,
+    ) -> Result<ureq::Response, NetError> {
+        dispatch_request_cancellable(self.agent.clone(), req, cancel, self.clock.as_ref(), guard)
     }
 
     /// 检查非 2xx 状态码、触发 429 长冷却门禁并生成结构化网络错误。

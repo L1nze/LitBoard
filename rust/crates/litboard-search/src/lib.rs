@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod fold;
+mod file_pattern;
 mod fts_anchor;
 mod matcher;
 mod metadata;
@@ -12,6 +13,7 @@ mod range;
 mod storage;
 
 pub use matcher::{FulltextMatcher, MatchMode, fold_text, has_cjk_char, has_cjk_pages};
+pub use file_pattern::FilePattern;
 pub use metadata::{MetadataCandidate, MetadataSearchHit, search_metadata};
 pub use query::{
     FulltextHit, FulltextSearchOptions, FulltextSearchResult, FulltextSnippet, fill_snippets,

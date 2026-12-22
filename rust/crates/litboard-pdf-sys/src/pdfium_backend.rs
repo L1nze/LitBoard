@@ -1,5 +1,8 @@
 //! 真实 PDFium（Apache-2.0）动态加载后端：高清 RGBA 光栅化、字符级 FpdfPageText Quad、大纲与批注。
 
+#[path = "pdfium_embed.rs"]
+mod pdfium_embed;
+
 use crate::annotations::write_annotations_incremental;
 use crate::parser::parse_pdf;
 use crate::pdfium_extract::{
@@ -44,14 +47,25 @@ pub fn pdfium_status() -> Result<PathBuf, String> {
     init_pdfium().map(|(_, p)| p.to_path_buf())
 }
 
-/// 按多级优先级候选路径依次尝试动态绑定 PDFium。
+/// 按多级优先级候选路径依次尝试动态绑定 PDFium（显式路径 → 同目录 → Release 内嵌释放 → 开发目录 → 系统库）。
 fn load_pdfium_once() -> Result<(Pdfium, PathBuf), String> {
-    let candidates = collect_pdfium_candidates();
-    for path in &candidates {
+    for path in collect_primary_pdfium_candidates() {
         if path.is_file()
-            && let Ok(bindings) = Pdfium::bind_to_library(path)
+            && let Ok(bindings) = Pdfium::bind_to_library(&path)
         {
-            return Ok((Pdfium::new(bindings), path.clone()));
+            return Ok((Pdfium::new(bindings), path));
+        }
+    }
+    if let Some(path) = pdfium_embed::extract_embedded_pdfium()
+        && let Ok(bindings) = Pdfium::bind_to_library(&path)
+    {
+        return Ok((Pdfium::new(bindings), path));
+    }
+    for path in collect_dev_pdfium_candidates() {
+        if path.is_file()
+            && let Ok(bindings) = Pdfium::bind_to_library(&path)
+        {
+            return Ok((Pdfium::new(bindings), path));
         }
     }
     if let Ok(bindings) = Pdfium::bind_to_system_library() {
@@ -64,8 +78,8 @@ fn load_pdfium_once() -> Result<(Pdfium, PathBuf), String> {
     ))
 }
 
-/// 收集所有可能存放 `pdfium.dll` 的候选路径。
-fn collect_pdfium_candidates() -> Vec<PathBuf> {
+/// 收集优先加载的显式环境变量与同目录 `pdfium.dll` 路径。
+fn collect_primary_pdfium_candidates() -> Vec<PathBuf> {
     let name = pdfium_lib_name();
     let mut out = Vec::new();
     if let Some(env_val) = std::env::var_os("LITBOARD_PDFIUM_PATH") {
@@ -76,15 +90,23 @@ fn collect_pdfium_candidates() -> Vec<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         out.push(dir.join(name));
+    }
+    out
+}
+
+/// 收集开发期与测试期的 `vendor/pdfium` 候选路径。
+fn collect_dev_pdfium_candidates() -> Vec<PathBuf> {
+    let name = pdfium_lib_name();
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
         for anc in dir.ancestors().take(6) {
             out.push(anc.join("vendor").join("pdfium").join(name));
             out.push(anc.join("rust").join("vendor").join("pdfium").join(name));
         }
     }
-    let manifest_vendor = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../vendor/pdfium")
-        .join(name);
-    out.push(manifest_vendor);
+    out.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/pdfium").join(name));
     if let Ok(cwd) = std::env::current_dir() {
         for anc in cwd.ancestors().take(5) {
             out.push(anc.join("vendor").join("pdfium").join(name));

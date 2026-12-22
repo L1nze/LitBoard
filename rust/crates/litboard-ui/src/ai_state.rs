@@ -2,6 +2,10 @@
 
 use std::collections::BTreeSet;
 
+#[path = "ai_message_scroll.rs"]
+pub(crate) mod ai_message_scroll;
+pub use ai_message_scroll::AgentMessageScroll;
+
 /// AI 助手与高级笔记扩展交互动作（挂载于 `UiAction::Agent`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAction {
@@ -260,6 +264,7 @@ pub struct AgentPanelState {
     #[doc = "流式生成中的实时正文缓冲。"] pub streaming_text: String,
     #[doc = "流式生成中的实时推理缓冲。"] pub streaming_reasoning: String,
     #[doc = "流式生成中的工具调用卡片列表。"] pub streaming_tools: Vec<AgentToolCallView>,
+    #[doc = "消息区跟随底部的状态。"] pub message_scroll: AgentMessageScroll,
     #[doc = "当前运行状态简短文案。"] pub status_text: String,
     #[doc = "当前会话累计输入 Token。"] pub prompt_tokens: u64,
     #[doc = "当前会话累计输出 Token。"] pub completion_tokens: u64,

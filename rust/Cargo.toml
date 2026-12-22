@@ -65,3 +65,13 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 todo = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.release]
+debug = 0
+strip = "debuginfo"

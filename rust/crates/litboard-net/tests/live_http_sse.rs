@@ -169,3 +169,53 @@ fn live_client_interrupts_stalled_sse_stream_on_cancel() {
     assert!(started.elapsed() < Duration::from_secs(2), "cancel took too long: {:?}", started.elapsed());
     drop(handle);
 }
+
+#[test]
+fn live_client_waits_for_slow_status_line_beyond_poll_slice() {
+    let (base, handle) = spawn_one_shot(|mut stream| {
+        let _head = read_http_head(&mut stream);
+        thread::sleep(Duration::from_millis(700));
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(b"data: {\"delta\":\"slow-ttfb-ok\"}\n\n");
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+        let _ = stream.flush();
+    });
+    let client = LiveHttpClient::for_llm();
+    let req = HttpRequest::post_json(format!("{base}/v1/chat/completions"), r#"{"stream":true}"#);
+    let mut seen = Vec::new();
+    let meta = client
+        .send_stream_lines(&req, &CancelToken::new(), &mut |line| {
+            if !line.is_empty() {
+                seen.push(line.to_string());
+            }
+            Ok(())
+        })
+        .expect("slow TTFB status line must not time out at 350ms");
+    assert_eq!(meta.status, 200);
+    assert_eq!(seen, vec![r#"data: {"delta":"slow-ttfb-ok"}"#, "data: [DONE]"]);
+    let _ = handle.join();
+}
+
+#[test]
+fn live_client_cancels_slow_status_line_from_other_thread() {
+    let (base, handle) = spawn_one_shot(|mut stream| {
+        let _head = read_http_head(&mut stream);
+        thread::sleep(Duration::from_secs(5));
+    });
+    let client = LiveHttpClient::for_llm();
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        cancel_bg.cancel();
+    });
+    let started = Instant::now();
+    let req = HttpRequest::post_json(format!("{base}/v1/responses"), r#"{"stream":true}"#);
+    let err = client
+        .send_stream_lines(&req, &cancel, &mut |_| Ok(()))
+        .expect_err("cancelled slow TTFB must return Cancelled");
+    assert!(matches!(err, NetError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(2), "cancel took too long: {:?}", started.elapsed());
+    drop(handle);
+}

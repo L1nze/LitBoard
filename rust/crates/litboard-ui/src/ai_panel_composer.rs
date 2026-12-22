@@ -1,5 +1,8 @@
 //! AI 助手面板底部组件：待审批写入确认条、服务商/模型快捷切换器与多模态输入发送/停止栏。
 
+#[path = "ai_composer_controls.rs"]
+mod ai_composer_controls;
+
 use crate::ai_state::{
     AgentAction, AgentApprovalView, AgentPlanView, AgentToolCallView,
 };
@@ -13,7 +16,7 @@ pub(crate) fn render_approval_bar(ui: &mut Ui<'_>, approval: &AgentApprovalView,
     ui.column().w_fill().p(9).gap(6).bg(palette.amber_soft).border(1, border).children(|ui| {
         ui.row().gap(6).items_center().children(|ui| {
             ui.icon(IconName::Shield).size(14).text_color(palette.amber_text);
-            ui.text(format_args!("待审批写入：{}", approval.tool)).text_sm().font_semibold().text_color(palette.amber_text);
+            ui.text(format_args!("待审批操作：{}", approval.tool)).text_sm().font_semibold().text_color(palette.amber_text);
         });
         ui.text(&approval.summary).text_sm();
         ui.row().w_fill().gap(6).justify_end().children(|ui| {
@@ -73,7 +76,7 @@ pub(crate) fn render_provider_picker(ui: &mut Ui<'_>, state: &mut UiViewState, p
     });
 }
 
-/// 渲染底部统一输入卡片（两行极简布局：上方输入框+行内发送/排队/停止，下方精简工具栏）。
+/// 渲染全宽输入框及底部工具栏。
 pub(crate) fn render_ai_composer(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
     let dropped = ui.dropped_files().to_vec();
@@ -84,8 +87,7 @@ pub(crate) fn render_ai_composer(ui: &mut Ui<'_>, state: &mut UiViewState, palet
         render_steering_queue_bar(ui, state, actions);
         render_pending_attachment_chips(ui, state, actions);
         ui.column().w_fill().p(6).gap(4).rounded(10).bg(palette.page_bg).border(1, border).children(|ui| {
-            render_composer_input_and_submit(ui, state, actions);
-            render_composer_controls(ui, state, actions);
+            ai_composer_controls::render(ui, state, actions);
         });
     });
 }
@@ -124,71 +126,6 @@ fn render_pending_attachment_chips(ui: &mut Ui<'_>, state: &UiViewState, actions
             }
         }
     });
-}
-
-/// 渲染提问和受设置控制的排队按钮。
-fn render_composer_input_and_submit(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
-    let trimmed = state.agent.draft_input.trim().to_owned();
-    let has_payload = !trimmed.is_empty() || !state.agent.pending_attachments.is_empty();
-    let allow = state.settings.allow_steering;
-    let placeholder = match (state.agent.is_streaming, allow) {
-        (true, false) => "已关闭排队，可先起草下一条消息…",
-        (true, true) => "生成中可输入补充要求，回车加入排队…",
-        _ => "向 AI 提问，或拖入图片/PDF…",
-    };
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
-        let resp = ui.text_input(&mut state.agent.draft_input).placeholder(placeholder).w_fill().small().response();
-        if state.agent.is_streaming {
-            let queue_click = ui.button("加入队列").disabled(!allow).icon(IconName::Plus).icon_only().outline().small().tooltip("加入排队（当前轮结束后接续发送）").clicked();
-            if allow && (queue_click || resp.submitted()) && !trimmed.is_empty() {
-                state.agent.draft_input.clear();
-                actions.push(UiAction::Agent(AgentAction::EnqueueSteering(trimmed)));
-            }
-            if ui.button("停止").icon(IconName::Stop).icon_only().danger().small().tooltip("停止生成").clicked() {
-                actions.push(UiAction::Agent(AgentAction::StopGeneration));
-            }
-        } else if (ui.button("发送").icon(IconName::Send).icon_only().primary().small().tooltip("发送消息").clicked() || resp.submitted()) && has_payload {
-            state.agent.draft_input.clear();
-            actions.push(UiAction::SendAgentPrompt(trimmed));
-        }
-    });
-}
-
-/// 渲染附件、服务及权限工具栏。
-fn render_composer_controls(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
-    let effort = state.agent.reasoning_effort.label();
-    let model_btn = if effort == "默认" { format!("{} ▾", state.agent.model_name) } else { format!("{} · {effort} ▾", state.agent.model_name) };
-    let short_perm = state.agent.permission_mode.trim_start_matches("权限：").trim_start_matches("权限:");
-    ui.row().w_fill().gap(3).items_center().children(|ui| {
-        if ui.button("附件").icon(IconName::Paperclip).icon_only().ghost().small().tooltip("上传图片/TXT/MD/PDF").clicked() {
-            actions.push(UiAction::RequestAgentAttachmentDialog);
-        }
-        if ui.button(&model_btn).ghost().small().tooltip("切换服务商、模型与推理强度").clicked() {
-            state.agent.provider_picker_open = !state.agent.provider_picker_open;
-        }
-        ui.spacer();
-        if ui.button("向量索引").icon(IconName::Layers).icon_only().ghost().small().tooltip("配置和构建向量索引").clicked() {
-            state.integrations.embedding_open = true;
-        }
-        if ui.button(short_perm).ghost().small().clicked() {
-            actions.push(UiAction::CycleAgentPermissionMode);
-        }
-        if ui.button("压缩").icon(IconName::Layers).icon_only().ghost().small().tooltip("压缩上下文（原文保留在历史存档）").clicked() {
-            actions.push(UiAction::Agent(AgentAction::CompactContext));
-        }
-        ui.text(format_token_count(state.agent.total_tokens)).text_sm().muted();
-    });
-}
-
-/// 格式化 Token 用量展示文本（千位缩写）。
-fn format_token_count(total: u64) -> String {
-    if total == 0 {
-        "0 tok".into()
-    } else if total >= 1000 {
-        format!("{:.1}k tok", total as f64 / 1000.0)
-    } else {
-        format!("{total} tok")
-    }
 }
 
 /// 渲染可折叠的模型推理过程区块（左对齐紧凑行）。

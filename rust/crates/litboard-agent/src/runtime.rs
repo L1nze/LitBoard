@@ -260,9 +260,12 @@ impl<C: HttpClient> AgentRuntime<C> {
     }
 }
 
-/// 将 `ToolOutcome` 转为回传给模型的 JSON 文本与界面摘要，写入命令同步派发领域事件。
+/// 回传工具结果并分发领域命令。
 fn project_tool_outcome(call: &ToolCall, outcome: ToolOutcome, on_event: &mut dyn FnMut(AgentRunEvent)) -> (String, String) {
     match outcome {
+        ToolOutcome::ReadOnly(val) if call.function.name == "edit_file" => {
+            (val.to_string(), "已保存本地文件".into())
+        }
         ToolOutcome::ReadOnly(val) => (val.to_string(), "已返回查询结果".into()),
         ToolOutcome::DomainCommand { command, summary } => {
             on_event(AgentRunEvent::DomainCommandEmitted { id: call.id.clone(), tool: call.function.name.clone(), command, summary: summary.clone() });

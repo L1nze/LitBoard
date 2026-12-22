@@ -1,4 +1,4 @@
-//! LitBoard 原生桌面入口（支持 `--demo`、`--smoke`、`--screenshot`、`--config-dir`、`--library-dir`）。
+//! LitBoard 原生桌面入口（支持 `--mcp`、`--demo`、`--smoke`、`--screenshot`、`--config-dir`、`--library-dir`）。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
@@ -77,9 +77,39 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
-/// 程序主入口：分发 `--screenshot`、`--smoke` 与桌面 GUI 启动。
+/// 判断命令行是否请求运行内置只读 MCP stdio 服务。
+fn is_mcp_mode(args: &[String]) -> bool {
+    args.get(1).is_some_and(|a| a == "mcp" || a == "--mcp")
+        || args.iter().skip(1).any(|a| a == "--mcp")
+}
+
+/// 运行内置只读 MCP stdio 服务（不锁桌面单实例、不初始化 GUI 或 PDFium）。
+fn run_mcp_server(args: &[String]) -> Result<(), String> {
+    let db_path = parse_flag_value(args, "--db")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            resolve_startup_data_paths(&default_user_data_dir())
+                .library_dir
+                .join("litboard.sqlite")
+        });
+    let store = litboard_mcp::SqliteLibraryStore::open(&db_path)
+        .map_err(|e| format!("无法打开文献库（{}）：{e}", db_path.display()))?;
+    let server = litboard_mcp::McpServer::new(store);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    litboard_mcp::serve_stdio(&server, stdin.lock(), stdout.lock())
+        .map_err(|e| format!("MCP stdio 循环异常：{e}"))
+}
+
+/// 程序主入口：优先分发 `--mcp`、`--screenshot`、`--smoke`，否则启动桌面 GUI。
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if is_mcp_mode(&args) {
+        return match run_mcp_server(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => { eprintln!("litboard-app --mcp error: {err}"); ExitCode::FAILURE }
+        };
+    }
     if let Some(dir) = parse_flag_value(&args, "--screenshot") {
         return match export_visual_screenshots(Path::new(&dir)) {
             Ok(paths) => { paths.iter().for_each(|p| println!("{}", p.display())); ExitCode::SUCCESS }

@@ -1,4 +1,4 @@
-//! `LiveHttpClient` 底层辅助：重定向跨源头剥离、响应头收集与可取消分片/逐行读取。
+//! `LiveHttpClient` 底层辅助：重定向跨源头剥离、可取消请求派发与非阻塞分片/逐行读取。
 
 use crate::cancel::{CancelToken, Clock, TimeoutGuard};
 use crate::error::NetError;
@@ -6,6 +6,12 @@ use crate::types::{HttpMethod, HttpRequest};
 use crate::url::{ParsedUrl, parse_url, resolve_redirect};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
+
+/// 取消与超时轮询步长（毫秒），不用于底层 socket 读超时。
+const CANCEL_POLL_SLICE_MS: u64 = 150;
 
 /// 将 `HttpMethod` 映射为标准 HTTP 动词串。
 pub(crate) fn method_str(method: HttpMethod) -> &'static str {
@@ -61,6 +67,56 @@ pub(crate) fn advance_redirect(
     Ok(())
 }
 
+/// 在独立线程执行单跳 `ureq` 请求，同时以 150ms 步长响应 `CancelToken` 与总超时。
+pub(crate) fn dispatch_request_cancellable(
+    agent: ureq::Agent,
+    req: &HttpRequest,
+    cancel: &CancelToken,
+    clock: &dyn Clock,
+    guard: &TimeoutGuard,
+) -> Result<ureq::Response, NetError> {
+    let (tx, rx) = mpsc::channel();
+    let req_owned = req.clone();
+    thread::spawn(move || {
+        let mut builder = agent.request(method_str(req_owned.method), &req_owned.url);
+        for (k, v) in &req_owned.headers {
+            builder = builder.set(k, v);
+        }
+        let result = match &req_owned.body {
+            Some(bytes) => builder.send_bytes(bytes),
+            None => builder.call(),
+        };
+        let _ = tx.send(result);
+    });
+    wait_for_response(rx, cancel, clock, guard)
+}
+
+/// 轮询等待单跳 HTTP 响应，遇取消或总超时立即返回。
+fn wait_for_response(
+    rx: mpsc::Receiver<Result<ureq::Response, ureq::Error>>,
+    cancel: &CancelToken,
+    clock: &dyn Clock,
+    guard: &TimeoutGuard,
+) -> Result<ureq::Response, NetError> {
+    let slice = Duration::from_millis(CANCEL_POLL_SLICE_MS);
+    loop {
+        cancel.check()?;
+        guard.check(clock)?;
+        match rx.recv_timeout(slice) {
+            Ok(Ok(resp)) => return Ok(resp),
+            Ok(Err(ureq::Error::Status(_, resp))) => return Ok(resp),
+            Ok(Err(ureq::Error::Transport(t))) => {
+                cancel.check()?;
+                return Err(NetError::Transport(t.to_string()));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(NetError::Transport("HTTP 请求工作线程意外退出".into()));
+            }
+        }
+    }
+}
+
 /// 按字节上限与取消/超时守卫分片读取完整响应体。
 pub(crate) fn read_bounded_bytes(
     mut reader: Box<dyn Read + Send + Sync>,
@@ -69,26 +125,47 @@ pub(crate) fn read_bounded_bytes(
     clock: &dyn Clock,
     guard: &TimeoutGuard,
 ) -> Result<Vec<u8>, NetError> {
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(16);
+    thread::spawn(move || pump_chunks(&mut *reader, tx));
     let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
+    let slice = Duration::from_millis(CANCEL_POLL_SLICE_MS);
     loop {
         cancel.check()?;
         guard.check(clock)?;
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(out),
-            Ok(n) => {
-                if out.len().saturating_add(n) > max_bytes {
-                    return Err(NetError::BodyTooLarge { max_bytes, actual_bytes: out.len().saturating_add(n) });
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            Err(e) => return Err(NetError::Transport(e.to_string())),
+        match rx.recv_timeout(slice) {
+            Ok(Ok(chunk)) if chunk.is_empty() => return Ok(out),
+            Ok(Ok(chunk)) => append_bounded(&mut out, &chunk, max_bytes)?,
+            Ok(Err(err)) => return Err(NetError::Transport(err)),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(out),
         }
     }
 }
 
-/// 逐行实时消费 SSE 流，遇分片超时时立即检查 `CancelToken` 与总超时。
+/// 后台循环从响应体读取字节分片并推送到有界通道。
+fn pump_chunks(reader: &mut dyn Read, tx: mpsc::SyncSender<Result<Vec<u8>, String>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => { let _ = tx.send(Ok(Vec::new())); return; }
+            Ok(n) => if tx.send(Ok(buf[..n].to_vec())).is_err() { return; },
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(e) => { let _ = tx.send(Err(e.to_string())); return; }
+        }
+    }
+}
+
+/// 校验累计字节上限并追加分片数据。
+fn append_bounded(out: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<(), NetError> {
+    let next_len = out.len().saturating_add(chunk.len());
+    if next_len > max_bytes {
+        return Err(NetError::BodyTooLarge { max_bytes, actual_bytes: next_len });
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// 逐行实时消费 SSE 流，在任意慢首包或断流停顿期间及时响应 `CancelToken` 与总超时。
 pub(crate) fn read_sse_lines(
     reader: Box<dyn Read + Send + Sync>,
     cancel: &CancelToken,
@@ -96,30 +173,49 @@ pub(crate) fn read_sse_lines(
     guard: &TimeoutGuard,
     on_line: &mut dyn FnMut(&str) -> Result<(), NetError>,
 ) -> Result<(), NetError> {
-    let mut br = BufReader::new(reader);
-    let mut buf = Vec::with_capacity(512);
+    let (tx, rx) = mpsc::sync_channel::<Result<Option<String>, String>>(32);
+    thread::spawn(move || pump_sse_lines(reader, tx));
+    let slice = Duration::from_millis(CANCEL_POLL_SLICE_MS);
     loop {
         cancel.check()?;
         guard.check(clock)?;
-        match br.read_until(b'\n', &mut buf) {
-            Ok(0) => return flush_sse_line(&mut buf, on_line),
-            Ok(_) => flush_sse_line(&mut buf, on_line)?,
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            Err(e) => {
+        match rx.recv_timeout(slice) {
+            Ok(Ok(Some(line))) => on_line(&line)?,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(err)) => {
                 cancel.check()?;
-                return Err(NetError::Transport(e.to_string()));
+                return Err(NetError::Transport(err));
             }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
 }
 
-/// 将单行缓冲转为 UTF-8 并剥离换行符后派发回调。
-fn flush_sse_line(buf: &mut Vec<u8>, on_line: &mut dyn FnMut(&str) -> Result<(), NetError>) -> Result<(), NetError> {
-    if buf.is_empty() {
-        return Ok(());
+/// 后台逐行读取 SSE 响应体并剥离行尾换行符后发往通道。
+fn pump_sse_lines(
+    reader: Box<dyn Read + Send + Sync>,
+    tx: mpsc::SyncSender<Result<Option<String>, String>>,
+) {
+    let mut br = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        match br.read_until(b'\n', &mut buf) {
+            Ok(0) => {
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                    let _ = tx.send(Ok(Some(line)));
+                }
+                let _ = tx.send(Ok(None));
+                return;
+            }
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                buf.clear();
+                if tx.send(Ok(Some(line))).is_err() { return; }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(e) => { let _ = tx.send(Err(e.to_string())); return; }
+        }
     }
-    let text = String::from_utf8_lossy(buf);
-    on_line(text.trim_end_matches(['\r', '\n']))?;
-    buf.clear();
-    Ok(())
 }

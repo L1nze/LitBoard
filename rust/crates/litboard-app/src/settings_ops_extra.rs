@@ -20,20 +20,16 @@ pub fn export_bibtex_to_path_op(ws: &WorkspaceSnapshot, target: &Path) -> Result
     Ok(format!("已导出 {} 篇文献到 {}", ws.papers.len(), target.display()))
 }
 
-/// 动态生成指向当前 `litboard-mcp.exe` 与 `litboard.sqlite` 的标准 MCP JSON 配置。
+/// 动态生成指向当前单文件主程序 `--mcp` 与 `litboard.sqlite` 的标准 MCP JSON 配置。
 pub fn generate_mcp_config_json(library_dir: &Path) -> String {
-    let exe_name = if cfg!(windows) { "litboard-mcp.exe" } else { "litboard-mcp" };
-    let mcp_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(exe_name)))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from(exe_name));
+    let fallback = if cfg!(windows) { "litboard-app.exe" } else { "litboard-app" };
+    let app_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(fallback));
     let db_path = library_dir.join("litboard.sqlite");
     let val = serde_json::json!({
         "mcpServers": {
             "litboard": {
-                "command": mcp_bin.to_string_lossy(),
-                "args": ["--db", db_path.to_string_lossy()]
+                "command": app_bin.to_string_lossy(),
+                "args": ["--mcp", "--db", db_path.to_string_lossy()]
             }
         }
     });

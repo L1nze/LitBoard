@@ -47,7 +47,7 @@ pub struct ToolExecutionContext<'a> {
 /// 工具执行结果：明确区分只读数据返回与写入类领域命令信封。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolOutcome {
-    /// 只读工具直接返回的 JSON 数据。
+    /// 工具直接返回的 JSON 数据，无需领域命令。
     ReadOnly(Value),
     /// 写入类工具产出的待分发领域命令（严禁直接写库）。
     DomainCommand {
@@ -59,10 +59,13 @@ pub enum ToolOutcome {
 }
 
 type ReadToolHandler = Arc<dyn Fn(&Value, &str) -> Result<Value, AgentError> + Send + Sync>;
+type ContextHandler =
+    Arc<dyn Fn(&Value, &mut ToolExecutionContext<'_>) -> Result<Value, AgentError> + Send + Sync>;
 
 struct RegisteredTool {
     spec: ToolSpec,
     read_handler: Option<ReadToolHandler>,
+    context_handler: Option<ContextHandler>,
 }
 
 /// AI 助手工具注册与受控执行中心。
@@ -124,11 +127,12 @@ impl ToolRegistry {
                     domain_channel: None,
                 },
                 read_handler: Some(Arc::new(handler)),
+                context_handler: None,
             },
         );
     }
 
-    /// 注册一个写入类工具：只绑定目标领域命令通道，执行时一律产出 `CommandEnvelope`。
+    /// 注册通过领域命令执行的写入工具。
     pub fn register_write_command(
         &mut self,
         name: impl Into<String>,
@@ -147,11 +151,31 @@ impl ToolRegistry {
                     domain_channel: Some(domain_channel.into()),
                 },
                 read_handler: None,
+                context_handler: None,
             },
         );
     }
 
-    /// 执行一次工具调用：检查取消 -> 剥离伪造安全键并防跨会话 -> 核验审批 -> 执行或生成命令信封。
+    /// 注册按实际目标检查权限的文件工具。
+    pub(crate) fn register_file_tool<F>(&mut self, name: &str, handler: F)
+    where
+        F: Fn(&Value, &mut ToolExecutionContext<'_>) -> Result<Value, AgentError> + Send + Sync + 'static,
+    {
+        self.tools.insert(name.into(), RegisteredTool {
+            spec: ToolSpec {
+                name: name.into(),
+                description: "访问本地文件".into(),
+                policy: ToolSecurityPolicy {
+                    is_write: name == "edit_file", is_network: false, is_sensitive: false,
+                },
+                domain_channel: None,
+            },
+            read_handler: None,
+            context_handler: Some(Arc::new(handler)),
+        });
+    }
+
+    /// 清洗参数并执行工具或生成命令。
     pub fn execute(
         &self,
         tool_name: &str,
@@ -164,6 +188,9 @@ impl ToolRegistry {
             .get(tool_name)
             .ok_or_else(|| AgentError::NotFound(format!("未注册的工具：{tool_name}")))?;
         let clean_args = strip_reserved_security_keys(raw_args, ctx.session_id, ctx.turn_id)?;
+        if let Some(handler) = &entry.context_handler {
+            return Ok(ToolOutcome::ReadOnly(handler(&clean_args, ctx)?));
+        }
         enforce_approval(&entry.spec, ctx)?;
         ctx.cancel.check()?;
         if entry.spec.policy.is_write {
