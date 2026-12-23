@@ -4,7 +4,7 @@ use crate::translation::{TargetLang, TranslationProvider, TranslationRequest};
 use crate::{HttpRequest, HttpTransport, IntegrationError};
 use aes::{Aes128, cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray}};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use serde_json::{Value, json};
 use sha1::Sha1;
 use std::collections::BTreeMap;
@@ -168,7 +168,7 @@ fn build_aliyun_request(req: &TranslationRequest, chunk: &str) -> Result<HttpReq
         ("Timestamp", iso8601_utc(now.as_secs())), ("Version", "2018-10-12".into()),
     ]);
     let canonical = params.iter().map(|(k, v)| format!("{}={}", rfc3986_encode(k), rfc3986_encode(v))).collect::<Vec<_>>().join("&");
-    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(format!("{sk}&").as_bytes()).map_err(|e| IntegrationError::InvalidInput(e.to_string()))?;
+    let mut mac = Hmac::<Sha1>::new_from_slice(format!("{sk}&").as_bytes()).map_err(|e| IntegrationError::InvalidInput(e.to_string()))?;
     mac.update(format!("POST&%2F&{}", rfc3986_encode(&canonical)).as_bytes());
     params.insert("Signature", B64.encode(mac.finalize().into_bytes()));
     let body = params.iter().map(|(k, v)| format!("{}={}", rfc3986_encode(k), rfc3986_encode(v))).collect::<Vec<_>>().join("&");
