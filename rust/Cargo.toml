@@ -37,7 +37,7 @@ publish = false
 license = "MIT"
 
 [workspace.dependencies]
-base64 = "0.22"
+base64 = "0.23"
 cpui = { version = "0.4.1", features = ["i18n"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -445,6 +445,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1671,7 +1677,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "litboard-agent"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "litboard-net",
  "litboard-pdf-sys",
  "litboard-protocol",
@@ -1689,7 +1695,7 @@ name = "litboard-app"
 version = "2.0.0"
 dependencies = [
  "aes-gcm",
- "base64",
+ "base64 0.23.1",
  "cpui",
  "litboard-agent",
  "litboard-assets",
@@ -1802,7 +1808,7 @@ name = "litboard-integrations"
 version = "0.1.0"
 dependencies = [
  "aes",
- "base64",
+ "base64 0.23.1",
  "hmac",
  "litboard-protocol",
  "litboard-types",
@@ -1949,7 +1955,7 @@ dependencies = [
 name = "litboard-reader-pdf"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "litboard-pdf-sys",
  "litboard-reader-core",
  "png",
@@ -1991,7 +1997,7 @@ name = "litboard-sync"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "base64",
+ "base64 0.23.1",
  "flate2",
  "litboard-protocol",
  "litboard-types",
@@ -2585,7 +2591,7 @@ dependencies = [
  "console_log",
  "itertools",
  "js-sys",
- "libloading 0.8.9",
+ "libloading 0.9.1",
  "log",
  "maybe-owned",
  "once_cell",
@@ -3655,7 +3661,7 @@ version = "2.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "flate2",
  "log",
  "once_cell",
