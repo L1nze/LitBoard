@@ -27,6 +27,10 @@ jobs:
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 
       - name: Test workspace
+        # Use a long path. Windows 8.3 aliases fail the agent's canonical path check.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --manifest-path rust/Cargo.toml --workspace
 
       - name: Install NSIS
