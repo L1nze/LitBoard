@@ -89,11 +89,11 @@ pub(crate) fn decrypt_v10_with_keys(blob: &[u8], keys: &[[u8; 32]]) -> Option<St
     if !blob.starts_with(b"v10") || blob.len() < 3 + 12 + 16 {
         return None;
     }
-    let nonce = Nonce::from_slice(&blob[3..15]);
+    let nonce = Nonce::try_from(blob.get(3..15)?).ok()?;
     let ciphertext = &blob[15..];
     for key in keys {
         let Ok(cipher) = Aes256Gcm::new_from_slice(key) else { continue };
-        if let Ok(plain) = cipher.decrypt(nonce, ciphertext)
+        if let Ok(plain) = cipher.decrypt(&nonce, ciphertext)
             && let Ok(text) = String::from_utf8(plain)
             && !text.is_empty()
         {

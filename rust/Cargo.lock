@@ -2075,6 +2075,7 @@ dependencies = [
  "aes-gcm",
  "base64",
  "flate2",
+ "getrandom 0.4.4",
  "litboard-protocol",
  "litboard-types",
  "quick-xml 0.42.0",
