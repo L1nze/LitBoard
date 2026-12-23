@@ -74,6 +74,15 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = 0
 
+# 同步测试使用真实凭据派生流程，保留后台同步的超时断言。
+[profile.dev.package.scrypt]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.salsa20]
+opt-level = 2
+debug = 0
+
 [profile.release]
 debug = 0
 strip = "symbols"
