@@ -5,8 +5,7 @@ use crate::webdav::{
     WebDavMethod, WebDavOptions, WebDavRequest, WebDavTransport, check_rate_limit,
     ensure_remote_folder_chain, join_url,
 };
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
+use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -122,12 +121,12 @@ pub struct PortableConfigMerge {
 /// 使用 `scrypt(N=16384,r=8,p=1)` 与 `AES-256-GCM` 加密便携配置为 JSON 信封。
 pub fn encrypt_portable_config(payload: &PortableConfigPayload, password: &str, envelope_version: u16) -> Result<String, SyncError> {
     let (mut salt, mut iv) = ([0u8; 16], [0u8; 12]);
-    OsRng.fill_bytes(&mut salt);
-    OsRng.fill_bytes(&mut iv);
+    getrandom::fill(&mut salt).and_then(|()| getrandom::fill(&mut iv))
+        .map_err(|e| SyncError::Storage(format!("无法获取系统随机数：{e}")))?;
     let key = derive_scrypt_key(password, &salt)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| SyncError::InvalidPayload(format!("初始化 AES-GCM 失败：{e}")))?;
     let plain = serde_json::to_vec(payload).map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
-    let mut sealed = cipher.encrypt(Nonce::from_slice(&iv), plain.as_ref())
+    let mut sealed = cipher.encrypt(&Nonce::from(iv), plain.as_ref())
         .map_err(|e| SyncError::InvalidPayload(format!("加密便携配置失败：{e}")))?;
     let tag = sealed.split_off(sealed.len().saturating_sub(TAG_LEN));
     let env = EncryptedConfigEnvelope {
@@ -148,11 +147,12 @@ pub fn decrypt_portable_config(raw_json: &str, password: &str) -> Result<Portabl
     let iv = B64.decode(&env.iv).map_err(|_| SyncError::InvalidPayload("iv 无效".into()))?;
     let tag = B64.decode(&env.tag).map_err(|_| SyncError::InvalidPayload("tag 无效".into()))?;
     let mut combined = B64.decode(&env.data).map_err(|_| SyncError::InvalidPayload("data 无效".into()))?;
-    if iv.len() != 12 || tag.len() != TAG_LEN { return Err(SyncError::InvalidPayload("密文参数长度无效".into())); }
+    let nonce = Nonce::try_from(iv.as_slice()).map_err(|_| SyncError::InvalidPayload("密文参数长度无效".into()))?;
+    if tag.len() != TAG_LEN { return Err(SyncError::InvalidPayload("密文参数长度无效".into())); }
     combined.extend_from_slice(&tag);
     let key = derive_scrypt_key(password, &salt)?;
     let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| SyncError::InvalidPayload("密钥长度无效".into()))?;
-    let plain = cipher.decrypt(Nonce::from_slice(&iv), combined.as_ref())
+    let plain = cipher.decrypt(&nonce, combined.as_ref())
         .map_err(|_| SyncError::InvalidPayload("无法解密云端设置，请确认应用密码一致".into()))?;
     serde_json::from_slice(&plain).map_err(|e| SyncError::InvalidPayload(format!("配置内容无效：{e}")))
 }

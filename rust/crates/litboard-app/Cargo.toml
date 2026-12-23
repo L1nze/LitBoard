@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 base64.workspace = true
 cpui.workspace = true
 litboard-agent = { path = "../litboard-agent" }
