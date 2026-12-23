@@ -57,7 +57,7 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
-zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
