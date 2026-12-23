@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 aes = "0.8"
 base64.workspace = true
-hmac = "0.12"
+hmac = "0.13"
 litboard-types = { path = "../litboard-types" }
 litboard-protocol = { path = "../litboard-protocol" }
 miniz_oxide.workspace = true
