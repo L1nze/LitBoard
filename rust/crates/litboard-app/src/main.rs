@@ -3,6 +3,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
+mod startup;
+
 use litboard_app::data_bootstrap::{default_user_data_dir, resolve_startup_data_paths};
 use litboard_app::{LitBoardApp, export_visual_screenshots, run_headless_smoke};
 use litboard_platform::{AcquireOutcome, WindowConfig, acquire_or_forward, parse_litboard_url};
@@ -38,12 +40,15 @@ fn run_desktop(args: &[String]) -> Result<(), String> {
         AcquireOutcome::ForwardedToPrimary => return Ok(()),
     };
     install_translations();
-    let base_app = open_desktop_app(args)?;
-    let mut app = base_app.with_second_instance_bridge(rx, waker_slot);
-    if !args.iter().any(|a| a == "--demo") { app.state.schedule_startup_update_check(3); }
-    for target in args.iter().filter_map(|a| parse_litboard_url(a)) {
-        app.state.apply_deep_link(&target);
-    }
+    let args = args.to_owned();
+    let app = startup::Startup::start(move || {
+        let mut app = open_desktop_app(&args)?.with_second_instance_bridge(rx, waker_slot);
+        if !args.iter().any(|a| a == "--demo") { app.state.schedule_startup_update_check(3); }
+        for target in args.iter().filter_map(|a| parse_litboard_url(a)) {
+            app.state.apply_deep_link(&target);
+        }
+        Ok(app)
+    })?;
     let options = LitBoardApp::window_options(&WindowConfig::default());
     cpui::run(options, app).map_err(|e| format!("{e:?}"))
 }

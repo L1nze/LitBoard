@@ -104,63 +104,25 @@ pub(crate) fn decrypt_v10_with_keys(blob: &[u8], keys: &[[u8; 32]]) -> Option<St
 }
 
 /// 通过本机系统组件保护或解封凭据。
+/// 直接调用当前用户的 Windows 数据保护服务。
 #[cfg(windows)]
 pub(crate) fn vault_dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let action = if protect { "Protect" } else { "Unprotect" };
-    let script = format!("$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security;\
-        $b=[Convert]::FromBase64String([Console]::In.ReadToEnd());\
-        $out=[Security.Cryptography.ProtectedData]::{action}($b,$null,'CurrentUser');\
-        [Console]::Write([Convert]::ToBase64String($out))");
-    let mut child = Command::new(system_powershell()?)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .creation_flags(0x0800_0000).spawn().map_err(|e| e.to_string())?;
-    let write = child.stdin.take().ok_or("凭据管道不可用")?.write_all(B64.encode(input).as_bytes());
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    write.map_err(|e| e.to_string())?;
-    if !output.status.success() || output.stdout.is_empty() { return Err(format!("DPAPI {action} 失败")); }
-    B64.decode(output.stdout).map_err(|e| e.to_string())
+    use windows_dpapi::{Scope, decrypt_data, encrypt_data};
+    if input.is_empty() || input.len() > u32::MAX as usize {
+        return Err("凭据数据长度无效".into());
+    }
+    let operation = if protect { encrypt_data } else { decrypt_data };
+    operation(input, Scope::User, None).map_err(|e| e.to_string())
 }
 
-/// 固定系统程序位置，避免搜索当前目录。
-#[cfg(windows)]
-fn system_powershell() -> Result<std::path::PathBuf, String> {
-    let root = std::env::var_os("SystemRoot").ok_or("缺少系统目录")?;
-    Ok(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-}
-
-/// 使用系统凭据保护服务批量解封。
+/// 使用同一用户范围读取旧版配置。
 #[cfg(windows)]
 fn unprotect_dpapi_bytes_batch(jobs: &BTreeMap<String, String>) -> BTreeMap<String, Vec<u8>> {
-    use std::io::Write;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const PS: &str = concat!(
-        "[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
-        "Add-Type -AssemblyName System.Security;$in=ConvertFrom-Json ([Console]::In.ReadToEnd());$out=@{};",
-        "foreach($p in $in.PSObject.Properties){try{$b=[Convert]::FromBase64String([string]$p.Value);",
-        "$u=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser');",
-        "$out[$p.Name]=[Convert]::ToBase64String($u)}catch{}};ConvertTo-Json $out -Compress"
-    );
-    if jobs.is_empty() { return BTreeMap::new(); }
-    let Ok(payload) = serde_json::to_vec(jobs) else { return BTreeMap::new(); };
-    let Ok(ps) = system_powershell() else { return BTreeMap::new() };
-    let Ok(mut child) = Command::new(ps)
-        .args(["-NoProfile", "-NonInteractive", "-Command", PS])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW).spawn()
-    else { return BTreeMap::new(); };
-    if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(&payload); }
-    let Ok(output) = child.wait_with_output() else { return BTreeMap::new(); };
-    if !output.status.success() { return BTreeMap::new(); }
-    let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(String::from_utf8_lossy(&output.stdout).trim()) else {
-        return BTreeMap::new();
-    };
-    map.into_iter().filter_map(|(k, v)| B64.decode(v).ok().map(|b| (k, b))).collect()
+    jobs.iter().filter_map(|(slot, raw)| {
+        let cipher = B64.decode(raw).ok()?;
+        let plain = vault_dpapi(&cipher, false).ok()?;
+        Some((slot.clone(), plain))
+    }).collect()
 }
 
 /// 非 Windows 平台跳过 DPAPI 解密。

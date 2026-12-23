@@ -31,6 +31,24 @@ mod tests {
     use super::*;
     use litboard_types::PaperId;
 
+    /// 大批同名键保持顺序并跳过已占用后缀。
+    #[test]
+    fn colliding_keys_scale_and_respect_pins() {
+        let paper: PaperSnapshot = serde_json::from_str(r#"{"id":"p1","year":2024}"#).unwrap();
+        let mut papers = vec![paper; 5000];
+        papers[4999].key = "ANON2024A".into();
+        papers[4999].key_pinned = true;
+        let start = std::time::Instant::now();
+        assign_citation_keys(&mut papers);
+        assert_eq!(papers[0].key, "anon2024");
+        assert_eq!(papers[1].key, "anon2024b");
+        assert_eq!(papers[25].key, "anon2024z");
+        assert_eq!(papers[26].key, "anon202427");
+        assert_eq!(papers[4998].key, "anon20244999");
+        assert_eq!(papers[4999].key, "ANON2024A");
+        assert!(start.elapsed().as_secs() < 2, "key assignment took {:?}", start.elapsed());
+    }
+
     #[test]
     fn normalizes_paper_and_assigns_unique_citekeys() {
         let mut p1 = PaperSnapshot {

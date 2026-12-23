@@ -6,7 +6,7 @@ use crate::text::{
 };
 use litboard_protocol::{AnnotationSnapshot, AttachmentSnapshot, PaperSnapshot};
 use litboard_types::AttachmentId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const VALID_ENTRY_TYPES: &[&str] = &[
     "article", "inproceedings", "book", "incollection", "phdthesis", "mastersthesis", "report",
@@ -159,7 +159,8 @@ pub fn citation_key_base(paper: &PaperSnapshot) -> String {
 
 /// 按 v8 规则分配稳定引用键（钉住优先 → 既有保留 → 冲突加 a/b 后缀）。
 pub fn assign_citation_keys(papers: &mut [PaperSnapshot]) {
-    let mut used = HashSet::new();
+    let mut used = HashSet::with_capacity(papers.len());
+    let mut next_suffix = HashMap::new();
     let mut reserved = vec![false; papers.len()];
     for (i, p) in papers.iter_mut().enumerate() {
         let k = p.key.trim().to_owned();
@@ -178,17 +179,22 @@ pub fn assign_citation_keys(papers: &mut [PaperSnapshot]) {
             continue;
         }
         let base = citation_key_base(p);
-        let mut candidate = base.clone();
-        let mut suffix = 0_usize;
-        while !used.insert(candidate.to_ascii_lowercase()) {
-            suffix += 1;
-            candidate = if suffix <= 26 {
-                format!("{base}{}", (b'a' + (suffix - 1) as u8) as char)
-            } else {
-                format!("{base}{suffix}")
-            };
-        }
-        p.key = candidate;
+        let next = next_suffix.entry(base.clone()).or_default();
+        p.key = next_available_key(&base, next, &mut used);
+    }
+}
+
+/// 同一前缀从上次命中后的序号开始查找。
+fn next_available_key(base: &str, next: &mut usize, used: &mut HashSet<String>) -> String {
+    loop {
+        let suffix = *next;
+        *next += 1;
+        let key = match suffix {
+            0 => base.to_owned(),
+            1..=26 => format!("{base}{}", (b'a' + (suffix - 1) as u8) as char),
+            _ => format!("{base}{suffix}"),
+        };
+        if used.insert(key.clone()) { return key; }
     }
 }
 

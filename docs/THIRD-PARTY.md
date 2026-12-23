@@ -9,6 +9,7 @@
 | CPUI | 原生界面框架与渲染 | `cpui` crate | Apache-2.0 |
 | PDFium / `pdfium-render` | PDF 渲染、文本层与原生批注（Release 内嵌压缩 `pdfium.dll`） | Chromium PDFium / `pdfium-render` | Apache-2.0 |
 | SQLite / `rusqlite` | 主库、全文 FTS5 与调研库存储 | SQLite / `rusqlite` | Public Domain / MIT |
+| Windows DPAPI | 以当前用户身份读写本地凭据 | `windows-dpapi` crate | MIT 或 Apache-2.0 |
 | ONNX Runtime（按需下载） | 本地 OCR 推理运行时（`ort` 动态加载，不随主程序静链） | https://github.com/microsoft/onnxruntime | MIT |
 | PP-OCRv5 mobile 模型（按需下载） | 中英文 OCR 检测与识别模型（运行时下载至用户配置目录） | https://github.com/PaddlePaddle/PaddleOCR | Apache-2.0 |
 | CSL 样式与语言环境 | 引文格式化样式快照（`rust/crates/litboard-citation`） | https://github.com/citation-style-language/styles | CC BY-SA 3.0 |
