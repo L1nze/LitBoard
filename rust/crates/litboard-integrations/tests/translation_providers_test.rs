@@ -4,7 +4,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use litboard_integrations::translation::{cnki_encrypt_words, google_tk};
 use litboard_integrations::{
     HttpRequest, HttpResponse, HttpTransport, IntegrationError, TargetLang, TranslationProvider,
@@ -170,7 +170,7 @@ fn verify_aliyun_hmac_signature(body: &[u8], secret: &str) {
     }
     assert!(!sig.is_empty(), "Signature missing");
     let canonical = pairs.join("&");
-    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(format!("{secret}&").as_bytes()).expect("hmac");
+    let mut mac = Hmac::<Sha1>::new_from_slice(format!("{secret}&").as_bytes()).expect("hmac");
     mac.update(format!("POST&%2F&{}", rfc3986(&canonical)).as_bytes());
     assert_eq!(sig, B64.encode(mac.finalize().into_bytes()), "Aliyun HMAC-SHA1 signature mismatch");
 }
