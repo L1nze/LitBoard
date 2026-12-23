@@ -131,7 +131,8 @@ fn extract_zip_to_dir(zip_bytes: &[u8], temp_dir: &Path) -> Result<(), SyncError
 
 /// 校验单条 ZIP 文件并限流写入临时目录，返回更新后的总字节数。
 fn extract_zip_entry(entry: &mut zip::read::ZipFile<'_, Cursor<&[u8]>>, temp_dir: &Path, total_written: u64) -> Result<u64, SyncError> {
-    let rel = validate_zip_rel_path(entry.name())?;
+    let name = entry.name().map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
+    let rel = validate_zip_rel_path(&name)?;
     let remaining = MAX_SNAPSHOT_UNPACK_BYTES.saturating_sub(total_written);
     if entry.size() > remaining { return Err(SyncError::InvalidPayload("快照 ZIP 解压体积超出 256 MiB 上限".into())); }
     let mut buf = Vec::new();

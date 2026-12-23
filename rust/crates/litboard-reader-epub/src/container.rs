@@ -48,7 +48,8 @@ impl EpubArchive {
             let mut file = archive
                 .by_index(idx)
                 .map_err(|e| EpubError::NotZip(e.to_string()))?;
-            let safe_name = sanitize_zip_entry_name(file.name())?;
+            let name = file.name().map_err(|e| EpubError::NotZip(e.to_string()))?;
+            let safe_name = sanitize_zip_entry_name(&name)?;
             if file.is_dir() {
                 continue;
             }
