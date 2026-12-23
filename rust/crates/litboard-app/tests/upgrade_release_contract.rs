@@ -48,7 +48,7 @@ fn serve() -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        let correct = format!("{:x}", Sha256::digest(PAYLOAD));
+        let correct = hex::encode(Sha256::digest(PAYLOAD));
         for hash in [correct, "0".repeat(64)] {
             for (name, body) in [(SUMS, sums(&hash)), (SETUP, PAYLOAD.to_owned())] {
                 let (mut stream, _) = listener.accept().unwrap();

@@ -147,7 +147,7 @@ fn serve(n: usize, reply: impl Fn(usize, String) -> String + Send + 'static) -> 
 #[test]
 fn verified_update_never_publishes_tampered_bytes() {
     assert_eq!(APP_CURRENT_VERSION, env!("CARGO_PKG_VERSION"));
-    let (dir, hash) = (unique_temp_dir("lb-updates"), format!("{:x}", Sha256::digest(b"package")));
+    let (dir, hash) = (unique_temp_dir("lb-updates"), hex::encode(Sha256::digest(b"package")));
     let sums = format!("{hash}  LitBoard-test.exe\n");
     let (base, server) = serve(3, move |i, req| match i {
         0 => { assert!(req.starts_with("GET /SHA256SUMS ")); sums.clone() }

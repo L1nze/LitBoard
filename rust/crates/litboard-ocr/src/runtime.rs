@@ -12,7 +12,7 @@ const DLL: &str = "onnxruntime.dll";
 
 /// 校验固定摘要。
 fn verify(bytes: &[u8], expected: &str) -> std::io::Result<()> {
-    if format!("{:x}", Sha256::digest(bytes)) != expected {
+    if hex::encode(Sha256::digest(bytes)) != expected {
         return Err(std::io::Error::other("ONNX Runtime SHA-256 校验失败"));
     }
     Ok(())
@@ -48,9 +48,9 @@ fn verified_archive(reader: impl Read) -> std::io::Result<fs::File> {
         return Err(std::io::Error::other("ONNX Runtime 归档长度错误"));
     }
     file.rewind()?;
-    let mut hash = Sha256::new();
+    let mut hash = digest_io::IoWrapper(Sha256::new());
     std::io::copy(&mut file, &mut hash)?;
-    if format!("{:x}", hash.finalize()) != ZIP_HASH {
+    if hex::encode(hash.0.finalize()) != ZIP_HASH {
         return Err(std::io::Error::other("ONNX Runtime 归档校验失败"));
     }
     file.rewind()?;
@@ -113,9 +113,9 @@ fn checked_runtime(path: &Path) -> std::io::Result<fs::File> {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     if cfg!(all(windows, target_arch = "x86_64")) {
-        let mut hash = Sha256::new();
+        let mut hash = digest_io::IoWrapper(Sha256::new());
         std::io::copy(&mut &file, &mut hash)?;
-        if format!("{:x}", hash.finalize()) != DLL_HASH {
+        if hex::encode(hash.0.finalize()) != DLL_HASH {
             return Err(std::io::Error::other("ONNX Runtime DLL 校验失败"));
         }
     }

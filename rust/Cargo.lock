@@ -896,6 +896,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "digest-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2de63d600bc7fab91180bc17385f29b342468dc8ef2af09dceba450a293de3da"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1738,6 +1747,8 @@ dependencies = [
  "aes-gcm",
  "base64",
  "cpui",
+ "digest-io",
+ "hex",
  "litboard-agent",
  "litboard-assets",
  "litboard-bridge",
@@ -1917,6 +1928,8 @@ dependencies = [
 name = "litboard-ocr"
 version = "0.1.0"
 dependencies = [
+ "digest-io",
+ "hex",
  "image",
  "litboard-net",
  "litboard-reader-core",
@@ -1936,7 +1949,9 @@ dependencies = [
 name = "litboard-pdf-sys"
 version = "0.1.0"
 dependencies = [
+ "digest-io",
  "flate2",
+ "hex",
  "pdfium-render",
  "serde",
  "sha2 0.11.3",
