@@ -43,9 +43,9 @@ fn iso_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// 读取 `docs/rust-migration/fixtures/` 下的 SQL 样本。
+/// 读取 `rust/fixtures/` 下的 SQL 样本。
 fn read_fixture(name: &str) -> String {
-    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/rust-migration/fixtures").join(name))
+    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name))
         .expect("read fixture")
 }
 

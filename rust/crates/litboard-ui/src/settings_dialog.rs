@@ -1,5 +1,6 @@
 //! 4 分组设置中心居中紧凑浮层（顶部 4 栏分段导航 + 自适应滚动卡片区 + 固定底栏）。
 
+use crate::research_view::t;
 use crate::dialogs::sync_dialog_flag;
 use crate::settings_actions::SettingsAction;
 use crate::settings_integrations_tab::render_integrations_tab;
@@ -9,7 +10,7 @@ use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::Ui;
 
-/// 渲染独立 `ui.key` 隔离的居中紧凑设置弹窗（自动贴合内容高度，长页独立滚动）。
+/// 渲染设置对话框。
 pub(crate) fn render_settings_dialog(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -19,7 +20,7 @@ pub(crate) fn render_settings_dialog(
     ui.key("overlay-settings-dialog", |ui| {
         sync_dialog_flag(ui, "settings", state.settings_open);
         ui.dialog("settings")
-            .title("设置")
+            .title(t(state.language, "设置", "Settings"))
             .children(|ui| render_settings_shell(ui, state, palette, actions));
         if ui.dialog_dismissed("settings") {
             state.settings_open = false;
@@ -53,10 +54,10 @@ fn render_settings_tab_bar(ui: &mut Ui<'_>, state: &mut UiViewState) {
         SettingsTab::Prefs => 3,
     };
     if ui.segmented(&mut idx).w_fill().small().children(|g| {
-        g.item(0, "数据与备份");
-        g.item(1, "云同步");
-        g.item(2, "集成与服务");
-        g.item(3, "偏好");
+        g.item(0, t(state.language, "数据管理", "Data management"));
+        g.item(1, t(state.language, "云同步", "Cloud sync"));
+        g.item(2, t(state.language, "集成与服务", "Integrations"));
+        g.item(3, t(state.language, "偏好", "Preferences"));
     }) {
         state.settings.active_tab = match idx {
             1 => SettingsTab::Cloud,
@@ -93,15 +94,19 @@ fn render_settings_footer(
 ) {
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         if !state.settings.save_status.is_empty() {
-            ui.text(&state.settings.save_status).text_sm().text_color(palette.green_text);
+            let label = match state.settings.save_status.as_str() {
+                "设置已自动保存" => palette.t("设置已自动保存", "Settings saved"),
+                other => other,
+            };
+            ui.text(label).text_sm().text_color(palette.green_text);
         } else {
-            ui.text("改动即时自动保存").text_sm().muted();
+            ui.text(t(state.language, "改动即时自动保存", "Changes save automatically")).text_sm().muted();
         }
         ui.spacer();
-        if ui.button("立即保存").outline().small().clicked() {
+        if ui.button(t(state.language, "立即保存", "Save now")).outline().small().clicked() {
             actions.push(UiAction::Settings(SettingsAction::SaveNow));
         }
-        if ui.button("关闭").primary().small().clicked() {
+        if ui.button(t(state.language, "关闭", "Close")).primary().small().clicked() {
             ui.close_dialog("settings");
             state.settings_open = false;
             actions.push(UiAction::Settings(SettingsAction::SaveNow));

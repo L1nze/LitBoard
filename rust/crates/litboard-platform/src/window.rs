@@ -24,10 +24,10 @@ impl Default for WindowConfig {
         Self {
             title: "LitBoard".to_owned(),
             app_id: "com.litboard.desktop".to_owned(),
-            width: 1280,
-            height: 820,
-            min_width: 1080,
-            min_height: 600,
+            width: 1600,
+            height: 900,
+            min_width: 1120,
+            min_height: 640,
         }
     }
 }

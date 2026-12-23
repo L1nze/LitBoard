@@ -2,7 +2,7 @@
 
 use crate::actions_library::now_millis;
 use crate::reader_services::{
-    detect_scanned_no_text, lru_put_page_bitmap, render_doc_styled_bitmap_dpr,
+    lru_put_page_bitmap, render_doc_styled_bitmap_dpr,
 };
 use crate::settings_ops_extra::open_path_with_system;
 use crate::state::{AppState, DispatchEffects};
@@ -31,8 +31,7 @@ impl AppState {
     /// 只恢复实际激活的附件。
     pub(crate) fn on_reader_opened(&mut self, pid: &PaperId) {
         let Some(tab_id) = self.view.active_tab_id.clone().filter(|id| self.view.reader_tabs.iter().any(|t| &t.paper_id == pid && &t.id == id)) else { return };
-        let is_scanned = self.open_docs.get(&tab_id).is_some_and(detect_scanned_no_text);
-        if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { t.is_scanned_no_text = is_scanned; }
+        if self.pdf_jobs.contains_key(&tab_id) { return; }
         self.restore_readpos_and_touch_recent(&tab_id);
     }
 
@@ -42,7 +41,6 @@ impl AppState {
         let (paper_id, page_count) = (tab.paper_id.clone(), tab.page_count.max(1));
         let saved = (tab.page_index == 0).then(|| self.tab_position(tab)).flatten();
         self.touch_paper_last_read(&paper_id);
-        self.refresh_reader_thumbs(tab_id);
         if let Some(saved) = saved {
             let idx = saved.page.min(page_count.saturating_sub(1));
             let zoom = saved.zoom.clamp(50, 300);
@@ -52,7 +50,7 @@ impl AppState {
             }
             self.locate_epub(tab_id, idx, &saved.cfi);
             self.refresh_reader_tab_visuals(tab_id);
-        }
+        } else { self.refresh_reader_thumbs(tab_id); }
     }
 
     /// 翻页或缩放后刷新并记录附件位置。
@@ -60,6 +58,7 @@ impl AppState {
 
     /// 刷新当前附件的位图与查找高亮。
     pub(crate) fn refresh_reader_tab_visuals(&mut self, tab_id: &str) {
+        if self.queue_pdf_render(tab_id, &[], true) { return; }
         self.refresh_reader_thumbs(tab_id);
         let Some((idx, zoom, dpr, rot, theme, spread, find)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id)
             .map(|t| (t.page_index, t.zoom_pct, t.render_dpr_x100, t.rotation_deg, t.paper_theme, t.spread_two_page, t.find.clone()))
@@ -81,6 +80,7 @@ impl AppState {
 
     /// 连续滚动时同步本页高亮和进度。
     pub(crate) fn reader_sync_current_page(&mut self, tab_id: &str, page_index: usize) {
+        if self.queue_pdf_scroll(tab_id, page_index) { return; }
         let Some(t) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return };
         let Some(doc) = self.open_docs.get(tab_id) else { return };
         let idx = page_index.min(doc.page_count().saturating_sub(1));
@@ -107,8 +107,9 @@ impl AppState {
         self.persist_reader_position(tab_id);
     }
 
-    /// 按当前缩放与 HiDPI 参数批量光栅化指定页入 LRU 缓存（`clear_first` 供缩放定稿淘汰旧帧）。
+    /// 按需缓存可见页，缩放定稿淘汰旧帧。
     fn rasterize_pages_into_lru(&mut self, tab_id: &str, pages: &[usize], limit: usize, clear_first: bool) {
+        if self.queue_pdf_render(tab_id, pages, clear_first) { return; }
         let Some((zoom, dpr, rot, theme, cur_idx, spread)) = self.view.reader_tabs.iter().find(|t| t.id == tab_id)
             .map(|t| (t.zoom_pct, t.render_dpr_x100, t.rotation_deg, t.paper_theme, t.page_index, t.spread_two_page))
         else { return };
@@ -132,8 +133,8 @@ impl AppState {
         self.touch_paper_last_read(&pid);
     }
 
-    /// 更新指定文献的 `last_read_at`（60 秒内已记录则跳过冗余落盘，同步直写 SQLite）。
-    fn touch_paper_last_read(&mut self, pid: &PaperId) {
+    /// 每分钟最多保存一次最近阅读时间。
+    pub(crate) fn touch_paper_last_read(&mut self, pid: &PaperId) {
         let Some(mut paper) = self.find_paper_clone(pid) else { return };
         let now = now_millis();
         if paper.last_read_at.is_some_and(|prev| now.saturating_sub(prev) < 60_000) { return; }

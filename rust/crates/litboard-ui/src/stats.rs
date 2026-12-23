@@ -1,5 +1,6 @@
 //! 顶部可收起学术统计条与交互式发表年份柱状图（严格对齐 Electron `.stats-summary` 一体化条带设计）。
 
+use crate::research_view::t;
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::YearBucketView;
 use crate::theme::UiPalette;
@@ -48,78 +49,67 @@ fn render_collapsed_strip(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &Ui
         state.stats.metadata_completeness_pct,
         peak
     );
-    ui.row()
-        .w_fill()
-        .px(12)
-        .py(6)
-        .gap(8)
-        .items_center()
-        .rounded(10)
-        .bg(palette.card_bg)
-        .border(1, border)
-        .children(|ui| {
+    ui.row().w_fill().px(12).py(6).gap(8).items_center().rounded(10).bg(palette.card_bg).border(1, border).children(|ui| {
             ui.icon(IconName::ChevronRight).size(13).text_color(palette.text_secondary);
             ui.text(summary).text_sm().text_color(palette.text_secondary);
             ui.spacer();
-            if ui.button("展开统计").ghost().small().clicked() {
+            if ui.button(t(state.language, "展开统计", "Statistics")).ghost().small().clicked() {
                 state.stats_collapsed = false;
             }
         });
 }
 
-/// 渲染第一段：文献总数（对齐 `.stats-summary .tile` 紧凑无阴影排印）。
+/// 渲染文献统计。
 fn render_total_tile(ui: &mut Ui<'_>, state: &UiViewState, _palette: &UiPalette) {
-    ui.column().w(122).px(14).py(8).gap(2).children(|ui| {
-        ui.text("文献总数").text_sm().muted();
+    ui.column().min_w(164).px(14).py(10).gap(3).children(|ui| {
+        ui.text(t(state.language, "文献总数", "Papers")).text_sm().muted();
         ui.text(state.stats.total_active).text_size(20).font_bold().tabular_nums(true);
-        ui.text(format_args!("在读 {} · 未读 {}", state.stats.reading_count, state.stats.unread_count))
-            .text_sm()
-            .muted()
-            .truncate();
-    });
-}
-
-/// 渲染第二段：本地 PDF 覆盖。
-fn render_pdf_tile(ui: &mut Ui<'_>, state: &UiViewState, _palette: &UiPalette) {
-    ui.column().w(122).px(14).py(8).gap(2).children(|ui| {
-        ui.text("本地 PDF 覆盖").text_sm().muted();
-        ui.text(format_args!("{}%", state.stats.pdf_coverage_pct))
-            .text_size(20)
-            .font_bold()
-            .tabular_nums(true);
-        ui.text(format_args!("本地 {} / {} 篇", state.stats.local_pdf_count, state.stats.total_active))
+        ui.text(format_args!("{} {} · {} {}", t(state.language,"在读","Active"), state.stats.reading_count, t(state.language,"未读","Unread"), state.stats.unread_count))
             .text_sm()
             .muted();
     });
 }
 
-/// 渲染第三段：元数据完整度与缺 DOI / 缺摘要可点筛选链接。
+/// 渲染第二段：本地 PDF 覆盖。
+fn render_pdf_tile(ui: &mut Ui<'_>, state: &UiViewState, _palette: &UiPalette) {
+    ui.column().min_w(144).px(14).py(10).gap(3).children(|ui| {
+        ui.text(t(state.language, "本地 PDF 覆盖", "Local PDFs")).text_sm().muted();
+        ui.text(format_args!("{}%", state.stats.pdf_coverage_pct))
+            .text_size(20)
+            .font_bold()
+            .tabular_nums(true);
+        ui.text(format_args!("{} {} / {}", t(state.language,"本地","Local"), state.stats.local_pdf_count, state.stats.total_active))
+            .text_sm()
+            .muted();
+    });
+}
+
+/// 渲染元数据完整度。
 fn render_completeness_tile(
     ui: &mut Ui<'_>,
     state: &UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.column().w(148).px(14).py(8).gap(2).children(|ui| {
-        ui.text("元数据完整度").text_sm().muted();
+    ui.column().min_w(196).px(14).py(10).gap(3).children(|ui| {
+        ui.text(t(state.language, "元数据完整度", "Metadata")).text_sm().muted();
         ui.text(format_args!("{}%", state.stats.metadata_completeness_pct))
-            .text_size(17)
-            .font_semibold()
-            .text_color(palette.text_secondary)
+            .text_size(20)
+            .font_bold()
             .tabular_nums(true);
         ui.row().gap(8).items_center().children(|ui| {
             if state.stats.missing_doi_count > 0
-                && ui.button(format!("缺 DOI {}", state.stats.missing_doi_count)).link().small().clicked()
+                && ui.button(format!("{} {}", t(state.language,"缺 DOI","No DOI"), state.stats.missing_doi_count)).link().small().clicked()
             {
                 actions.push(UiAction::SearchChanged("missing:doi".into()));
             }
             if state.stats.missing_abstract_count > 0
-                && ui.button(format!("缺摘要 {}", state.stats.missing_abstract_count)).link().small().clicked()
+                && ui.button(format!("{} {}", t(state.language,"缺摘要","No abstract"), state.stats.missing_abstract_count)).link().small().clicked()
             {
                 actions.push(UiAction::SearchChanged("missing:abstract".into()));
             }
             if state.stats.missing_doi_count == 0 && state.stats.missing_abstract_count == 0 {
-                ui.text("字段齐全").text_sm().text_color(palette.green_text);
+                ui.text(t(state.language, "字段齐全", "Complete")).text_sm().text_color(palette.green_text);
             }
         });
     });
@@ -132,40 +122,32 @@ fn render_year_chart_tile(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.column().w_fill().px(12).py(6).gap(3).children(|ui| {
-        let buckets = visible_year_buckets(&state.stats.year_buckets, state.chart_all_years);
+    ui.column().w_fill().px(14).py(8).gap(3).children(|ui| {
         render_chart_header(ui, state, palette);
-        render_year_bars_canvas(ui, &buckets, state.selected_year, palette, actions);
+        let buckets = visible_year_buckets(&state.stats.year_buckets, state.chart_all_years);
+        render_year_bars_canvas(ui, buckets, state.selected_year, palette, actions);
     });
 }
 
-/// 渲染年份柱状图两行紧凑标题（严格对齐 `.stats-summary .chart-head` 网格排布）。
+/// 渲染年份分布标题。
 fn render_chart_header(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
     ui.column().w_fill().gap(1).children(|ui| {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
-            ui.text("发表年份分布").text_sm().font_semibold().truncate();
+            ui.text(t(state.language, "发表年份分布", "Publications by year")).text_sm().font_semibold().truncate();
             ui.spacer();
-            if ui
-                .button("收起统计")
-                .icon(IconName::ChevronDown)
-                .icon_only()
-                .ghost()
-                .small()
-                .tooltip("收起统计面板")
-                .clicked()
-            {
+            if ui.button(t(state.language, "收起统计", "Collapse")).icon(IconName::ChevronDown).icon_only().ghost().small().tooltip("收起统计面板").clicked(){
                 state.stats_collapsed = true;
             }
         });
         ui.row().w_fill().gap(4).items_center().children(|ui| {
             if let Some((yr, cnt)) = state.stats.peak_year {
-                ui.text(format_args!("峰值 {yr} 年（{cnt} 篇）"))
+                ui.text(format_args!("{} {yr} ({cnt})", t(state.language,"峰值","Peak")))
                     .text_size(11)
                     .text_color(palette.text_secondary)
                     .truncate();
             }
             ui.spacer();
-            let toggle_lbl = if state.chart_all_years { "近十年" } else { "查看全部年份" };
+            let toggle_lbl = if state.chart_all_years { t(state.language, "近十年", "Last decade") } else { t(state.language, "查看全部年份", "All years") };
             if ui.button(toggle_lbl).link().small().clicked() {
                 state.chart_all_years = !state.chart_all_years;
             }
@@ -174,11 +156,11 @@ fn render_chart_header(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPal
 }
 
 /// 按全部年份或近十年截取柱状图年份桶。
-fn visible_year_buckets(buckets: &[YearBucketView], all_years: bool) -> Vec<YearBucketView> {
+fn visible_year_buckets(buckets: &[YearBucketView], all_years: bool) -> &[YearBucketView] {
     if all_years || buckets.len() <= 10 {
-        return buckets.to_vec();
+        return buckets;
     }
-    buckets[buckets.len() - 10..].to_vec()
+    &buckets[buckets.len() - 10..]
 }
 
 /// 用 CPUI Canvas 绘制紧凑 44px 年份柱状图并支持点击按年份筛选。
@@ -192,7 +174,7 @@ fn render_year_bars_canvas(
     let max_count = buckets.iter().map(|b| b.count).max().unwrap_or(1).max(1);
     let label_color = ui.theme().muted_foreground;
     let pointer = ui.pointer();
-    let resp = ui.canvas(Sizing::FILL, 36).track_pointer().paint(|p| {
+    let resp = ui.canvas(Sizing::FILL, 42).track_pointer().paint(|p| {
         let (w, h) = p.size();
         if w <= 8.0 || buckets.is_empty() {
             return;
@@ -204,7 +186,7 @@ fn render_year_bars_canvas(
                 (rel * buckets.len() as f32) as usize
             })
         });
-        let baseline_y = h - 13.0;
+        let baseline_y = h - 16.0;
         p.line((0.0, baseline_y), (w, baseline_y), 1.0, palette.gridline);
         let step = w / buckets.len() as f32;
         let bar_w = (step * 0.65).clamp(6.0, 24.0);

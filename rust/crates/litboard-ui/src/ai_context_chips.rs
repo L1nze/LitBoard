@@ -25,42 +25,39 @@ pub(crate) struct LiveContextChip {
     pub(crate) muted: bool,
 }
 
-/// 根据当前视图状态收集所有活跃上下文胶囊（文献、正在阅读页、已划选文本）。
+/// 收集当前文献与阅读选区。
 pub(crate) fn collect_live_context_chips(state: &UiViewState) -> Vec<LiveContextChip> {
-    let mut chips = Vec::new();
+    let mut chips = Vec::with_capacity(3);
+    let en = state.language == crate::UiLanguage::EnUs;
     let muted = &state.agent.muted_context_chips;
-    if let Some(paper) = state.selected_paper() {
-        let short_title = truncate_chars(&paper.title, 20);
+    if let Some(short_title) = state.selected_paper().map(|paper| truncate_chars(&paper.title, 20)) {
         chips.push(LiveContextChip {
-            key: CHIP_PAPER,
-            label: format!("文献：{short_title}"),
-            muted_label: "+ 文献".into(),
-            muted: muted.contains(CHIP_PAPER),
+            key: CHIP_PAPER, muted: muted.contains(CHIP_PAPER),
+            label: if en { format!("Paper · {short_title}") } else { format!("文献：{short_title}") },
+            muted_label: if en { "+ Paper" } else { "+ 文献" }.into(),
         });
     }
     if let Some(tab) = active_reader_tab(state) {
         let page = tab.page_index + 1;
         chips.push(LiveContextChip {
-            key: CHIP_PAGE,
-            label: format!("正在阅读：第 {page} 页"),
-            muted_label: format!("+ 第{page}页"),
-            muted: muted.contains(CHIP_PAGE),
+            key: CHIP_PAGE, muted: muted.contains(CHIP_PAGE),
+            label: if en { format!("Page {page}") } else { format!("正在阅读：第 {page} 页") },
+            muted_label: if en { format!("+ Page {page}") } else { format!("+ 第{page}页") },
         });
         let excerpt = tab.excerpt_text.trim();
         if !excerpt.is_empty() {
             let snippet = truncate_chars(&excerpt.replace('\n', " "), 18);
             chips.push(LiveContextChip {
-                key: CHIP_SELECTION,
-                label: format!("已划选：第 {page} 页 · {snippet}"),
-                muted_label: "+ 划选".into(),
-                muted: muted.contains(CHIP_SELECTION),
+                key: CHIP_SELECTION, muted: muted.contains(CHIP_SELECTION),
+                label: if en { format!("Selection · {page} · {snippet}") } else { format!("已划选：第 {page} 页 · {snippet}") },
+                muted_label: if en { "+ Selection" } else { "+ 划选" }.into(),
             });
         }
     }
     chips
 }
 
-/// 渲染位于 AI 面板顶栏下方的紧凑实时上下文胶囊条（支持一键关闭或重新加入）。
+/// 显示随消息发送的上下文。
 pub(crate) fn render_context_chips(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -75,10 +72,10 @@ pub(crate) fn render_context_chips(
     ui.column().w_fill().px(10).py(6).gap(4).bg(palette.page_bg).border(1, border).children(|ui| {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
             ui.icon(IconName::Layers).size(11).text_color(palette.text_secondary);
-            ui.text("当前上下文").text_sm().muted();
+            ui.text(palette.t("当前上下文", "Context")).text_sm().muted();
             ui.spacer();
             let active_n = chips.iter().filter(|c| !c.muted).count();
-            ui.text(format_args!("{active_n}/{} 已附带", chips.len())).text_sm().muted();
+            ui.text(format_args!("{active_n}/{} {}", chips.len(), palette.t("已附带", "attached"))).text_sm().muted();
         });
         ui.flow().w_fill().gap(4).children(|ui| {
             for chip in &chips {

@@ -8,6 +8,7 @@ mod ort_engine;
 mod postprocess;
 mod preprocess;
 mod runner;
+mod runtime;
 
 pub use archive::{ExtractedModelBundle, extract_model_tar, extract_model_tar_bytes, parse_character_dict};
 pub use models::{

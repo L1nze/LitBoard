@@ -42,8 +42,8 @@ cpui = { version = "0.4.1", features = ["i18n"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 miniz_oxide = "0.9"
-ndarray = "0.16"
-ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "download-binaries"] }
+ndarray = "0.17"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-22"] }
 pdfium-render = { version = "0.9.8", default-features = false, features = ["pdfium_latest", "thread_safe"] }
 png = "0.18"
 quick-xml = "0.42"
@@ -74,4 +74,30 @@ debug = 0
 
 [profile.release]
 debug = 0
-strip = "debuginfo"
+strip = "symbols"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+# 保留排版和软件渲染热路径的速度优化。
+[profile.release.package.cpui]
+opt-level = 3
+
+[profile.release.package.cpui-render]
+opt-level = 3
+
+[profile.release.package.litboard-app]
+opt-level = 3
+
+[profile.release.package.litboard-ui]
+opt-level = 3
+
+[profile.release.package.harfrust]
+opt-level = 3
+
+[profile.release.package.skrifa]
+opt-level = 3
+
+[profile.release.package.accesskit]
+opt-level = 3

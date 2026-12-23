@@ -8,6 +8,8 @@ license.workspace = true
 
 [dependencies]
 cpui.workspace = true
+litboard-reader-epub = { path = "../litboard-reader-epub" }
+litboard-research = { path = "../litboard-research" }
 litboard-types = { path = "../litboard-types" }
 
 [lints]

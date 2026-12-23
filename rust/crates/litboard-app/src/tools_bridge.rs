@@ -11,6 +11,8 @@ use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
 use litboard_reader_core::ReaderDocument;
 #[path = "reader_find.rs"]
 mod reader_find;
+#[path = "reader_render.rs"]
+pub(crate) mod reader_render;
 use litboard_reader_epub::EpubDocument;
 use litboard_reader_pdf::{PdfDocument, select_between_points, select_in_rect};
 use litboard_search::{FulltextEntry, FulltextSearchOptions, FulltextStore};
@@ -38,25 +40,23 @@ impl LoadedReaderDoc {
     pub fn outline_titles(&self) -> Vec<String> {
         match self { Self::Pdf(d, _) => d.outline(), Self::Epub(d) => d.outline() }.unwrap_or_default().into_iter().map(|n| n.title).collect()
     }
-    /// 读取指定 0 基页的纯文本内容。
+    /// 复用当前页文字坐标生成正文。
     pub fn page_text(&self, page: usize) -> String {
-        match self { Self::Pdf(d, _) => d.page_plain_text(page), Self::Epub(d) => d.page_plain_text(page) }
+        match self { Self::Pdf(d, _) => d.cached_page_text_geometry(page).map(|g| g.plain_text()), Self::Epub(d) => d.page_plain_text(page) }
             .unwrap_or_else(|e| format!("无法读取第 {} 页：{e}", page + 1))
     }
-    /// 返回指定 0 基页的 PDF 逻辑边界 `[x0, y0, x1, y1]`（点单位）。
+    /// 返回文字层对应的页面边界。
     pub fn page_bounds(&self, page: usize) -> [f64; 4] {
         match self {
-            Self::Pdf(d, _) => d.page_text_geometry(page).map(|g| g.bounds).unwrap_or([0.0, 0.0, 595.0, 842.0]),
+            Self::Pdf(d, _) => d.cached_page_text_geometry(page).map(|g| g.bounds).unwrap_or([0.0, 0.0, 595.0, 842.0]),
             Self::Epub(_) => [0.0, 0.0, 595.0, 842.0],
         }
     }
-    /// 一次性读取全文档每页轻量逻辑尺寸（走 `viewport` 页信息，不触发全文字符解析）。
+    /// 一次读取全文档的占位尺寸。
     pub fn all_page_bounds(&self) -> Vec<[f64; 4]> {
         let count = self.page_count().max(1);
         match self {
-            Self::Pdf(d, _) => (0..count).map(|i| {
-                d.viewport(i, 1.0, 0).map(|v| [0.0, 0.0, v.width, v.height]).unwrap_or([0.0, 0.0, 595.0, 842.0])
-            }).collect(),
+            Self::Pdf(d, _) => d.page_layout_bounds(),
             Self::Epub(_) => vec![[0.0, 0.0, 595.0, 842.0]; count],
         }
     }
@@ -97,27 +97,37 @@ impl LoadedReaderDoc {
     }
 }
 
-/// 构建按附件隔离的阅读标签页。
+/// 为同步调用者构建完整标签。
 fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String, title: String, kind: &str, path: Option<&Path>) -> ReaderTabView {
+    let mut tab = empty_reader_tab(paper, tab_id, title, kind, path);
+    tab.page_count = doc.page_count().max(1);
+    tab.page_bounds_list = doc.all_page_bounds();
+    tab.page_bounds = tab.page_bounds_list[0];
+    tab.page_text = doc.page_text(0);
+    tab.outline = doc.outline_titles();
+    tab.pdfium_notice = doc.missing_pdfium_notice();
+    tab.is_scanned_no_text = detect_scanned_no_text(doc);
+    tab.page_bitmap = render_doc_cpui_bitmap(doc, 0, 100);
+    tab.bitmap_mode = tab.page_bitmap.is_some();
+    if let Some(bmp) = tab.page_bitmap.clone() { tab.page_bitmaps.insert(0, bmp); tab.page_bitmap_lru.push(0); }
+    tab
+}
+/// 初始化附件标签，等待文档数据。
+pub(crate) fn empty_reader_tab(paper: &PaperSnapshot, tab_id: String, title: String, kind: &str, path: Option<&Path>) -> ReaderTabView {
     let att = reader_attachment(paper, &tab_id, path);
-    let page_bitmap = render_doc_cpui_bitmap(doc, 0, 100);
-    let (mut page_bitmaps, mut page_bitmap_lru) = (BTreeMap::new(), Vec::new());
-    if let Some(bmp) = page_bitmap.clone() { page_bitmaps.insert(0, bmp); page_bitmap_lru.push(0); }
-    let page_bounds_list = doc.all_page_bounds();
-    let page_bounds = page_bounds_list.first().copied().unwrap_or_else(|| doc.page_bounds(0));
     ReaderTabView {
         id: tab_id, paper_id: paper.id.clone(), title, kind: kind.to_owned(),
-        page_index: 0, page_count: doc.page_count().max(1), page_bounds, page_bounds_list,
-        page_text: doc.page_text(0), bitmap_mode: page_bitmap.is_some(), page_bitmap, page_bitmaps, page_bitmap_lru, page_bitmap_zoom: 100,
-        second_page_bitmap: None, pdfium_notice: doc.missing_pdfium_notice(), zoom_pct: 100, zoom_dirty_at: None,
+        page_index: 0, page_count: 0, page_bounds: [0.0, 0.0, 595.0, 842.0], page_bounds_list: Vec::new(),
+        page_text: String::new(), bitmap_mode: true, page_bitmap: None, page_bitmaps: BTreeMap::new(), page_bitmap_lru: Vec::new(), page_bitmap_zoom: 100,
+        second_page_bitmap: None, pdfium_notice: None, zoom_pct: 100, zoom_dirty_at: None,
         render_dpr_x100: 150, viewport_w_px: 0, viewport_h_px: 0, viewport_origin: [0.0, 0.0], scroll_y: 0.0,
         pending_scroll_to_page: None, fit_width_applied: false, rotation_deg: 0, paper_theme: ReaderPaperTheme::Original, spread_two_page: false,
-        is_scanned_no_text: detect_scanned_no_text(doc), ocr_banner_dismissed: false,
+        is_scanned_no_text: false, ocr_banner_dismissed: false,
         tool_mode: ReaderToolMode::TextSelect, drag_page_index: None, drag_anchor_norm: None, drag_current_norm: None,
         selection_page_index: 0, selection_rects: Vec::new(), search_hit_rects: Vec::new(),
         page_ann_overlays: project_page_ann_overlays(paper, &att, 0), page_ann_overlays_map: project_all_page_ann_overlays(paper, &att),
         popover: ReaderPopoverState::default(), page_jump_input: "1".into(),
-        outline: doc.outline_titles(), search_query: String::new(), search_hits: Vec::new(), search_pages: Vec::new(), find: ReaderFindState::default(),
+        outline: Vec::new(), search_query: String::new(), search_hits: Vec::new(), search_pages: Vec::new(), find: ReaderFindState::default(),
         excerpt_text: String::new(), excerpt_comment: String::new(), annot_kind: "highlight".into(),
         annot_color_hex: 0xffd400, write_back_pdf: false, vlm_result: String::new(), vlm_status: String::new(),
         translator_provider_label: String::new(), auto_translate: false, settings_synced: false,
@@ -216,14 +226,6 @@ pub fn init_fulltext_store(library_dir: Option<&Path>, ws: &WorkspaceSnapshot) -
         let _ = store.put(&FulltextEntry { paper_id: p.id.as_str().to_owned(), attachment_id: format!("att_{}", p.id.as_str()), fingerprint: p.key.clone(), method: "extract".into(), pages: vec![format!("{} {} {} {}", p.title, p.abstract_text, p.notes, p.venue)], updated_at: p.updated_at });
     }
     Some(store)
-}
-
-impl crate::state::AppState {
-    /// 非阻塞接收识别及朗读事件。
-    pub fn poll_reader_jobs(&mut self) -> Option<String> {
-        let ocr = self.poll_reader_ocr();
-        self.poll_epub_tts().or(ocr)
-    }
 }
 
 /// 通过 `litboard-search` 执行全文检索，返回命中论文 ID 集合与状态文案。

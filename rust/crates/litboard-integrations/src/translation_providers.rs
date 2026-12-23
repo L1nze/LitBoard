@@ -2,10 +2,8 @@
 
 use crate::translation::{TargetLang, TranslationProvider, TranslationRequest};
 use crate::{HttpRequest, HttpTransport, IntegrationError};
-use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
+use aes::{Aes128, cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray}};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha1::Sha1;
@@ -15,16 +13,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TENCENT_CLIENT_KEY: &str = "browser-chrome-110.0.0-Mac OS-df4bd4c5-a65d-44b2-a40f-42f34f3535f2-1677486696487";
 const CNKI_AES_KEY: &[u8; 16] = b"4e87183cfd3a45fe";
-const CNKI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const CNKI_TOKEN_TTL: Duration = Duration::from_secs(240);
 
-/// 执行单个分片的真实翻译请求（含 CNKI 令牌获取与缓存、AES 加密及多协议响应解析）。
+/// 发送翻译分片并解析服务响应。
 pub(crate) fn translate_chunk_via_provider<T: HttpTransport>(
     transport: &mut T,
     req: &TranslationRequest,
     chunk: &str,
 ) -> Result<String, IntegrationError> {
-    let http_req = match req.provider {
+    let mut http_req = match req.provider {
         TranslationProvider::Volc => build_volc_request(req, chunk),
         TranslationProvider::Tencent => build_tencent_request(req, chunk),
         TranslationProvider::Google => build_google_request(req, chunk),
@@ -36,6 +34,10 @@ pub(crate) fn translate_chunk_via_provider<T: HttpTransport>(
         TranslationProvider::Aliyun => build_aliyun_request(req, chunk)?,
         TranslationProvider::OpenAiCompatible => build_openai_request(req, chunk),
     };
+    if req.provider.is_free() {
+        http_req.headers.entry("User-Agent".into()).or_insert_with(|| BROWSER_UA.into());
+        http_req.headers.insert("Accept".into(), "application/json, text/plain, */*".into());
+    }
     let resp = transport.send(http_req)?;
     let body = resp.text().unwrap_or("");
     if !resp.is_success() {
@@ -123,12 +125,13 @@ fn build_cnki_request(req: &TranslationRequest, words: &str, token: &str) -> Htt
     HttpRequest { method: "POST".into(), url, headers: cnki_headers(Some(token)), body: serde_json::to_vec(&body).unwrap_or_default() }
 }
 
-/// 构造 CNKI 必须携带的浏览器 Origin / Referer / User-Agent 请求头。
+/// 构造知网令牌与正文请求头。
 fn cnki_headers(token: Option<&str>) -> BTreeMap<String, String> {
     let mut h = BTreeMap::new();
+    h.insert("Accept".into(), "application/json, text/plain, */*".into());
     h.insert("Origin".into(), "https://dict.cnki.net".into());
     h.insert("Referer".into(), "https://dict.cnki.net/".into());
-    h.insert("User-Agent".into(), CNKI_UA.into());
+    h.insert("User-Agent".into(), BROWSER_UA.into());
     if let Some(tok) = token {
         h.insert("Content-Type".into(), "application/json;charset=UTF-8".into());
         h.insert("Token".into(), tok.to_owned());

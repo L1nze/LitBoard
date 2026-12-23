@@ -39,6 +39,8 @@ pub struct SourceFetchStatus {
     pub count: usize,
     /// 若该渠道失败，附带简短错误说明（单源失败不阻断其他源）。
     pub error: Option<String>,
+    /// 遇到验证时供用户手动访问的公开地址。
+    pub browser_url: Option<String>,
 }
 
 /// 多源检索合并结果。
@@ -60,6 +62,7 @@ pub struct LiveDiscoveryClient {
     pubscholar_base: String,
     cnki_base: String,
     wanfang_base: String,
+    cqvip_base: String,
     scopus_base: String,
     s2_api_key: String,
     scopus_api_key: String,
@@ -74,9 +77,10 @@ impl LiveDiscoveryClient {
             openalex_base: "https://api.openalex.org".into(),
             crossref_base: "https://api.crossref.org".into(),
             s2_base: "https://api.semanticscholar.org/graph/v1".into(),
-            pubscholar_base: std::env::var("LITBOARD_PUBSCHOLAR_BASE").unwrap_or_else(|_| "https://pubscholar.cn/api/search".into()),
-            cnki_base: std::env::var("LITBOARD_CNKI_BASE").unwrap_or_else(|_| "https://kns.cnki.net/api/search".into()),
-            wanfang_base: std::env::var("LITBOARD_WANFANG_BASE").unwrap_or_else(|_| "https://s.wanfangdata.com.cn/api/search".into()),
+            pubscholar_base: std::env::var("LITBOARD_PUBSCHOLAR_BASE").unwrap_or_else(|_| "https://api.openaire.eu/graph/v4/research-products".into()),
+            cnki_base: std::env::var("LITBOARD_CNKI_BASE").unwrap_or_else(|_| "https://kns.cnki.net/kns8s/search".into()),
+            cqvip_base: std::env::var("LITBOARD_CQVIP_BASE").unwrap_or_else(|_| "https://qikan.cqvip.com/Qikan/Search/Index".into()),
+            wanfang_base: std::env::var("LITBOARD_WANFANG_BASE").unwrap_or_else(|_| "https://s.wanfangdata.com.cn/paper".into()),
             scopus_base: std::env::var("LITBOARD_SCOPUS_BASE").unwrap_or_else(|_| "https://api.elsevier.com".into()),
             s2_api_key: std::env::var("S2_API_KEY").unwrap_or_default(),
             scopus_api_key: std::env::var("LITBOARD_ELSEVIER_API_KEY")
@@ -148,7 +152,7 @@ impl LiveDiscoveryClient {
         )
     }
 
-    /// 执行多源学术检索并跨源去重合并（单源报错记录在 `statuses`，不中断其余源）。
+    /// 检索多源并合并结果。
     pub fn search(&self, q: &DiscoveryQuery, cancel: &CancelToken) -> Result<DiscoveryReport, ResearchError> {
         let query = q.query.trim();
         if query.is_empty() {
@@ -162,12 +166,15 @@ impl LiveDiscoveryClient {
             cancel.check().map_err(|e| ResearchError::InvalidInput(e.to_string()))?;
             match self.fetch_source(src, query, limit, q.year_from, q.year_to, cancel) {
                 Ok(works) => {
-                    statuses.push(SourceFetchStatus { source: src, count: works.len(), error: None });
-                    for w in works {
+                    statuses.push(SourceFetchStatus { source: src, count: works.len(), error: None, browser_url: None });
+                    for w in works.into_iter().take(limit) {
                         batches.push((src, w));
                     }
                 }
-                Err(err) => statuses.push(SourceFetchStatus { source: src, count: 0, error: Some(err.to_string()) }),
+                Err(err) => {
+                    let browser_url = crate::discovery_cn::browser_search(src, query);
+                    statuses.push(SourceFetchStatus { source: src, count: 0, error: Some(err.to_string()), browser_url });
+                }
             }
         }
         Ok(DiscoveryReport { candidates: merge_discovery_results(batches), statuses })
@@ -194,7 +201,7 @@ impl LiveDiscoveryClient {
         Ok(None)
     }
 
-    /// 按来源分发到对应公开学术 API 并解析为标准 `ResearchWork` 列表。
+    /// 请求指定渠道。
     fn fetch_source(&self, src: DiscoverySource, query: &str, limit: usize, year_from: Option<i32>, year_to: Option<i32>, cancel: &CancelToken) -> Result<Vec<ResearchWork>, ResearchError> {
         match src {
             DiscoverySource::OpenAlex => self.fetch_openalex(query, limit, year_from, year_to, cancel),
@@ -203,7 +210,8 @@ impl LiveDiscoveryClient {
             DiscoverySource::PubScholar => fetch_chinese_works(self.http.as_ref(), src, &self.pubscholar_base, &self.user_agent, query, limit, cancel),
             DiscoverySource::Cnki => fetch_chinese_works(self.http.as_ref(), src, &self.cnki_base, &self.user_agent, query, limit, cancel),
             DiscoverySource::Wanfang => fetch_chinese_works(self.http.as_ref(), src, &self.wanfang_base, &self.user_agent, query, limit, cancel),
-            other => Err(ResearchError::InvalidInput(format!("渠道 {} 暂未配置免登录接口", other.as_str()))),
+            DiscoverySource::Cqvip => fetch_chinese_works(self.http.as_ref(), src, &self.cqvip_base,
+                &self.user_agent, query, limit, cancel),
         }
     }
 
@@ -223,17 +231,19 @@ impl LiveDiscoveryClient {
             url.push_str(&format!("&filter=from-pub-date:{y}"));
             if let Some(yt) = year_to { url.push_str(&format!(",until-pub-date:{yt}")); }
         }
+        if year_from.is_none() && let Some(y) = year_to { url.push_str(&format!("&filter=until-pub-date:{y}")); }
         let json = self.get_json(&url, false, cancel)?;
         let items = json.pointer("/message/items").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(items.iter().map(normalize_crossref_work).filter(|w| !w.title.is_empty()).collect())
     }
 
-    /// 检索 Semantic Scholar `/paper/search`。
+    /// 检索语义学术文献。
     fn fetch_s2(&self, query: &str, limit: usize, year_from: Option<i32>, year_to: Option<i32>, cancel: &CancelToken) -> Result<Vec<ResearchWork>, ResearchError> {
         let fields = "paperId,title,year,venue,abstract,citationCount,externalIds,openAccessPdf,url,authors,tldr";
         let mut url = format!("{}/paper/search?query={}&limit={limit}&fields={fields}", self.s2_base, encode_query(query));
         if let (Some(y1), Some(y2)) = (year_from, year_to) { url.push_str(&format!("&year={y1}-{y2}")); }
         else if let Some(y1) = year_from { url.push_str(&format!("&year={y1}-")); }
+        else if let Some(y2) = year_to { url.push_str(&format!("&year=-{y2}")); }
         let json = self.get_json(&url, true, cancel)?;
         let data = json.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
         Ok(data.iter().map(normalize_s2_work).filter(|w| !w.title.is_empty()).collect())
@@ -246,11 +256,11 @@ impl LiveDiscoveryClient {
     }
 }
 
-/// 默认来源选择（含中文自动路由中文学术源 + OpenAlex，去重保序）。
+/// 解析默认或显式渠道。
 fn resolve_sources(query: &str, requested: &[DiscoverySource]) -> Vec<DiscoverySource> {
     if requested.is_empty() {
         return if contains_cjk(query) {
-            vec![DiscoverySource::PubScholar, DiscoverySource::Cnki, DiscoverySource::Wanfang, DiscoverySource::OpenAlex]
+            vec![DiscoverySource::PubScholar, DiscoverySource::Cnki, DiscoverySource::Wanfang, DiscoverySource::Cqvip, DiscoverySource::OpenAlex]
         } else {
             vec![DiscoverySource::OpenAlex, DiscoverySource::Crossref, DiscoverySource::SemanticScholar]
         };
@@ -264,8 +274,8 @@ fn resolve_sources(query: &str, requested: &[DiscoverySource]) -> Vec<DiscoveryS
 fn build_year_filter(from: Option<i32>, to: Option<i32>) -> Option<String> {
     match (from, to) {
         (Some(a), Some(b)) => Some(format!("publication_year:{a}-{b}")),
-        (Some(a), None) => Some(format!("publication_year:>{}", a - 1)),
-        (None, Some(b)) => Some(format!("publication_year:<{}", b + 1)),
+        (Some(a), None) => Some(format!("publication_year:>{}", a.saturating_sub(1))),
+        (None, Some(b)) => Some(format!("publication_year:<{}", b.saturating_add(1))),
         (None, None) => None,
     }
 }

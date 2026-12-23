@@ -164,7 +164,7 @@ fn pdfium_real_render_mouse_drag_selection_and_annotation_overlay() {
     let tab_id = app.state.view.active_tab_id.clone().expect("tab");
     let (mut target, mut ctx) = (Offscreen::new(1280.0, 820.0, 1.0).expect("off"), Context::new(litboard_light_theme()));
     ctx.frame(&mut target, &mut app); ctx.frame(&mut target, &mut app);
-    simulate_mouse_drag(&mut ctx, &mut target, &mut app, (280.0, 145.0), (830.0, 215.0));
+    simulate_mouse_drag(&mut ctx, &mut target, &mut app, (350.0, 145.0), (830.0, 215.0));
     let excerpt = app.state.view.reader_tabs[0].excerpt_text.clone();
     assert!(excerpt.contains("Neural Attention"), "mouse drag hit: {excerpt:?}");
     assert!(!app.state.view.reader_tabs[0].selection_rects.is_empty());

@@ -26,56 +26,29 @@ pub enum RunSyncOutcome {
 
 /// 后台网络与同步线程回传主线程的完成消息。
 pub enum BgJobResult {
-    /// WebDAV 登录测试完成。
-    WebDavTest(Result<String, String>),
-    /// 只读查看云端完成。
-    RemoteInspect(Result<String, String>),
-    /// 立即同步完成。
-    RunSyncDone {
-        /// 是否为 15 分钟静默自动同步。
-        silent: bool,
-        /// 执行结果。
-        result: Result<RunSyncOutcome, String>,
-    },
-    /// 远端同步/恢复对照计划已生成。
-    SyncPlanReady {
-        /// 对照弹窗模式。
-        mode: SyncDialogMode,
-        /// 计划结果。
-        result: Result<Box<SyncPlan>, String>,
-    },
-    /// 云端整理计划已生成。
-    MirrorPlanReady(Result<Box<CloudMirrorPlan>, String>),
-    /// 对照决议应用完成。
-    ApplySyncDone(Result<Box<FullSyncCommitResult>, String>),
-    /// 云端整理执行完成。
-    ApplyMirrorDone(Result<MirrorApplyResult, String>),
-    /// 划词翻译真实探测完成。
-    TranslatorTest(Result<String, String>),
-    /// 期刊分区真实探测完成。
-    JournalRankTest(Result<String, String>),
-    /// 科研检索服务真实探测完成。
-    ResearchSourcesTest(Result<String, String>),
-    /// 调研库批量摘要回填完成。
-    AbstractBackfillDone(Result<BackfillReport, String>),
-    /// 设置中心拉取 AI 模型列表完成。
-    AiModelsFetched { #[doc = "服务商下标。"] provider_idx: usize, #[doc = "拉取结果。"] result: Result<Vec<String>, String> },
-    /// 设置中心测试 AI 模型完成。
-    AiProviderTested(Result<String, String>),
-    /// 已完成向量条数。
-    EmbeddingProgress(usize),
-    /// 更新包校验及暂存结果。
-    UpdateDownloaded(Result<std::path::PathBuf, String>),
-    /// 向量测试或构建结果。
-    EmbeddingDone(Result<String, String>),
-    /// 阅读器后台划词翻译完成。
-    ReaderTranslateDone {
-        /// 目标阅读标签 ID。
-        tab_id: String,
-        /// 翻译服务商显示名。
-        provider_label: String,
-        /// 译文及状态或错误信息。
-        result: Result<(String, String), String>,
+    #[doc = "多源检索结束。"] Discovery(Result<litboard_research::DiscoveryReport, String>, Option<i32>, Option<i32>, bool),
+    #[doc = "WebDAV 登录测试完成。"] WebDavTest(Result<String, String>),
+    #[doc = "只读查看云端完成。"] RemoteInspect(Result<String, String>),
+    #[doc = "立即同步完成。"] RunSyncDone { #[doc = "是否静默自动同步。"] silent: bool, #[doc = "执行结果。"] result: Result<RunSyncOutcome, String> },
+    #[doc = "远端同步/恢复对照计划已生成。"] SyncPlanReady { #[doc = "对照弹窗模式。"] mode: SyncDialogMode, #[doc = "计划结果。"] result: Result<Box<SyncPlan>, String> },
+    #[doc = "云端整理计划已生成。"] MirrorPlanReady(Result<Box<CloudMirrorPlan>, String>),
+    #[doc = "对照决议应用完成。"] ApplySyncDone(Result<Box<FullSyncCommitResult>, String>),
+    #[doc = "云端整理执行完成。"] ApplyMirrorDone(Result<MirrorApplyResult, String>),
+    #[doc = "划词翻译真实探测完成。"] TranslatorTest(Result<String, String>),
+    #[doc = "期刊分区真实探测完成。"] JournalRankTest(Result<String, String>),
+    #[doc = "科研检索服务真实探测完成。"] ResearchSourcesTest(Result<String, String>),
+    #[doc = "调研库批量摘要回填完成。"] AbstractBackfillDone(Result<BackfillReport, String>),
+    #[doc = "设置中心拉取 AI 模型列表完成。"] AiModelsFetched { #[doc = "服务商下标。"] provider_idx: usize, #[doc = "拉取结果。"] result: Result<Vec<String>, String> },
+    #[doc = "设置中心测试 AI 模型完成。"] AiProviderTested(Result<String, String>),
+    #[doc = "后台全文索引进度。"] FulltextProgress(crate::fulltext_bg::FulltextProgress),
+    #[doc = "后台全文索引完成或取消。"] FulltextDone(crate::fulltext_bg::FulltextBuildSummary),
+    #[doc = "更新包校验及暂存结果。"] UpdateDownloaded(Result<crate::live_update::Receipt, String>),
+    #[doc = "安装包复核与启动结果。"] InstallerFinished(String),
+    #[doc = "阅读器后台划词翻译完成。"] ReaderTranslateDone {
+        #[doc = "目标阅读标签 ID。"] tab_id: String,
+        #[doc = "仅接受当前选区和语种的结果。"] selection: (String, String),
+        #[doc = "翻译服务商显示名。"] provider_label: String,
+        #[doc = "译文及状态或错误信息。"] result: Result<(String, String), String>,
     },
 }
 
@@ -84,7 +57,8 @@ pub struct BgRuntime {
     pub(crate) sync_revision: Option<Revision>,
     pub(crate) sync_cancel: Option<CancelToken>,
     pub(crate) plan_revision: Option<Revision>,
-    pub(crate) embedding_busy: bool,
+    pub(crate) fulltext_busy: bool,
+    pub(crate) fulltext_cancel: Option<CancelToken>,
     tx: Sender<BgJobResult>,
     rx: Receiver<BgJobResult>,
     /// CPUI 唤醒槽（后台完成后立即唤醒空闲窗口）。
@@ -104,7 +78,8 @@ impl BgRuntime {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            sync_revision: None, sync_cancel: None, plan_revision: None, embedding_busy: false,
+            sync_revision: None, sync_cancel: None, plan_revision: None,
+            fulltext_busy: false, fulltext_cancel: None,
             tx, rx, waker: None, active_cancel: None, in_flight: 0,
             last_auto_sync: Instant::now(), auto_sync_interval: AUTO_SYNC_INTERVAL,
         }
@@ -116,15 +91,31 @@ impl BgRuntime {
         if self.sync_revision.is_some() && self.sync_cancel.is_none() { self.sync_cancel = Some(token.clone()); }
         self.active_cancel = Some(token.clone());
         self.in_flight += 1;
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
         std::thread::spawn(move || {
-            let result = task(token);
-            let _ = tx.send(result);
-            if let Some(slot) = waker && let Ok(guard) = slot.lock() && let Some(w) = guard.as_ref() {
-                w.wake();
-            }
+            let _ = tx.send(task(token));
+            crate::agent_commands::wake_cpui(&waker);
         });
+    }
+
+    /// 启动独立取消的后台全文索引线程。
+    pub(crate) fn spawn_fulltext(
+        &mut self, task: impl FnOnce(CancelToken, Sender<BgJobResult>, Option<SharedWaker>) -> BgJobResult + Send + 'static,
+    ) {
+        let token = CancelToken::new();
+        self.fulltext_cancel = Some(token.clone());
+        self.in_flight += 1;
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let res = task(token, tx.clone(), waker.clone());
+            let _ = tx.send(res);
+            crate::agent_commands::wake_cpui(&waker);
+        });
+    }
+
+    /// 取消进行中的后台全文索引构建。
+    pub(crate) fn cancel_fulltext(&self) -> bool {
+        self.fulltext_cancel.as_ref().is_some_and(|tok| { tok.cancel(); true })
     }
 
     /// 主动取消当前进行中的后台任务。
@@ -136,23 +127,12 @@ impl BgRuntime {
         false
     }
 
-    /// 创建后台进度通知回调。
-    pub(crate) fn embedding_progress(&self) -> impl Fn(usize) + Send + use<> {
-        let (tx, waker) = (self.tx.clone(), self.waker.clone());
-        move |n| {
-            let _ = tx.send(BgJobResult::EmbeddingProgress(n));
-            crate::agent_commands::wake_cpui(&waker);
-        }
-    }
-
     /// 非阻塞取出后台消息。
     pub fn try_recv(&mut self) -> Option<BgJobResult> {
         let item = self.rx.try_recv().ok()?;
-        if matches!(item, BgJobResult::EmbeddingProgress(_)) { return Some(item); }
+        if matches!(item, BgJobResult::FulltextProgress(_)) { return Some(item); }
         self.in_flight = self.in_flight.saturating_sub(1);
-        if self.in_flight == 0 {
-            self.active_cancel = None;
-        }
+        if self.in_flight == 0 { self.active_cancel = None; }
         Some(item)
     }
 }

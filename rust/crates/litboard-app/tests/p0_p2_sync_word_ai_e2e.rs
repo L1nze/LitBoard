@@ -11,7 +11,6 @@ use litboard_integrations::{WordBridgeTransport, WordCommand, parse_citation_fie
 use litboard_model::WorkspaceSnapshot;
 use litboard_net::{CancelToken, UrlPolicy};
 use litboard_platform::{ClipboardAction, DialogRequest};
-use litboard_research::{EMBED_RECIPE, ResearchDb};
 use litboard_sync::{load_sync_base, save_sync_base};
 use litboard_ui::{AgentAction, ExportFormat, IntegrationAction, SettingsAction, UiAction};
 use serde_json::{Value, json};
@@ -167,37 +166,6 @@ fn verified_update_never_publishes_tampered_bytes() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     server.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
-}
-
-/// 真实提交向量请求并检查双库覆盖度。
-#[test]
-fn embeddings_use_vault_and_write_vectors() {
-    let root = unique_temp_dir("lb-embed");
-    let mut state = open(&root);
-    state.dispatch(UiAction::SubmitPasteBibtex(BIB.into()));
-    state.dispatch(UiAction::Settings(SettingsAction::RegisterLibraryResearch));
-    let (base, server) = serve(2, |i, req| {
-        assert!(req.starts_with("POST /v1/embeddings "));
-        assert!(req.contains("Bearer mock-embed-key"));
-        if i == 1 { assert!(req.contains("Local Edit")); }
-        json!({"data":[{"embedding":[0.5, 0.4],"index":0}]}).to_string()
-    });
-    state.view.settings.embed_base_url = format!("{base}/v1");
-    state.view.settings.embed_model = "vector-model".into();
-    state.view.settings.embed_key_draft = "mock-embed-key".into();
-    state.dispatch(UiAction::Settings(SettingsAction::TestEmbedding));
-    assert!(state.view.settings.embed_status.contains("拒绝"));
-    state.view.settings.embed_provider = "ollama".into();
-    for action in [SettingsAction::TestEmbedding, SettingsAction::BuildEmbeddingIndex] {
-        state.dispatch(UiAction::Settings(action));
-        state.wait_for_background_jobs(WAIT);
-        assert!(!state.view.settings.embed_status.contains("失败"), "{}", state.view.settings.embed_status);
-    }
-    let db = ResearchDb::open(&root.join("cfg/research")).unwrap();
-    assert_eq!(db.vec_coverage("vector-model", EMBED_RECIPE).unwrap().matched, 1);
-    server.join().unwrap();
-    drop((state, db));
-    fs::remove_dir_all(root).unwrap();
 }
 
 /// 生成中写工具等待审批及执行后的检查点可读。

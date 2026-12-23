@@ -9,21 +9,17 @@ use crate::math_symbols::{
 use crate::state::UiAction;
 use crate::theme::UiPalette;
 use cpui::{Color, IconName, Ui};
-
-/// 解析并声明式渲染只读 Markdown 文本块（兼容不收集交互动作的既有调用方）。
+/// 渲染只读内容并处理代码复制。
 pub(crate) fn render_markdown(ui: &mut Ui<'_>, source: &str, palette: &UiPalette) {
     let mut ignored = Vec::new();
     render_markdown_interactive(ui, source, palette, &mut ignored);
+    for action in ignored {
+        if let UiAction::CopyCitation(text) = action { ui.copy_text(text); }
+    }
 }
-
-/// 解析并渲染支持 `litboard://` 深链与摘录 `↩ 定位原文` 回跳的交互式 Markdown 文本块。
-pub(crate) fn render_markdown_interactive(
-    ui: &mut Ui<'_>,
-    source: &str,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    let lines: Vec<&str> = source.lines().collect();
+/// 渲染交互式 Markdown。
+pub(crate) fn render_markdown_interactive(ui: &mut Ui<'_>, source: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let lines: Vec<&str> = source.split_terminator('\n').collect();
     let (mut i, mut lbex_url, mut lbex_has_link) = (0, None::<String>, false);
     ui.column().w_fill().gap(5).children(|ui| {
         while i < lines.len() {
@@ -35,8 +31,10 @@ pub(crate) fn render_markdown_interactive(
             } else if trimmed == "<!--/lbex-->" {
                 if let Some(url) = lbex_url.take() && !lbex_has_link { render_backlink_button(ui, "↩ 定位原文", &url, actions); }
                 i += 1;
-            } else if trimmed.starts_with("```") {
-                i = render_code_fence(ui, &lines, i, palette);
+            } else if let Some((alt, src)) = trimmed.strip_prefix("![").and_then(|s| s.strip_suffix(')')).and_then(|s| s.split_once("](")) {
+                image_card(ui, alt, src, palette);
+                i += 1;
+            } else if trimmed.starts_with("```") { i = render_code_fence(ui, &lines, i, palette, actions);
             } else if let Some(next_i) = try_consume_math_block(ui, &lines, i, palette) {
                 i = next_i;
             } else if is_table_line(trimmed) && lines.get(i + 1).is_some_and(|l| is_table_sep(l.trim())) {
@@ -49,14 +47,12 @@ pub(crate) fn render_markdown_interactive(
         }
     });
 }
-
 /// 消费独立行 `$$...$$` 与 `\[...\]` 块级公式；未闭合时不消费。
 fn try_consume_math_block(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &UiPalette) -> Option<usize> {
     let (body, next_idx) = extract_math_block(lines, start)?;
     render_math_block(ui, &body, palette);
     Some(next_idx)
 }
-
 /// 解析并渲染连续 Markdown 管道表格块。
 fn consume_table_block(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &UiPalette) -> usize {
     let mut rows = vec![split_table_cells(lines[start].trim())];
@@ -68,7 +64,6 @@ fn consume_table_block(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &
     render_md_table(ui, &rows, palette);
     idx
 }
-
 /// 渲染单个非块级 Markdown 行（标题、分隔线、引用、任务、列表或段落）。
 fn render_single_line(ui: &mut Ui<'_>, trimmed: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let fg = ui.theme().foreground;
@@ -83,23 +78,30 @@ fn render_single_line(ui: &mut Ui<'_>, trimmed: &str, palette: &UiPalette, actio
     else if let Some((num, rest)) = split_ordered_item(trimmed) { render_ordered_item(ui, num, rest, palette, actions); }
     else { render_inline_line(ui, trimmed, fg, palette, actions); }
 }
-
 /// 渲染围栏代码块（带可选语言角标与等宽背景卡片）。
-fn render_code_fence(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &UiPalette) -> usize {
+fn render_code_fence(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &UiPalette, actions: &mut Vec<UiAction>) -> usize {
     let lang = lines[start].trim().trim_start_matches('`').trim();
     let (mut end, mut body) = (start + 1, Vec::new());
-    while end < lines.len() && !lines[end].trim().starts_with("```") {
+    let fence = lines[start].trim().len() - lines[start].trim().trim_start_matches('`').len();
+    while end < lines.len() && !(lines[end].trim().len() >= fence && lines[end].trim().trim_matches('`').is_empty()) {
         body.push(lines[end]);
         end += 1;
     }
+    let mut code = body.join("\n");
+    if end < lines.len() && code.ends_with('\r') { code.pop(); }
     let border = ui.theme().border;
     ui.column().w_fill().p(8).gap(4).rounded(7).bg(palette.page_bg).border(1, border).children(|ui| {
-        if !lang.is_empty() { ui.text(lang).text_sm().muted().mono(); }
-        ui.text(body.join("\n")).text_sm().mono().selectable();
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.text(if lang.is_empty() { "text" } else { lang }).text_sm().muted().mono();
+            ui.spacer();
+            if ui.button(palette.t("复制","Copy")).small().ghost().icon(IconName::Copy).clicked() {
+                actions.push(UiAction::CopyCitation(code.clone()));
+            }
+        });
+        ui.text(code).text_sm().mono().selectable();
     });
     if end < lines.len() { end + 1 } else { end }
 }
-
 /// 渲染左带强调色竖条的引用块。
 fn render_blockquote(ui: &mut Ui<'_>, text: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let accent = ui.theme().accent;
@@ -108,7 +110,6 @@ fn render_blockquote(ui: &mut Ui<'_>, text: &str, palette: &UiPalette, actions: 
         render_inline_line(ui, text, palette.text_secondary, palette, actions);
     });
 }
-
 /// 渲染任务列表勾选条目（`- [x]` / `- [ ]`）。
 fn render_task_item(ui: &mut Ui<'_>, text: &str, done: bool, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let icon = if done { IconName::SquareCheck } else { IconName::Circle };
@@ -119,7 +120,6 @@ fn render_task_item(ui: &mut Ui<'_>, text: &str, done: bool, palette: &UiPalette
         render_inline_line(ui, text, fg, palette, actions);
     });
 }
-
 /// 渲染无序列表圆点条目。
 fn render_bullet_item(ui: &mut Ui<'_>, text: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     ui.row().w_fill().gap(6).items_start().children(|ui| {
@@ -127,7 +127,6 @@ fn render_bullet_item(ui: &mut Ui<'_>, text: &str, palette: &UiPalette, actions:
         render_inline_line(ui, text, ui.theme().foreground, palette, actions);
     });
 }
-
 /// 渲染有序列表数字条目。
 fn render_ordered_item(ui: &mut Ui<'_>, num: &str, text: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     ui.row().w_fill().gap(6).items_start().children(|ui| {
@@ -135,7 +134,6 @@ fn render_ordered_item(ui: &mut Ui<'_>, num: &str, text: &str, palette: &UiPalet
         render_inline_line(ui, text, ui.theme().foreground, palette, actions);
     });
 }
-
 /// 解析有序列表前缀（如 `1. 正文`）。
 fn split_ordered_item(trimmed: &str) -> Option<(&str, &str)> {
     let dot = trimmed.find(". ")?;
@@ -211,13 +209,13 @@ fn split_next_litboard_link(s: &str) -> Option<(&str, &str, &str, &str)> {
     Some((&s[..bare], url, url, &s[bare + end..]))
 }
 
-/// 从 `<!--lbex {...} -->` 摘录元注释提取回跳原文的 `litboard://` 深链。
+/// 提取摘录元注释的回跳链接。
 fn parse_lbex_comment_url(trimmed: &str) -> Option<String> {
     let json = trimmed.strip_prefix("<!--lbex ")?.strip_suffix("-->")?.trim();
     let pid = extract_json_str(json, "paperId")?;
     if pid.is_empty() { return None; }
     let mut params = Vec::new();
-    if let Some(p) = extract_json_u64(json, "pageIndex") { params.push(format!("page={}", p + 1)); }
+    if let Some(p) = extract_json_u64(json, "pageIndex") { params.push(format!("page={}", p.saturating_add(1))); }
     if let Some(ann) = extract_json_str(json, "annotationId") && !ann.is_empty() { params.push(format!("ann={ann}")); }
     Some(if params.is_empty() { format!("litboard://paper/{pid}") } else { format!("litboard://paper/{pid}?{}", params.join("&")) })
 }
@@ -289,4 +287,12 @@ fn take_md_link(s: &str) -> Option<(&str, &str)> {
 fn next_special_offset(s: &str) -> usize {
     let first_len = s.chars().next().map_or(0, char::len_utf8);
     match s[first_len..].find(['*', '`', '~', '[']) { Some(idx) => first_len + idx, None => s.len() }
+}
+
+/// 仅展示图片说明和来源，禁止隐式网络请求。
+fn image_card(ui: &mut Ui<'_>, alt: &str, src: &str, palette: &UiPalette) {
+    ui.column().w_fill().p(10).rounded(6).bg(palette.accent_soft).children(|ui| {
+        ui.text(alt).font_semibold();
+        ui.text(src).text_sm().muted().selectable();
+    });
 }

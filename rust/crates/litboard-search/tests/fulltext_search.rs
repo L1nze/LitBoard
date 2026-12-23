@@ -179,7 +179,7 @@ fn fulltext_supports_hyphenation_cjk_short_words_isolation_coverage_and_range_re
 
 #[test]
 fn reads_real_stage0_sqlite_v8_seed_fixture_and_ocr_writeback() {
-    let seed = include_str!("../../../../docs/rust-migration/fixtures/sqlite-v8-seed.sql");
+    let seed = include_str!("../../../fixtures/sqlite-v8-seed.sql");
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(seed).unwrap();
     let store = FulltextStore::from_connection(conn, false);

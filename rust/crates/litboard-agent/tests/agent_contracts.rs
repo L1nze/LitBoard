@@ -196,8 +196,8 @@ fn session_store_handles_layout_backup_attachments_fork_and_fixture() {
     let md_path = store.export_markdown(&fork_entry.id).expect("export md");
     assert!(std::fs::read_to_string(md_path).unwrap().contains("分支探索"));
 
-    // 校验与阶段 0 fixture `docs/rust-migration/fixtures/ai-session.json` 结构兼容。
-    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/rust-migration/fixtures/ai-session.json");
+    // 校验与阶段 0 fixture `rust/fixtures/ai-session.json` 结构兼容。
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/ai-session.json");
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(fixture_path).expect("read fixture")).expect("parse fixture");
     let idx: SessionIndex = serde_json::from_value(fixture["index"].clone()).expect("parse index fixture");
     let sess: SessionDocument = serde_json::from_value(fixture["session"].clone()).expect("parse session fixture");

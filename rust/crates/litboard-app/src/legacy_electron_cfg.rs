@@ -70,8 +70,7 @@ fn build_migrated_settings(
     };
     if let Some(root) = locator_root {
         let paths = resolve_startup_data_paths(root);
-        if let Some(dir) = paths.backup_dir { cfg.backup_dir = dir.to_string_lossy().into_owned(); }
-        cfg.backup_keep_limit = paths.backup_keep;
+        if let Some(dir) = paths.legacy_backup_dir { cfg.legacy_backup_dir = dir.to_string_lossy().into_owned(); }
     }
     let mut encrypted = BTreeMap::new();
     if let Some(raw) = integ {

@@ -216,9 +216,7 @@ fn real_http_probes_translator_journal_rank_sources_and_abstract_backfill() {
     let rdb2 = ResearchDb::open(&cfg.join("research")).expect("rdb2");
     assert_eq!(rdb2.stats().unwrap().with_abstract, 2);
 
-    // 验证未配置向量嵌入时诚实说明可选，不伪报扫描完成
-    state.dispatch(UiAction::Settings(SettingsAction::BuildEmbeddingIndex));
-    assert!(state.view.settings.embed_status.contains("未配置"));
+    assert!(!state.view.settings.research_stats_text.contains("向量"));
     drop(state);
     let _ = fs::remove_dir_all(&root);
 }

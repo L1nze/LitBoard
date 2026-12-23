@@ -3,6 +3,7 @@
 
 #[path = "service_dialogs.rs"]
 mod service_dialogs;
+pub(crate) use service_dialogs::render_update_banner;
 use crate::dialogs::sync_dialog_flag;
 use crate::governance_dialogs::render_governance_dialogs;
 use crate::governance_extra::render_governance_extra_dialogs;
@@ -21,8 +22,7 @@ pub(crate) fn render_tool_dialogs(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    service_dialogs::render_update(ui, state, actions);
-    service_dialogs::render_embedding(ui, state, actions);
+    service_dialogs::render_update(ui, state, palette, actions);
     render_add_dialog(ui, state, actions);
     render_cite_dialog(ui, state, palette, actions);
     render_export_dialog(ui, state, palette, actions);

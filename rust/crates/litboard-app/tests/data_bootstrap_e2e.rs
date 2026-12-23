@@ -97,14 +97,16 @@ fn locator_separated_dirs_research_db_and_pre_rust_backup() {
         "version": 1, "configDir": cfg_dir, "libraryDir": lib_dir, "backupDir": bak_dir, "backupKeep": 5, "customField": "keep-me"
     })).expect("json")).expect("write locator");
     let paths = resolve_startup_data_paths(&default_dir);
-    assert_eq!((&paths.config_dir, &paths.library_dir, paths.backup_keep), (&cfg_dir, &lib_dir, 5));
+    assert_eq!((&paths.config_dir, &paths.library_dir, paths.legacy_backup_dir.as_ref()), (&cfg_dir, &lib_dir, Some(&bak_dir)));
     let state = AppState::open_library_with_bootstrap(&paths.config_dir, &paths.library_dir, Some(&paths.bootstrap_dir)).expect("open");
     assert_eq!(state.view.visible_papers[0].title, "Pre-Rust Formal Paper");
     assert_pre_rust_and_research(&state, &lib_dir);
     drop(state);
-    write_locator_file(&default_dir, &root.join("next-cfg"), &lib_dir, Some(&bak_dir), 9).expect("write locator");
+    write_locator_file(&default_dir, &root.join("next-cfg"), &lib_dir).expect("write locator");
     let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(default_dir.join("data-paths.json")).expect("read")).expect("parse");
-    assert_eq!((raw["customField"].as_str(), raw["backupKeep"].as_u64()), (Some("keep-me"), Some(9)));
+    assert_eq!(raw["customField"].as_str(), Some("keep-me"));
+    assert_eq!(raw["backupDir"], json!(bak_dir));
+    assert_eq!(raw["backupKeep"], 5);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -117,7 +119,9 @@ fn write_electron_fixture(default_dir: &Path, cfg_dir: &Path, lib_dir: &Path, ba
     conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('autoSyncEnabled', 'false')", []).expect("sync");
     drop(conn);
 
-    write_locator_file(default_dir, cfg_dir, lib_dir, Some(bak_dir), 11).expect("locator");
+    fs::write(default_dir.join("data-paths.json"), json!({
+        "version": 1, "configDir": cfg_dir, "libraryDir": lib_dir, "backupDir": bak_dir, "backupKeep": 11
+    }).to_string()).expect("locator");
     let bib_out = cfg_dir.join("synced.bib");
     let integ = json!({
         "nutstoreUrl": "https://dav.example.com/dav/", "nutstoreUser": "alice@example.com",
@@ -168,7 +172,8 @@ fn electron_integrations_and_dpapi_secrets_migrate_one_way() {
     assert!(cfg_dir.join("settings.json").is_file() && cfg_dir.join("integrations.json").is_file());
     assert_eq!((state.settings.webdav_url.as_str(), state.settings.webdav_user.as_str()), ("https://dav.example.com/dav/", "alice@example.com"));
     assert_eq!((state.settings.webdav_folder.as_str(), state.settings.webdav_pacing.as_str()), ("MyLitBoard", "pro"));
-    assert_eq!((state.settings.backup_keep_limit, state.settings.rank_provider.as_str()), (11, "easyscholar"));
+    assert_eq!(state.settings.legacy_backup_dir, bak_dir.to_string_lossy());
+    assert_eq!(state.settings.rank_provider, "easyscholar");
     assert_eq!((state.settings.active_provider_id.as_str(), state.settings.active_model.as_str()), ("claude", "claude-sonnet-4"));
     assert_eq!((state.settings.providers.len(), state.settings.providers[1].protocol.as_str()), (2, "anthropic"));
     assert_eq!((state.settings.theme_preset.as_str(), state.settings.language.as_str(), state.settings.auto_sync), ("dark-nord", "en", false));
@@ -194,9 +199,9 @@ fn corrupt_integrations_falls_back_to_bak() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// 验证变更后自动 `.bib` 重写、24 小时静默自动备份与在途同步退出守卫。
+/// 验证变更后自动 `.bib` 重写、旧备份配置不触发新快照与在途同步退出守卫。
 #[test]
-fn auto_bib_sync_24h_backup_and_inflight_close_guard() {
+fn auto_bib_sync_without_full_backups_and_inflight_close_guard() {
     let root = temp_root("housekeeping");
     let (cfg_dir, lib_dir, bak_dir) = (root.join("cfg"), root.join("lib"), root.join("bak"));
     for d in [&cfg_dir, &lib_dir, &bak_dir] { fs::create_dir_all(d).expect("mkdir"); }
@@ -206,15 +211,14 @@ fn auto_bib_sync_24h_backup_and_inflight_close_guard() {
     let cfg = AppSettings {
         config_dir: cfg_dir.to_string_lossy().into_owned(),
         library_dir: lib_dir.to_string_lossy().into_owned(),
-        backup_dir: bak_dir.to_string_lossy().into_owned(),
-        backup_keep_limit: 3,
+        legacy_backup_dir: bak_dir.to_string_lossy().into_owned(),
         bib_export_path: bib_path.to_string_lossy().into_owned(),
         ..AppSettings::default()
     };
     save_settings_atomic(&cfg_dir, &cfg).expect("save settings");
 
     let mut app = LitBoardApp::open_library(&cfg_dir, &lib_dir).expect("open app");
-    assert_eq!(list_snapshots(&bak_dir).expect("snaps").len(), 1, "startup 24h auto-backup should create initial snapshot");
+    assert!(list_snapshots(&bak_dir).expect("snaps").is_empty(), "legacy backup path must not trigger a startup snapshot");
 
     let pid = app.state.view.visible_papers[0].id.clone();
     app.state.dispatch(UiAction::SavePaperEdits(EditPaperDraft {
@@ -238,7 +242,7 @@ fn auto_bib_sync_24h_backup_and_inflight_close_guard() {
     drop(app);
 
     let reopened = AppState::open_library(&cfg_dir, &lib_dir).expect("reopen");
-    assert_eq!(list_snapshots(&bak_dir).expect("snaps").len(), 1, "recent snapshot within 24h must not duplicate");
+    assert!(list_snapshots(&bak_dir).expect("snaps").is_empty(), "editing, closing and reopening must not create snapshots");
     drop(reopened);
     let _ = fs::remove_dir_all(&root);
 }

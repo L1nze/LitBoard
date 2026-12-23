@@ -145,8 +145,10 @@ fn verify_snapshot_csv_and_reveal(
     let opened = launcher.opened.lock().expect("lock");
     assert_eq!((opened[0].as_path(), opened[1].as_path()), (snap_dir.join("index.html").as_path(), csv_file));
     assert_eq!(launcher.revealed.lock().expect("lock")[0], main_pdf);
-    let fx_ft = state.dispatch(UiAction::BuildPaperFulltext(pid.clone()));
-    assert!(fx_ft.toast.as_deref().unwrap_or("").contains("已构建 2 份"));
+    let fx_start = state.dispatch(UiAction::BuildPaperFulltext(pid.clone()));
+    assert!(fx_start.toast.as_deref().unwrap_or("").contains("后台开始构建"));
+    let fx_ft = state.wait_for_background_jobs(std::time::Duration::from_secs(10));
+    assert!(fx_ft.toast.as_deref().unwrap_or("").contains("已建 2 份"));
 }
 
 /// 验证受管收纳、SHA-256 去重、主 PDF 切换与可撤销移除。

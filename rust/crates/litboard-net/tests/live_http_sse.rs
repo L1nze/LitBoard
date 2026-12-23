@@ -4,13 +4,13 @@ use litboard_net::{
     CancelToken, HostThrottle, HostThrottlePolicy, HttpClient, HttpRequest, LiveHttpClient,
     MockDnsResolver, NetError, SafeHttpConfig, SystemClock, UrlPolicy,
 };
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// 读取一次 HTTP 请求头文本（直至空行），供本机测试服务器断言请求头。
+/// 读完请求体再关闭连接，避免 Windows 重置连接。
 fn read_http_head(stream: &mut TcpStream) -> String {
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
     let mut head = String::new();
@@ -22,6 +22,10 @@ fn read_http_head(stream: &mut TcpStream) -> String {
         head.push_str(&line);
         line.clear();
     }
+    let length = head.lines().filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, value)| value.trim().parse::<u64>().expect("content length"));
+    std::io::copy(&mut reader.take(length), &mut std::io::sink()).expect("read request body");
     head
 }
 

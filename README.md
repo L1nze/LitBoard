@@ -47,12 +47,12 @@ AI research data is separate from the main library; collecting papers requires c
 Download a Windows x64 installer or portable build from [GitHub Releases](https://github.com/L1nze/LitBoard/releases); see the [download guide](docs/release.md) for checksums. Packaged builds need no Node.js.
 
 1. Import PDF, BibTeX, RIS, CSL-JSON, or a document folder. For Zotero, use **Settings → Integrations → Zotero local library**.
-2. Configure the AI endpoint, model, and credentials if needed; embedding has a separate configuration.
-3. Set a snapshot location in **Data & backup**; add Nutstore WebDAV for cross-device sync.
+2. Configure the AI endpoint, model, and credentials if needed.
+3. Add Nutstore WebDAV for cross-device sync.
 
 Folder import supports PDF, EPUB, DjVu, MOBI, AZW3, DOC, DOCX, ODT, and RTF. Drop onto a collection to import there, or elsewhere to use the selected collection. See the [feature tour](docs/feature-tour.md).
 
-For Chrome / Edge capture, load the unpacked `resources/extension/` from an installation or `extension/` from source. Enable LitBoard's **Extension** receiver and copy its port and token into extension options.
+For Chrome / Edge capture, load the unpacked `extension/` directory from an installation or the source tree. Enable LitBoard's **Extension** receiver and copy its port and token into extension options.
 
 ## Data and updates
 
@@ -60,17 +60,17 @@ Data defaults to `%APPDATA%\LitBoard`; you can choose another directory. Snapsho
 
 ## Run from source
 
-Node requirements and tool versions are in [package.json](package.json). Tools install outside the repository under `%LOCALAPPDATA%\LitBoardBuildTools`; no project `node_modules`.
+Install Rust stable for Windows x64 (MSVC), Visual Studio C++ Build Tools and the Windows SDK. Packaging also requires NSIS. The demo uses synthetic data.
 
 ```powershell
-npm.cmd test
-npm.cmd run lint
-npm.cmd start
-npm.cmd run dist:nobump
+cargo run --manifest-path rust/Cargo.toml -p litboard-app -- --demo
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\rust-build-release.ps1
 ```
 
-`npm run dist` increments the patch version. See the [development guide](docs/development.md), [Windows build and release checks](.github/workflows/ci.yml), and [documentation index](docs/README.md).
+The release script reads the version from [Cargo.toml](rust/crates/litboard-app/Cargo.toml). See the [development guide](docs/development.md), [Windows build and release checks](.github/workflows/ci.yml), and [documentation index](docs/README.md).
 
 ## License and third-party components
 
-LitBoard's own code uses [MIT](LICENSE). MuPDF.js uses AGPL-3.0-or-later; bundled components retain their own terms. See the [third-party inventory](docs/THIRD-PARTY.md).
+LitBoard's own code uses [MIT](LICENSE). Bundled components retain their own terms. See the [third-party inventory](docs/THIRD-PARTY.md).

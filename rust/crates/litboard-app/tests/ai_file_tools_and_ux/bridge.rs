@@ -12,6 +12,54 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[test]
+/// 验证两组档位静默循环并同步设置。
+fn composer_modes_cycle_without_toasts() {
+    let dir = TempDir::new("modes");
+    let mut app = AppState::open_library(&dir.0.join("cfg"), &dir.0.join("lib")).unwrap();
+    for (mode, label) in [("ask", "询问确认"), ("full", "完全访问"), ("auto", "自动批准")] {
+        let fx = app.dispatch(UiAction::CycleAgentPermissionMode);
+        assert!(fx.toast.is_none());
+        assert_eq!(app.settings.permission_mode, mode);
+        assert_eq!(app.view.settings.permission_mode, mode);
+        assert_eq!(app.view.agent.permission_mode, format!("权限：{label}"));
+    }
+    for label in ["低", "中", "高", "默认"] {
+        let fx = app.dispatch(UiAction::Agent(AgentAction::CycleReasoningEffort));
+        assert!(fx.toast.is_none());
+        assert_eq!(app.view.agent.reasoning_effort.label(), label);
+    }
+}
+
+#[test]
+/// 删除保留附件，重启和重建索引都不复现。
+fn history_recycles_files_and_keeps_other_drafts() {
+    let dir = TempDir::new("delete");
+    let cfg = dir.0.join("cfg");
+    let lib = dir.0.join("lib");
+    let mut app = AppState::open_library(&cfg, &lib).unwrap();
+    let store = litboard_agent::SessionStore::at_workspace_root(&cfg);
+    let first = app.view.agent.active_session_id.clone().unwrap();
+    store.save_attachment(&first, "读我.txt", b"kept", "text/plain", "").unwrap();
+    app.dispatch(UiAction::CreateAgentSession);
+    let second = app.view.agent.active_session_id.clone().unwrap();
+    app.view.agent.draft_input = "未发送的内容".to_owned();
+    app.dispatch(UiAction::Agent(AgentAction::DeleteSessions(vec![first.clone()])));
+    assert_eq!(app.view.agent.draft_input, "未发送的内容");
+    assert_eq!(app.view.agent.active_session_id.as_ref(), Some(&second));
+    assert!(store.read(&first).is_err());
+    let trash = store.sessions_root().join("回收站");
+    let saved = std::fs::read_dir(trash).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read(saved.join("附件/读我.txt")).unwrap(), b"kept");
+    app.dispatch(UiAction::Agent(AgentAction::DeleteSessions(vec![second.clone()])));
+    assert_ne!(app.view.agent.active_session_id.as_ref(), Some(&second));
+    drop(app);
+    let reopened = AppState::open_library(&cfg, &lib).unwrap();
+    assert_eq!(reopened.view.agent.sessions.len(), 1);
+    let entries = store.rebuild_index().unwrap().sessions;
+    assert!(entries.iter().all(|e| e.id != first && e.id != second));
+}
+
+#[test]
 /// 验证回环流式调用自动创建中文文件。
 fn runtime_creates_utf8_file_with_auto_approval() { run_case(false); }
 
@@ -33,6 +81,9 @@ fn run_case(ask: bool) {
     app.configure_agent_provider(url, "test-only", "mock", Some(ApiDialect::Chat));
     app.dispatch(UiAction::SendAgentPrompt("请创建 UTF-8 文件 你好世界.txt".into()));
     assert!(app.view.agent.is_streaming);
+    let running = app.view.agent.active_session_id.clone().unwrap();
+    let fx = app.dispatch(UiAction::Agent(AgentAction::DeleteSessions(vec![running])));
+    assert!(fx.toast.unwrap().contains("停止生成"));
     assert_eq!(complete_turn(&mut app, &path, ask), ask);
     assert_eq!(std::fs::read(&path).unwrap(), "你好世界".as_bytes());
     assert_eq!(app.view.agent.messages.last().unwrap().content, "文件已保存。");
@@ -93,6 +144,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
                 return stream;
             }
@@ -125,4 +177,21 @@ fn request(stream: &mut TcpStream) -> Value {
 fn reply(mut stream: TcpStream, delta: Value) {
     let event = json!({"choices":[{"delta":delta}]});
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\ndata: [DONE]\n\n").unwrap();
+}
+
+#[test]
+/// 索引提交失败时把已移动的会话放回原处。
+fn history_recycle_rolls_back_on_index_failure() {
+    let dir = TempDir::new("rollback");
+    let store = litboard_agent::SessionStore::at_workspace_root(&dir.0);
+    let (first, _) = store.create("first", "mock").unwrap();
+    let (second, _) = store.create("second", "mock").unwrap();
+    let index = store.index_path();
+    std::fs::rename(&index, index.with_extension("json.bak")).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    let result = store.delete_many(&[first.id.clone(), second.id.clone()]);
+    assert!(result.is_err());
+    assert_eq!(store.read(&first.id).unwrap().title, "first");
+    assert_eq!(store.read(&second.id).unwrap().title, "second");
+    assert_eq!(std::fs::read_dir(store.sessions_root().join("回收站")).unwrap().count(), 0);
 }

@@ -18,7 +18,7 @@ fn migrates_legacy_v1_fixture_to_v8_with_pre_migration_backup() {
     fs::create_dir_all(&dir).expect("mkdir");
     let db_file = dir.join("litboard.sqlite");
     let sql = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/rust-migration/fixtures/sqlite-v1-seed.sql"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sqlite-v1-seed.sql"),
     ).expect("read v1 sql");
     let seed = Connection::open(&db_file).expect("open seed");
     seed.execute_batch(&sql).expect("seed v1");
@@ -50,7 +50,7 @@ fn incremental_save_detects_concurrent_conflict_and_delete_cascades() {
     let mut db = LibraryDb::open(&dir).expect("open");
     let ws0: litboard_model::WorkspaceSnapshot = serde_json::from_str(
         &fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/rust-migration/fixtures/workspace-snapshot-v8.json"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/workspace-snapshot-v8.json"),
         ).expect("v8 json"),
     ).expect("parse v8");
     let base = db.replace_state(ws0.clone()).expect("seed");
@@ -84,7 +84,7 @@ fn detects_conflict_across_separate_db_connections_via_data_version() {
     let mut db_b = LibraryDb::open(&dir).expect("open b");
     let ws0: litboard_model::WorkspaceSnapshot = serde_json::from_str(
         &fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/rust-migration/fixtures/workspace-snapshot-v8.json"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/workspace-snapshot-v8.json"),
         ).expect("v8 json"),
     ).expect("parse v8");
     let base = db_a.replace_state(ws0.clone()).expect("seed on a");

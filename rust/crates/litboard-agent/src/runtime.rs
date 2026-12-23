@@ -243,11 +243,12 @@ impl<C: HttpClient> AgentRuntime<C> {
         Ok(project_tool_outcome(call, outcome, on_event))
     }
 
-    /// 触发审批事件并等待宿主批准；批准后签发一次性授权并重新执行工具。
+    /// 审批后重试工具调用。
     #[allow(clippy::too_many_arguments)]
     fn resolve_approval_and_retry(&mut self, cfg: &AgentRuntimeConfig, call: &ToolCall, tool: &str, reason: &str, raw_args: &Value, registry: &ToolRegistry, cancel: &CancelToken, on_event: &mut dyn FnMut(AgentRunEvent), wait_approval: ApprovalWaiter<'_>) -> Result<Option<ToolOutcome>, AgentError> {
         let summary = format!("{tool}（{reason}）：{}", short_args(&call.function.arguments));
-        on_event(AgentRunEvent::ApprovalRequired { id: call.id.clone(), tool: tool.to_string(), summary: summary.clone() });
+        let diff = if tool == "edit_file" { crate::file_tools::preview(raw_args) } else { Vec::new() };
+        on_event(AgentRunEvent::ApprovalRequired { diff, id: call.id.clone(), tool: tool.to_string(), summary: summary.clone() });
         if !wait_approval(&call.id, tool, &summary, cancel)? {
             return Ok(None);
         }

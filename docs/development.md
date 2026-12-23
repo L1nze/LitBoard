@@ -1,52 +1,38 @@
 # 开发约定
 
-LitBoard 是 Windows 优先、本地优先的 Electron 文献管理应用。主界面采用原生 JavaScript；AI 对话组件独立构建为 vendor bundle。
+桌面端为纯 Rust + CPUI（Windows x64），需 Rust stable MSVC、Visual Studio C++ 构建工具与 Windows SDK；打安装包另需 NSIS。
 
-## 环境与命令
-
-Node 下限、应用与工具版本以 [package.json](../package.json) 为准。仓库保持零 `node_modules`；构建工具由 `scripts/ensure-tools.ps1` 安装到 `%LOCALAPPDATA%\LitBoardBuildTools`。
+## 常用命令（仓库根目录执行）
 
 | 命令 | 用途 |
 |---|---|
-| `npm start` | 开发启动 |
-| `npm test` / `npm run lint` | Node 测试 / 静态检查 |
-| `npm run smoke` | 自动创建隔离目录的功能冒烟 |
-| `npm run smoke:lifecycle` | 写入、真实关闭、重启校验 |
-| `npm run perf -- --rounds 5 --size 10000` | 每轮在新建隔离库测启动、读取和保存 |
-| `npm run diag:word` | Word 桥诊断 |
-| `npm run dist:nobump` | 按当前版本打包，安装与升级验收见[发布工作流](../.github/workflows/ci.yml) |
-| `npm run pack-extension` | 打包浏览器扩展 |
-| `npm run check-translators` | 手动检查 translator 漂移 |
+| `cargo run --manifest-path rust/Cargo.toml -p litboard-app -- --demo` | 启动合成示例库 |
+| `cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings` | 全目标静态检查 |
+| `cargo test --manifest-path rust/Cargo.toml --workspace` | 全工作区测试 |
+| `cargo build --release --manifest-path rust/Cargo.toml -p litboard-app` | 构建内嵌 PDFium 与 MCP 的 Release 主程序 |
+| `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-nsis-upgrade.ps1` | 隔离验证 NSIS 升级、残留清理与数据保护 |
+| `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\rust-build-release.ps1` | 生成安装包与 `SHA256SUMS.txt`，自动执行 `--smoke` 与 target 清理 |
+| `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\pack-extension.ps1` | 按当前版本号打包 `extension/` |
+
+## 扩展桥接协议
+
+- `POST /save` 仅监听本机回环并校验令牌；`year` 兼容 `1000..=2999` 整数、四位年份字符串与含四位年份的日期（缺省/无效视为未知）。
+- 重复收藏仅追加未归属的目标文件夹，保留已有年份和其他归类；回归见 [extension_save.rs](../rust/crates/litboard-app/tests/extension_save.rs)。
 
 ## 本地只读 MCP
 
-ZCode 等客户端通过 `node scripts/mcp-server.js` 连接 stdio，CLI 示例为 `node scripts/mcp-server.js --cli search_papers`。开发验证用 `--data-dir` 指向已建好的隔离库。SQLite 在 WAL 模式下可能产生 `-wal`、`-shm` 协调文件。
+通过 `LitBoard.exe --mcp --db <litboard.sqlite 完整路径>` 以 stdio 模式运行（独立进程，无需启动桌面窗口；WAL 模式可能产生 `-wal`/`-shm` 协调文件）。
 
-| 工具 | 使用约定 |
+| 工具 | 关键约定 |
 |---|---|
-| `search_papers` | 保留筛选条件，按 `nextOffset` 翻至 `null`。`summaryTruncated` 表示可按 ID 取完整详情。 |
-| `get_paper` | 支持 ID 和 citekey。`metadataIssues` 标明缺作者、缺摘要或预览。超长字段列在 `deferredFields` 中，传 `field` 并按 `nextFromChar` 续读。`encoding=json` 的字段须拼完再解析。 |
-| `search_fulltext` | `AI` 等一至两个英文字母默认按整词查，可选 `matchMode=word` 或 `substring`。`total` 按附件自身的 SHA-256 合并计数，缺哈希的挂载分别计数。`matchedAttachments` 统计全部命中挂载。按 `nextOffset` 翻页，有 `nextPositionOffset` 时同时传入 `positionOffset`。`locations` 给出各挂载可回读的页码。 |
-| `read_paper_pages` | PDF 页和 EPUB spine 章节均从 1 起。传回 `next` 可连续阅读。`nextFromChar` 非空时，拼接原文须去掉该段末尾的 `…[截断]`。正数 `fromChar` 默认仅读当前页，显式 `toPage` 可接读后页。 |
-| `export_bibtex` | `ids` 可混用 ID 与 citekey，省略时遍历可见文献，空数组导出零条。保持原选择，回传 `nextOffset` 与 `nextFromChar` 至 `complete=true`，顺序拼接 `bibtex`。未找到的标识见 `missing`，超长标识按原输入下标列入 `missingIndices`。 |
+| `search_papers` | 按 `nextOffset` 翻至 `null`；`summaryTruncated` 表示需按 ID 读完整详情 |
+| `get_paper` | 支持 ID 与 citekey；超长字段列于 `deferredFields`，传 `field` 与 `nextFromChar` 续读 |
+| `search_fulltext` | 1–2 字母英文默认整词查；`total` 按附件 SHA-256 合并计数；`truncated=true` 时表示候选页超限 |
+| `read_paper_pages` | PDF 页与 EPUB 章节均为 1 基；`nextFromChar` 非空续拼时去掉段尾 `…[截断]` |
+| `export_bibtex` | `ids` 可混用 ID/citekey；按 `nextOffset` 与 `nextFromChar` 续读至 `complete=true` |
 
-全文结果中的 `coverage` 给出索引行数和可索引附件数。顶层 `truncated=true` 表示仍有候选页未经核验，此时 `totalIsExact=false`，零命中也可能漏检。每次对前 24 个命中各取最多 3 个片段，`snippetStatus` 说明片段是否完整。遇到 `group_limit` 可传该命中的 `offset` 重查，其余命中页可按 `locations` 回读。
+## 开发与验证规则
 
-单篇详情按 ID 或引文键读取关联笔记，旧数据缺键时回退到完整目录。列表和导出按 SQLite `data_version` 更新只读缓存。响应按序列化后的 UTF-8 字节数分段。按同一库状态续取，字符游标使用服务端返回的 UTF-16 偏移。
-
-## 实现边界
-
-- 共享可测逻辑采用 UMD 双出口，放 `js/`，配 `test/*.test.js`；前端域模块放 `js/app/`，依赖通过 `create(options)` 注入。
-- 第三方库放 `vendor/`；需要打包时依赖装到仓库外，产物回存 vendor。更新[第三方清单](THIRD-PARTY.md)与 `vendor/SHA256SUMS`。
-- 固定网络服务走 `electron/ipc/api.js` 主机白名单或 integrations 固定 URL；新增主机同步核对 CSP `connect-src`。不可信 OA 直链走 `electron/safe-fetch.js`。
-- 主进程长任务分批让出或交给 Worker，避免阻塞窗口消息泵；性能契约见[架构](architecture.md)。
-- 新界面文案用中文键经 `T()` 包裹并补词典；存库与导出数据不翻译。新增前端模块登记 i18n 扫描清单。
-- 文件使用 LF；PowerShell 脚本使用 UTF-8 BOM。代码规模、命名和说明遵循全局约束。
-
-## 验证
-
-- 开发和测试使用隔离目录，真实数据目录 `%APPDATA%\LitBoard` 不用于验证。
-- UI 结构改动同步更新 `electron/smoke/` 中的冒烟断言；生命周期改动运行关闭、重启冒烟。
-- 标准冒烟可用 `LITBOARD_SMOKE_PDF` / `LITBOARD_SMOKE_EPUB` 指定样本，`LITBOARD_SMOKE_SHOT` 指定截图，`LITBOARD_SMOKE_SCALE` 指定缩放。
-- 手动启动冒烟时同时设置 `LITBOARD_SMOKE_TEST=1`、`LITBOARD_SMOKE_RESULT`，并传 `--user-data-dir=<隔离目录>`。
-- 文档修改检查链接、路径、命令与事实来源；产品代码提交前运行全量测试和 lint。
+- 业务实现与单测放对应 `rust/crates/*`，跨模块回归放 `litboard-app/tests/`；严禁读写真实用户库。
+- 界面改动须补充隔离 `--smoke`；长任务放后台线程，出网统一经 `litboard-net` 安全校验。
+- 源码用 LF，含中文的 PowerShell 5.1 脚本用 UTF-8 BOM；`rust/target` 通过 `scripts/rust-prune-target.ps1` 控制在 8 GB 内。

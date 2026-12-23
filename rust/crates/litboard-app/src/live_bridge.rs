@@ -21,6 +21,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub enum BridgeEvent {
     /// 扩展一键入库的新文献快照。
     SavePaper(Box<PaperSnapshot>),
+    /// 重复收藏时为已有文献追加文件夹。
+    AssignFolder(litboard_types::PaperId, String),
     /// 扩展上传并落盘的 PDF 附件挂接通知。
     AttachPdf {
         #[doc = "目标文献 ID。"] paper_id: String,

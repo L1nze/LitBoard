@@ -47,19 +47,19 @@ pub fn pdfium_status() -> Result<PathBuf, String> {
     init_pdfium().map(|(_, p)| p.to_path_buf())
 }
 
-/// 按多级优先级候选路径依次尝试动态绑定 PDFium（显式路径 → 同目录 → Release 内嵌释放 → 开发目录 → 系统库）。
+/// 优先绑定已校验的发布资源，开发版查找外部库。
 fn load_pdfium_once() -> Result<(Pdfium, PathBuf), String> {
+    if let Some(result) = pdfium_embed::embedded() {
+        let (path, _guard) = result.map_err(|e| format!("PDFium 校验失败：{e}"))?;
+        let bindings = Pdfium::bind_to_library(&path).map_err(|e| e.to_string())?;
+        return Ok((Pdfium::new(bindings), path));
+    }
     for path in collect_primary_pdfium_candidates() {
         if path.is_file()
             && let Ok(bindings) = Pdfium::bind_to_library(&path)
         {
             return Ok((Pdfium::new(bindings), path));
         }
-    }
-    if let Some(path) = pdfium_embed::extract_embedded_pdfium()
-        && let Ok(bindings) = Pdfium::bind_to_library(&path)
-    {
-        return Ok((Pdfium::new(bindings), path));
     }
     for path in collect_dev_pdfium_candidates() {
         if path.is_file()
@@ -153,6 +153,17 @@ impl PdfiumBackend {
             .get(&doc_id)
             .cloned()
             .ok_or(PdfSysError::ClosedDocument(doc_id))
+    }
+
+    /// 一次打开文档批量获取页面显示尺寸。
+    pub(crate) fn page_sizes(&self, doc_id: u64) -> Result<Vec<[f64; 4]>, PdfSysError> {
+        let entry = self.entry(doc_id)?;
+        self.with_doc(&entry.bytes, |doc| {
+            let sizes = doc.pages().page_sizes().map_err(map_pdfium_err)?;
+            Ok(sizes.into_iter().map(|r| [
+                0.0, 0.0, f64::from(r.width().value).max(1.0), f64::from(r.height().value).max(1.0),
+            ]).collect())
+        })
     }
 
     /// 用 PDFium 打开内存文档执行只读回调。

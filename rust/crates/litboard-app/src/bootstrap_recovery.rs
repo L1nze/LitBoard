@@ -10,9 +10,9 @@ const IMPORTED: &str = "migration:library.v1.json";
 
 /// 先恢复损坏库，再备份并导入旧数据。
 pub fn open_bootstrapped_library(cfg: &Path, lib: &Path, bootstrap: Option<&Path>) -> Result<WorkspaceService, String> {
-    let backup = bootstrap.and_then(|dir| resolve_startup_data_paths(dir).backup_dir).or_else(|| {
+    let backup = bootstrap.and_then(|dir| resolve_startup_data_paths(dir).legacy_backup_dir).or_else(|| {
         let settings = crate::app_settings::load_settings(cfg, lib);
-        valid_abs_dir(Some(&settings.backup_dir))
+        valid_abs_dir(Some(&settings.legacy_backup_dir))
     });
     recover_corrupt_library(cfg, lib, backup.as_deref())?;
     ensure_pre_rust_backup(lib)?;

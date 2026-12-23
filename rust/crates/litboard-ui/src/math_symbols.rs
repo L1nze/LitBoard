@@ -53,9 +53,10 @@ pub(crate) enum InlineSeg<'a> {
     DisplayMath(&'a str),
 }
 
-/// 纯函数提取块级数学公式内容与结束行号（对照 `js/markdown.js` `mathBlock`，未闭合不消费）。
+/// 提取完整块级数学环境。
 pub(crate) fn extract_math_block(lines: &[&str], start: usize) -> Option<(String, usize)> {
     let first = lines[start].trim();
+    if let Some(block) = environment(lines, start) { return Some(block); }
     if let Some(inner) = first.strip_prefix("$$").and_then(|s| s.strip_suffix("$$"))
         && first.len() >= 4
     {
@@ -76,9 +77,7 @@ pub(crate) fn extract_math_block(lines: &[&str], start: usize) -> Option<(String
     for (scan, line) in lines.iter().enumerate().skip(start + 1) {
         let trimmed = line.trim();
         if let Some(before) = trimmed.strip_suffix(end_marker) {
-            if !before.trim().is_empty() {
-                body.push(before.trim().to_owned());
-            }
+            if !before.trim().is_empty() { body.push(before.trim().to_owned()); }
             return Some((body.join("\n"), scan + 1));
         }
         body.push(trimmed.to_owned());
@@ -269,4 +268,30 @@ pub(crate) fn is_table_sep(trimmed: &str) -> bool {
 /// 拆分单行 Markdown 表格单元格文本（清理简单包裹反引号与粗体星号）。
 pub(crate) fn split_table_cells(trimmed: &str) -> Vec<String> {
     trimmed.trim_matches('|').split('|').map(|s| s.trim().trim_matches('`').trim_matches('*').to_owned()).collect()
+}
+
+/// 截取完整的多行数学环境。
+fn environment(lines: &[&str], start: usize) -> Option<(String, usize)> {
+    let first = lines[start].trim();
+    if let Some((env, _)) = first.strip_prefix(r"\begin{").and_then(|s| s.split_once('}'))
+        && matches!(env, "align" | "aligned" | "cases" | "matrix" | "pmatrix" | "bmatrix" | "vmatrix")
+    {
+        let end = format!(r"\end{{{env}}}");
+        let last = start + lines[start..].iter().position(|s| s.trim().ends_with(&end))?;
+        return Some((lines[start..=last].join(" "), last + 1));
+    }
+    None
+}
+
+/// 多行环境应构造两行二维数学节点。
+#[test]
+fn display_environments() {
+    for env in ["align","aligned","cases","matrix","pmatrix","bmatrix","vmatrix"] {
+        let source = format!("\\begin{{{env}}}\na&b\\\\\nc&d\n\\end{{{env}}}");
+        let (body,n) = extract_math_block(&source.lines().collect::<Vec<_>>(),0).unwrap();
+        assert_eq!(n,4);
+        let MathNode::Matrix { rows, .. } = crate::math_parser::parse_latex(&body) else { panic!("matrix") };
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|row| row.len() == 2));
+    }
 }

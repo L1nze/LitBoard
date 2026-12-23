@@ -1,5 +1,7 @@
 //! 中间主工作区辅助视图：批注/笔记/附件命中列表、空状态新手引导卡、底栏与键盘导航。
 
+use crate::research_view::t;
+use crate::settings_actions::SettingsAction;
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::{CitationStyle, FolderItemView, ResultViewMode};
 use crate::theme::UiPalette;
@@ -72,29 +74,18 @@ pub(crate) fn render_empty_state(
     ui.column().fill().center().p(24).gap(12).children(|ui| {
         ui.icon(IconName::Files).size(28).text_color(palette.accent_text);
         if state.has_active_filters() {
-            ui.heading("未找到匹配的文献");
+            ui.heading(t(state.language, "未找到匹配的文献", "No matching papers"));
             ui.text("可调整关键词、取消年份/标签筛选或切换检索范围。").muted();
-            if ui.button("清除全部筛选").primary().small().clicked() {
+            if ui.button(t(state.language, "清除全部筛选", "Clear filters")).primary().small().clicked() {
                 actions.push(UiAction::ClearAllFilters);
             }
             return;
         }
         ui.heading("开始使用 LitBoard 学术工作台");
         ui.text("本地优先文献看板：支持 BibTeX / RIS / CSL-JSON / PDF / EPUB 全离线管理。").muted();
-        ui.row().gap(10).children(|ui| {
-            for (num, title, desc) in [
-                ("1", "导入文献", "支持 BibTeX / RIS / PDF"),
-                ("2", "阅读批注", "双击打开内置阅读标签"),
-                ("3", "引用写作", "一键生成国标 / APA 引文"),
-            ] {
-                ui.column().w(165).p(10).gap(4).rounded(9).bg(palette.page_bg).border(1, border).children(|ui| {
-                    ui.text(format_args!("{num}. {title}")).font_semibold();
-                    ui.text(desc).text_sm().muted();
-                });
-            }
-        });
+        onboarding(ui, palette, border);
         ui.row().gap(8).children(|ui| {
-            if ui.button("载入示例数据").icon(IconName::Sparkle).primary().small().clicked() {
+            if ui.button(t(state.language, "载入示例数据", "Load sample library")).icon(IconName::Sparkle).primary().small().clicked() {
                 actions.push(UiAction::LoadDemoData);
             }
             if ui.button("导入文献文件").icon(IconName::FolderOpen).outline().small().clicked() {
@@ -104,36 +95,44 @@ pub(crate) fn render_empty_state(
     });
 }
 
-/// 渲染文献矩阵底部状态栏（含右侧「列设置」按钮）。
-pub(crate) fn render_table_footer(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
+/// 渲染文献矩阵底部状态栏（含后台索引进度与右侧「列设置」按钮）。
+pub(crate) fn render_table_footer(
+    ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>,
+) {
     let border = ui.theme().border;
     let active_year = state.selected_year.map(|y| format!(" · 年份 {y}")).unwrap_or_default();
     let active_tag = state.selected_tag.as_ref().map(|t| format!(" · 标签 #{t}")).unwrap_or_default();
-    ui.row()
-        .w_fill()
-        .px(12)
-        .py(5)
-        .gap(8)
-        .items_center()
-        .bg(palette.surface_2)
-        .border(1, border)
-        .children(|ui| {
-            ui.text(format_args!(
-                "显示 {} / {} 篇{}{}",
-                state.visible_papers.len(),
-                state.stats.total_active,
-                active_year,
-                active_tag
-            ))
-            .text_sm()
-            .muted()
-            .tabular_nums(true);
-            ui.spacer();
-            ui.text("↑↓ 切换 · Enter 抽屉 · 双击阅读").text_sm().muted();
-            if ui.button("列设置").icon(IconName::Table).ghost().small().tooltip("勾选显示扩展列（标签 / 添加时间 / 修改时间 / DOI）").clicked() {
-                state.gov.columns_open = true;
-            }
-        });
+    ui.row().w_fill().px(12).py(5).gap(8).items_center().bg(palette.surface_2).border(1, border).children(|ui| {
+        ui.text(format_args!(
+            "{} {} / {}{}{}", t(state.language, "显示", "Showing"),
+            state.visible_papers.len(), state.stats.total_active, active_year, active_tag
+        )).text_sm().muted().tabular_nums(true);
+        render_footer_index_pill(ui, state, palette, actions);
+        ui.spacer();
+        ui.text(t(state.language, "↑↓ 切换 · Enter 抽屉 · 双击阅读", "↑↓ Move · Enter Details · Double-click Read")).text_sm().muted();
+        if ui.button(t(state.language, "列设置", "Columns")).icon(IconName::Table).ghost().small().tooltip("勾选显示扩展列（标签 / 添加时间 / 修改时间 / DOI）").clicked() {
+            state.gov.columns_open = true;
+        }
+    });
+}
+
+/// 在主底栏展示后台全文索引实时进度与取消按钮。
+fn render_footer_index_pill(
+    ui: &mut Ui<'_>,
+    state: &UiViewState,
+    palette: &UiPalette,
+    actions: &mut Vec<UiAction>,
+) {
+    if !state.settings.pdf_index_running { return; }
+    let (done, total) = (state.settings.pdf_index_done, state.settings.pdf_index_total);
+    ui.row().px(8).py(2).gap(6).rounded(999).items_center().bg(palette.accent_soft).children(|ui| {
+        ui.icon(IconName::FileSearch).size(12).text_color(palette.accent_text);
+        ui.text(format_args!("{} {done}/{total}", t(state.language, "索引中", "Indexing")))
+            .text_sm().font_semibold().text_color(palette.accent_text).tabular_nums(true);
+        if ui.button(t(state.language, "取消", "Cancel")).ghost().small().clicked() {
+            actions.push(UiAction::Settings(SettingsAction::CancelFulltextIndex));
+        }
+    });
 }
 
 /// 处理文献表上下键导航与回车打开快速详情抽屉（弹窗/抽屉或输入框聚焦时自动屏蔽）。
@@ -266,4 +265,20 @@ fn render_row_trash_items(
     } else if ui.menu_item("移入回收站").icon(IconName::Trash).danger().clicked() {
         actions.push(UiAction::ConfirmDeletePaper(paper.id.clone()));
     }
+}
+
+/// 显示入门操作。
+fn onboarding(ui: &mut Ui<'_>, palette: &UiPalette, border: cpui::Color) {
+    ui.row().gap(10).children(|ui| {
+        for (num, title, desc) in [
+            ("1", "导入文献", "支持 BibTeX / RIS / PDF"),
+            ("2", "阅读批注", "双击打开内置阅读标签"),
+            ("3", "引用写作", "一键生成国标 / APA 引文"),
+        ] {
+            ui.column().w(165).p(10).gap(4).rounded(9).bg(palette.page_bg).border(1, border).children(|ui| {
+                ui.text(format_args!("{num}. {title}")).font_semibold();
+                ui.text(desc).text_sm().muted();
+            });
+        }
+    });
 }

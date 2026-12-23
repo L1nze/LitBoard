@@ -6,7 +6,7 @@ use crate::runner::SharedWaker;
 use litboard_bridge::{
     BridgeAttachResponse, BridgeBackend, BridgeCheckRequest, BridgeCheckResponse,
     BridgeFolderItem, BridgeSaveRequest, BridgeSaveResponse, clean_doi, is_valid_pdf_bytes,
-    normalize_title,
+    backend::find_duplicate,
 };
 use litboard_model::{AttachmentSnapshot, FolderSnapshot, PaperSnapshot, normalize_paper};
 use litboard_types::{AttachmentId, PaperId};
@@ -60,7 +60,8 @@ impl BridgeBackend for ChannelBridgeBackend {
 
     fn check_duplicate(&self, req: &BridgeCheckRequest) -> BridgeCheckResponse {
         let Ok(guard) = self.cache.read() else { return empty_check_resp() };
-        if let Some((paper, by)) = find_duplicate(&guard.papers, &clean_doi(&req.doi), &req.title) {
+        if let Some((i, by)) = find_duplicate(&guard.papers, &clean_doi(&req.doi), &req.title) {
+            let paper = &guard.papers[i];
             return BridgeCheckResponse {
                 ok: true, exists: true, paper_id: Some(paper.id.as_str().to_owned()),
                 matched_by: Some(by.to_owned()), pdf_attached: has_pdf(paper),
@@ -72,15 +73,18 @@ impl BridgeBackend for ChannelBridgeBackend {
     fn save_paper(&self, req: &BridgeSaveRequest) -> Result<BridgeSaveResponse, String> {
         let doi = clean_doi(&req.doi);
         let title = req.title.trim();
-        if doi.is_empty() && title.is_empty() {
-            return Err("缺少标题或 DOI".into());
-        }
+        if doi.is_empty() && title.is_empty() { return Err("缺少标题或 DOI".into()); }
         let mut guard = self.cache.write().map_err(|_| "桥接缓存锁异常".to_owned())?;
-        if let Some((existing, _)) = find_duplicate(&guard.papers, &doi, title) {
-            return Ok(BridgeSaveResponse {
-                ok: true, id: existing.id.as_str().to_owned(), title: existing.title.clone(),
-                duplicated: true, pdf_attached: has_pdf(existing), enrich_pending: false,
-            });
+        if let Some((i, _)) = find_duplicate(&guard.papers, &doi, title) {
+            let existing = &mut guard.papers[i];
+            let response = BridgeSaveResponse::duplicate(existing);
+            if req.merge_folder(existing) {
+                self.tx.send(BridgeEvent::AssignFolder(existing.id.clone(), req.folder_id.clone()))
+                    .map_err(|_| "无法提交文件夹归属".to_owned())?;
+                drop(guard);
+                self.wake_ui();
+            }
+            return Ok(response);
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let id_str = format!("p_bridge_{}_{}", now_millis(), seq);
@@ -147,24 +151,6 @@ fn empty_check_resp() -> BridgeCheckResponse {
 /// 判断文献是否已挂接 PDF 附件。
 fn has_pdf(p: &PaperSnapshot) -> bool {
     !p.pdf_path.is_empty() || p.attachments.iter().any(|a| a.kind == "pdf" && !a.path.is_empty())
-}
-
-/// 按 DOI 或规范化标题在缓存中查重。
-fn find_duplicate<'a>(
-    papers: &'a [PaperSnapshot], doi: &str, title: &str,
-) -> Option<(&'a PaperSnapshot, &'static str)> {
-    if !doi.is_empty()
-        && let Some(p) = papers.iter().find(|p| p.deleted_at.is_none() && clean_doi(&p.doi).eq_ignore_ascii_case(doi))
-    {
-        return Some((p, "doi"));
-    }
-    let norm = normalize_title(title);
-    if !norm.is_empty()
-        && let Some(p) = papers.iter().find(|p| p.deleted_at.is_none() && normalize_title(&p.title) == norm)
-    {
-        return Some((p, "title"));
-    }
-    None
 }
 
 /// 深度优先遍历活跃文件夹树并扁平化输出。

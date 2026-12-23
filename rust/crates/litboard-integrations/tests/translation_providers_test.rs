@@ -223,3 +223,39 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8(out).expect("utf8")
 }
+
+/// 更换兼容端点或模型后不能复用旧译文。
+#[test]
+fn cache_separates_model_and_endpoint() {
+    let mut http = RecordingHttp::with_responses(vec![
+        (200, r#"{"choices":[{"message":{"content":"甲"}}]}"#),
+        (200, r#"{"choices":[{"message":{"content":"乙"}}]}"#),
+        (200, r#"{"choices":[{"message":{"content":"丙"}}]}"#),
+    ]);
+    let mut req = mk_req(TranslationProvider::OpenAiCompatible, "Paper", "mock");
+    let mut svc = TranslationService::new();
+    for (host, model, expected) in [("a","x","甲"), ("b","x","乙"), ("b","y","丙")] {
+        req.endpoint = format!("https://{host}.example.com/chat/completions");
+        req.model = model.into();
+        assert_eq!(svc.translate(&mut http, &req).unwrap().translation, expected);
+        assert!(svc.translate(&mut http, &req).unwrap().from_cache);
+    }
+    assert_eq!(http.requests.len(), 3);
+}
+
+/// 验证所有免费接口使用浏览器兼容请求头。
+#[test]
+fn browser_headers_for_free_providers() {
+    use TranslationProvider::*;
+    for provider in [Volc, Google, MyMemory, Tencent, Cnki] {
+        let mut req = mk_req(provider, "Selected text", "");
+        req.endpoint = "https://mock.example.org".into();
+        let mut http = RecordingHttp::with_responses(vec![(200, r#"{"code":200,"data":"token"}"#), (403, "{}")]);
+        let _ = TranslationService::new().translate(&mut http, &req);
+        assert_eq!(http.requests.len(), if provider == Cnki { 2 } else { 1 });
+        for req in http.requests {
+            assert!(req.headers["User-Agent"].starts_with("Mozilla/"));
+            assert!(req.headers["Accept"].contains("application/json"));
+        }
+    }
+}

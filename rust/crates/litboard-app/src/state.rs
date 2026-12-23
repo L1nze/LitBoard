@@ -1,8 +1,6 @@
 //! `litboard-app` 应用组合根状态、后端服务编排与动作分发总线。
-
 #[path = "state_demo.rs"]
 mod state_demo;
-
 use crate::agent_runtime::AgentBridge;
 use crate::app_settings::AppSettings;
 use crate::attachment_ops::{NativeOsLauncher, OsAttachmentLauncher};
@@ -32,7 +30,6 @@ use litboard_ui::{ThemePreset, UiAction, UiAppearance, UiLanguage, UiViewState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
 /// 单次分发产生的平台与界面副作用。
 #[derive(Debug, Default)]
 pub struct DispatchEffects {
@@ -42,7 +39,7 @@ pub struct DispatchEffects {
     #[doc = "需要写入系统剪贴板的文本。"] pub clipboard: Option<ClipboardAction>,
     #[doc = "需要弹出的原生文件对话框。"] pub file_dialog: Option<DialogRequest>,
     #[doc = "需要打开 AI 多模态附件选择框（图片/txt/md/pdf）。"] pub open_agent_attach_dialog: bool,
-    #[doc = "需要调整界面字体缩放百分比（85–130）。"] pub font_scale_pct: Option<u16>,
+    #[doc = "需要调整界面字体缩放百分比（85–150）。"] pub font_scale_pct: Option<u16>,
     #[doc = "需要打开设置中心目录/文件选择对话框（键名）。"] pub settings_file_dialog: Option<String>,
     #[doc = "需要打开自定义 CSL 样式文件选择框。"] pub open_csl_dialog: bool,
     #[doc = "需要打开离线引文网络 HTML 快照保存框。"] pub open_graph_export_dialog: bool,
@@ -69,6 +66,7 @@ pub struct AppState {
     #[doc = "当前 AI 权限模式。"] pub(crate) permission_mode: PermissionMode,
     #[doc = "待随下一条 AI 消息发送的多模态本地附件路径。"] pub(crate) pending_agent_files: Vec<std::path::PathBuf>,
     #[doc = "已打开的 PDF/EPUB 阅读器句柄表。"] pub(crate) open_docs: HashMap<String, LoadedReaderDoc>,
+    #[doc = "按标签隔离的后台渲染任务。"] pub(crate) pdf_jobs: HashMap<String, crate::tools_bridge::reader_render::PdfJob>,
     #[doc = "EPUB 独立朗读控制器（Windows SAPI）。"] pub(crate) epub_tts: crate::epub_ops::EpubTtsController,
     #[doc = "内存模式阅读进度回退表（`readpos:<paper_id>`）。"] pub(crate) memory_readpos: HashMap<String, SavedReadPos>,
     #[doc = "可注入的外部打开文件钩子（无头测试替身）。"] pub(crate) external_open_hook: Option<ExternalOpenHook>,
@@ -120,7 +118,7 @@ impl AppState {
         Ok(state)
     }
 
-    /// 组装内部字段的统一构造器。
+    /// 组装应用初始状态。
     #[allow(clippy::too_many_arguments)]
     fn new_inner(
         library: Option<WorkspaceService>, memory_ws: WorkspaceSnapshot, fulltext: Option<Arc<SharedFulltextStore>>,
@@ -132,7 +130,7 @@ impl AppState {
             library, memory_ws, memory_undo: Vec::new(), memory_redo: Vec::new(),
             fulltext, research_db, config_dir, library_dir, housekeeping: HousekeepingState::default(),
             agent_store, agent_bridge: AgentBridge::default(), permission_mode: PermissionMode::Auto,
-            pending_agent_files: Vec::new(), open_docs: HashMap::new(),
+            pending_agent_files: Vec::new(), open_docs: HashMap::new(), pdf_jobs: HashMap::new(),
             epub_tts: crate::epub_ops::EpubTtsController::new(Arc::new(crate::epub_ops::WindowsSapiTtsBackend::new())),
             memory_readpos: HashMap::new(), external_open_hook: None,
             translate_client: Arc::new(UreqTranslateClient::default()), ocr_engine: Arc::new(FallbackOcrEngine),
@@ -173,14 +171,43 @@ impl AppState {
     pub fn dispatch(&mut self, action: UiAction) -> DispatchEffects {
         let mut fx = DispatchEffects::default();
         match action {
-            UiAction::SelectScope(s) => {
-                self.view.scope = s;
-                self.view.selected_folder = None;
-                self.view.gov.checked_ids.clear();
-                self.rebuild_projection();
-            }
+            UiAction::SelectScope(s) => self.select_scope(s),
             UiAction::SetStatusFilter(s) => { self.view.status_filter = s; self.rebuild_projection(); }
             UiAction::SetResultView(v) => { self.view.result_view = v; self.rebuild_projection(); }
+            UiAction::ClearAllFilters => self.clear_filters(),
+            UiAction::ToggleFulltextSearch => { self.view.fulltext_enabled = !self.view.fulltext_enabled; self.rebuild_projection(); }
+            UiAction::SelectPaper(id) => self.handle_select_paper(id),
+            UiAction::ToggleDetailDrawer(open) => self.view.detail_drawer_open = open,
+            UiAction::SearchChanged(q) => { self.view.search_query = q; self.rebuild_projection(); }
+            UiAction::SetThemePreset(p) => self.apply_theme_preset(p, &mut fx),
+            UiAction::CycleThemePreset => self.apply_theme_preset(self.view.theme_preset.next(), &mut fx),
+            UiAction::SetAppearance(app) => self.apply_appearance(app, &mut fx),
+            UiAction::SetLanguage(lang) => self.dispatch_integ_prefs_action(litboard_ui::SettingsAction::SelectLanguageId(lang.tag().into()), &mut fx),
+            UiAction::OpenSettings => { self.view.settings_open = true; }
+            UiAction::CloseSettings => self.view.settings_open = false,
+            UiAction::Settings(act) => self.dispatch_settings_with_hooks(act, &mut fx),
+            UiAction::ToggleLeftSidebar => self.view.left_sidebar_collapsed = !self.view.left_sidebar_collapsed,
+            UiAction::ToggleRightSidebar => self.view.right_sidebar_collapsed = !self.view.right_sidebar_collapsed,
+            UiAction::SetRightPanel(tab) => { self.view.right_panel = tab; self.view.right_sidebar_collapsed = false; }
+            UiAction::Discovery(act) => self.discovery(act, &mut fx),
+            UiAction::Integration(act) => self.dispatch_integration(act, &mut fx),
+            other => self.dispatch_filters(other, &mut fx),
+        }
+        self.sync_auto_bib_if_needed();
+        fx
+    }
+
+    /// 切换文献范围并清空选择。
+    fn select_scope(&mut self, scope: litboard_ui::LibraryScope) {
+        self.view.scope = scope;
+        self.view.selected_folder = None;
+        self.view.gov.checked_ids.clear();
+        self.rebuild_projection();
+    }
+
+    /// 分发目录、标签与年份筛选。
+    fn dispatch_filters(&mut self, action: UiAction, fx: &mut DispatchEffects) {
+        match action {
             UiAction::SelectFolder(f) => {
                 if f.is_some() && matches!(self.view.scope, litboard_ui::LibraryScope::Trash | litboard_ui::LibraryScope::Unfiled) {
                     self.view.scope = litboard_ui::LibraryScope::All;
@@ -202,26 +229,8 @@ impl AppState {
                 self.view.selected_year = (self.view.selected_year != Some(y)).then_some(y);
                 self.rebuild_projection();
             }
-            UiAction::ClearAllFilters => self.clear_filters(),
-            UiAction::ToggleFulltextSearch => { self.view.fulltext_enabled = !self.view.fulltext_enabled; self.rebuild_projection(); }
-            UiAction::SelectPaper(id) => self.handle_select_paper(id),
-            UiAction::ToggleDetailDrawer(open) => self.view.detail_drawer_open = open,
-            UiAction::SearchChanged(q) => { self.view.search_query = q; self.rebuild_projection(); }
-            UiAction::SetThemePreset(p) => self.apply_theme_preset(p, &mut fx),
-            UiAction::CycleThemePreset => self.apply_theme_preset(self.view.theme_preset.next(), &mut fx),
-            UiAction::SetAppearance(app) => self.apply_appearance(app, &mut fx),
-            UiAction::SetLanguage(lang) => { self.view.language = lang; fx.language = Some(lang); }
-            UiAction::OpenSettings => { self.view.settings_open = true; }
-            UiAction::CloseSettings => self.view.settings_open = false,
-            UiAction::Settings(act) => self.dispatch_settings_with_hooks(act, &mut fx),
-            UiAction::ToggleLeftSidebar => self.view.left_sidebar_collapsed = !self.view.left_sidebar_collapsed,
-            UiAction::ToggleRightSidebar => self.view.right_sidebar_collapsed = !self.view.right_sidebar_collapsed,
-            UiAction::SetRightPanel(tab) => { self.view.right_panel = tab; self.view.right_sidebar_collapsed = false; }
-            UiAction::Integration(act) => self.dispatch_integration(act, &mut fx),
-            other => self.dispatch_extended(other, &mut fx),
+            other => self.dispatch_extended(other, fx),
         }
-        self.sync_auto_bib_if_needed();
-        fx
     }
 
     /// 分发文献变更、引文导出、阅读器与 AI 会话动作。
@@ -279,7 +288,7 @@ impl AppState {
             UiAction::RequestAgentAttachmentDialog => { fx.open_agent_attach_dialog = true; }
             UiAction::AttachAgentPaths(paths) => self.attach_agent_paths(&paths, fx),
             UiAction::RemovePendingAgentAttachment(idx) => self.remove_pending_agent_attachment(idx),
-            UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(fx),
+            UiAction::CycleAgentPermissionMode => self.cycle_agent_permission(),
             UiAction::Agent(cmd) => self.dispatch_agent_action(cmd, fx),
             UiAction::Governance(act) => self.dispatch_governance(act, fx),
             UiAction::Reader(act) => self.dispatch_reader(act, fx),

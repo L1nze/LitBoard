@@ -29,16 +29,22 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// 已打开的 PDF 文档句柄，封装后端实例、内容指纹、位图 LRU 与文本几何缓存。
+/// 共享 PDF 句柄与文档缓存。
+#[derive(Clone)]
 pub struct PdfDocument<B: PdfBackend = AutoPdfBackend> {
     backend: Arc<B>,
-    doc_id: u64,
+    handle: Arc<DocumentHandle<B>>,
     page_count: usize,
     title: String,
     fingerprint: String,
     source_bytes: Arc<[u8]>,
-    bitmap_cache: Mutex<BitmapLru>,
-    geometry_cache: Mutex<HashMap<usize, Arc<TextGeometry>>>,
+    bitmap_cache: Arc<Mutex<BitmapLru>>,
+    geometry_cache: Arc<Mutex<HashMap<usize, Arc<TextGeometry>>>>,
+}
+
+struct DocumentHandle<B: PdfBackend> {
+    backend: Arc<B>,
+    id: u64,
 }
 
 impl PdfDocument<AutoPdfBackend> {
@@ -57,17 +63,18 @@ impl<B: PdfBackend> PdfDocument<B> {
     /// 打开文档并冻结原始字节。
     pub fn open_with_backend(bytes: &[u8], backend: Arc<B>) -> Result<Self, ReaderError> {
         let doc_id = backend.open_document(bytes).map_err(map_sys_err)?;
+        let handle = Arc::new(DocumentHandle { backend: Arc::clone(&backend), id: doc_id });
         let page_count = backend.page_count(doc_id).map_err(map_sys_err)?;
         let meta = backend.metadata(doc_id).map_err(map_sys_err)?;
         Ok(Self {
             backend,
-            doc_id,
+            handle,
             page_count,
             title: meta.title,
             fingerprint: sha256_hex(bytes),
             source_bytes: Arc::from(bytes),
-            bitmap_cache: Mutex::new(BitmapLru::default()),
-            geometry_cache: Mutex::new(HashMap::new()),
+            bitmap_cache: Arc::default(),
+            geometry_cache: Arc::default(),
         })
     }
 
@@ -97,10 +104,10 @@ impl<B: PdfBackend> PdfDocument<B> {
         self.search_page_rects_with(page_index, query, SearchOptions::default())
     }
 
-    /// 按查找选项生成本页高亮矩形。
+    /// 复用页面坐标生成查找高亮。
     pub fn search_page_rects_with(&self, page_index: usize, query: &str, options: SearchOptions) -> Result<Vec<[f64; 4]>, ReaderError> {
         if query.trim().is_empty() { return Ok(Vec::new()); }
-        let geom = self.page_text_geometry(page_index)?;
+        let geom = self.cached_page_text_geometry(page_index)?;
         let idx = build_page_search_index(&geom.items);
         let hits = run_page_search(&idx, query, options);
         let mut rects = Vec::new();
@@ -112,7 +119,7 @@ impl<B: PdfBackend> PdfDocument<B> {
 
     /// 返回指定 0 基页的逻辑视口。
     pub fn viewport(&self, page_index: usize, scale: f64, rotation: u16) -> Result<PdfViewport, ReaderError> {
-        let info = self.backend.page_info(self.doc_id, page_index).map_err(map_sys_err)?;
+        let info = self.backend.page_info(self.handle.id, page_index).map_err(map_sys_err)?;
         Ok(PdfViewport::from_raw(&info, scale, rotation))
     }
 
@@ -168,9 +175,10 @@ impl<B: PdfBackend> PdfDocument<B> {
     }
 }
 
-impl<B: PdfBackend> Drop for PdfDocument<B> {
+impl<B: PdfBackend> Drop for DocumentHandle<B> {
+    /// 最后一个使用者释放底层句柄。
     fn drop(&mut self) {
-        let _ = self.backend.close_document(self.doc_id);
+        let _ = self.backend.close_document(self.id);
     }
 }
 
@@ -187,19 +195,21 @@ impl<B: PdfBackend> ReaderDocument for PdfDocument<B> {
         &self.title
     }
 
+    /// 获取共享文档大纲。
     fn outline(&self) -> Result<Vec<OutlineNode>, ReaderError> {
-        let raw = self.backend.outline(self.doc_id).map_err(map_sys_err)?;
+        let raw = self.backend.outline(self.handle.id).map_err(map_sys_err)?;
         Ok(raw.into_iter().map(convert_outline).collect())
     }
 
+    /// 提取指定页的文字与坐标。
     fn page_text_geometry(&self, page_index: usize) -> Result<TextGeometry, ReaderError> {
         let info = self
             .backend
-            .page_info(self.doc_id, page_index)
+            .page_info(self.handle.id, page_index)
             .map_err(map_sys_err)?;
         let lines = self
             .backend
-            .page_text_lines(self.doc_id, page_index)
+            .page_text_lines(self.handle.id, page_index)
             .map_err(map_sys_err)?;
         text_selection::geometry_from_raw(page_index, info.bounds, lines)
     }
@@ -208,8 +218,9 @@ impl<B: PdfBackend> ReaderDocument for PdfDocument<B> {
         Ok(self.page_text_geometry(page_index)?.plain_text())
     }
 
+    /// 命中缓存或渲染共享文档页面。
     fn render_page(&self, page_index: usize, options: RenderOptions) -> Result<PageBitmap, ReaderError> {
-        let info = self.backend.page_info(self.doc_id, page_index).map_err(map_sys_err)?;
+        let info = self.backend.page_info(self.handle.id, page_index).map_err(map_sys_err)?;
         let vp = PdfViewport::from_raw(&info, options.scale, options.rotation);
         let ratio = compute_pixel_ratio(
             vp.width, vp.height, options.device_pixel_ratio, options.requested_pixel_ratio, options.max_canvas_pixels,
@@ -220,7 +231,7 @@ impl<B: PdfBackend> ReaderDocument for PdfDocument<B> {
         if let Some(hit) = self.bitmap_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(hit);
         }
-        let pix = self.backend.render_page_rgba(self.doc_id, page_index, options.scale * ratio, options.rotation).map_err(map_sys_err)?;
+        let pix = self.backend.render_page_rgba(self.handle.id, page_index, options.scale * ratio, options.rotation).map_err(map_sys_err)?;
         let bitmap = PageBitmap::new(pix.width, pix.height, pix.rgba, ratio, vp.rotation)?;
         self.bitmap_cache.lock().unwrap_or_else(|e| e.into_inner()).put(key, bitmap.clone());
         Ok(bitmap)
@@ -243,10 +254,11 @@ impl<B: PdfBackend> ReaderDocument for PdfDocument<B> {
         Ok(hits)
     }
 
+    /// 读取文档批注。
     fn annotations(&self) -> Result<Vec<ReaderAnnotation>, ReaderError> {
         let raw = self
             .backend
-            .read_annotations(self.doc_id)
+            .read_annotations(self.handle.id)
             .map_err(map_sys_err)?;
         Ok(raw.into_iter().map(annotations::raw_to_reader).collect())
     }

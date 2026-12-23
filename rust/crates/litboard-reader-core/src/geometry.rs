@@ -260,7 +260,7 @@ impl PageBitmap {
     }
 }
 
-/// 合并同行相邻的包围矩形 `[left, top, right, bottom]`。
+/// 仅合并同行且水平相邻的矩形。
 pub fn merge_rects(rects: &[[f64; 4]]) -> Vec<[f64; 4]> {
     let mut sorted = rects.to_vec();
     sorted.sort_by(|a, b| a[1].total_cmp(&b[1]).then_with(|| a[0].total_cmp(&b[0])));
@@ -269,7 +269,7 @@ pub fn merge_rects(rects: &[[f64; 4]]) -> Vec<[f64; 4]> {
         if let Some(prev) = out.last_mut() {
             let overlap = prev[3].min(rect[3]) - prev[1].max(rect[1]);
             let min_h = (prev[3] - prev[1]).min(rect[3] - rect[1]);
-            if overlap >= min_h * 0.6 && rect[0] <= prev[2] + 3.0 {
+            if overlap >= min_h * 0.6 && rect[0] <= prev[2] + 3.0 && prev[0] <= rect[2] + 3.0 {
                 prev[0] = prev[0].min(rect[0]);
                 prev[1] = prev[1].min(rect[1]);
                 prev[2] = prev[2].max(rect[2]);
@@ -280,4 +280,11 @@ pub fn merge_rects(rects: &[[f64; 4]]) -> Vec<[f64; 4]> {
         out.push(rect);
     }
     out
+}
+
+/// 右栏略高时也不合并跨栏矩形。
+#[test]
+fn adjacent_requires_both_horizontal_edges() {
+    let rects = [[340., 90., 470., 103.], [72., 91., 144., 104.]];
+    assert_eq!(merge_rects(&rects), rects);
 }

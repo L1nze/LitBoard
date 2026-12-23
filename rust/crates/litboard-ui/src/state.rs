@@ -130,6 +130,7 @@ pub struct UiViewState {
     #[doc = "当前外观主题。"] pub appearance: UiAppearance,
     #[doc = "当前界面语言。"] pub language: UiLanguage,
     #[doc = "凭据后端名称展示。"] pub credential_backend: String,
+    #[doc = "当前应用语义版本标签（如 v2.0.0）。"] pub app_version: String,
     #[doc = "更新状态文案展示。"] pub update_status_text: String,
     #[doc = "顶部深链或状态提示条。"] pub status_banner: Option<String>,
     #[doc = "是否存在未保存变更。"] pub dirty: bool,

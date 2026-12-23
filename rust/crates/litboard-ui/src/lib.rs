@@ -26,6 +26,7 @@ mod integration_dialogs;
 mod integration_graph;
 pub mod integration_state;
 mod left_rail;
+pub mod research_view;
 mod markdown;
 mod markdown_math;
 mod math_parser;
@@ -81,7 +82,7 @@ pub use reader_types::ReaderAction;
 pub use settings_actions::{
     SettingsAction, SyncConflictItemView, SyncDialogMode, SyncDialogsState,
 };
-pub use settings_state::{AiProviderView, BackupEntryView, SettingsTab, SettingsViewState};
+pub use settings_state::{AiProviderView, SettingsTab, SettingsViewState};
 pub use state::{PaperRowView, ReaderWorkbenchState, UiAction, UiViewState};
 pub use state_actions::FolderDropMode;
 pub use state_types::{
@@ -96,7 +97,6 @@ pub use theme::{
     ThemePreset, UiAppearance, UiLanguage, UiPalette, install_translations, litboard_dark_theme,
     litboard_light_theme, theme_for_preset,
 };
-
 /// 跨栏拖拽文献载荷（从表格行拖放到左侧文件夹或回收站）。
 #[derive(Debug, Clone)]
 pub(crate) struct DragPaper {
@@ -105,7 +105,6 @@ pub(crate) struct DragPaper {
     /// 文献标题（供悬浮跟随预览展示）。
     pub(crate) title: String,
 }
-
 /// 侧栏拖拽文件夹载荷（支持同级排序、嵌套子目录与移回根级）。
 #[derive(Debug, Clone)]
 pub(crate) struct DragFolder {
@@ -114,27 +113,25 @@ pub(crate) struct DragFolder {
     /// 文件夹名称。
     pub(crate) name: String,
 }
-
-/// 声明式绘制 LitBoard 完整主工作区并收集本帧用户动作。
+/// 渲染当前工作区。
 pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiAction> {
     let mut actions = Vec::new();
     let cpui_dark = ui.theme().is_dark();
     if state.theme_preset.is_dark() != cpui_dark {
-        state.theme_preset = if cpui_dark {
-            ThemePreset::ObsidianDark
-        } else {
-            ThemePreset::LinearLight
-        };
+        state.theme_preset = if cpui_dark { ThemePreset::ObsidianDark } else { ThemePreset::LinearLight };
     }
-    let palette = UiPalette::for_preset(state.theme_preset);
+    let palette = UiPalette { language: state.language, ..UiPalette::for_preset(state.theme_preset) };
     windows_shortcuts::handle_windows_global_shortcuts(ui, state, &mut actions);
     ui.column().fill().bg(palette.shell_bg).children(|ui| {
         topbar::render_winc_titlebar(ui, state, &palette, &mut actions);
+        dialogs_extra::render_update_banner(ui, state, &palette, &mut actions);
         render_status_banner(ui, state, &palette);
         ui.row().fill().pb(8).children(|ui| {
             left_rail::render_left_action_rail(ui, state, &palette, &mut actions);
             if state.graph_view.open {
                 graph_view::render_citation_graph_view(ui, state, &palette, &mut actions);
+            } else if state.integrations.discovery.open {
+                research_view::render(ui, state, &mut actions);
             } else if state.active_tab_id.is_some() {
                 reader::render_reader_view(ui, state, &palette, &mut actions);
             } else {
@@ -148,7 +145,6 @@ pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiActio
     dialogs::render_dialogs(ui, state, &palette, &mut actions);
     actions
 }
-
 /// 拖拽文献或文件夹时在指针旁绘制半透明跟随胶囊预览。
 fn render_drag_preview(ui: &mut Ui<'_>, palette: &UiPalette) {
     if let Some(drag) = ui.drag_payload::<DragPaper>().cloned() {
@@ -175,7 +171,6 @@ fn render_drag_preview(ui: &mut Ui<'_>, palette: &UiPalette) {
         });
     }
 }
-
 /// 渲染可选顶部状态或深链提示条。
 fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
     let Some(banner) = state.status_banner.clone() else { return };
@@ -211,8 +206,8 @@ fn render_library_workspace(
         } else {
             let mut left_w = state.left_sidebar_width;
             ui.resizable(&mut left_w)
-                .min(168)
-                .max(300)
+                .min(184)
+                .max(320)
                 .first(|ui| sidebar::render_left_sidebar_body(ui, state, palette, actions))
                 .second(|ui| render_center_and_right(ui, state, palette, actions));
             state.left_sidebar_width = left_w;
@@ -234,8 +229,8 @@ fn render_center_and_right(
     let mut right_w = state.right_sidebar_width;
     ui.resizable(&mut right_w)
         .size_second()
-        .min(248)
-        .max(420)
+        .min(280)
+        .max(460)
         .first(|ui| render_center_column(ui, state, palette, actions))
         .second(|ui| right_panel::render_right_panel_body(ui, state, palette, actions));
     state.right_sidebar_width = right_w;
@@ -248,7 +243,7 @@ fn render_center_column(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.column().fill().px(6).gap(8).children(|ui| {
+    ui.column().fill().px(8).gap(8).children(|ui| {
         stats::render_stats_row(ui, state, palette, actions);
         center::render_filter_bar(ui, state, palette, actions);
         center::render_table_card(ui, state, palette, actions);

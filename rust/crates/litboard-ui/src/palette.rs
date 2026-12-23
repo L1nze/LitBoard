@@ -7,6 +7,8 @@ use cpui::{Color, Gradient};
 /// 补充 CPUI `Theme` 之外的磨砂玻璃材质、环境渐变与语义微色令牌。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiPalette {
+    /// 当前帧的标签语种。
+    pub language: crate::UiLanguage,
     /// 全窗口底层大气渐变（保留供浮层与大背景引用）。
     pub shell_gradient: Gradient,
     /// 全窗口底层预混合不透明基色（启用 CPUI `plain` 零重绘快路径）。
@@ -60,63 +62,43 @@ pub struct UiPalette {
 }
 
 impl UiPalette {
+    /// 获取本帧的双语标签。
+    pub fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        crate::research_view::t(self.language, zh, en)
+    }
+
     /// 根据当前主题预设生成配套磨砂玻璃材质色板。
     pub fn for_preset(preset: ThemePreset) -> Self {
         palette_from_spec(spec_for(preset))
     }
 }
 
-/// 由主题十六进制规格统一构建磨砂玻璃 `UiPalette`（三段柔和环境渐变 + 半透明玻璃 + 微光边缘）。
+/// 根据主题创建界面配色。
 fn palette_from_spec(s: ThemeColorSpec) -> UiPalette {
-    let base = Color::hex(s.page);
-    let accent = Color::hex(s.accent);
+    let (base, accent) = (Color::hex(s.page), Color::hex(s.accent));
     let surface = Color::hex(s.surface);
-    let (shell_from, shell_mid, shell_to) = if s.is_dark {
-        (
-            Color::hex(s.rail).mix(accent, 0.08),
-            Color::hex(s.sidebar).mix(Color::hex(s.surface), 0.28),
-            Color::hex(s.tabbar).mix(Color::hex(s.success), 0.05),
-        )
-    } else {
-        (
-            Color::hex(s.tabbar).mix(accent, 0.075),
-            base.mix(Color::hex(0xffffff), 0.22),
-            Color::hex(s.sidebar).mix(accent, 0.055),
-        )
-    };
+    let (shell_from, shell_mid, shell_to) = gradient_colors(&s, base, accent);
     let shell_bg = shell_from.mix(shell_mid, 0.55);
-    let (panel_a, side_a, rim, shadow) = if s.is_dark {
-        (0.76, 0.44, Color::hex(0xffffff).alpha(0.085), Color::hex(0x000000).alpha(0.30))
-    } else {
-        (0.84, 0.52, Color::hex(0xffffff).alpha(0.82), Color::hex(0x0f172a).alpha(0.065))
-    };
+    let (panel_a, side_a, rim, shadow) = surface_colors(s.is_dark);
     let glass_panel = shell_bg.mix(surface, panel_a);
     let glass_sidebar = shell_bg.mix(surface, side_a);
     let soft_a = if s.is_dark { 0.16 } else { 0.11 };
     let row_a = if s.is_dark { 0.032 } else { 0.026 };
     UiPalette {
+        language: crate::UiLanguage::ZhCn,
         shell_gradient: Gradient::linear(135.0, shell_from, shell_to).via(shell_mid),
-        shell_bg,
-        glass_panel,
-        glass_sidebar,
-        glass_rim: rim,
-        glass_shadow: shadow,
-        topbar_bg: Color::hex(s.topbar),
-        tabbar_bg: Color::hex(s.tabbar),
-        sidebar_bg: Color::hex(s.sidebar),
-        rail_bg: Color::hex(s.rail),
-        page_bg: base,
+        shell_bg, glass_panel,
+        glass_sidebar, glass_rim: rim,
+        glass_shadow: shadow, topbar_bg: Color::hex(s.topbar),
+        tabbar_bg: Color::hex(s.tabbar), sidebar_bg: Color::hex(s.sidebar),
+        rail_bg: Color::hex(s.rail), page_bg: base,
         card_bg: surface,
         surface_2: glass_panel.mix(Color::hex(s.surface_2), if s.is_dark { 0.74 } else { 0.80 }),
-        accent_soft: accent.alpha(soft_a),
-        accent_text: Color::hex(s.accent_text),
-        green_soft: Color::hex(s.success).alpha(0.12),
-        green_text: Color::hex(s.success),
-        amber_soft: Color::hex(s.warning).alpha(0.13),
-        amber_text: Color::hex(s.warning),
+        accent_soft: accent.alpha(soft_a), accent_text: Color::hex(s.accent_text),
+        green_soft: Color::hex(s.success).alpha(0.12), green_text: Color::hex(s.success),
+        amber_soft: Color::hex(s.warning).alpha(0.13), amber_text: Color::hex(s.warning),
         danger_soft: Color::hex(s.danger).alpha(0.13),
-        bar_fill: accent,
-        bar_dim: Color::hex(s.bar_dim),
+        bar_fill: accent, bar_dim: Color::hex(s.bar_dim),
         gridline: Color::hex(s.gridline),
         row_alt: Color::hex(s.border_rgb).alpha(row_a),
         text_secondary: Color::hex(s.fg_secondary),
@@ -163,4 +145,30 @@ pub fn rank_chip_colors(rank: &str, is_dark: bool) -> (Color, Color, Color) {
     let base = Color::hex(base_hex);
     let (bg_a, bd_a) = if is_dark { (0.15, 0.26) } else { (0.11, 0.24) };
     (base.alpha(bg_a), base.alpha(bd_a), Color::hex(fg_hex))
+}
+
+/// 计算工作区渐变颜色。
+fn gradient_colors(s: &ThemeColorSpec, base: Color, accent: Color) -> (Color, Color, Color) {
+    if s.is_dark {
+        (
+            Color::hex(s.rail).mix(accent, 0.08),
+            Color::hex(s.sidebar).mix(Color::hex(s.surface), 0.28),
+            Color::hex(s.tabbar).mix(Color::hex(s.success), 0.05),
+        )
+    } else {
+        (
+            Color::hex(s.tabbar).mix(accent, 0.075),
+            base.mix(Color::hex(0xffffff), 0.22),
+            Color::hex(s.sidebar).mix(accent, 0.055),
+        )
+    }
+}
+
+/// 计算面板透明度与阴影。
+fn surface_colors(dark: bool) -> (f32, f32, Color, Color) {
+    if dark {
+        (0.76, 0.44, Color::hex(0xffffff).alpha(0.085), Color::hex(0x000000).alpha(0.30))
+    } else {
+        (0.84, 0.52, Color::hex(0xffffff).alpha(0.82), Color::hex(0x0f172a).alpha(0.065))
+    }
 }

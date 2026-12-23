@@ -31,26 +31,26 @@ fn render_bib_rename_card(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, "BibTeX 自动同步与附件重命名", palette, |ui| {
-        setting_text_field(ui, "自动同步 .bib 路径", &mut state.settings.bib_export_path, "留空不自动导出；例如 D:\\Paper\\refs.bib", actions);
+    settings_card(ui, palette.t("BibTeX 自动同步与附件重命名", "BibTeX sync and file names"), palette, |ui| {
+        setting_text_field(ui, palette.t("自动同步 .bib 路径", "Automatic .bib export path"), &mut state.settings.bib_export_path, palette.t("留空不自动导出；例如 D:\\Paper\\refs.bib", "Leave blank to disable automatic export"), actions);
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            if ui.button("选择 .bib 文件…").outline().small().clicked() {
+            if ui.button(palette.t("选择 .bib 文件…", "Choose .bib file…")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::PickPath("bib".into())));
             }
-            if ui.button("立即导出").primary().small().clicked() {
+            if ui.button(palette.t("立即导出", "Export now")).primary().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::ExportBibNow));
             }
-            if ui.button("清除").ghost().small().clicked() {
+            if ui.button(palette.t("清除", "Clear")).ghost().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::ClearBibPath));
             }
             inline_status(ui, &state.settings.bib_export_status, palette);
         });
-        setting_text_field(ui, "PDF 重命名模板", &mut state.settings.pdf_rename_template, "{author} - {year} - {title}", actions);
+        setting_text_field(ui, palette.t("PDF 重命名模板", "PDF name template"), &mut state.settings.pdf_rename_template, "{author} - {year} - {title}", actions);
         setting_check_row(
             ui,
             &mut state.settings.auto_rename_on_import,
-            "导入或元数据补全后自动按模板重命名 PDF",
-            "可用占位符：{author} {authors3} {year} {title} {venue} {citekey}",
+            palette.t("导入或元数据补全后自动按模板重命名 PDF", "Rename PDFs on import or metadata updates"),
+            palette.t("可用占位符：{author} {authors3} {year} {title} {venue} {citekey}", "Fields include {author} {authors3} {year} {title} {venue} {citekey}"),
             actions,
         );
     });
@@ -63,14 +63,14 @@ fn render_mcp_card(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, "本地只读 MCP（外部智能体接入）", palette, |ui| {
-        ui.text("粘贴到 Claude Desktop / Cursor MCP 配置即可只读检索文献库、读取全文及导出 BibTeX。").text_sm().muted();
+    settings_card(ui, palette.t("本地只读 MCP（外部智能体接入）", "Local read-only MCP"), palette, |ui| {
+        ui.text(palette.t("粘贴到 Claude Desktop / Cursor MCP 配置即可只读检索文献库、读取全文及导出 BibTeX。", "Paste into Claude Desktop or Cursor to search, read and export BibTeX.")).text_sm().muted();
         ui.scroll().w_fill().h(112).p(8).rounded(6).bg(palette.surface_2).children(|ui| {
             let preview = if state.settings.mcp_config_json.is_empty() { "{}" } else { &state.settings.mcp_config_json };
             ui.text(preview).text_sm().mono();
         });
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if ui.button("复制 MCP 配置").icon(IconName::Copy).outline().small().clicked() {
+            if ui.button(palette.t("复制 MCP 配置", "Copy MCP configuration")).icon(IconName::Copy).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::CopyMcpConfig));
             }
             inline_status(ui, &state.settings.mcp_status, palette);

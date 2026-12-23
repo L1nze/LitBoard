@@ -181,7 +181,7 @@ fn stdio_roundtrip_covers_initialize_pagination_continuation_and_bibtex() {
 #[test]
 fn sqlite_store_reads_stage0_v8_fixture_and_gzip_fulltext_over_stdio() {
     let seed_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../docs/rust-migration/fixtures/sqlite-v8-seed.sql");
+        .join("../../fixtures/sqlite-v8-seed.sql");
     let seed_sql = std::fs::read_to_string(&seed_path).expect("read seed sql");
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("litboard.sqlite");

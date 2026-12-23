@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 litboard-reader-core = { path = "../litboard-reader-core" }
 quick-xml.workspace = true
+image = { workspace = true, features = ["jpeg"] }
 thiserror.workspace = true
 zip.workspace = true
 

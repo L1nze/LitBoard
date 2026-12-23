@@ -112,7 +112,7 @@ impl OcrEngine for PaddleOrtOcrEngine {
     }
 }
 
-/// 从 `det.tar` 与 `rec.tar` 解包并构建双 ONNX Runtime CPU 会话与识别字典。
+/// 加载运行时、模型和字典。
 fn load_sessions(model_dir: &Path, intra_threads: usize) -> Result<LoadedSessions, OcrError> {
     let status = check_model_status(model_dir);
     if !status.ready {
@@ -121,6 +121,7 @@ fn load_sessions(model_dir: &Path, intra_threads: usize) -> Result<LoadedSession
     let det_bundle = extract_model_tar(&model_dir.join("det.tar"))?;
     let rec_bundle = extract_model_tar(&model_dir.join("rec.tar"))?;
     let dict = parse_character_dict(&rec_bundle.inference_yml)?;
+    crate::runtime::initialize(model_dir)?;
     let det = build_ort_session(&det_bundle.onnx_bytes, intra_threads)?;
     let rec = build_ort_session(&rec_bundle.onnx_bytes, intra_threads)?;
     Ok(LoadedSessions { det, rec, dict })

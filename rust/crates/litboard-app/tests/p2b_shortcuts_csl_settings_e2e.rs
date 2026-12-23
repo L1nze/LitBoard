@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "p2b/screenshots.rs"]
+mod screenshots;
 
 use common::{MockWebDavServer, render_app_png, unique_temp_dir};
 use cpui::{Context, Key, Offscreen, Shortcut};
@@ -10,10 +12,9 @@ use litboard_app::AppState;
 use litboard_app::live_word::{MockWordTransport, WordDocInfo};
 use litboard_net::UrlPolicy;
 use litboard_ui::settings_actions::SyncItemMetaView;
-use litboard_ui::settings_state::ZoteroPreviewView;
 use litboard_ui::shortcuts_handler::{handle_global_library_shortcuts, parse_shortcut_spec};
 use litboard_ui::{
-    GovAction, IntegrationAction, SettingsAction, SettingsTab, SyncConflictItemView, SyncDialogMode,
+    GovAction, IntegrationAction, SettingsAction, SyncConflictItemView, SyncDialogMode,
     UiAction, UiViewState, WordDocView, WordStyleOption, litboard_light_theme,
 };
 use rusqlite::Connection;
@@ -42,38 +43,39 @@ fn run_shortcut_frame(state: &mut UiViewState, setup_input: impl FnOnce(&mut cpu
     app.1
 }
 
+const ZOTERO_SQL: &str = concat!(
+    "CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY);",
+    "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
+    "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);",
+    "CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
+    "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
+    "CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);",
+    "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
+    "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);",
+    "CREATE TABLE itemCreators (itemID INTEGER, creatorID INTEGER, orderIndex INTEGER);",
+    "CREATE TABLE itemAttachments (itemID INTEGER, parentItemID INTEGER, contentType TEXT, path TEXT);",
+    "CREATE TABLE itemAnnotations (itemID INTEGER, parentItemID INTEGER, type TEXT, color TEXT, text TEXT, comment TEXT, pageLabel TEXT);",
+    "CREATE TABLE itemNotes (itemID INTEGER, parentItemID INTEGER, title TEXT, note TEXT);",
+    "CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT);",
+    "INSERT INTO libraries VALUES (1);",
+    "INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment'), (3, 'note');",
+    "INSERT INTO items VALUES (10, 1, 'ZOTNEW01'), (11, 1, 'ZOTDUP01'), (20, 2, 'ATT001'), (30, 3, 'NOTE01');",
+    "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI');",
+    "INSERT INTO itemDataValues VALUES (1, 'Fresh Zotero Quantum Paper'), (2, '2025-05-01'), (3, '10.1000/fresh'), (4, 'Existing Local Paper');",
+    "INSERT INTO itemData VALUES (10, 1, 1), (10, 2, 2), (10, 3, 3), (11, 1, 4);",
+    "INSERT INTO creators VALUES (1, 'Ada', 'Lovelace', 0);",
+    "INSERT INTO itemCreators VALUES (10, 1, 0), (11, 1, 0);",
+    "INSERT INTO itemAttachments VALUES (20, 10, 'application/pdf', 'storage:quantum.pdf');",
+    "INSERT INTO itemNotes VALUES (30, 10, 'ZotNote', 'Key equation note');",
+    "INSERT INTO collections VALUES (1, 'Quantum Reading'), (2, 'Systems');"
+);
+
 /// 构造含集合、标签、附件与笔记的合成 Zotero SQLite 数据库。
 fn create_rich_zotero_sqlite(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).expect("mkdir");
     let db = dir.join("zotero.sqlite");
     let conn = Connection::open(&db).expect("open");
-    let sql = concat!(
-        "CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY);",
-        "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
-        "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);",
-        "CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
-        "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
-        "CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);",
-        "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
-        "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);",
-        "CREATE TABLE itemCreators (itemID INTEGER, creatorID INTEGER, orderIndex INTEGER);",
-        "CREATE TABLE itemAttachments (itemID INTEGER, parentItemID INTEGER, contentType TEXT, path TEXT);",
-        "CREATE TABLE itemAnnotations (itemID INTEGER, parentItemID INTEGER, type TEXT, color TEXT, text TEXT, comment TEXT, pageLabel TEXT);",
-        "CREATE TABLE itemNotes (itemID INTEGER, parentItemID INTEGER, title TEXT, note TEXT);",
-        "CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT);",
-        "INSERT INTO libraries VALUES (1);",
-        "INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment'), (3, 'note');",
-        "INSERT INTO items VALUES (10, 1, 'ZOTNEW01'), (11, 1, 'ZOTDUP01'), (20, 2, 'ATT001'), (30, 3, 'NOTE01');",
-        "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI');",
-        "INSERT INTO itemDataValues VALUES (1, 'Fresh Zotero Quantum Paper'), (2, '2025-05-01'), (3, '10.1000/fresh'), (4, 'Existing Local Paper');",
-        "INSERT INTO itemData VALUES (10, 1, 1), (10, 2, 2), (10, 3, 3), (11, 1, 4);",
-        "INSERT INTO creators VALUES (1, 'Ada', 'Lovelace', 0);",
-        "INSERT INTO itemCreators VALUES (10, 1, 0), (11, 1, 0);",
-        "INSERT INTO itemAttachments VALUES (20, 10, 'application/pdf', 'storage:quantum.pdf');",
-        "INSERT INTO itemNotes VALUES (30, 10, 'ZotNote', 'Key equation note');",
-        "INSERT INTO collections VALUES (1, 'Quantum Reading'), (2, 'Systems');"
-    );
-    conn.execute_batch(sql).expect("seed");
+    conn.execute_batch(ZOTERO_SQL).expect("seed");
     db
 }
 
@@ -92,16 +94,8 @@ fn spawn_local_csl_server(csl_xml: String) -> (String, thread::JoinHandle<()>) {
     (format!("http://127.0.0.1:{}", addr.port()), handle)
 }
 
-#[test]
-fn global_library_shortcuts_and_custom_keymap_persist_and_block_modals() {
-    let root = unique_temp_dir("litboard-p2b-sc");
-    let mut app = AppState::open_library(&root.join("cfg"), &root.join("lib")).expect("open");
-    app.dispatch(UiAction::SubmitPasteBibtex(
-        "@article{a2025, title={Alpha Paper}, author={Alice}, year={2025}}\n@article{b2024, title={Beta Paper}, author={Bob}, year={2024}}\n@article{c2023, title={Gamma Paper}, author={Carol}, year={2023}}".into(),
-    ));
-    app.view.selected_row = Some(0);
-    assert!(parse_shortcut_spec("Ctrl+Shift+P").is_some());
-
+/// 验证单键操作及输入框焦点保护。
+fn check_single_keys(app: &mut AppState) {
     // j / k 移动选中行 + Shift+Down 区间多选
     let acts = run_shortcut_frame(&mut app.view, |i| i.text.push('j'));
     assert_eq!(app.view.selected_row, Some(1));
@@ -130,6 +124,19 @@ fn global_library_shortcuts_and_custom_keymap_persist_and_block_modals() {
     let _ = run_shortcut_frame(&mut app.view, |i| i.text.push('?'));
     assert!(app.view.gov.shortcuts_open);
     app.view.gov.shortcuts_open = false;
+}
+
+/// 验证快捷键自定义和重启恢复。
+#[test]
+fn global_library_shortcuts_and_custom_keymap_persist_and_block_modals() {
+    let root = unique_temp_dir("litboard-p2b-sc");
+    let mut app = AppState::open_library(&root.join("cfg"), &root.join("lib")).expect("open");
+    app.dispatch(UiAction::SubmitPasteBibtex(
+        "@article{a2025, title={Alpha Paper}, author={Alice}, year={2025}}\n@article{b2024, title={Beta Paper}, author={Bob}, year={2024}}\n@article{c2023, title={Gamma Paper}, author={Carol}, year={2023}}".into(),
+    ));
+    app.view.selected_row = Some(0);
+    assert!(parse_shortcut_spec("Ctrl+Shift+P").is_some());
+    check_single_keys(&mut app);
 
     // 自定义组合键配置与 settings.json 持久化
     app.view.settings.shortcut_pdf_only = "Ctrl+Alt+P".into();
@@ -144,13 +151,8 @@ fn global_library_shortcuts_and_custom_keymap_persist_and_block_modals() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn word_online_csl_fetch_per_doc_style_rtf_and_multiselect_picker() {
-    let root = unique_temp_dir("litboard-p2b-word");
-    let mut app = AppState::open_library(&root.join("cfg"), &root.join("lib")).expect("open");
-    app.dispatch(UiAction::SubmitPasteBibtex(
-        "@article{n1, title={Quantum Core}, author={Lin, Ze and Chen, Wei}, year={2025}, journal={Nature}}\n@article{n2, title={Rust Engine}, author={Smith, Alice}, year={2024}, journal={Science}}".into(),
-    ));
+/// 用两个文档验证 Word 引文样式。
+fn connect_word(app: &mut AppState) -> Arc<Mutex<MockWordTransport>> {
     let mock = Arc::new(Mutex::new(MockWordTransport {
         docs: vec![
             WordDocInfo { id: "C:\\paper-a.docx".into(), name: "paper-a.docx".into(), read_only: false },
@@ -163,16 +165,31 @@ fn word_online_csl_fetch_per_doc_style_rtf_and_multiselect_picker() {
     }
     app.set_word_transport(Box::new(SharedMock(Arc::clone(&mock))));
     app.dispatch(UiAction::Integration(IntegrationAction::DetectWordDocs));
+    mock
+}
 
-    // 默认 PublicHttpsOnly 阻止 127.0.0.1 HTTP SSRF；允许回环后缓存至 <config_dir>/csl-styles/nature.csl
-    let nature_xml = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../vendor/citeproc/styles/nature.csl")).expect("nature.csl");
-    let (base_url, srv) = spawn_local_csl_server(nature_xml);
+/// 检查联网策略和样式缓存。
+fn fetch_nature(app: &mut AppState, root: &Path) {
+    let xml = include_str!("../../litboard-citation/tests/fixtures/csl/nature.csl");
+    let (base_url, srv) = spawn_local_csl_server(xml.to_owned());
     app.set_csl_fetch_override(base_url.clone(), UrlPolicy::PublicHttpsOnly);
     assert!(app.dispatch(UiAction::Integration(IntegrationAction::FetchOnlineCslStyle("nature".into()))).toast.unwrap_or_default().contains("安全校验"));
     app.set_csl_fetch_override(base_url, UrlPolicy::HttpsOrLocalhost);
     let ok_fx = app.dispatch(UiAction::Integration(IntegrationAction::FetchOnlineCslStyle("nature".into())));
     let _ = srv.join();
     assert!(ok_fx.toast.unwrap_or_default().contains("Nature") && root.join("cfg/csl-styles/nature.csl").is_file() && app.view.integrations.word.style == WordStyleOption::CustomCsl);
+}
+
+/// 验证分文档样式、引文和参考文献。
+#[test]
+fn word_online_csl_fetch_per_doc_style_rtf_and_multiselect_picker() {
+    let root = unique_temp_dir("litboard-p2b-word");
+    let mut app = AppState::open_library(&root.join("cfg"), &root.join("lib")).expect("open");
+    app.dispatch(UiAction::SubmitPasteBibtex(
+        "@article{n1, title={Quantum Core}, author={Lin, Ze and Chen, Wei}, year={2025}, journal={Nature}}\n@article{n2, title={Rust Engine}, author={Smith, Alice}, year={2024}, journal={Science}}".into(),
+    ));
+    let mock = connect_word(&mut app);
+    fetch_nature(&mut app, &root);
 
     // 按文档记忆 CSL 样式：paper-a=nature(CustomCsl)，paper-b=APA 7th
     app.dispatch(UiAction::Integration(IntegrationAction::SelectWordDoc("C:\\paper-b.docx".into())));
@@ -194,6 +211,31 @@ fn word_online_csl_fetch_per_doc_style_rtf_and_multiselect_picker() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// 验证云同步逐项冲突处理。
+fn check_sync_plan(app: &mut AppState, cfg: &Path, lib: &Path) {
+    let folder_url = "https://dav.example.com/dav/LitBoard";
+    let mut remote_ws = litboard_library::WorkspaceService::open(cfg, lib).expect("svc").workspace().clone();
+    remote_ws.papers[0].title = "Remote Edited Alpha".into(); remote_ws.papers[0].updated_at = 2000;
+    remote_ws.papers[1].title = "Remote Edited Beta".into(); remote_ws.papers[1].updated_at = 2001;
+    app.set_webdav_transport(Box::new(MockWebDavServer::with_remote(folder_url, &remote_ws, &[])));
+    app.view.settings.webdav_url = "https://dav.example.com/dav/".into(); app.view.settings.webdav_user = "alice".into();
+    app.view.settings.webdav_password_draft = "pw".into(); app.view.settings.webdav_folder = "LitBoard".into();
+    app.dispatch(UiAction::Settings(SettingsAction::PrepareRemoteMerge));
+    app.wait_for_background_jobs(Duration::from_secs(5));
+    app.hydrate_sync_conflict_meta();
+    assert!(app.view.sync_dialogs.conflicts.len() >= 2 && !app.view.sync_dialogs.item_meta.is_empty());
+    let (c0, c1) = (app.view.sync_dialogs.conflicts[0].conflict_id.clone(), app.view.sync_dialogs.conflicts[1].conflict_id.clone());
+    app.dispatch(UiAction::Settings(SettingsAction::SetAllConflicts { use_local: false }));
+    assert!(app.view.sync_dialogs.conflicts.iter().all(|c| c.choice_local == Some(false)));
+    app.dispatch(UiAction::Settings(SettingsAction::SetConflictChoice { conflict_id: c0, use_local: true }));
+    app.dispatch(UiAction::Settings(SettingsAction::SetConflictSkip { conflict_id: c1.clone() }));
+    assert!(app.view.sync_dialogs.skipped_ids.contains(&c1));
+    app.dispatch(UiAction::Settings(SettingsAction::ApplyRemotePlan));
+    app.wait_for_background_jobs(Duration::from_secs(5));
+    assert!(!app.view.sync_dialogs.remote_plan_open);
+}
+
+/// 验证两步导入与三态同步。
 #[test]
 fn zotero_two_step_preview_wizard_and_granular_three_way_sync_plan() {
     let root = unique_temp_dir("litboard-p2b-zot-sync");
@@ -215,53 +257,11 @@ fn zotero_two_step_preview_wizard_and_granular_three_way_sync_plan() {
     assert_eq!(app.view.visible_papers.len(), 2);
     assert!(app.view.folders.iter().any(|f| f.name == "Quantum Reading"));
 
-    // 云同步三态逐项对照（保留本机 / 采用云端 / 跳过）与批量按钮
-    let folder_url = "https://dav.example.com/dav/LitBoard";
-    let mut remote_ws = litboard_library::WorkspaceService::open(&cfg, &lib).expect("svc").workspace().clone();
-    remote_ws.papers[0].title = "Remote Edited Alpha".into(); remote_ws.papers[0].updated_at = 2000;
-    remote_ws.papers[1].title = "Remote Edited Beta".into(); remote_ws.papers[1].updated_at = 2001;
-    app.set_webdav_transport(Box::new(MockWebDavServer::with_remote(folder_url, &remote_ws, &[])));
-    app.view.settings.webdav_url = "https://dav.example.com/dav/".into(); app.view.settings.webdav_user = "alice".into();
-    app.view.settings.webdav_password_draft = "pw".into(); app.view.settings.webdav_folder = "LitBoard".into();
-    app.dispatch(UiAction::Settings(SettingsAction::PrepareRemoteMerge));
-    app.wait_for_background_jobs(Duration::from_secs(5));
-    app.hydrate_sync_conflict_meta();
-    assert!(app.view.sync_dialogs.conflicts.len() >= 2 && !app.view.sync_dialogs.item_meta.is_empty());
-    let (c0, c1) = (app.view.sync_dialogs.conflicts[0].conflict_id.clone(), app.view.sync_dialogs.conflicts[1].conflict_id.clone());
-    app.dispatch(UiAction::Settings(SettingsAction::SetAllConflicts { use_local: false }));
-    assert!(app.view.sync_dialogs.conflicts.iter().all(|c| c.choice_local == Some(false)));
-    app.dispatch(UiAction::Settings(SettingsAction::SetConflictChoice { conflict_id: c0, use_local: true }));
-    app.dispatch(UiAction::Settings(SettingsAction::SetConflictSkip { conflict_id: c1.clone() }));
-    assert!(app.view.sync_dialogs.skipped_ids.contains(&c1));
-    app.dispatch(UiAction::Settings(SettingsAction::ApplyRemotePlan));
-    app.wait_for_background_jobs(Duration::from_secs(5));
-    assert!(!app.view.sync_dialogs.remote_plan_open);
+    check_sync_plan(&mut app, &cfg, &lib);
     let _ = fs::remove_dir_all(&root);
 }
 
-/// 离屏渲染应用并在弹窗中部向下滚动指定像素后写出 PNG（用于直拍设置长页下方卡片）。
-fn render_scrolled_dialog_png(out_path: &Path, scroll_y: f32, setup: impl FnOnce(&mut litboard_app::LitBoardApp)) {
-    litboard_ui::install_translations();
-    if let Some(p) = out_path.parent() { fs::create_dir_all(p).expect("dir"); }
-    let mut target = Offscreen::new(1280.0, 820.0, 1.0).expect("offscreen");
-    let mut app = litboard_app::LitBoardApp::with_synthetic_count(24);
-    setup(&mut app);
-    let mut theme = litboard_ui::theme_for_preset(app.state.view.theme_preset);
-    theme.motion = 0.0;
-    let mut ctx = Context::new(theme);
-    ctx.frame(&mut target, &mut app);
-    ctx.input.pointer = Some((640.0, 420.0));
-    ctx.input.scroll = scroll_y;
-    ctx.frame(&mut target, &mut app);
-    ctx.input.scroll = 0.0;
-    ctx.frame(&mut target, &mut app);
-    let snap = target.snapshot();
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(fs::File::create(out_path).expect("png")), snap.width, snap.height);
-    enc.set_color(png::ColorType::Rgba); enc.set_depth(png::BitDepth::Eight);
-    let rgba: Vec<u8> = snap.pixels.iter().flat_map(|&p| [((p >> 16) & 0xff) as u8, ((p >> 8) & 0xff) as u8, (p & 0xff) as u8, ((p >> 24) & 0xff) as u8]).collect();
-    enc.write_header().expect("hdr").write_image_data(&rgba).expect("png");
-}
-
+/// 渲染并检查五张交互界面截图。
 #[test]
 fn render_p2b_visual_audit_screenshots() {
     let out = std::env::temp_dir().join("litboard-p2b-screenshots");
@@ -273,19 +273,7 @@ fn render_p2b_visual_audit_screenshots() {
         w.online_csl_status = "已获取并缓存 CSL 样式「Nature」（nature）".into();
         w.cite_picker_selected = app.state.view.visible_papers.iter().take(2).map(|p| p.id.clone()).collect();
     });
-    render_scrolled_dialog_png(&out.join("p2b-settings-translator-dynamic.png"), 420.0, |app| {
-        app.state.view.settings_open = true; app.state.view.settings.active_tab = SettingsTab::Integrations;
-        app.state.view.settings.translator_provider = "aliyun".into();
-    });
-    render_scrolled_dialog_png(&out.join("p2b-settings-zotero-preview.png"), 380.0, |app| {
-        app.state.view.settings_open = true; app.state.view.settings.active_tab = SettingsTab::Storage;
-        app.state.view.settings.zotero_dir = "C:\\Users\\Demo\\Zotero".into();
-        app.state.view.settings.zotero_preview = Some(ZoteroPreviewView {
-            new_count: 14, dup_count: 3, att_count: 11, folder_count: 4, note_count: 6,
-            sample_titles: vec!["Attention Is All You Need".into(), "Deep Residual Learning".into()],
-            import_tags: true, import_folders: true, import_notes: true,
-        });
-    });
+    screenshots::render_settings(&out);
     render_app_png(&out.join("p2b-sync-granular-plan.png"), |app| {
         let sd = &mut app.state.view.sync_dialogs;
         sd.remote_plan_open = true; sd.mode = SyncDialogMode::Merge; sd.title = "本机与云端同步对照".into();

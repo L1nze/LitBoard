@@ -90,11 +90,11 @@ pub struct SyncDialogsState {
 pub enum SettingsAction {
     /// 即时落盘当前设置视图与非空凭据草稿。
     SaveNow,
-    /// 请求打开目录或文件选择框（键名如 `config`/`library`/`agent`/`zotero`/`backup`/`bib`）。
+    /// 请求打开目录或文件选择框（键名如 `config`/`library`/`agent`/`zotero`/`bib`）。
     PickPath(String),
     /// 校验并应用本地数据目录搬移。
     ApplyDataDirs,
-    /// 在系统文件管理器中打开指定目录（`agent` / `backup`）。
+    /// 在系统文件管理器中打开会话目录（`agent`）。
     OpenFolder(String),
     /// 自动检测本机 Zotero 数据目录。
     DetectZotero,
@@ -112,16 +112,12 @@ pub enum SettingsAction {
     CancelZoteroPreview,
     /// 导入 Zotero 云端 PDF。
     MigrateZoteroCloud,
-    /// 立即创建完整备份。
-    CreateBackup,
-    /// 刷新备份快照列表。
-    RefreshBackups,
-    /// 从指定快照恢复备份。
-    RestoreBackup(String),
     /// 更新全文索引统计。
     RefreshFulltextStats,
     /// 构建全文索引。
     BuildFulltextIndex,
+    /// 取消后台全文索引构建。
+    CancelFulltextIndex,
     /// 清除全文索引。
     ClearFulltextIndex,
     /// 刷新调研库统计。
@@ -206,14 +202,10 @@ pub enum SettingsAction {
     TestAiProvider(usize),
     /// 测试全部科研检索服务。
     TestResearchSources,
-    /// 测试向量嵌入模型。
-    TestEmbedding,
-    /// 构建或更新向量索引。
-    BuildEmbeddingIndex,
     /// 选择亮暗主题风格 ID。
     SelectThemeId(String),
     /// 选择界面语言 ID（`auto` / `zh-CN` / `en`）。
     SelectLanguageId(String),
-    /// 调整界面字体缩放（85–130）。
+    /// 调整界面字体缩放（85–150）。
     SetFontScale(u16),
 }

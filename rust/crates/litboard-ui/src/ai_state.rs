@@ -158,6 +158,8 @@ pub struct AgentToolCallView {
 /// 待用户审批的敏感/写入工具调用卡片投影。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentApprovalView {
+    /// 文件修改预览。
+    pub diff: Vec<String>,
     #[doc = "工具调用 ID。"] pub id: String,
     #[doc = "待审批工具名。"] pub tool: String,
     #[doc = "操作摘要与安全说明。"] pub summary: String,
@@ -273,6 +275,7 @@ pub struct AgentPanelState {
     #[doc = "是否展开历史会话面板。"] pub history_open: bool,
     #[doc = "历史会话标题过滤词。"] pub history_filter: String,
     #[doc = "历史会话是否处于多选模式。"] pub history_select_mode: bool,
+    #[doc = "行内等待确认删除的会话。"] pub pending_history_delete: Vec<String>,
     #[doc = "多选模式下已勾选的会话 ID。"] pub selected_history_ids: BTreeSet<String>,
     #[doc = "正在行内重命名的历史会话 ID。"] pub renaming_session_id: Option<String>,
     #[doc = "行内重命名输入草稿。"] pub rename_draft: String,

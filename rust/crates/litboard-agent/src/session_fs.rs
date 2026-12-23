@@ -112,35 +112,62 @@ pub(crate) fn reserve_unique_filename(att_dir: &Path, stem: &str, ext: &str) -> 
     format!("{stem} 9999{ext}")
 }
 
-/// 校验相对目录不越界后安全删除单个会话目录（拒绝绝对路径或 `..`）。
-pub(crate) fn remove_session_dir_safely(sessions_root: &Path, rel_dir: &str) -> Result<(), AgentError> {
-    let rel = Path::new(rel_dir);
-    if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return Err(AgentError::InvalidInput(format!("非法会话目录路径：{rel_dir}")));
+/// 拒绝越界、目录链接和错配的会话。
+fn checked_session_dir(root: &Path, entry: &crate::SessionIndexEntry) -> Result<PathBuf, AgentError> {
+    let rel = Path::new(&entry.dir);
+    let mut parts = rel.components();
+    let invalid = || AgentError::InvalidInput("会话目录与索引不符".into());
+    let (Some(Component::Normal(date)), Some(Component::Normal(_)), None) =
+        (parts.next(), parts.next(), parts.next()) else { return Err(invalid()); };
+    let date = date.to_str().ok_or_else(invalid)?;
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) { return Err(invalid()); }
+    let path = root.join(rel);
+    if root.join(date).canonicalize()? != root.join(date) || path.canonicalize()? != path {
+        return Err(invalid());
     }
-    let abs = sessions_root.join(rel);
-    if abs.exists() {
-        fs::remove_dir_all(&abs)?;
-    }
-    Ok(())
+    let doc: crate::SessionDocument = read_json_with_backup(&path.join("session.json"))?;
+    if doc.id != entry.id { return Err(invalid()); }
+    Ok(path)
 }
 
-/// 从索引中移除匹配会话并删除磁盘目录，返回删除数量。
-pub(crate) fn prune_sessions_in_index(
-    sessions_root: &Path,
-    index: &mut crate::session_types::SessionIndex,
-    session_ids: &[String],
-) -> Result<usize, AgentError> {
-    let mut deleted = 0usize;
-    let mut kept = Vec::with_capacity(index.sessions.len());
-    for entry in std::mem::take(&mut index.sessions) {
-        if session_ids.iter().any(|id| id == &entry.id) {
-            remove_session_dir_safely(sessions_root, &entry.dir)?;
-            deleted += 1;
-        } else {
-            kept.push(entry);
-        }
+/// 生成不会覆盖旧会话的本地回收站路径。
+fn recycle_path(root: &Path, src: &Path) -> Result<PathBuf, AgentError> {
+    let trash = root.join("回收站");
+    fs::create_dir_all(&trash)?;
+    if trash.canonicalize()? != trash {
+        return Err(AgentError::InvalidInput("回收站路径无效".into()));
     }
-    index.sessions = kept;
-    Ok(deleted)
+    let name = src.file_name().ok_or_else(|| AgentError::InvalidInput("缺少会话名".into()))?;
+    let mut name = name.to_os_string();
+    name.push(format!(" - {}", crate::session_types::generate_session_id()));
+    let dst = trash.join(name);
+    if dst.try_exists()? { return Err(AgentError::PersistenceFailed("回收站目录重名".into())); }
+    Ok(dst)
+}
+
+/// 预检整批路径，移动成功后再提交索引。
+pub(crate) fn recycle_sessions(
+    root: &Path, index: &mut crate::SessionIndex, session_ids: &[String],
+    save: impl FnOnce(&crate::SessionIndex) -> Result<(), AgentError>,
+) -> Result<usize, AgentError> {
+    let root = root.canonicalize()?;
+    let mut moves = Vec::new();
+    for entry in index.sessions.iter().filter(|e| session_ids.contains(&e.id)) {
+        let src = checked_session_dir(&root, entry)?;
+        let dst = recycle_path(&root, &src)?;
+        moves.push((src, dst));
+    }
+    if moves.is_empty() { return Ok(0); }
+    index.sessions.retain(|e| !session_ids.contains(&e.id));
+    let mut moved = 0;
+    let result = moves.iter().try_for_each(|(src, dst)| {
+        fs::rename(src, dst)?;
+        moved += 1;
+        Ok::<_, AgentError>(())
+    }).and_then(|()| save(index));
+    if let Err(err) = result {
+        for (src, dst) in moves[..moved].iter().rev() { fs::rename(dst, src)?; }
+        return Err(err);
+    }
+    Ok(moved)
 }

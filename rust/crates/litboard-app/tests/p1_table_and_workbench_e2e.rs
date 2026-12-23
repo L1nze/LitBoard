@@ -62,6 +62,7 @@ fn table_fulltext_page_badges_open_at_page_and_folder_toggle_persist() {
     let pid = state.view.visible_papers[0].id.clone();
 
     state.dispatch(UiAction::BuildPaperFulltext(pid.clone()));
+    state.wait_for_background_jobs(std::time::Duration::from_secs(10));
     state.dispatch(UiAction::ToggleFulltextSearch);
     state.dispatch(UiAction::SearchChanged("Quantum".into()));
     assert_eq!(state.view.visible_papers.len(), 1);

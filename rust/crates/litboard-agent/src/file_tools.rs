@@ -95,7 +95,9 @@ impl FileTools {
             let entry = self.store.find_entry(ctx.session_id)?;
             self.store.sessions_root().join(entry.dir).join(name)
         } else {
-            self.roots.resolve(required(args, "path")?)?
+            let path = optional(args, "path")?.filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| invalid("请先指定保存文件夹及文件名，或选择会话文件夹并提供 fileName"))?;
+            self.roots.resolve(path)?
         };
         let target = paths::Target::inspect(&path)?;
         if target.directory() || paths::protected_session_file(self.store.sessions_root(), &target.path)? {
@@ -167,4 +169,31 @@ fn number(args: &Value, key: &str, default: usize) -> Result<usize, AgentError> 
 /// 构造参数校验错误。
 fn invalid(message: impl Into<String>) -> AgentError {
     AgentError::InvalidInput(message.into())
+}
+
+/// 预览唯一替换片段，不额外读取文件。
+pub(crate) fn preview(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, prefix) in [("oldText", "-"), ("newText", "+")] {
+        if let Some(text) = args[key].as_str() {
+            for line in text.lines().take(3) {
+                let snippet: String = line.chars().take(72).collect();
+                let tail = if snippet.len() < line.len() { "…" } else { "" };
+                out.push(format!("{prefix} {snippet}{tail}"));
+            }
+            if text.lines().nth(3).is_some() { out.push(format!("{prefix} …")); }
+        }
+    }
+    if args["contentFrom"] == "previous_answer" { out.push("+ 上一条助手答复".into()); }
+    out
+}
+
+/// 验证替换与新建预览。
+#[test]
+fn edit_preview() {
+    let lines = preview(&serde_json::json!({"newText": "汉🧪".repeat(500_000)}));
+    assert_eq!(lines[0].chars().count(), 75);
+    assert!(lines[0].ends_with('…'));
+    assert_eq!(preview(&serde_json::json!({"oldText":"甲","newText":"乙"})), ["- 甲","+ 乙"]);
+    assert_eq!(preview(&serde_json::json!({"newText":"文档"})), ["+ 文档"]);
 }

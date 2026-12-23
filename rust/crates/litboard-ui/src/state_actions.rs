@@ -28,6 +28,8 @@ pub enum FolderDropMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum UiAction {
+    /// 调研工作区操作。
+    Discovery(crate::research_view::Action),
     /// 切换顶层导航范围（全部/未分类/最近阅读/回收站）。
     SelectScope(LibraryScope),
     /// 切换中间阅读状态分段（全部/未读/在读）。

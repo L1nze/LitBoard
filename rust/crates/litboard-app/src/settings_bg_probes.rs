@@ -27,20 +27,28 @@ impl AppState {
                 view.ai_test_status = res.unwrap_or_else(|e| format!("模型测试失败：{e}"));
                 fx.toast = Some(view.ai_test_status.clone());
             }
-            ReaderTranslateDone { tab_id, provider_label, result } => self.apply_reader_translate_result(&tab_id, &provider_label, result, fx),
-            EmbeddingProgress(n) => view.embed_status = format!("正在构建向量索引，已写入 {n} 篇…"),
-            EmbeddingDone(res) => self.finish_embedding(res, fx),
+            ReaderTranslateDone { tab_id, selection, provider_label, result } => self.finish_translation(&tab_id, selection, &provider_label, result, fx),
+            FulltextProgress(p) => self.on_fulltext_progress(p),
+            FulltextDone(s) => self.on_fulltext_done(s, fx),
+            Discovery(report, from, to, abstracts) => self.finish_discovery(report, from, to, abstracts),
+            InstallerFinished(msg) => self.finish_installer(msg, fx),
             UpdateDownloaded(res) => self.finish_update_download(res, fx),
             _ => {}
         }
     }
 
-    /// 报告向量测试或构建结果。
-    fn finish_embedding(&mut self, result: Result<String, String>, fx: &mut DispatchEffects) {
-        self.settings_rt.bg.embedding_busy = false;
-        let msg = result.unwrap_or_else(|e| format!("向量嵌入失败：{e}"));
-        self.view.settings.embed_status = msg.clone();
-        self.view.settings.embed_usage_hint = msg.clone();
+    /// 忽略已切换选区或语种的旧译文。
+    fn finish_translation(&mut self, id: &str, selection: (String, String), label: &str,
+        result: Result<(String, String), String>, fx: &mut DispatchEffects) {
+        if self.view.reader_tabs.iter().any(|t| t.id == id && t.excerpt_text == selection.0 && t.translate_target_lang == selection.1) {
+            self.apply_reader_translate_result(id, label, result, fx);
+        }
+    }
+
+    /// 恢复更新控件并显示安装结果。
+    fn finish_installer(&mut self, msg: String, fx: &mut DispatchEffects) {
+        self.view.integrations.download_busy = false;
+        self.view.integrations.download_status = msg.clone();
         fx.toast = Some(msg);
     }
 

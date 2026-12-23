@@ -50,6 +50,17 @@ pub enum SearchError {
     InvalidArgument(String),
 }
 
+/// 全文索引条目的轻量元数据（不解压正文 BLOB）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FulltextEntryMeta {
+    /// 已存储指纹。
+    pub fingerprint: String,
+    /// 提取方式（如 `extract` / `epub` / `ocr`）。
+    pub method: String,
+    /// 是否含非空正文数据。
+    pub has_pages: bool,
+}
+
 /// 封装 SQLite 连接的全文索引存储与查询服务。
 pub struct FulltextStore {
     conn: Connection,
@@ -115,6 +126,18 @@ impl FulltextStore {
         options: FulltextRangeOptions,
     ) -> Result<Option<FulltextRangeResult>, SearchError> {
         range::get_range(&self.conn, paper_id, attachment_id, options)
+    }
+
+    /// 轻量查询单条全文索引指纹与提取方式（不解压正文）。
+    pub fn entry_meta(&self, paper_id: &str, attachment_id: &str) -> Result<Option<FulltextEntryMeta>, SearchError> {
+        use rusqlite::OptionalExtension;
+        let row = self.conn.query_row(
+            "SELECT COALESCE(fingerprint, ''), COALESCE(method, ''), COALESCE(LENGTH(pages), 0) > 2
+             FROM pdf_text WHERE paper_id = ?1 AND attachment_id = ?2",
+            rusqlite::params![paper_id, attachment_id],
+            |r| Ok(FulltextEntryMeta { fingerprint: r.get(0)?, method: r.get(1)?, has_pages: r.get(2)? }),
+        ).optional()?;
+        Ok(row)
     }
 
     /// 失效指定文献或附件的全文索引。

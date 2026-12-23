@@ -41,9 +41,9 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         expanded_folders, expanded_paper_ids: BTreeSet::new(), annotation_tags: BTreeMap::new(), annotation_pages: BTreeMap::new(),
         reader_workbench: Default::default(), folders: Vec::new(), tags: Vec::new(), stats: LibraryStatsView::default(),
         visible_papers: Vec::new(), entity_hits: Vec::new(), selected_paper_notes: Vec::new(), selected_row: None, table_sort: None,
-        search_query: String::new(), search_focused: false, left_sidebar_collapsed: false, left_sidebar_width: 204.0,
+        search_query: String::new(), search_focused: false, left_sidebar_collapsed: false, left_sidebar_width: 228.0,
         tags_collapsed: false, new_folder_open: false, new_folder_name: String::new(), stats_collapsed: false, chart_all_years: false,
-        right_sidebar_collapsed: false, right_sidebar_width: 296.0, right_panel: RightPanelTab::Detail,
+        right_sidebar_collapsed: false, right_sidebar_width: 336.0, right_panel: RightPanelTab::Detail,
         detail_editing: false, notes_preview_mode: true, edit_draft: EditPaperDraft::default(),
         new_note_title: String::new(), new_note_content: String::new(), reader_tabs: Vec::new(), active_tab_id: None,
         agent: Default::default(), graph_view: Default::default(), can_undo: false, can_redo: false,
@@ -52,6 +52,7 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
         export_format: ExportFormat::Bibtex, export_preview: String::new(), paste_dialog_open: false, paste_bibtex_text: String::new(),
         search_help_open: false, bridge_dialog_open: false, close_confirm_open: false, theme_preset: ThemePreset::LinearLight,
         appearance: UiAppearance::Light, language: UiLanguage::ZhCn, credential_backend: credential_backend.to_owned(),
+        app_version: format!("v{}", crate::live_update::APP_CURRENT_VERSION),
         update_status_text: format!("v{}", crate::live_update::APP_CURRENT_VERSION), status_banner: None, dirty: false,
         settings: SettingsViewState::default(), sync_dialogs: SyncDialogsState::default(),
         integrations: Default::default(), gov: GovernanceState::default(),
@@ -59,6 +60,13 @@ pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
 }
 
 impl AppState {
+    /// 首帧复用设置中心的外观和语言应用逻辑。
+    pub(crate) fn startup_effects(&self) -> DispatchEffects {
+        let view = &self.view;
+        let auto = view.settings.theme_id == "auto";
+        DispatchEffects { theme_preset: (!auto).then_some(view.theme_preset), language: Some(view.language),
+            appearance: auto.then_some(UiAppearance::System), font_scale_pct: Some(view.settings.font_scale_pct), ..Default::default() }
+    }
     /// 保存文献并向调用者报告提交状态。
     pub(crate) fn upsert_paper_and_persist(&mut self, paper: PaperSnapshot) -> bool {
         if let Some(svc) = &mut self.library {

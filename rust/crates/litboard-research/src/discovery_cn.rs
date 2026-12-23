@@ -1,5 +1,7 @@
 //! 中文学术源检索（PubScholar / CNKI / 万方）、OpenAlex 实体补全与 Scopus 检索实现。
 
+#[path = "chinese_sources.rs"]
+mod sources;
 use crate::discovery::{DiscoverySource, normalize_chinese_work};
 use crate::error::ResearchError;
 use crate::models::{AuthorEntry, EvidenceProviders, ExtId, ResearchWork};
@@ -90,7 +92,7 @@ pub(crate) fn fetch_scopus_works(
     Ok(rows.iter().filter_map(normalize_scopus_entry).collect())
 }
 
-/// 按中文学术渠道（PubScholar / CNKI / 万方）执行公开/API 检索并规范化为 `ResearchWork`。
+/// 检索中文文献或提示浏览器验证。
 pub(crate) fn fetch_chinese_works(
     http: &dyn HttpClient,
     source: DiscoverySource,
@@ -100,15 +102,20 @@ pub(crate) fn fetch_chinese_works(
     limit: usize,
     cancel: &CancelToken,
 ) -> Result<Vec<ResearchWork>, ResearchError> {
-    let url = match source {
-        DiscoverySource::PubScholar => format!("{base_url}?q={}&pageSize={limit}", encode_query(query)),
-        DiscoverySource::Cnki => format!("{base_url}?q={}&size={limit}", encode_query(query)),
-        DiscoverySource::Wanfang => format!("{base_url}?q={}&rows={limit}", encode_query(query)),
-        other => return Err(ResearchError::InvalidInput(format!("渠道 {} 暂未支持免登录检索", other.as_str()))),
-    };
-    let json = get_json_with_headers(http, &url, user_agent, &[], cancel)?;
-    let arr = extract_cn_records(&json);
-    Ok(arr.iter().filter_map(|item| parse_chinese_record(source, item)).collect())
+    let url = sources::query_url(source, base_url, query, limit)?;
+    let page = browser_search(source, query).unwrap_or_default();
+    let blocked = || ResearchError::WebFetchBlocked(format!(
+        "{} 未提供公开结果，请在浏览器打开 {page} 完成登录或验证", source.as_str()));
+    let json = get_json_with_headers(http, &url, user_agent, &[], cancel).map_err(|err| match err {
+        ResearchError::WebFetchBlocked(ref msg) if !["401","403","429"].iter().any(|c| msg.contains(c)) => err,
+        _ => blocked(),
+    })?;
+    if json["captcha"] == true || json["captcha"].is_string() || json["needLogin"] == true || json["code"] == 403 { return Err(blocked()); }
+    if json["success"] == false || !json["error"].is_null() { return Err(blocked()); }
+    let arr = extract_cn_records(&json).ok_or_else(blocked)?;
+    let works: Vec<_> = arr.iter().filter_map(|item| parse_chinese_record(source, item)).take(limit).collect();
+    if works.is_empty() && !arr.is_empty() { return Err(blocked()); }
+    Ok(works)
 }
 
 /// 校验并归一化 OpenAlex 自动补全实体类型名称。
@@ -162,24 +169,27 @@ fn normalize_scopus_entry(raw: &Value) -> Option<ResearchWork> {
 }
 
 /// 从中文学术源常见 JSON 载荷路径中提取记录数组。
-fn extract_cn_records(json: &Value) -> Vec<Value> {
-    for ptr in ["/results", "/data/records", "/data/list", "/data", "/items", "/records"] {
+fn extract_cn_records(json: &Value) -> Option<&[Value]> {
+    if let Some(rows) = json.as_array() { return Some(rows); }
+    for ptr in ["/documents", "/data/rows", "/rows", "/data/items", "/results", "/data/records", "/data/list", "/data", "/items", "/records"] {
         if let Some(arr) = json.pointer(ptr).and_then(Value::as_array) {
-            return arr.clone();
+            return Some(arr);
         }
     }
-    Vec::new()
+    None
 }
 
-/// 将单条中文源 JSON 记录规范化为 `ResearchWork`。
+/// 规范化中文文献字段。
 fn parse_chinese_record(source: DiscoverySource, raw: &Value) -> Option<ResearchWork> {
-    let title = raw.get("title").or_else(|| raw.get("Title")).and_then(Value::as_str)?.trim().to_string();
+    let normalized = sources::fields(source, raw);
+    let raw = normalized.as_ref().unwrap_or(raw);
+    let title = raw.get("title").or_else(|| raw.get("Title")).or_else(|| raw.get("articleTitle")).and_then(Value::as_str)?.trim().to_string();
     if title.is_empty() { return None; }
-    let native_id = raw.get("id").or_else(|| raw.get("filename")).or_else(|| raw.get("articleId"))
+    let native_id = raw.get("id").or_else(|| raw.get("filename")).or_else(|| raw.get("articleId")).or_else(|| raw.get("gch"))
         .and_then(Value::as_str).unwrap_or("");
     let year = raw.get("year").or_else(|| raw.get("pubYear"))
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.get(..4)?.parse().ok())))
-        .map(|y| y as i32);
+        .and_then(|y| i32::try_from(y).ok()).filter(|y| (1..=9999).contains(y));
     let authors = extract_cn_authors(raw);
     let work = ResearchWork {
         doi: raw.get("doi").or_else(|| raw.get("DOI")).and_then(Value::as_str).unwrap_or("").into(),
@@ -188,7 +198,8 @@ fn parse_chinese_record(source: DiscoverySource, raw: &Value) -> Option<Research
             .and_then(Value::as_str).unwrap_or("").trim().into(),
         abstract_text: raw.get("abstract").or_else(|| raw.get("summary")).and_then(Value::as_str).unwrap_or("").trim().into(),
         cited_by: raw.get("citedBy").or_else(|| raw.get("citations")).and_then(Value::as_i64).unwrap_or(0),
-        page_url: raw.get("url").and_then(Value::as_str).unwrap_or("").into(),
+        page_url: raw.get("url").and_then(Value::as_str).filter(|s|
+            litboard_net::validate_url(s, litboard_net::UrlPolicy::PublicHttpsOnly).is_ok()).unwrap_or("").into(),
         ..ResearchWork::default()
     };
     Some(normalize_chinese_work(source, native_id, work))
@@ -216,4 +227,29 @@ pub(crate) fn encode_query(raw: &str) -> String {
         }
     }
     out
+}
+
+/// 四个来源均保留标题、年份与作者。
+#[test]
+fn chinese_records() {
+    use DiscoverySource::*;
+    for source in [Cqvip, Wanfang, PubScholar, Cnki] {
+        let data = serde_json::json!({"data":{"rows":[{"articleTitle":"研究","articleId":"42","year":"2025","author":"王明"}]}});
+        let work = parse_chinese_record(source, &extract_cn_records(&data).unwrap()[0]).unwrap();
+        assert_eq!(work.title, "研究");
+        assert_eq!(work.year, Some(2025));
+        assert_eq!(work.authors[0].name, "王明");
+    }
+}
+
+/// 返回用户手动检索入口，不尝试解验证码。
+pub(crate) fn browser_search(source: DiscoverySource, query: &str) -> Option<String> {
+    let base = match source {
+        DiscoverySource::PubScholar => return Some("https://pubscholar.cn/".into()),
+        DiscoverySource::Cnki => "https://kns.cnki.net/kns8s/search?classid=WD0FTY92&korder=SU&language=CHS&uniplatform=NZKPT&kw=",
+        DiscoverySource::Wanfang => "https://s.wanfangdata.com.cn/paper?q=",
+        DiscoverySource::Cqvip => return Some("https://qikan.cqvip.com/".into()),
+        _ => return None,
+    };
+    Some(format!("{base}{}", encode_query(query)))
 }

@@ -6,6 +6,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 准备本地动态库。
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let dll_src = manifest_dir.join("../../vendor/pdfium/pdfium.dll");
@@ -23,20 +24,26 @@ fn main() {
     }
 }
 
-/// 生成 `OUT_DIR/embedded_pdfium.rs`：仅 Release Windows 嵌入 `pdfium.dll`，避免膨胀调试与测试产物。
-fn write_embedded_pdfium_stub(dll_src: &Path) {
-    let Ok(out_dir) = env::var("OUT_DIR") else { return };
-    let is_release = env::var("PROFILE").as_deref() == Ok("release");
-    let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
-    let body = if is_release && is_windows && dll_src.is_file() {
-        let abs = fs::canonicalize(dll_src).unwrap_or_else(|_| dll_src.to_path_buf());
-        let raw = abs.to_string_lossy();
-        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        format!("pub const EMBEDDED_PDFIUM_DLL: Option<&[u8]> = Some(include_bytes!(r#\"{clean}\"#));\n")
+/// 发布版生成压缩资源与缓存键。
+fn write_embedded_pdfium_stub(src: &Path) {
+    use flate2::{Compression, write::GzEncoder};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let embed = env::var("PROFILE").as_deref() == Ok("release")
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let value = if embed {
+        let bytes = fs::read(src).unwrap();
+        let mut gz = GzEncoder::new(fs::File::create(out.join("pdfium.dll.gz")).unwrap(), Compression::best());
+        gz.write_all(&bytes).unwrap();
+        gz.finish().unwrap();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        format!(r#"Some((include_bytes!("pdfium.dll.gz"), {}, "{hash}"))"#, bytes.len())
     } else {
-        "pub const EMBEDDED_PDFIUM_DLL: Option<&[u8]> = None;\n".to_string()
+        "None".into()
     };
-    let _ = fs::write(Path::new(&out_dir).join("embedded_pdfium.rs"), body);
+    let body = format!("#[cfg(not(test))] const DLL: Option<(&[u8], u64, &str)> = {value};");
+    fs::write(out.join("embedded_pdfium.rs"), body).unwrap();
 }
 
 /// 从 `OUT_DIR` 向上定位包含 `build` 子目录的 `target/<profile>` 目录（兼容新旧 Cargo build-dir 布局）。

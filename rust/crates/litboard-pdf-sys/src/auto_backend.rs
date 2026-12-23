@@ -1,11 +1,30 @@
 //! 自适应 PDF 后端：优先启用真实 `PdfiumBackend`，无 `pdfium.dll` 时优雅降级并显式告知缺失原因。
 
-use crate::pdfium_backend::PdfiumBackend;
+use crate::pdfium_backend::{PdfiumBackend, init_pdfium};
+use crate::pdfium_extract::{extract_plain_pages, map_pdfium_err};
 use crate::types::{
     BackendInfo, PdfMetadata, RawOutlineItem, RawPageInfo, RawPdfAnnotation, RawPixmap,
     RawTextLine, WriteAnnotationsOptions, WriteAnnotationsResult,
 };
 use crate::{BuiltinPdfBackend, PdfBackend, PdfSysError};
+
+/// 单次加载 PDF 字节流并提取全部页纯文本（避免逐页重复打开与字框开销）。
+pub fn extract_pdf_plain_text_pages(bytes: &[u8], max_pages: usize) -> Result<Vec<String>, PdfSysError> {
+    if let Ok((pdfium, _)) = init_pdfium() {
+        let doc = pdfium.load_pdf_from_byte_slice(bytes, None).map_err(map_pdfium_err)?;
+        return Ok(extract_plain_pages(&doc, max_pages));
+    }
+    let fb = BuiltinPdfBackend::new();
+    let id = fb.open_document(bytes)?;
+    let count = fb.page_count(id)?.min(max_pages);
+    let mut pages = Vec::with_capacity(count);
+    for idx in 0..count {
+        let lines = fb.page_text_lines(id, idx)?;
+        pages.push(lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n"));
+    }
+    let _ = fb.close_document(id);
+    Ok(pages)
+}
 
 /// 默认自动路由后端（有 `pdfium.dll` 用真 PDFium，缺失时优雅降级不静默画黑块）。
 #[derive(Clone)]
@@ -33,6 +52,11 @@ impl AutoPdfBackend {
     /// 返回当前是否已成功加载真实 PDFium 引擎。
     pub fn is_pdfium_active(&self) -> bool {
         self.pdfium.is_some()
+    }
+
+    /// 尝试批量读取页面布局尺寸。
+    pub fn page_sizes(&self, doc_id: u64) -> Option<Vec<[f64; 4]>> {
+        self.pdfium.as_ref()?.page_sizes(doc_id).ok()
     }
 
     /// 若缺少 `pdfium.dll`，返回面向用户的明确中文提示。

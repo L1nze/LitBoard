@@ -100,8 +100,9 @@ impl AppState {
         }
     }
 
-    /// 关闭指定阅读标签页并在需要时切回文献库。
+    /// 关闭标签并停止对应的后台渲染。
     pub(crate) fn close_reader_tab(&mut self, tab_id: &str) {
+        self.pdf_jobs.remove(tab_id);
         self.open_docs.remove(tab_id);
         self.view.reader_workbench.sidebar_outline.remove(tab_id);
         self.view.reader_workbench.sidebar_thumbs.remove(tab_id);
@@ -112,7 +113,7 @@ impl AppState {
         }
     }
 
-    /// 打开真实磁盘 PDF/EPUB 到独立阅读标签页（按 `(paper_id, attachment_id)` 去重）。
+    /// 打开附件，桌面阅读器异步加载 PDF。
     pub(crate) fn open_real_reader_attachment(
         &mut self,
         paper: &PaperSnapshot,
@@ -126,6 +127,7 @@ impl AppState {
             self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
             return;
         }
+        if self.begin_pdf_open(paper, path, tab_id, title, fx) { return; }
         match open_real_reader_tab(paper, path, tab_id, title) {
             Ok((doc, tab)) => {
                 self.open_docs.insert(tab_id.to_owned(), doc);
@@ -184,7 +186,7 @@ impl AppState {
         }
     }
 
-    /// 阅读标签页翻页并刷新页面文本与位图。
+    /// 设置旧版翻页目标，统一由页面刷新处理渲染。
     pub(crate) fn step_reader_page(&mut self, tab_id: &str, delta: isize) {
         let Some(doc) = self.open_docs.get(tab_id) else { return };
         let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) else { return };
@@ -192,8 +194,7 @@ impl AppState {
         let next = (tab.page_index as isize + delta).clamp(0, max_idx) as usize;
         tab.page_index = next;
         tab.page_jump_input = (next + 1).to_string();
-        tab.page_text = doc.page_text(next);
-        tab.page_bitmap = crate::reader_services::render_doc_styled_bitmap_dpr(doc, next, tab.zoom_pct, tab.render_dpr_x100, tab.rotation_deg, tab.paper_theme);
+        tab.pending_scroll_to_page = Some(next);
     }
 
     /// 在当前阅读器句柄内执行文内搜索。
@@ -262,7 +263,7 @@ impl AppState {
     }
 
     /// 循环切换 AI 助手权限档位并双向同步至设置中心与磁盘配置。
-    pub(crate) fn cycle_agent_permission(&mut self, fx: &mut DispatchEffects) {
+    pub(crate) fn cycle_agent_permission(&mut self) {
         self.permission_mode = next_permission_mode(self.permission_mode);
         let code = match self.permission_mode {
             litboard_agent::PermissionMode::Ask => "ask",
@@ -273,7 +274,6 @@ impl AppState {
         self.view.settings.permission_mode = code.to_owned();
         let _ = crate::app_settings::save_settings_atomic(&self.settings_rt.config_dir, &self.settings);
         self.view.agent.permission_mode = permission_mode_label(self.permission_mode).to_owned();
-        fx.toast = Some(self.view.agent.permission_mode.clone());
     }
 
     /// 发起非阻塞 GitHub Releases 在线更新检查。

@@ -71,6 +71,8 @@ mod tests {
 
     #[test]
     fn window_lifecycle_and_credentials_enforce_contracts() {
+        let win = WindowConfig::default();
+        assert_eq!((win.width, win.height), (1600, 900));
         let mut life = WindowLifecycleState { dirty: true, ..WindowLifecycleState::default() };
         assert_eq!(life.on_close_requested(), CloseDecision::ConfirmDiscard);
         assert!(life.confirming_close);

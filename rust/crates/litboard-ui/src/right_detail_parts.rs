@@ -5,7 +5,7 @@ use crate::integration_state::IntegrationAction;
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::PaperAttachmentView;
 use crate::theme::UiPalette;
-use cpui::{IconName, Ui};
+use cpui::{CursorIcon, IconName, Ui};
 use litboard_types::PaperId;
 
 /// 渲染文献详情完整 16 字段行内编辑表单。
@@ -17,16 +17,16 @@ pub(crate) fn render_inline_edit_form(
     render_full_edit_form(ui, state, actions);
 }
 
-/// 渲染附件区块头部（`+ 添加`、`获取 PDF`）与逐条多附件操作行。
+/// 渲染附件及阅读入口。
 pub(crate) fn render_attachments_block(
     ui: &mut Ui<'_>,
     paper: &PaperRowView,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    render_attachments_header(ui, paper, actions);
+    render_attachments_header(ui, palette, paper, actions);
     if paper.attachments.is_empty() {
-        if ui.button("打开阅读器").icon(IconName::FileOpen).outline().small().w_fill().clicked() {
+        if ui.button(palette.t("打开阅读器", "Open reader")).icon(IconName::FileOpen).outline().small().w_fill().clicked() {
             actions.push(UiAction::OpenPaperReader(paper.id.clone()));
         }
         return;
@@ -38,15 +38,15 @@ pub(crate) fn render_attachments_block(
 
 /// 渲染附件区头部与「+ 添加」「获取 PDF」按钮。
 fn render_attachments_header(
-    ui: &mut Ui<'_>,
+    ui: &mut Ui<'_>, palette: &UiPalette,
     paper: &PaperRowView,
     actions: &mut Vec<UiAction>,
 ) {
     ui.row().w_fill().gap(4).items_center().children(|ui| {
-        ui.text("附件与阅读").text_sm().font_semibold().muted();
+        ui.text(palette.t("附件与阅读", "Files")).text_sm().font_semibold().muted();
         ui.spacer();
         if ui
-            .button("+ 添加")
+            .button(palette.t("+ 添加", "+ Add"))
             .ghost()
             .small()
             .tooltip("添加本地 PDF / EPUB / 补充材料到该文献")
@@ -55,7 +55,7 @@ fn render_attachments_header(
             actions.push(UiAction::RequestAttachFilesToPaper(paper.id.clone()));
         }
         if ui
-            .button("获取 PDF")
+            .button(palette.t("获取 PDF", "Get PDF"))
             .icon(IconName::Download)
             .ghost()
             .small()
@@ -86,10 +86,16 @@ fn render_single_attachment_row(
         .rounded(7)
         .bg(palette.surface_2)
         .hover(|s| s.bg(palette.accent_soft))
+        .overflow_hidden()
         .items_center()
         .children_with_response(|ui| {
             render_attachment_badges(ui, badge, att, palette);
-            if ui.button(display).ghost().small().w_fill().tooltip(display).clicked() {
+            let (_, name_resp) = ui.row().w_fill().py(2).overflow_hidden().items_center().children_with_response(|ui| {
+                ui.text(display).text_sm().w_fill().truncate();
+            });
+            ui.tooltip(&name_resp, display);
+            if name_resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+            if name_resp.clicked() {
                 actions.push(UiAction::OpenAttachment {
                     paper_id: paper_id.clone(),
                     attachment_id: att.id.clone(),
@@ -112,11 +118,11 @@ fn render_attachment_badges(
     });
     if att.is_primary {
         ui.row().px(4).py(1).rounded(4).bg(palette.surface_2).children(|ui| {
-            ui.text("主").text_size(10.5).font_semibold().text_color(palette.bar_fill);
+            ui.text(palette.t("主", "Main")).text_size(10.5).font_semibold().text_color(palette.bar_fill);
         });
     } else if !att.is_local && !att.cloud_name.is_empty() {
         ui.row().px(4).py(1).rounded(4).bg(palette.surface_2).children(|ui| {
-            ui.text("云端").text_size(10.5).text_color(palette.amber_text);
+            ui.text(palette.t("云端", "Cloud")).text_size(10.5).text_color(palette.amber_text);
         });
     }
 }

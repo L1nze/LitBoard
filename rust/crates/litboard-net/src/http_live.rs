@@ -38,7 +38,7 @@ impl DnsResolver for SystemDnsResolver {
     }
 }
 
-/// 纯 Rust 真实 HTTP/HTTPS 与逐行 SSE 客户端（无 `unsafe`、无 tokio 运行时）。
+/// 纯 Rust 真实 HTTP/HTTPS 与逐行 SSE 客户端（无 tokio 运行时）。
 #[derive(Clone)]
 pub struct LiveHttpClient {
     agent: ureq::Agent,
@@ -64,7 +64,7 @@ impl LiveHttpClient {
         })
     }
 
-    /// 使用自定义 DNS 解析器、节流器与时钟构造客户端（便于端到端确定性测试）。
+    /// 配置解析器、节流器与时钟。
     pub fn with_components(
         config: SafeHttpConfig,
         dns: Arc<dyn DnsResolver>,
@@ -72,7 +72,9 @@ impl LiveHttpClient {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let read_ms = config.default_timeout_ms.max(MIN_READ_TIMEOUT_MS);
+        let policy = config.url_policy;
         let agent = ureq::AgentBuilder::new()
+            .resolver(move |addr: &str| connection_addresses(addr, policy))
             .redirects(0)
             .timeout_connect(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
             .timeout_write(Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS))
@@ -213,4 +215,23 @@ impl HttpClient for LiveHttpClient {
         read_sse_lines(reader, cancel, self.clock.as_ref(), &guard, on_line)?;
         Ok(SseStreamMeta { status, headers })
     }
+}
+
+/// 连接时复核实际地址，阻止二次解析转向内网。
+fn connection_addresses(addr: &str, policy: UrlPolicy) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let addresses: Vec<_> = addr.to_socket_addrs()?.collect();
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host).trim_matches(['[', ']']);
+    let local = policy == UrlPolicy::HttpsOrLocalhost && is_localhost_name(host);
+    if addresses.is_empty() || !addresses.iter().all(|a| is_public_ip(a.ip()) || (local && a.ip().is_loopback())) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(addresses)
+}
+
+/// 回环只允许显式本机模式。
+#[test]
+fn restrict_socket_addresses() {
+    assert!(connection_addresses("127.0.0.1:443", UrlPolicy::PublicHttpsOnly).is_err());
+    assert!(connection_addresses("127.0.0.1:443", UrlPolicy::HttpsOrLocalhost).is_ok());
+    assert!(connection_addresses("192.168.1.2:80", UrlPolicy::HttpsOrLocalhost).is_err());
 }

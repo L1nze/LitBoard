@@ -3,17 +3,17 @@
 use crate::app_settings::{AiProviderConfig, AppSettings};
 use crate::cred_vault::{cred_ai_provider_key, cred_translator_key};
 use crate::reader_services::render_doc_raw_bitmap;
+use crate::live_update::guarded_http::TranslationTransport;
 use crate::tools_bridge::LoadedReaderDoc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use litboard_integrations::{
-    HttpRequest, HttpResponse, HttpTransport, IntegrationError, TargetLang, TranslationProvider,
+    TargetLang, TranslationProvider,
     TranslationRequest, TranslationService,
 };
 use litboard_platform::CredentialStore;
 use litboard_reader_pdf::encode_rgba_to_png;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,30 +36,51 @@ pub fn translator_provider_label(provider: &str) -> String {
     }
 }
 
-/// 按设置中心翻译服务商、目标语种与加密凭据执行划词翻译（复用 `TranslationService` LRU 缓存）。
+/// 按配置翻译并在网络故障时切换免费服务。
 pub fn translate_with_settings(
     settings: &AppSettings, creds: &dyn CredentialStore, text: &str, target_lang: &str, override_key: &str,
 ) -> Result<(String, String), String> {
+    translate_selection(settings, creds, text, target_lang, override_key, &mut String::new())
+}
+
+/// 将最终响应的服务商名称回传给弹层。
+pub(crate) fn translate_selection(
+    settings: &AppSettings, creds: &dyn CredentialStore, text: &str, target_lang: &str, override_key: &str, actual: &mut String,
+) -> Result<(String, String), String> {
     let clean = text.trim();
     if clean.is_empty() { return Err("待翻译文本为空".into()); }
-    let raw_provider = settings.translator_provider.trim().to_ascii_lowercase();
-    let label = translator_provider_label(&raw_provider);
+    let mut raw_provider = settings.translator_provider.trim().to_ascii_lowercase();
+    if raw_provider.is_empty() { raw_provider = "volc".into(); }
+    if !matches!(raw_provider.as_str(), "google"|"volc"|"tencent"|"cnki"|"mymemory"|"aliyun"|"openai"|"deepseek"|"qwen"|"llm") {
+        return Err(format!("未知翻译服务：{raw_provider}"));
+    }
     let target = if target_lang.starts_with("en") { TargetLang::En } else { TargetLang::Zh };
     let (provider, endpoint, model, api_key) = resolve_translator_config(settings, creds, &raw_provider, override_key);
     let req = TranslationRequest { provider, target, text: clean.to_owned(), endpoint, model, api_key };
-    let mut transport = UreqIntegrationsTransport::new();
+    let local = provider == TranslationProvider::OpenAiCompatible && req.endpoint.starts_with("http://127.0.0.1:");
+    let mut transport = TranslationTransport { local, builtin: provider.is_free(), cancel: None };
     let mut guard = shared_translation_service().lock().unwrap_or_else(|e| e.into_inner());
-    let res = guard.translate(&mut transport, &req).map_err(|e| format!("{label}失败：{e}"))?;
+    let (res, label) = litboard_integrations::translation::with_fallback(&raw_provider, provider.is_free(), |id| {
+        let mut attempt = req.clone();
+        if id != raw_provider {
+            let (provider, endpoint, model, api_key) = resolve_translator_config(settings, creds, id, "");
+            attempt = TranslationRequest { provider, endpoint, model, api_key, ..attempt };
+        }
+        guard.translate(&mut transport, &attempt).map_err(|e| e.to_string())
+    })?;
+    let label = translator_provider_label(&label);
     let note = if res.from_cache { format!("{label}（缓存命中）") } else { format!("{label}完成") };
+    *actual = label;
     Ok((res.translation, note))
 }
 
-/// 将 PDF 指定页的归一化选区（万分比 `0..=10000`）以 2.0× 高清光栅裁剪并编码为 PNG。
+/// 约束选区边界并生成高清截图。
 pub fn crop_pdf_region_to_png(doc: &LoadedReaderDoc, page_index: usize, norm_bp: [u16; 4]) -> Result<(Vec<u8>, u32, u32), String> {
     let bmp = render_doc_raw_bitmap(doc, page_index, 200).map_err(|e| format!("渲染高清页面失败：{e}"))?;
     let (w, h) = (bmp.width.max(1), bmp.height.max(1));
     let x0 = ((u64::from(norm_bp[0].min(norm_bp[2])) * u64::from(w)) / 10_000) as u32;
     let y0 = ((u64::from(norm_bp[1].min(norm_bp[3])) * u64::from(h)) / 10_000) as u32;
+    let (x0, y0) = (x0.min(w - 1), y0.min(h - 1));
     let x1 = (((u64::from(norm_bp[0].max(norm_bp[2])) * u64::from(w)) / 10_000) as u32).clamp(x0 + 1, w);
     let y1 = (((u64::from(norm_bp[1].max(norm_bp[3])) * u64::from(h)) / 10_000) as u32).clamp(y0 + 1, h);
     let (cw, ch) = ((x1 - x0).max(1), (y1 - y0).max(1));
@@ -227,40 +248,4 @@ fn resolve_active_model(settings: &AppSettings, prov: &AiProviderConfig) -> Stri
 fn shared_translation_service() -> &'static Mutex<TranslationService> {
     static SVC: OnceLock<Mutex<TranslationService>> = OnceLock::new();
     SVC.get_or_init(|| Mutex::new(TranslationService::new()))
-}
-
-/// 桥接 `ureq` 到 `litboard_integrations::HttpTransport`（兼容免费 MyMemory 与付费 OpenAI 端点）。
-struct UreqIntegrationsTransport {
-    agent: ureq::Agent,
-}
-
-impl UreqIntegrationsTransport {
-    /// 构造带 12 秒超时的翻译 HTTP 传输层。
-    fn new() -> Self {
-        Self { agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).build() }
-    }
-}
-
-impl HttpTransport for UreqIntegrationsTransport {
-    fn send(&mut self, request: HttpRequest) -> Result<HttpResponse, IntegrationError> {
-        let mut req = self.agent.request(&request.method, &request.url);
-        for (k, v) in &request.headers { req = req.set(k, v); }
-        let outcome = if request.method.eq_ignore_ascii_case("GET") && request.body.is_empty() {
-            req.call()
-        } else {
-            req.send_bytes(&request.body)
-        };
-        match outcome {
-            Ok(resp) => {
-                let status = resp.status();
-                let text = resp.into_string().map_err(|e| IntegrationError::Http(e.to_string()))?;
-                Ok(HttpResponse { status, headers: BTreeMap::new(), body: text.into_bytes() })
-            }
-            Err(ureq::Error::Status(status, resp)) => {
-                let text = resp.into_string().unwrap_or_default();
-                Ok(HttpResponse { status, headers: BTreeMap::new(), body: text.into_bytes() })
-            }
-            Err(ureq::Error::Transport(err)) => Err(IntegrationError::Http(err.to_string())),
-        }
-    }
 }

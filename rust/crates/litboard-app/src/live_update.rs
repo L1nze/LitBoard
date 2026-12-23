@@ -4,7 +4,10 @@
 pub(crate) mod guarded_http;
 #[path = "update_download.rs"]
 mod update_download;
-pub use update_download::{ReleaseAsset, download_verified_update};
+#[path = "update_fallback.rs"]
+mod update_fallback;
+pub(crate) use update_download::{download_receipt, launch_verified_installer};
+pub use update_download::{Receipt, ReleaseAsset, download_verified_update};
 use crate::live_enrich_http::EnrichHttpClient;
 use std::io::Read;
 use crate::runner::SharedWaker;
@@ -27,14 +30,17 @@ fn next_stage_id() -> String {
     format!("{}-{}", std::process::id(), stamp.as_nanos())
 }
 
-type ReleaseCheck = (UpdateStatus, Option<ReleaseAsset>);
+type ReleaseCheck = (UpdateStatus, Option<ReleaseAsset>, String);
 
 /// 真实非阻塞 GitHub Releases 更新检查协调器（支持测试注入 Mock HTTP 客户端）。
 pub struct LiveUpdateService {
     client: Option<Arc<dyn EnrichHttpClient>>,
     tx: mpsc::Sender<ReleaseCheck>,
     rx: mpsc::Receiver<ReleaseCheck>,
+    pub(crate) verified: Option<Receipt>,
     pub(crate) pending: Option<ReleaseAsset>,
+    pub(crate) latest_notes: String,
+    pub(crate) silent_check: bool,
     waker: SharedWaker,
 }
 
@@ -42,7 +48,10 @@ impl LiveUpdateService {
     /// 创建受限的线上更新服务。
     pub fn new(waker: SharedWaker) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { client: None, tx, rx, waker, pending: None }
+        Self {
+            client: None, tx, rx, waker, verified: None, pending: None,
+            latest_notes: String::new(), silent_check: false,
+        }
     }
 
     /// 注入测试用元数据客户端。
@@ -55,13 +64,25 @@ impl LiveUpdateService {
         self.client = Some(client);
     }
 
-    /// 异步检查版本并保留同次响应的校验信息。
+    /// 异步检查版本并保留同次响应的校验信息与更新日志。
     pub fn start_check(&self, current_version: impl Into<String>) {
-        let current = current_version.into();
+        self.spawn_check(current_version.into(), 0);
+    }
+
+    /// 延迟若干秒后静默检查更新，不阻断启动首帧。
+    pub fn start_delayed_check(&self, current_version: impl Into<String>, delay_secs: u64) {
+        self.spawn_check(current_version.into(), delay_secs);
+    }
+
+    /// 启动后台线程执行版本请求并在完成后唤醒界面。
+    fn spawn_check(&self, current: String, delay_secs: u64) {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let waker = Arc::clone(&self.waker);
         thread::spawn(move || {
+            if delay_secs > 0 {
+                thread::sleep(std::time::Duration::from_secs(delay_secs));
+            }
             let status = release_check(client.as_deref(), &current);
             let _ = tx.send(status);
             if let Ok(guard) = waker.lock()
@@ -75,8 +96,9 @@ impl LiveUpdateService {
     /// 非阻塞拉取后台更新检查结果。
     pub fn drain_statuses(&mut self) -> Vec<UpdateStatus> {
         let mut out = Vec::new();
-        while let Ok((st, pending)) = self.rx.try_recv() {
+        while let Ok((st, pending, notes)) = self.rx.try_recv() {
             self.pending = pending;
+            self.latest_notes = notes;
             out.push(st);
         }
         out
@@ -95,8 +117,8 @@ pub fn check_github_release_sync(
 fn fetch_release(client: Option<&dyn EnrichHttpClient>) -> Result<(u16, String), String> {
     let accept = "application/vnd.github+json";
     if let Some(mock) = client { return mock.get_text(GITHUB_LATEST_RELEASE_URL, &[("Accept", accept)]); }
-    let resp = guarded_http::client(false, 20).get(GITHUB_LATEST_RELEASE_URL).set("Accept", accept)
-        .call().map_err(|e| e.to_string())?;
+    let resp = litboard_net::builtin_request("GET", GITHUB_LATEST_RELEASE_URL, 20)?.set("Accept", accept)
+        .call().map_err(update_fallback::format_ureq_err)?;
     let status = resp.status();
     let mut text = String::new();
     resp.into_reader().take(4_194_305).read_to_string(&mut text).map_err(|e| e.to_string())?;
@@ -104,20 +126,38 @@ fn fetch_release(client: Option<&dyn EnrichHttpClient>) -> Result<(u16, String),
     Ok((status, text))
 }
 
-/// 从同一发布响应提取版本和可验证安装包。
+/// 从同一发布响应提取版本、可验证安装包与更新日志；生产环境 API 受限时自动回退到网页发布页。
 fn release_check(client: Option<&dyn EnrichHttpClient>, current: &str) -> ReleaseCheck {
-    let body = match fetch_release(client) {
-        Ok((200, body)) => body,
-        Ok((status, _)) => return (UpdateStatus::Error(format!("GitHub Releases 返回 HTTP {status}")), None),
-        Err(err) => return (UpdateStatus::Error(err), None),
+    let api_err = match fetch_release(client) {
+        Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
+            Ok(val) => {
+                let status = parse_release_response(&val, current);
+                let avail = matches!(status, UpdateStatus::Available { .. });
+                let asset = if avail { update_download::select_asset(&val) } else { None };
+                let notes = if avail { extract_release_notes(&val) } else { String::new() };
+                return (status, asset, notes);
+            }
+            Err(e) => format!("解析版本 JSON 失败：{e}"),
+        },
+        Ok((status, _)) => format!("GitHub API 返回 HTTP {status}"),
+        Err(err) => err,
     };
-    let val: Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(e) => return (UpdateStatus::Error(format!("解析版本 JSON 失败：{e}")), None),
-    };
-    let status = parse_release_response(&val, current);
-    let asset = if matches!(status, UpdateStatus::Available { .. }) { update_download::select_asset(&val) } else { None };
-    (status, asset)
+    if client.is_none() {
+        match update_fallback::fetch_via_web_fallback(current) {
+            Ok(ok) => return ok,
+            Err(web_err) => return (UpdateStatus::Error(format!("{api_err}；备用发布页也失败：{web_err}")), None, String::new()),
+        }
+    }
+    (UpdateStatus::Error(api_err), None, String::new())
+}
+
+/// 提取并截断 GitHub Release 更新说明 Markdown。
+fn extract_release_notes(val: &Value) -> String {
+    let raw = val.get("body").and_then(Value::as_str).unwrap_or("").trim();
+    if raw.is_empty() { return String::new(); }
+    let mut out: String = raw.chars().take(6000).collect();
+    if raw.chars().count() > 6000 { out.push_str("\n\n…"); }
+    out
 }
 
 /// 比较发行版本并限制手动下载页来源。

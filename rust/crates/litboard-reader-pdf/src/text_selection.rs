@@ -1,5 +1,7 @@
 //! PDF 文本层构建与基于逐字 quad 的文本选区几何计算。
 
+#[path = "reading_order.rs"]
+mod reading_order;
 use litboard_pdf_sys::RawTextLine;
 use litboard_reader_core::{
     ReaderError, SearchFragment, TextGeometry, TextItem, merge_rects,
@@ -43,35 +45,35 @@ pub(crate) fn geometry_from_raw(
     Ok(geom)
 }
 
-/// 按页面坐标（MuPDF 上原点）选框提取相交字符并生成 `PdfSelection`。
+/// 按阅读顺序返回选框中的字符。
 pub fn select_in_rect(geom: &TextGeometry, selection_rect: [f64; 4]) -> PdfSelection {
     let norm = normalize_box(selection_rect);
     let mut fragments = Vec::new();
-    for (item_idx, item) in geom.items.iter().enumerate() {
-        if let Some((start, end)) = hit_char_span(item, norm) {
+    for item_idx in reading_order::indices(geom) {
+        if let Some((start, end)) = hit_char_span(&geom.items[item_idx], norm) {
             fragments.push(SearchFragment { item_index: item_idx, start, end });
         }
     }
     select_fragments(geom, &fragments)
 }
 
-/// 按阅读流连续划词：从起点坐标对应字符沿阅读顺序连续选中至终点坐标对应字符。
+/// 按分栏顺序双向选取两点间的字符。
 pub fn select_between_points(geom: &TextGeometry, start_pt: [f64; 2], end_pt: [f64; 2]) -> PdfSelection {
-    let (Some(a), Some(b)) = (nearest_char_pos(geom, start_pt), nearest_char_pos(geom, end_pt)) else {
+    let (Some(mut a), Some(mut b)) = (nearest_char_pos(geom, start_pt), nearest_char_pos(geom, end_pt)) else {
         return select_fragments(geom, &[]);
     };
-    let (from, to) = if a <= b { (a, b) } else { (b, a) };
-    let mut fragments = Vec::new();
-    for idx in from.0..=to.0 {
-        let Some(item) = geom.items.get(idx) else { continue };
-        let len = item.text.chars().count();
-        if len == 0 { continue; }
-        let start = if idx == from.0 { from.1.min(len.saturating_sub(1)) } else { 0 };
-        let end = if idx == to.0 { (to.1 + 1).min(len) } else { len };
-        if start < end {
-            fragments.push(SearchFragment { item_index: idx, start, end });
-        }
+    let order = reading_order::indices(geom);
+    let pos = |idx| order.iter().position(|&i| i == idx).expect("字符所在行");
+    let (mut start, mut end) = (pos(a.0), pos(b.0));
+    if (start, a.1) > (end, b.1) {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut start, &mut end);
     }
+    let fragments: Vec<_> = order[start..=end].iter().map(|&idx| SearchFragment {
+        item_index: idx,
+        start: if idx == a.0 { a.1 } else { 0 },
+        end: if idx == b.0 { b.1 + 1 } else { geom.items[idx].quads.len() / 8 },
+    }).collect();
     select_fragments(geom, &fragments)
 }
 

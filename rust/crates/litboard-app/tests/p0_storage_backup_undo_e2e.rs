@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use litboard_app::AppState;
-use litboard_app::data_bootstrap::{open_bootstrapped_library, resolve_startup_data_paths, write_locator_file};
+use litboard_app::data_bootstrap::{open_bootstrapped_library, resolve_startup_data_paths};
 use litboard_app::settings_ops::validate_and_move_data_dirs;
 use litboard_assets::{SnapshotManifest, list_snapshots};
 use litboard_library::WorkspaceService;
@@ -69,12 +69,12 @@ fn check_assets(cfg: &Path, lib: &Path, root: &Path) {
     assert_eq!(svc.get_read_position("readpos:p1:a1").unwrap(), Some(json!(7)));
 }
 
-/// 兼容时间格式及对象仓和归档路径不同的清单。
+/// 兼容时间格式及对象仓和归档路径不同的旧版清单，并通过启动恢复。
 #[test]
 fn iso_restore_and_rebind() {
     let tmp = Temp::new();
     let (cfg, lib, bak) = tmp.paths();
-    let mut svc = seed(&cfg, &lib);
+    let svc = seed(&cfg, &lib);
     let m = svc.create_backup(&bak, 2).unwrap();
     let path = bak.join("snapshots").join(&m.snapshot_id).join("manifest.json");
     let mut value = serde_json::to_value(&m).unwrap();
@@ -85,14 +85,19 @@ fn iso_restore_and_rebind() {
     assert_eq!(list_snapshots(&bak).unwrap()[0].created_at, 1_704_067_200_123);
     value["createdAt"] = json!("2024-01-01T08:00:00.123+08:00");
     assert_eq!(serde_json::from_value::<SnapshotManifest>(value).unwrap().created_at, 1_704_067_200_123);
+    drop(svc);
     fs::remove_dir_all(lib.join("attachments")).unwrap();
-    svc.restore_backup(&bak, &m.snapshot_id).unwrap();
+    fs::write(lib.join("litboard.sqlite"), b"broken sqlite").unwrap();
+    fs::write(tmp.0.join("data-paths.json"), json!({
+        "configDir": cfg, "libraryDir": lib, "backupDir": bak, "backupKeep": 2
+    }).to_string()).unwrap();
+    drop(open_bootstrapped_library(&cfg, &lib, Some(&tmp.0)).unwrap());
     check_assets(&cfg, &lib, &cfg.join("restored-assets"));
 }
 
-/// 任何清单缺失或损坏时禁止轮换和启动清理。
+/// 旧版清单损坏时禁止轮换，正常启动也不会清理历史快照。
 #[test]
-fn corrupt_manifest_stops_gc_and_startup() {
+fn corrupt_manifest_preserves_legacy_objects_at_startup() {
     let tmp = Temp::new();
     let (cfg, lib, bak) = tmp.paths();
     let svc = seed(&cfg, &lib);
@@ -107,9 +112,11 @@ fn corrupt_manifest_stops_gc_and_startup() {
     }
     drop(svc);
     fs::remove_file(file).unwrap();
-    write_locator_file(&tmp.0, &cfg, &lib, Some(&bak), 1).unwrap();
+    fs::write(tmp.0.join("data-paths.json"), json!({
+        "configDir": cfg, "libraryDir": lib, "backupDir": bak, "backupKeep": 1
+    }).to_string()).unwrap();
     let app = AppState::open_library_with_bootstrap(&cfg, &lib, Some(&tmp.0)).unwrap();
-    assert!(app.view.settings.backup_status.contains("暂停"));
+    assert_eq!(app.view.visible_papers.len(), 1);
     assert_eq!(fs::read_dir(bak.join("snapshots")).unwrap().count(), 1);
     assert_eq!(fs::read(object).unwrap(), b"pdf");
 }

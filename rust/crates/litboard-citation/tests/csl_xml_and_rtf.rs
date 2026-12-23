@@ -21,17 +21,16 @@ fn sample_paper(id: &str, title: &str, authors: &[&str], year: i64, venue: &str)
 }
 
 /// 读取仓库内置真实 `.csl` 样式文件。
-fn load_vendor_csl(name: &str) -> String {
+fn load_csl_fixture(name: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .join("vendor/citeproc/styles")
+        .join("tests/fixtures/csl")
         .join(name);
     std::fs::read_to_string(&root).unwrap_or_else(|e| panic!("read {}: {e}", root.display()))
 }
 
 #[test]
 fn parses_real_nature_gbt_and_apa_csl_styles() {
-    let nature = parse_csl_xml(&load_vendor_csl("nature.csl")).expect("nature.csl");
+    let nature = parse_csl_xml(&load_csl_fixture("nature.csl")).expect("nature.csl");
     assert_eq!(nature.title, "Nature");
     assert!(nature.id.contains("nature"));
     assert_eq!(nature.format, CslCitationFormat::Numeric);
@@ -41,14 +40,14 @@ fn parses_real_nature_gbt_and_apa_csl_styles() {
     assert_eq!(nature.et_al_min, 6);
     assert_eq!(nature.et_al_use_first, 1);
 
-    let gbt = parse_csl_xml(&load_vendor_csl("china-national-standard-gb-t-7714-2015-numeric.csl"))
+    let gbt = parse_csl_xml(&load_csl_fixture("china-national-standard-gb-t-7714-2015-numeric.csl"))
         .expect("gbt numeric");
     assert_eq!(gbt.format, CslCitationFormat::Numeric);
     assert!(gbt.citation_superscript);
     assert_eq!(gbt.citation_prefix, "[");
     assert_eq!(gbt.citation_suffix, "]");
 
-    let apa = parse_csl_xml(&load_vendor_csl("apa.csl")).expect("apa.csl");
+    let apa = parse_csl_xml(&load_csl_fixture("apa.csl")).expect("apa.csl");
     assert_eq!(apa.format, CslCitationFormat::AuthorDate);
     assert_eq!(apa.citation_prefix, "(");
     assert_eq!(apa.citation_suffix, ")");
@@ -57,9 +56,9 @@ fn parses_real_nature_gbt_and_apa_csl_styles() {
 
 #[test]
 fn formats_numeric_superscript_and_author_date_with_rtf() {
-    let gbt = parse_csl_xml(&load_vendor_csl("china-national-standard-gb-t-7714-2015-numeric.csl"))
+    let gbt = parse_csl_xml(&load_csl_fixture("china-national-standard-gb-t-7714-2015-numeric.csl"))
         .expect("gbt");
-    let apa = parse_csl_xml(&load_vendor_csl("apa.csl")).expect("apa");
+    let apa = parse_csl_xml(&load_csl_fixture("apa.csl")).expect("apa");
     let p1 = sample_paper("p1", "Zero Copy PDF", &["Zhang, Wei", "Smith, Alice"], 2025, "Nature");
     let p2 = sample_paper("p2", "Attention Systems", &["Chen, Li"], 2024, "Science");
 

@@ -135,7 +135,9 @@ impl AppState {
         match action {
             IntegrationAction::RequestLibraryExport(fmt) => self.request_library_export(fmt, fx),
             IntegrationAction::ExportLibraryTo(fmt, path) => self.export_library_to(fmt, &path, fx),
+            IntegrationAction::InstallUpdate => self.start_installer(fx),
             IntegrationAction::DownloadUpdate => self.start_update_download(fx),
+            IntegrationAction::SkipUpdateVersion(ver) => self.skip_update_version(ver, fx),
             IntegrationAction::LookupAddPaperOnline(q) => self.handle_online_lookup(q, fx),
             IntegrationAction::StartBatchEnrich => self.handle_start_batch_enrich(fx),
             IntegrationAction::CancelBatchEnrich => self.handle_cancel_batch_enrich(fx),

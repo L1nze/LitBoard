@@ -52,11 +52,11 @@ fn legacy_overlays_belong_to_primary() {
     assert!(project_all_page_ann_overlays(&paper, "second").is_empty());
 }
 
-/// 检测 PDF 前 3 页是否均缺少有效文本层（字符数 < 12），判定为疑似扫描件。
+/// 复用前三页的文字缓存判断扫描件。
 pub fn detect_scanned_no_text(doc: &LoadedReaderDoc) -> bool {
     let LoadedReaderDoc::Pdf(pdf, _) = doc else { return false };
     let count = pdf.page_count();
-    count > 0 && (0..count.min(3)).all(|i| pdf.page_plain_text(i).map(|t| t.trim().chars().count() < 12).unwrap_or(true))
+    count > 0 && (0..count.min(3)).all(|i| pdf.cached_page_text_geometry(i).map(|g| g.plain_text().trim().chars().count() < 12).unwrap_or(true))
 }
 
 /// 划词翻译请求载荷（支持免费接口与 API Key 接口）。

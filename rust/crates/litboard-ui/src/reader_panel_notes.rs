@@ -18,7 +18,7 @@ fn resolve_ann_page(state: Option<&UiViewState>, ann: &PaperAnnotationView) -> O
     state.and_then(|s| s.annotation_pages.get(&ann.id).copied()).or_else(|| parse_page_1based(&ann.page_label))
 }
 
-/// 渲染完整生命周期批注列表（点击跳页、多选批量入笔记、删除、行内评论编辑与标签芯片）。
+/// 显示文献批注与操作。
 pub(crate) fn render_workbench_annotations_full(
     ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
@@ -27,9 +27,9 @@ pub(crate) fn render_workbench_annotations_full(
         .filter(|a| state.reader_workbench.selected_annotation_ids.contains(&a.id))
         .map(|a| a.id.clone()).collect();
     let target_note = state.reader_workbench.active_note_id.clone();
-    render_annot_header(ui, tab, selected_ids.len(), Some((&selected_ids, target_note.clone())), actions);
+    render_annot_header(ui, palette, tab, selected_ids.len(), Some((&selected_ids, target_note.clone())), actions);
     if tab.annotations.is_empty() {
-        ui.text("暂无批注，可在左侧 PDF 划词后点击「新建批注」。").text_sm().muted();
+        ui.text(palette.t("暂无批注，可在左侧 PDF 划词后点击「新建批注」。", "Select text in the PDF and click Annotate.")).text_sm().muted();
         return;
     }
     for ann in &tab.annotations {
@@ -37,25 +37,24 @@ pub(crate) fn render_workbench_annotations_full(
     }
 }
 
-/// 渲染批注区顶部工具行（批注计数、选中加入笔记、整篇生成笔记与导出 Word）。
+/// 显示批注计数与批量操作。
 fn render_annot_header(
-    ui: &mut Ui<'_>, tab: &ReaderTabView, sel_count: usize,
+    ui: &mut Ui<'_>, palette: &UiPalette, tab: &ReaderTabView, sel_count: usize,
     batch_ctx: Option<(&[String], Option<String>)>, actions: &mut Vec<UiAction>,
 ) {
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
-        ui.text(format_args!("本篇批注 ({})", tab.annotations.len())).text_sm().font_semibold().muted();
-        ui.spacer();
+    ui.text(format_args!("{} ({})", palette.t("本篇批注","Marks"), tab.annotations.len())).text_sm().font_semibold().muted();
+    ui.row().w_fill().flex_wrap().gap(4).items_center().children(|ui| {
         if let Some((ids, target_note_id)) = batch_ctx
-            && ui.button(format!("选中加入笔记 ({sel_count})")).primary().small().disabled(ids.is_empty()).clicked()
+            && ui.button(format!("{} ({sel_count})", palette.t("选中加入笔记","Add"))).primary().small().disabled(ids.is_empty()).clicked()
         {
             actions.push(UiAction::BatchAnnotationsToNote {
                 paper_id: tab.paper_id.clone(), annotation_ids: ids.to_vec(), target_note_id,
             });
         }
-        if ui.button("整篇生成").outline().small().disabled(tab.annotations.is_empty()).tooltip("汇总全部批注生成笔记").clicked() {
+        if ui.button(palette.t("整篇生成", "Summarize")).outline().small().disabled(tab.annotations.is_empty()).tooltip("汇总全部批注生成笔记").clicked() {
             actions.push(UiAction::Reader(ReaderAction::AllAnnotationsToNote { tab_id: tab.id.clone() }));
         }
-        if ui.button("导出 Word").ghost().small().tooltip("导出本篇笔记与批注为 .docx").clicked() {
+        if ui.button(palette.t("导出 Word", "Word")).ghost().small().tooltip("导出本篇笔记与批注为 .docx").clicked() {
             actions.push(UiAction::Reader(ReaderAction::RequestExportNoteDocx { tab_id: tab.id.clone() }));
         }
     });
@@ -181,19 +180,19 @@ fn sync_active_note_draft(state: &mut UiViewState, notes: &[crate::state_types::
     }
 }
 
-/// 渲染内嵌笔记卡片顶栏（标题、`+ 新建` 与 `编辑 / 预览` 分段切换）。
+/// 切换编辑和预览。
 fn render_note_panel_header(
     ui: &mut Ui<'_>, state: &mut UiViewState, notes: &[crate::state_types::PaperNoteView], palette: &UiPalette,
 ) {
     ui.row().w_fill().gap(4).items_center().children(|ui| {
         ui.icon(IconName::FileText).size(13).text_color(palette.accent_text);
-        ui.text(format_args!("文献笔记 ({})", notes.len())).text_sm().font_semibold();
+        ui.text(format_args!("{} ({})", palette.t("文献笔记","Notes"), notes.len())).text_sm().font_semibold();
         ui.spacer();
-        if ui.button("+ 新建").ghost().small().clicked() {
+        if ui.button(palette.t("+ 新建", "+ New")).ghost().small().clicked() {
             state.reader_workbench.note_new_open = !state.reader_workbench.note_new_open;
         }
         let mut mode = usize::from(state.reader_workbench.note_preview_mode);
-        if ui.segmented(&mut mode).small().children(|g| { g.item(0, "编辑"); g.item(1, "预览"); }) {
+        if ui.segmented(&mut mode).small().children(|g| { g.item(0, palette.t("编辑", "Edit")); g.item(1, palette.t("预览", "Preview")); }) {
             state.reader_workbench.note_preview_mode = mode == 1;
         }
     });
@@ -223,7 +222,7 @@ fn render_note_selector_and_body(
     ui: &mut Ui<'_>, state: &mut UiViewState, notes: &[crate::state_types::PaperNoteView],
     palette: &UiPalette, border: Color, actions: &mut Vec<UiAction>,
 ) {
-    if notes.is_empty() { ui.text("当前文献暂无独立笔记，点击「+ 新建」开始记录。").text_sm().muted(); return; }
+    if notes.is_empty() { ui.text(palette.t("当前文献暂无独立笔记，点击「+ 新建」开始记录。", "Choose + New to add a note.")).text_sm().muted(); return; }
     let opts: Vec<(String, String)> = notes.iter().map(|n| (n.id.clone(), n.title.clone())).collect();
     let mut active_id = state.reader_workbench.active_note_id.clone().unwrap_or_else(|| notes[0].id.clone());
     let prev_id = active_id.clone();
@@ -239,9 +238,9 @@ fn render_note_selector_and_body(
     if state.reader_workbench.note_preview_mode {
         ui.column().w_fill().p(8).rounded(7).bg(palette.card_bg).border(1, border).children(|ui| { render_markdown(ui, &state.reader_workbench.note_draft_content, palette); });
     } else {
-        ui.textarea(&mut state.reader_workbench.note_draft_content).placeholder("输入 Markdown 笔记内容…").w_fill().multiline(4);
+        ui.textarea(&mut state.reader_workbench.note_draft_content).placeholder(palette.t("输入 Markdown 笔记内容…", "Write a Markdown note…")).w_fill().multiline(4);
         ui.row().w_fill().justify_end().children(|ui| {
-            if ui.button("保存笔记").icon(IconName::Save).primary().small().clicked() {
+            if ui.button(palette.t("保存笔记", "Save note")).icon(IconName::Save).primary().small().clicked() {
                 actions.push(UiAction::UpdateNoteContent { note_id: active_id.clone(), content: state.reader_workbench.note_draft_content.clone() });
             }
         });

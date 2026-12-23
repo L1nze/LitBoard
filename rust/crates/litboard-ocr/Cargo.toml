@@ -18,7 +18,8 @@ tar.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 
-[dev-dependencies]
+zip.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

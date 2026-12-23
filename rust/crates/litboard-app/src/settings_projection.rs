@@ -2,7 +2,7 @@
 
 use crate::app_settings::{AiProviderConfig, AppSettings};
 use crate::cred_vault::{
-    CRED_ELSEVIER, CRED_EMBED, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT, CRED_S2,
+    CRED_ELSEVIER, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT, CRED_S2,
     CRED_TINYFISH, CRED_WANFANG, CRED_WEBDAV_PASS, cred_ai_provider_key, cred_translator_key,
     has_credential,
 };
@@ -22,15 +22,13 @@ pub fn project_settings_view(
     v
 }
 
-/// 投影「数据与备份」与「云同步」字段。
+/// 投影「数据管理」与「云同步」字段。
 fn project_storage_cloud(cfg: &AppSettings, v: &mut SettingsViewState) {
     v.config_dir = cfg.config_dir.clone();
     v.library_dir = cfg.library_dir.clone();
     v.agent_session_root = cfg.agent_session_root.clone();
     v.zotero_dir = cfg.zotero_dir.clone();
     v.zotero_webdav_folder = cfg.zotero_webdav_folder.clone();
-    v.backup_dir = cfg.backup_dir.clone();
-    v.backup_keep_limit = cfg.backup_keep_limit.to_string();
     v.webdav_url = cfg.webdav_url.clone();
     v.webdav_user = cfg.webdav_user.clone();
     v.webdav_folder = cfg.webdav_folder.clone();
@@ -60,16 +58,23 @@ fn project_integrations_prefs(
     v.allow_steering = cfg.allow_steering;
     v.context_tokens = cfg.context_tokens.to_string();
     v.max_output_tokens = cfg.max_output_tokens.to_string();
+    project_preferences(cfg, v);
+    project_ai_providers(cfg, creds, v);
+}
+
+/// 映射界面和检索偏好。
+fn project_preferences(cfg: &AppSettings, v: &mut SettingsViewState) {
     v.openalex_email = cfg.openalex_email.clone();
     v.web_search_enabled = cfg.web_search_enabled;
-    v.embed_provider = cfg.embed_provider.clone();
-    v.embed_base_url = cfg.embed_base_url.clone();
-    v.embed_model = cfg.embed_model.clone();
     v.theme_id = cfg.theme_preset.clone();
     v.language_id = cfg.language.clone();
-    v.font_scale_pct = cfg.font_scale_pct;
+    v.font_scale_pct = litboard_ui::settings_state::font_scale(cfg.font_scale_pct);
     v.shortcut_pdf_only = cfg.shortcut_pdf_only.clone();
     v.shortcut_bibkey = cfg.shortcut_bibkey.clone();
+}
+
+/// 映射模型与凭据状态。
+fn project_ai_providers(cfg: &AppSettings, creds: &dyn CredentialStore, v: &mut SettingsViewState) {
     v.providers = cfg.providers.iter().map(|p| AiProviderView {
         id: p.id.clone(), name: p.name.clone(), protocol: p.protocol.clone(),
         base_url: p.base_url.clone(), models: p.models.clone(),
@@ -89,7 +94,6 @@ pub fn refresh_cred_flags(v: &mut SettingsViewState, creds: &dyn CredentialStore
     v.has_s2_key = has_credential(creds, CRED_S2);
     v.has_elsevier_key = has_credential(creds, CRED_ELSEVIER);
     v.has_tinyfish_key = has_credential(creds, CRED_TINYFISH);
-    v.has_embed_key = has_credential(creds, CRED_EMBED);
     for p in &mut v.providers {
         p.has_api_key = has_credential(creds, &cred_ai_provider_key(&p.id));
     }
@@ -106,15 +110,13 @@ pub fn sync_view_to_settings(
     flush_secret_drafts(v, creds)
 }
 
-/// 写回「数据与备份」与「云同步」字段。
+/// 写回「数据管理」与「云同步」字段。
 fn sync_storage_cloud(cfg: &mut AppSettings, v: &SettingsViewState) {
     cfg.config_dir = v.config_dir.trim().to_owned();
     cfg.library_dir = v.library_dir.trim().to_owned();
     cfg.agent_session_root = v.agent_session_root.trim().to_owned();
     cfg.zotero_dir = v.zotero_dir.trim().to_owned();
     cfg.zotero_webdav_folder = v.zotero_webdav_folder.trim().to_owned();
-    cfg.backup_dir = v.backup_dir.trim().to_owned();
-    cfg.backup_keep_limit = v.backup_keep_limit.trim().parse::<usize>().unwrap_or(7).clamp(1, 100);
     cfg.webdav_url = v.webdav_url.trim().to_owned();
     cfg.webdav_user = v.webdav_user.trim().to_owned();
     cfg.webdav_folder = v.webdav_folder.trim().to_owned();
@@ -140,14 +142,16 @@ fn sync_integrations_prefs(cfg: &mut AppSettings, v: &SettingsViewState) {
     cfg.allow_steering = v.allow_steering;
     cfg.context_tokens = v.context_tokens.trim().parse().unwrap_or(256_000);
     cfg.max_output_tokens = v.max_output_tokens.trim().parse().unwrap_or(12_800);
+    sync_preferences(cfg, v);
+}
+
+/// 保存界面和检索偏好。
+fn sync_preferences(cfg: &mut AppSettings, v: &SettingsViewState) {
     cfg.openalex_email = v.openalex_email.trim().to_owned();
     cfg.web_search_enabled = v.web_search_enabled;
-    cfg.embed_provider = v.embed_provider.clone();
-    cfg.embed_base_url = v.embed_base_url.trim().to_owned();
-    cfg.embed_model = v.embed_model.trim().to_owned();
     cfg.theme_preset = v.theme_id.clone();
     cfg.language = v.language_id.clone();
-    cfg.font_scale_pct = v.font_scale_pct.clamp(85, 130);
+    cfg.font_scale_pct = litboard_ui::settings_state::font_scale(v.font_scale_pct);
     if !v.shortcut_pdf_only.trim().is_empty() { cfg.shortcut_pdf_only = v.shortcut_pdf_only.trim().to_owned(); }
     if !v.shortcut_bibkey.trim().is_empty() { cfg.shortcut_bibkey = v.shortcut_bibkey.trim().to_owned(); }
     cfg.providers = v.providers.iter().map(|p| AiProviderConfig {
@@ -160,7 +164,7 @@ fn sync_integrations_prefs(cfg: &mut AppSettings, v: &SettingsViewState) {
 fn flush_secret_drafts(v: &mut SettingsViewState, creds: &dyn CredentialStore) -> Result<(), String> {
     let rank_key = if v.rank_provider == "easyscholar" { CRED_RANK_EASYSCHOLAR } else { CRED_RANK_SCIGREAT };
     let tr_key = cred_translator_key(&v.translator_provider);
-    let pairs: [(&str, &mut String); 9] = [
+    let pairs: [(&str, &mut String); 8] = [
         (CRED_WEBDAV_PASS, &mut v.webdav_password_draft),
         (&tr_key, &mut v.translator_key_draft),
         (rank_key, &mut v.rank_key_draft),
@@ -169,7 +173,6 @@ fn flush_secret_drafts(v: &mut SettingsViewState, creds: &dyn CredentialStore) -
         (CRED_S2, &mut v.s2_key_draft),
         (CRED_ELSEVIER, &mut v.elsevier_key_draft),
         (CRED_TINYFISH, &mut v.tinyfish_key_draft),
-        (CRED_EMBED, &mut v.embed_key_draft),
     ];
     for (key, draft) in pairs {
         if !draft.trim().is_empty() {

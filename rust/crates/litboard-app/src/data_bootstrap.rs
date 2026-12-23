@@ -14,10 +14,8 @@ use std::path::{Path, PathBuf};
 
 /// Electron 路径定位文件名。
 pub const LOCATOR_FILE: &str = "data-paths.json";
-/// 默认备份保留份数。
-pub const DEFAULT_BACKUP_KEEP: usize = 7;
 
-/// 启动解析得到的数据目录与备份元数据。
+/// 启动解析得到的数据目录与旧版恢复路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupDataPaths {
     /// 定位文件所在默认引导目录。
@@ -26,12 +24,8 @@ pub struct StartupDataPaths {
     pub config_dir: PathBuf,
     /// 实际 SQLite 文献库目录。
     pub library_dir: PathBuf,
-    /// 可选完整备份根目录。
-    pub backup_dir: Option<PathBuf>,
-    /// 完整备份保留份数。
-    pub backup_keep: usize,
-    /// 最近成功备份毫秒时间戳。
-    pub backup_last_at: i64,
+    /// 旧版完整备份根目录，仅用于损坏库恢复。
+    pub legacy_backup_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -39,9 +33,8 @@ pub struct StartupDataPaths {
 struct RawLocator {
     config_dir: Option<String>,
     library_dir: Option<String>,
-    backup_dir: Option<String>,
-    backup_keep: Option<usize>,
-    backup_last_at: Option<i64>,
+    #[serde(rename = "backupDir")]
+    legacy_backup_dir: Option<String>,
 }
 
 /// 返回与 Electron `litboard` 一致的默认用户数据目录。
@@ -81,15 +74,11 @@ pub fn resolve_startup_data_paths(default_dir: &Path) -> StartupDataPaths {
     let raw = read_raw_locator(default_dir);
     let config_dir = valid_abs_dir(raw.config_dir.as_deref()).unwrap_or_else(|| default_dir.to_path_buf());
     let library_dir = valid_abs_dir(raw.library_dir.as_deref()).unwrap_or_else(|| default_dir.to_path_buf());
-    let backup_dir = valid_abs_dir(raw.backup_dir.as_deref());
-    let backup_keep = raw.backup_keep.filter(|&k| k > 0).map_or(DEFAULT_BACKUP_KEEP, |k| k.clamp(1, 100));
     StartupDataPaths {
         bootstrap_dir: default_dir.to_path_buf(),
         config_dir,
         library_dir,
-        backup_dir,
-        backup_keep,
-        backup_last_at: raw.backup_last_at.unwrap_or(0),
+        legacy_backup_dir: valid_abs_dir(raw.legacy_backup_dir.as_deref()),
     }
 }
 
@@ -98,18 +87,12 @@ pub fn write_locator_file(
     bootstrap_dir: &Path,
     config_dir: &Path,
     library_dir: &Path,
-    backup_dir: Option<&Path>,
-    backup_keep: usize,
 ) -> Result<(), String> {
     let locator = bootstrap_dir.join(LOCATOR_FILE);
     let mut obj = read_locator_object(&locator)?;
     obj.insert("version".into(), Value::from(1));
     obj.insert("configDir".into(), Value::from(config_dir.to_string_lossy().into_owned()));
     obj.insert("libraryDir".into(), Value::from(library_dir.to_string_lossy().into_owned()));
-    obj.insert("backupKeep".into(), Value::from(backup_keep.clamp(1, 100)));
-    if let Some(dir) = backup_dir.filter(|d| !d.as_os_str().is_empty()) {
-        obj.insert("backupDir".into(), Value::from(dir.to_string_lossy().into_owned()));
-    }
     let bytes = serde_json::to_vec_pretty(&Value::Object(obj)).map_err(|e| format!("serialize locator: {e}"))?;
     atomic_write_bytes(&locator, &bytes)
 }

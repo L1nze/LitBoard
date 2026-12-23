@@ -16,6 +16,7 @@ pub mod data_bootstrap;
 pub mod epub_ops;
 pub mod excerpt_sync;
 mod folder_ops;
+mod fulltext_bg;
 mod governance_extra_ops;
 mod governance_merge;
 mod governance_ops;
@@ -43,6 +44,7 @@ mod reader_ops;
 pub mod reader_services;
 mod reader_workbench_ops;
 pub mod research_bridge;
+mod research_view_ops;
 pub mod runner;
 pub mod screenshot;
 pub mod settings_bg;
@@ -107,12 +109,15 @@ mod tests {
         }
     }
 
+    /// 系统模式首帧同步暗色主题。
     #[test]
     fn system_dark_mode_syncs_palette_to_prevent_white_on_white() {
         litboard_ui::install_translations();
         let mut target = Offscreen::new(1280.0, 820.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(litboard_ui::litboard_dark_theme());
         let mut app = LitBoardApp::with_synthetic_count(12);
+        app.state.view.settings.theme_id = "auto".into();
+        ctx.set_system_dark(true);
         assert!(!app.state.view.theme_preset.is_dark());
         ctx.frame(&mut target, &mut app);
         assert!(app.state.view.theme_preset.is_dark(), "dark OS theme must auto-sync dark palette");

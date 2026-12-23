@@ -176,7 +176,7 @@ fn floating_selection_popover_translate_note_highlight_and_dismiss_e2e() {
     let (mut target, mut ctx) = (Offscreen::new(1440.0, 900.0, 1.0).expect("off"), Context::new(litboard_light_theme()));
     ctx.frame(&mut target, &mut app); ctx.frame(&mut target, &mut app);
 
-    simulate_drag(&mut ctx, &mut target, &mut app, (280.0, 145.0), (880.0, 225.0));
+    simulate_drag(&mut ctx, &mut target, &mut app, (350.0, 145.0), (880.0, 225.0));
     let tab = &app.state.view.reader_tabs[0];
     assert!(tab.popover.open && tab.excerpt_text.contains("Neural Attention"));
     assert!(tab.popover.anchor_vp[0] >= 0.0 && tab.popover.anchor_vp[1] >= 0.0);

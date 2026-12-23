@@ -1,4 +1,4 @@
-//! 设置中心运行时上下文与「数据与备份」动作分发器。
+//! 设置中心运行时上下文与「数据管理」动作分发器。
 
 use crate::actions_library::now_millis;
 use crate::app_settings::{
@@ -7,9 +7,9 @@ use crate::app_settings::{
 };
 use crate::settings_bg::BgRuntime;
 use crate::settings_ops::{
-    build_fulltext_index_op, create_backup_op, detect_zotero_dir, fulltext_stats_op,
-    generate_mcp_config_json, import_zotero_op, list_backups_op, open_folder_in_explorer,
-    research_stats_op, restore_backup_op, validate_and_move_data_dirs,
+    detect_zotero_dir, fulltext_stats_op,
+    generate_mcp_config_json, import_zotero_op, open_folder_in_explorer,
+    research_stats_op, validate_and_move_data_dirs,
 };
 use crate::settings_probes::ServiceEndpoints;
 use crate::settings_projection::{project_settings_view, sync_view_to_settings};
@@ -64,12 +64,6 @@ impl AppState {
         self.view.settings.mcp_config_json = generate_mcp_config_json(&self.settings_rt.library_dir);
         self.view.settings.pdf_index_stats = self.fulltext_stats_text();
         self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir);
-        if let Some(svc) = &self.library
-            && !self.settings.backup_dir.trim().is_empty()
-            && let Ok(list) = list_backups_op(svc, Path::new(&self.settings.backup_dir))
-        {
-            self.view.settings.backups = list;
-        }
         self.apply_loaded_prefs_to_view();
     }
 
@@ -89,7 +83,6 @@ impl AppState {
             _ => PermissionMode::Auto,
         };
         self.view.agent.permission_mode = crate::tools_bridge::permission_mode_label(self.permission_mode).into();
-        self.refresh_embed_source_hint();
     }
 
     /// 处理设置中心与云同步弹窗全部意图动作。
@@ -102,11 +95,9 @@ impl AppState {
             SettingsAction::DetectZotero => self.handle_detect_zotero(fx),
             SettingsAction::ImportZotero => self.handle_import_zotero(fx),
             SettingsAction::MigrateZoteroCloud => self.start_zotero_cloud_migration(fx),
-            SettingsAction::CreateBackup => self.handle_create_backup(fx),
-            SettingsAction::RefreshBackups => self.handle_refresh_backups(),
-            SettingsAction::RestoreBackup(id) => self.handle_restore_backup(&id, fx),
             SettingsAction::RefreshFulltextStats => self.handle_refresh_fulltext(),
-            SettingsAction::BuildFulltextIndex => self.handle_build_fulltext(fx),
+            SettingsAction::BuildFulltextIndex => self.start_fulltext_build_job(None, false, true, fx),
+            SettingsAction::CancelFulltextIndex => self.handle_cancel_fulltext(fx),
             SettingsAction::ClearFulltextIndex => self.handle_clear_fulltext(fx),
             SettingsAction::RefreshResearchStats => { self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir); }
             other => self.dispatch_integ_prefs_action(other, fx),
@@ -128,7 +119,6 @@ impl AppState {
         if !self.view.settings_open { self.sync_session_root(); }
         self.sync_settings_ai_to_agent_bridge();
         self.sync_settings_integrations_to_runtime();
-        self.refresh_embed_source_hint();
         true
     }
 
@@ -143,7 +133,6 @@ impl AppState {
             "library" => self.view.settings.library_dir = s,
             "agent" => self.view.settings.agent_session_root = s,
             "zotero" => self.view.settings.zotero_dir = s,
-            "backup" => { self.view.settings.backup_dir = s; self.handle_refresh_backups(); }
             "bib" => self.view.settings.bib_export_path = s,
             _ => {}
         }
@@ -154,6 +143,12 @@ impl AppState {
 
     /// 校验并搬移本地配置与文献库目录。
     fn handle_apply_data_dirs(&mut self, fx: &mut DispatchEffects) {
+        if self.settings_rt.bg.fulltext_busy {
+            let msg = "请先取消正在进行的全文索引构建".to_owned();
+            self.view.settings.data_path_status = msg.clone();
+            fx.toast = Some(msg);
+            return;
+        }
         self.release_reader_storage();
         let next_cfg = PathBuf::from(self.view.settings.config_dir.trim());
         let next_lib = PathBuf::from(self.view.settings.library_dir.trim());
@@ -179,14 +174,11 @@ impl AppState {
         }
     }
 
-    /// 打开会话或备份目录。
+    /// 打开会话目录。
     fn handle_open_folder(&mut self, key: &str, fx: &mut DispatchEffects) {
-        let path = if key == "backup" {
-            PathBuf::from(self.view.settings.backup_dir.trim())
-        } else {
-            self.sync_session_root();
-            self.agent_store.sessions_root().to_owned()
-        };
+        if key != "agent" { return; }
+        self.sync_session_root();
+        let path = self.agent_store.sessions_root().to_owned();
         if let Err(err) = open_folder_in_explorer(&path) { fx.toast = Some(err); }
     }
 
@@ -210,41 +202,8 @@ impl AppState {
         }
     }
 
-    /// 执行完整备份（带路径防嵌套校验）。
-    fn handle_create_backup(&mut self, fx: &mut DispatchEffects) {
-        self.save_settings_now(fx);
-        let Some(svc) = &self.library else {
-            self.view.settings.backup_status = "演示模式无本地 SQLite 库，请打开真实文献库后再备份".into();
-            return;
-        };
-        let bak = PathBuf::from(self.settings.backup_dir.trim());
-        match create_backup_op(svc, &bak, &self.settings_rt.config_dir, &self.settings_rt.library_dir, self.settings.backup_keep_limit) {
-            Ok((msg, list)) => { self.view.settings.backups = list; self.view.settings.backup_status = msg.clone(); fx.toast = Some(msg); }
-            Err(err) => { self.view.settings.backup_status = format!("备份失败：{err}"); }
-        }
-    }
-
-    /// 刷新备份快照列表。
-    fn handle_refresh_backups(&mut self) {
-        let Some(svc) = &self.library else { return };
-        if let Ok(list) = list_backups_op(svc, Path::new(self.view.settings.backup_dir.trim())) {
-            self.view.settings.backups = list;
-        }
-    }
-
-    /// 从选定备份快照恢复文献库。
-    fn handle_restore_backup(&mut self, snapshot_id: &str, fx: &mut DispatchEffects) {
-        self.release_reader_storage();
-        let Some(svc) = &mut self.library else { return };
-        let bak = PathBuf::from(self.settings.backup_dir.trim());
-        match restore_backup_op(svc, &bak, snapshot_id) {
-            Ok(msg) => { self.rebuild_projection(); self.view.settings.backup_status = msg.clone(); fx.toast = Some(msg); }
-            Err(err) => { self.view.settings.backup_status = format!("恢复失败：{err}"); }
-        }
-    }
-
     /// 计算全文索引统计文案（未加载内存索引时直接查 `litboard.sqlite` 轻量行数，零启动开销）。
-    fn fulltext_stats_text(&self) -> String {
+    pub(crate) fn fulltext_stats_text(&self) -> String {
         let ws = self.workspace_ref();
         if let Some(s) = &self.fulltext {
             return s.with_store(|f| fulltext_stats_op(Some(f), ws));
@@ -265,23 +224,14 @@ impl AppState {
         self.view.settings.pdf_index_status = "统计已更新".into();
     }
 
-    /// 构建全库 PDF/EPUB FTS 全文索引。
-    fn handle_build_fulltext(&mut self, fx: &mut DispatchEffects) {
-        self.ensure_fulltext_loaded();
-        let Some(shared) = &self.fulltext else { self.view.settings.pdf_index_status = "全文存储初始化失败".into(); return; };
-        match shared.with_store(|s| build_fulltext_index_op(s, self.workspace_ref(), now_millis())) {
-            Ok(n) => {
-                self.view.settings.pdf_index_stats = self.fulltext_stats_text();
-                let msg = format!("全文索引构建完成：处理 {n} 份附件");
-                self.view.settings.pdf_index_status = msg.clone();
-                fx.toast = Some(msg);
-            }
-            Err(err) => { self.view.settings.pdf_index_status = format!("构建失败：{err}"); }
-        }
-    }
-
     /// 清空全部全文索引并刷新统计。
     fn handle_clear_fulltext(&mut self, fx: &mut DispatchEffects) {
+        if self.settings_rt.bg.fulltext_busy {
+            let msg = "请先取消正在进行的全文索引构建".to_owned();
+            self.view.settings.pdf_index_status = msg.clone();
+            fx.toast = Some(msg);
+            return;
+        }
         self.ensure_fulltext_loaded();
         let Some(shared) = &self.fulltext else { self.view.settings.pdf_index_status = "全文存储初始化失败".into(); return; };
         match shared.with_store(|s| s.clear()) {

@@ -40,6 +40,7 @@ fn run_desktop(args: &[String]) -> Result<(), String> {
     install_translations();
     let base_app = open_desktop_app(args)?;
     let mut app = base_app.with_second_instance_bridge(rx, waker_slot);
+    if !args.iter().any(|a| a == "--demo") { app.state.schedule_startup_update_check(3); }
     for target in args.iter().filter_map(|a| parse_litboard_url(a)) {
         app.state.apply_deep_link(&target);
     }

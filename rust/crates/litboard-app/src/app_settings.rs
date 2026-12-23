@@ -49,10 +49,9 @@ pub struct AppSettings {
     pub zotero_dir: String,
     /// Zotero 云附件子目录。
     pub zotero_webdav_folder: String,
-    /// 完整备份目录。
-    pub backup_dir: String,
-    /// 完整备份保留份数（默认 7）。
-    pub backup_keep_limit: usize,
+    /// 旧版完整备份目录，仅用于损坏库恢复。
+    #[serde(rename = "backupDir", skip_serializing_if = "String::is_empty")]
+    pub legacy_backup_dir: String,
     /// WebDAV 地址。
     pub webdav_url: String,
     /// WebDAV 账号。
@@ -113,23 +112,29 @@ pub struct AppSettings {
     pub appearance: String,
     /// 界面语言（`auto` / `zh-CN` / `en`）。
     pub language: String,
-    /// 界面字体缩放百分比（85–130）。
+    /// 界面字体缩放百分比（85–150，100 为 1.2 倍基线）。
     pub font_scale_pct: u16,
+    /// 字体缩放基线版本（100 为旧基线，120 为当前基线，用于自动迁移旧配置）。
+    #[serde(default = "legacy_font_scale_baseline")]
+    pub font_scale_baseline: u16,
     /// 全局快捷键：切换仅搜索含 PDF 附件（默认 `Ctrl+Shift+P`）。
     pub shortcut_pdf_only: String,
     /// 全局快捷键：打开按 bibkey 检索弹窗（默认 `Ctrl+Shift+B`）。
     pub shortcut_bibkey: String,
     /// Word 写作按文档路径记忆的 CSL 样式标识。
     pub word_doc_styles: BTreeMap<String, String>,
+    /// 用户主动选择跳过提醒的新版本号（如 `v2.1.0`）。
+    pub ignored_update_version: String,
 }
 
 impl Default for AppSettings {
+    /// 建立应用默认偏好。
     fn default() -> Self {
         let p = AiProviderConfig::default();
         Self {
             config_dir: String::new(), library_dir: String::new(), agent_session_root: String::new(),
             zotero_dir: String::new(), zotero_webdav_folder: "zotero".into(),
-            backup_dir: String::new(), backup_keep_limit: 7,
+            legacy_backup_dir: String::new(),
             webdav_url: "https://dav.jianguoyun.com/dav/".into(), webdav_user: String::new(),
             webdav_folder: "LitBoard".into(), webdav_pacing: "free".into(), auto_sync: true,
             bib_export_path: String::new(), pdf_rename_template: "{author} - {year} - {title}".into(),
@@ -142,14 +147,15 @@ impl Default for AppSettings {
             openalex_email: String::new(), web_search_enabled: false,
             embed_provider: String::new(), embed_base_url: String::new(), embed_model: String::new(),
             theme_preset: "light-linear".into(), appearance: "light".into(),
-            language: "zh-CN".into(), font_scale_pct: 100,
+            language: "zh-CN".into(), font_scale_pct: litboard_ui::settings_state::DEFAULT_FONT_SCALE,
+            font_scale_baseline: 120,
             shortcut_pdf_only: "Ctrl+Shift+P".into(), shortcut_bibkey: "Ctrl+Shift+B".into(),
-            word_doc_styles: BTreeMap::new(),
+            word_doc_styles: BTreeMap::new(), ignored_update_version: String::new(),
         }
     }
 }
 
-/// 从 `<config_dir>/settings.json` 加载设置；文件缺失或字段缺失自动补默认值。
+/// 加载设置，补全缺失值并校验缩放。
 pub fn load_settings(config_dir: &Path, library_dir: &Path) -> AppSettings {
     let path = config_dir.join("settings.json");
     let mut cfg: AppSettings = fs::read_to_string(&path)
@@ -165,8 +171,13 @@ pub fn load_settings(config_dir: &Path, library_dir: &Path) -> AppSettings {
     if cfg.providers.is_empty() {
         cfg.providers.push(AiProviderConfig::default());
     }
-    cfg.backup_keep_limit = cfg.backup_keep_limit.clamp(1, 100);
-    cfg.font_scale_pct = cfg.font_scale_pct.clamp(85, 130);
+    if cfg.font_scale_baseline < 120 {
+        let ratio = f32::from(cfg.font_scale_pct) / litboard_ui::settings_state::BASE_FONT_SCALE_FACTOR;
+        cfg.font_scale_pct = litboard_ui::settings_state::font_scale(ratio.round() as u16);
+        cfg.font_scale_baseline = 120;
+    } else {
+        cfg.font_scale_pct = litboard_ui::settings_state::font_scale(cfg.font_scale_pct);
+    }
     if cfg.shortcut_pdf_only.trim().is_empty() { cfg.shortcut_pdf_only = "Ctrl+Shift+P".into(); }
     if cfg.shortcut_bibkey.trim().is_empty() { cfg.shortcut_bibkey = "Ctrl+Shift+B".into(); }
     cfg
@@ -210,6 +221,9 @@ pub fn appearance_from_str(s: &str) -> UiAppearance {
         _ => UiAppearance::System,
     }
 }
+
+/// 反序列化缺失基线字段的旧配置时返回旧基线 100。
+fn legacy_font_scale_baseline() -> u16 { 100 }
 
 /// 将语言 ID 还原为 CPUI `UiLanguage`。
 pub fn language_from_id(id: &str) -> UiLanguage {

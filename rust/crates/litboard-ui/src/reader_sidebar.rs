@@ -86,7 +86,7 @@ impl ReaderFindState {
     }
 }
 
-/// 渲染阅读器左侧双页签导航栏（`页面` 缩略图网格 + `大纲` 层级目录，均支持点击跳页）。
+/// 切换页面与大纲侧栏。
 #[allow(clippy::too_many_arguments)]
 pub fn render_reader_left_sidebar(
     ui: &mut Ui<'_>,
@@ -100,7 +100,7 @@ pub fn render_reader_left_sidebar(
 ) {
     ui.column().fill().p(10).gap(8).rounded(12).bg(palette.glass_sidebar).border(1, palette.glass_rim).children(|ui| {
         let mut idx = active_tab.as_index();
-        if ui.segmented(&mut idx).small().w_fill().children(|g| { g.item(0, "页面"); g.item(1, "大纲"); }) {
+        if ui.segmented(&mut idx).small().w_fill().children(|g| { g.item(0, palette.t("页面", "Pages")); g.item(1, palette.t("大纲", "Outline")); }) {
             *active_tab = ReaderSidebarTab::from_index(idx);
         }
         ui.scroll().fill().gap(6).children(|ui| match *active_tab {
@@ -110,13 +110,13 @@ pub fn render_reader_left_sidebar(
     });
 }
 
-/// 渲染页面缩略图两列网格（每张卡片带页码与激活边框，点击跳页）。
+/// 渲染两列页面缩略图。
 fn render_thumbs_grid(
     ui: &mut Ui<'_>, tab_id: &str, current_page: usize,
     thumbs: &[PageThumbView], palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
     if thumbs.is_empty() {
-        ui.text("暂无页面缩略图").text_sm().muted();
+        ui.text(palette.t("暂无页面缩略图", "No page thumbnails")).text_sm().muted();
         return;
     }
     for pair in thumbs.chunks(2) {
@@ -128,7 +128,7 @@ fn render_thumbs_grid(
     }
 }
 
-/// 渲染单张页面缩略图卡片（有位图时等比展示，无位图时展示整洁占位页框）。
+/// 渲染单张缩略图。
 fn render_thumb_card(
     ui: &mut Ui<'_>, tab_id: &str, current_page: usize,
     item: &PageThumbView, palette: &UiPalette, actions: &mut Vec<UiAction>,
@@ -146,7 +146,7 @@ fn render_thumb_card(
                 ui.icon(IconName::FileText).size(18).text_color(palette.text_secondary);
             });
         }
-        ui.text(format_args!("第 {} 页", item.page_index + 1)).text_size(11).tabular_nums(true);
+        ui.text(format_args!("{} {}", palette.t("页码", "Page"), item.page_index + 1)).text_size(11).tabular_nums(true);
     });
     if resp.clicked() {
         actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab_id.to_owned(), page_1based: item.page_index + 1 }));
@@ -159,7 +159,7 @@ fn render_outline_tree(
     outline: &[OutlineNodeView], palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
     if outline.is_empty() {
-        ui.text("未检测到章节目录").text_sm().muted();
+        ui.text(palette.t("未检测到章节目录", "No outline found")).text_sm().muted();
         return;
     }
     for node in outline {
@@ -188,15 +188,15 @@ pub fn render_reader_find_bar(
     let (prev_q, prev_case, prev_word) = (find.query.clone(), find.case_sensitive, find.whole_word);
     let border = ui.theme().border;
     ui.row().px(8).py(4).gap(4).items_center().rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
-        ui.text_input(&mut find.query).icon(IconName::Search).placeholder("文内查找…").w(140).small();
+        ui.text_input(&mut find.query).icon(IconName::Search).placeholder(palette.t("文内查找…", "Find in document…")).w(140).small();
         let aa_btn = if find.case_sensitive { ui.button("Aa").primary().small() } else { ui.button("Aa").ghost().small() };
-        if aa_btn.tooltip("区分大小写").clicked() { find.case_sensitive = !find.case_sensitive; }
+        if aa_btn.tooltip(palette.t("区分大小写", "Match case")).clicked() { find.case_sensitive = !find.case_sensitive; }
         let w_btn = if find.whole_word { ui.button("W").primary().small() } else { ui.button("W").ghost().small() };
-        if w_btn.tooltip("全字匹配").clicked() { find.whole_word = !find.whole_word; }
+        if w_btn.tooltip(palette.t("全字匹配", "Whole words")).clicked() { find.whole_word = !find.whole_word; }
         ui.row().px(6).py(2).rounded(999).bg(palette.accent_soft).children(|ui| {
-            ui.text(find.counter_label()).text_size(11).text_color(palette.accent_text).tabular_nums(true);
+            ui.text(find.counter_label().replace("匹配", palette.t("匹配", "matches"))).text_size(11).text_color(palette.accent_text).tabular_nums(true);
         });
-        for (label, tip, forward) in [("↑", "上一处匹配", false), ("↓", "下一处匹配", true)] {
+        for (label, tip, forward) in [("↑", palette.t("上一处匹配", "Previous match"), false), ("↓", palette.t("下一处匹配", "Next match"), true)] {
             if ui.button(label).ghost().small().disabled(find.total_hits == 0).tooltip(tip).clicked() {
                 actions.push(UiAction::Reader(ReaderAction::StepFind { tab_id: tab_id.to_owned(), forward }));
             }

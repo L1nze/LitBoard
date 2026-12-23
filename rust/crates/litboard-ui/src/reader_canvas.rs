@@ -50,13 +50,15 @@ pub(crate) fn build_page_rows(tab: &ReaderTabView) -> (Vec<ReaderPageRow>, f32) 
 
 const PREFETCH_PX: f32 = 320.0;
 
-/// 仅对 `[scroll_y - 320, scroll_y + vp_h + 320]` 窗口内的行渲染真实交互画布，离屏行输出精确高度占位。
+/// 按跳页目标提前裁剪，避免预取旧页面。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_continuous_rows(
     ui: &mut Ui<'_>, tab: &mut ReaderTabView, rows: &[ReaderPageRow], max_row_w: f32, host_rect: Rect,
     paper_bg: Color, border: Color, visible_pages: &mut Vec<usize>, missing_pages: &mut Vec<usize>, actions: &mut Vec<UiAction>,
 ) {
-    let (sy, vp_h, vp_w) = (tab.scroll_y, host_rect.h, host_rect.w);
+    let sy = tab.pending_scroll_to_page.and_then(|p| rows.iter().find(|r| r.items.iter().any(|i| i.0 == p)))
+        .map_or(tab.scroll_y, |r| (r.top_y - 12.0).max(0.0));
+    let (vp_h, vp_w) = (host_rect.h, host_rect.w);
     let (band_top, band_bot) = (sy - PREFETCH_PX, sy + vp_h + PREFETCH_PX);
     let left_pad = if vp_w > max_row_w + 24.0 { (vp_w - max_row_w) * 0.5 } else { 12.0 };
     ui.column().w(max_row_w + left_pad + 12.0).pl(left_pad).pr(12.0).py(12.0).gap(12).children(|ui| {
@@ -94,12 +96,34 @@ fn render_page_card(
     });
 }
 
-/// 渲染带交互叠加层的单个可见 PDF 页面画布（底图 + 批注/检索/蓝选区/框选层）。
+/// 对齐物理像素，避免一像素误差触发整页重采样。
+fn align_page_edge(logical: f32, pixels: u32, scale: f32) -> f32 {
+    let physical = logical * scale;
+    if (physical - pixels as f32).abs() <= 2.0 { (pixels as f32 + 0.01) / scale } else { logical }
+}
+
+/// 小数偏移不得让高清位图触发缩小重采样。
+#[test]
+fn fractional_page_edges_keep_native_pixels() {
+    for (points, pixels, scale) in [(1189.6, 1785, 1.5), (1683.6, 2526, 1.5), (793.3, 992, 1.25)] {
+        let aligned = align_page_edge(points, pixels, scale);
+        for origin in [0.0_f32, 12.25, 222.5, 4160.7] {
+            let width = ((origin + aligned) * scale).round() - (origin * scale).round();
+            assert_eq!(width, pixels as f32);
+        }
+    }
+    assert_eq!(align_page_edge(500.0, 2000, 1.5), 500.0);
+}
+
+/// 对齐页面底图和交互叠加层。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_interactive_pdf_page(
     ui: &mut Ui<'_>, tab: &mut ReaderTabView, page_index: usize, bitmap: &Bitmap, disp_w: f32, disp_h: f32, host_rect: Rect, actions: &mut Vec<UiAction>,
 ) {
     let (pointer, tool_mode) = (ui.pointer(), tab.tool_mode);
+    let (w, h) = bitmap.size();
+    let disp_w = align_page_edge(disp_w, w, ui.scale_factor());
+    let disp_h = align_page_edge(disp_h, h, ui.scale_factor());
     let overlays = tab.page_ann_overlays_map.get(&page_index).cloned()
         .unwrap_or_else(|| if page_index == tab.page_index { tab.page_ann_overlays.clone() } else { Vec::new() });
     let search_rects = if page_index == tab.page_index { tab.search_hit_rects.clone() } else { Vec::new() };

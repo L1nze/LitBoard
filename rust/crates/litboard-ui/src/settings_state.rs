@@ -1,9 +1,9 @@
-//! 设置中心纯 UI 视图状态 DTO（4 大分组字段、AI 服务商草稿与备份快照项）。
+//! 设置中心纯 UI 视图状态 DTO（4 大分组字段与 AI 服务商草稿）。
 
 /// 设置中心左侧导航分组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
-    /// 数据与备份。
+    /// 数据管理。
     #[default]
     Storage,
     /// 云同步。
@@ -33,19 +33,6 @@ pub struct AiProviderView {
     pub api_key_draft: String,
     /// 新增模型名输入框草稿。
     pub new_model_draft: String,
-}
-
-/// 单条完整备份快照的 UI 展示条目。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BackupEntryView {
-    /// 快照标识。
-    pub snapshot_id: String,
-    /// 创建时间展示文本。
-    pub created_at: String,
-    /// 关联附件文件数。
-    pub asset_count: usize,
-    /// 文献篇数。
-    pub paper_count: usize,
 }
 
 /// Zotero 两步导入向导的只读扫描预览结果与导入选项。
@@ -85,18 +72,16 @@ pub struct SettingsViewState {
     pub zotero_status: String,
     /// Zotero 两步向导扫描预览卡片状态（`None` 表示尚未扫描预览）。
     pub zotero_preview: Option<ZoteroPreviewView>,
-    /// 完整备份目录。
-    pub backup_dir: String,
-    /// 备份保留份数（文本编辑草稿）。
-    pub backup_keep_limit: String,
-    /// 备份快照列表。
-    pub backups: Vec<BackupEntryView>,
-    /// 备份操作状态提示。
-    pub backup_status: String,
     /// 全文索引统计文本。
     pub pdf_index_stats: String,
     /// 全文索引操作状态。
     pub pdf_index_status: String,
+    /// 全文索引是否正在后台构建。
+    pub pdf_index_running: bool,
+    /// 后台全文索引已完成附件数。
+    pub pdf_index_done: usize,
+    /// 后台全文索引待处理附件总数。
+    pub pdf_index_total: usize,
     /// 调研库统计文本。
     pub research_stats_text: String,
     /// 调研库操作状态。
@@ -205,27 +190,11 @@ pub struct SettingsViewState {
     pub tinyfish_key_draft: String,
     /// 检索服务测试状态。
     pub sources_test_status: String,
-    /// 向量嵌入服务商。
-    pub embed_provider: String,
-    /// 向量嵌入 Base URL。
-    pub embed_base_url: String,
-    /// 向量嵌入模型名。
-    pub embed_model: String,
-    /// 向量嵌入 Key 是否已保存。
-    pub has_embed_key: bool,
-    /// 向量嵌入 Key 输入草稿。
-    pub embed_key_draft: String,
-    /// 向量端点解析提示。
-    pub embed_source_hint: String,
-    /// 向量嵌入用量提示。
-    pub embed_usage_hint: String,
-    /// 向量嵌入状态提示。
-    pub embed_status: String,
     /// 兼容亮暗多套主题风格 ID。
     pub theme_id: String,
     /// 界面语言设置（`auto` / `zh-CN` / `en`）。
     pub language_id: String,
-    /// 界面字体缩放百分比（85–130）。
+    /// 界面字体缩放百分比（85–150）。
     pub font_scale_pct: u16,
     /// 全局快捷键：切换仅搜索含 PDF 附件。
     pub shortcut_pdf_only: String,
@@ -233,50 +202,42 @@ pub struct SettingsViewState {
     pub shortcut_bibkey: String,
 }
 
+/// 界面字号缩放基线（将原 120% 作为新的 100% 标准比例）。
+pub const BASE_FONT_SCALE_FACTOR: f32 = 1.2;
+
+/// 默认界面字号百分比（对应 1.2 倍实际文本缩放）。
+pub const DEFAULT_FONT_SCALE: u16 = 100;
+
+/// 统一界面字号范围。
+pub fn font_scale(pct: u16) -> u16 { pct.clamp(85, 150) }
+
+/// 将设置中的字号百分比换算为实际 CPUI 文本缩放倍率。
+pub fn effective_text_scale(pct: u16) -> f32 {
+    BASE_FONT_SCALE_FACTOR * (f32::from(font_scale(pct)) / 100.0)
+}
+
 impl Default for SettingsViewState {
+    /// 构造设置面板的初始值。
     fn default() -> Self {
         Self {
-            active_tab: SettingsTab::Storage, save_status: String::new(),
-            config_dir: String::new(), library_dir: String::new(), data_path_status: String::new(),
-            agent_session_root: String::new(), zotero_webdav_folder: "zotero".into(),
-            zotero_dir: String::new(), zotero_status: String::new(), zotero_preview: None,
-            backup_dir: String::new(), backup_keep_limit: "7".into(),
-            backups: Vec::new(), backup_status: String::new(),
-            pdf_index_stats: "点击「更新统计数字」查看当前索引状态".into(),
-            pdf_index_status: String::new(),
-            research_stats_text: "调研库保存在配置目录 research/ 下，随数据目录迁移。".into(),
-            research_status: String::new(),
-            webdav_url: "https://dav.jianguoyun.com/dav/".into(), webdav_user: String::new(),
-            has_webdav_password: false, webdav_password_draft: String::new(),
-            webdav_folder: "LitBoard".into(), webdav_pacing: "free".into(),
-            auto_sync: true, sync_running: false,
-            webdav_test_status: String::new(), remote_status: String::new(),
+            active_tab: SettingsTab::Storage, save_status: String::new(), config_dir: String::new(), library_dir: String::new(), data_path_status: String::new(),
+            agent_session_root: String::new(), zotero_webdav_folder: "zotero".into(), zotero_dir: String::new(), zotero_status: String::new(), zotero_preview: None,
+            pdf_index_stats: "点击「更新统计数字」查看当前索引状态".into(), pdf_index_status: String::new(), pdf_index_running: false, pdf_index_done: 0, pdf_index_total: 0, research_stats_text: "调研库保存在配置目录 research/ 下，随数据目录迁移。".into(),
+            research_status: String::new(), webdav_url: "https://dav.jianguoyun.com/dav/".into(), webdav_user: String::new(),
+            has_webdav_password: false, webdav_password_draft: String::new(), webdav_folder: "LitBoard".into(), webdav_pacing: "free".into(),
+            auto_sync: true, sync_running: false, webdav_test_status: String::new(), remote_status: String::new(),
             bib_export_path: String::new(), bib_export_status: String::new(),
-            pdf_rename_template: "{author} - {year} - {title}".into(), auto_rename_on_import: false,
-            mcp_config_json: String::new(), mcp_status: String::new(),
-            translator_provider: "volc".into(), translator_target: "zh".into(),
-            translator_model: String::new(), translator_auto: false,
-            has_translator_key: false, translator_key_draft: String::new(),
-            translator_test_status: String::new(),
-            rank_provider: "scigreat".into(), has_scigreat_key: false,
-            has_easyscholar_key: false, rank_key_draft: String::new(), rank_test_status: String::new(),
-            providers: Vec::new(), selected_provider_idx: 0,
-            active_provider_id: String::new(), active_model: String::new(), ai_test_status: String::new(),
-            permission_mode: "auto".into(), auto_compact: true,
-            show_suggestions: true, allow_steering: true,
-            context_tokens: "256000".into(), max_output_tokens: "12800".into(),
-            openalex_email: String::new(), web_search_enabled: false,
-            has_openalex_key: false, openalex_key_draft: String::new(),
-            has_wanfang_key: false, wanfang_key_draft: String::new(),
-            has_s2_key: false, s2_key_draft: String::new(),
-            has_elsevier_key: false, elsevier_key_draft: String::new(),
-            has_tinyfish_key: false, tinyfish_key_draft: String::new(),
-            sources_test_status: String::new(),
-            embed_provider: String::new(), embed_base_url: String::new(), embed_model: String::new(),
-            has_embed_key: false, embed_key_draft: String::new(),
-            embed_source_hint: "—".into(), embed_usage_hint: "嵌入用量：—".into(),
-            embed_status: String::new(),
-            theme_id: "light-github".into(), language_id: "zh-CN".into(), font_scale_pct: 100,
+            pdf_rename_template: "{author} - {year} - {title}".into(), auto_rename_on_import: false, mcp_config_json: String::new(), mcp_status: String::new(),
+            translator_provider: "volc".into(), translator_target: "zh".into(), translator_model: String::new(), translator_auto: false,
+            has_translator_key: false, translator_key_draft: String::new(), translator_test_status: String::new(),
+            rank_provider: "scigreat".into(), has_scigreat_key: false, has_easyscholar_key: false, rank_key_draft: String::new(), rank_test_status: String::new(),
+            providers: Vec::new(), selected_provider_idx: 0, active_provider_id: String::new(), active_model: String::new(), ai_test_status: String::new(),
+            permission_mode: "auto".into(), auto_compact: true, show_suggestions: true, allow_steering: true,
+            context_tokens: "256000".into(), max_output_tokens: "12800".into(), openalex_email: String::new(), web_search_enabled: false,
+            has_openalex_key: false, openalex_key_draft: String::new(), has_wanfang_key: false, wanfang_key_draft: String::new(),
+            has_s2_key: false, s2_key_draft: String::new(), has_elsevier_key: false, elsevier_key_draft: String::new(),
+            has_tinyfish_key: false, tinyfish_key_draft: String::new(), sources_test_status: String::new(),
+            theme_id: "light-github".into(), language_id: "zh-CN".into(), font_scale_pct: DEFAULT_FONT_SCALE,
             shortcut_pdf_only: "Ctrl+Shift+P".into(), shortcut_bibkey: "Ctrl+Shift+B".into(),
         }
     }

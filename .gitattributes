@@ -14,9 +14,9 @@
 *.zip   binary
 
 # GitHub 展示：第三方代码折叠、生成物不参与语言统计
-vendor/**           linguist-vendored=true
+rust/vendor/**      linguist-vendored=true
+rust/crates/litboard-citation/tests/fixtures/csl/** linguist-vendored=true
 extension/icons/**  linguist-generated=true
 build/icon*.png     linguist-generated=true
 build/icon.ico      linguist-generated=true
-package-lock.json   linguist-generated=true
 *.zcodeignore

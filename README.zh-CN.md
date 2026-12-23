@@ -47,12 +47,12 @@ AI 调研库与主库分开，收藏文献须确认；模型凭据自行配置�
 从 [GitHub Releases](https://github.com/L1nze/LitBoard/releases) 下载 Windows x64 安装版或便携版，校验方法见[下载说明](docs/release.md)。打包版无需另装 Node.js。
 
 1. 导入 PDF、BibTeX、RIS、CSL-JSON 或文件夹；Zotero 用户从「设置 → 集成与服务 → Zotero 本机资料库」启动向导。
-2. 按需配置 AI 端点、模型和凭据；向量模型使用独立配置。
-3. 在「数据与备份」设置快照位置；跨设备使用时配置坚果云 WebDAV。
+2. 按需配置 AI 端点、模型和凭据。
+3. 跨设备使用时配置坚果云 WebDAV。
 
 文件夹导入支持 PDF、EPUB、DjVu、MOBI、AZW3、DOC、DOCX、ODT、RTF。拖到侧栏目标文件夹会归入该处，其他区域使用当前文件夹；操作演示见[功能导览](docs/feature-tour.md)。
 
-浏览器采集：在 Chrome / Edge 开发者模式加载安装目录的 `resources/extension/` 或源码的 `extension/`，开启 LitBoard 顶栏「扩展」接收服务，将端口和令牌填入扩展选项。
+浏览器采集：在 Chrome / Edge 开发者模式加载安装目录或源码中的 `extension/`，开启 LitBoard 顶栏「扩展」接收服务，将端口和令牌填入扩展选项。
 
 ## 数据与更新
 
@@ -60,17 +60,17 @@ AI 调研库与主库分开，收藏文献须确认；模型凭据自行配置�
 
 ## 从源码运行
 
-Node 要求与工具版本见 [package.json](package.json)。工具安装到仓库外的 `%LOCALAPPDATA%\LitBoardBuildTools`，项目内不放 `node_modules`。
+使用 Windows x64 的 Rust 稳定版（MSVC）、Visual Studio C++ 构建工具和 Windows SDK。打包还需 NSIS。演示模式使用合成数据。
 
 ```powershell
-npm.cmd test
-npm.cmd run lint
-npm.cmd start
-npm.cmd run dist:nobump
+cargo run --manifest-path rust/Cargo.toml -p litboard-app -- --demo
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\rust-build-release.ps1
 ```
 
-`npm run dist` 会递增 patch。相关步骤见[开发约定](docs/development.md)、[Windows 构建与发布检查](.github/workflows/ci.yml)和[文档索引](docs/README.md)。
+发布脚本从 [Cargo.toml](rust/crates/litboard-app/Cargo.toml) 读取版本。相关步骤见[开发约定](docs/development.md)、[Windows 构建与发布检查](.github/workflows/ci.yml)和[文档索引](docs/README.md)。
 
 ## 许可证与第三方组件
 
-自有代码采用 [MIT](LICENSE)；MuPDF.js 采用 AGPL-3.0-or-later，其他随包组件保留各自条款。见[第三方清单](docs/THIRD-PARTY.md)。
+自有代码采用 [MIT](LICENSE)。随包组件保留各自条款。见[第三方清单](docs/THIRD-PARTY.md)。

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-构建 LitBoard 纯 Rust 单文件 Windows 安装程序（dist\LitBoard-Rust-Setup.exe，不产出便携包与 SHA256SUMS.txt）。
+从 Cargo 读取版本，验证 Rust 主程序，生成 Windows 安装包及 SHA256SUMS.txt。
 #>
 param(
   [switch]$SkipBuild,
@@ -13,9 +13,27 @@ $manifest = Join-Path $root "rust\Cargo.toml"
 $exePath = Join-Path $root "rust\target\release\litboard-app.exe"
 $nsiPath = Join-Path $root "rust\packaging\litboard.nsi"
 $distDir = Join-Path $root "dist"
-$setupOut = Join-Path $distDir "LitBoard-Rust-Setup.exe"
 
-# 查找系统或本机缓存中的 NSIS 编译器 makensis.exe。
+# 仅读取应用包的三段数字版本。
+function Get-AppVersion([string]$path) {
+  $inPackage = $false
+  foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8) {
+    if ($line -match '^\s*\[') {
+      $inPackage = $line -cmatch '^\s*\[package\]\s*(?:#.*)?$'
+    } elseif ($inPackage -and $line -cmatch '^\s*version\s*=\s*"([^"]*)"\s*(?:#.*)?$') {
+      $value = $Matches[1]
+      if ($value -notmatch '^\d+\.\d+\.\d+$') { throw "无效的应用版本：$value" }
+      return $value
+    }
+  }
+  throw "未找到 [package] 的三段版本号：$path"
+}
+
+$version = Get-AppVersion (Join-Path $root "rust\crates\litboard-app\Cargo.toml")
+$setupOut = Join-Path $distDir "LitBoard-Setup-$version-x64.exe"
+$sumsOut = Join-Path $distDir "SHA256SUMS.txt"
+
+# 查找系统或缓存里的 NSIS 编译器。
 function Find-MakeNsis {
   $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
@@ -31,33 +49,61 @@ function Find-MakeNsis {
   throw "未找到 makensis.exe，请先安装 NSIS 或将其加入 PATH。"
 }
 
-# 读取 PE Optional Header 子系统标识（2 = Windows GUI 无黑框）。
+# 读取 PE 子系统标识。
 function Get-PeSubsystem([string]$path) {
   $bytes = [System.IO.File]::ReadAllBytes($path)
   $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
   return [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
 }
 
-# 隔离空目录运行无黑框 Release --smoke，验证无外部 DLL 也可独立启动。
+# 在空目录验证单文件程序启动。
 function Invoke-ReleaseSmoke([string]$srcExe) {
-  $tmp = Join-Path $env:TEMP ("litboard-release-smoke-" + $PID)
+  $tmp = Join-Path $env:TEMP ("litboard-release-smoke-" + [Guid]::NewGuid())
   New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+  $roaming, $local = $env:APPDATA, $env:LOCALAPPDATA
   try {
+    $env:APPDATA = $env:LOCALAPPDATA = $tmp
     $isolated = Join-Path $tmp "LitBoard.exe"
     Copy-Item -Force $srcExe $isolated
     $outFile = Join-Path $tmp "smoke.out"
     $errFile = Join-Path $tmp "smoke.err"
-    $p = Start-Process -FilePath $isolated -ArgumentList "--smoke" -WorkingDirectory $tmp `
+    $p = Start-Process -WindowStyle Hidden -FilePath $isolated -ArgumentList "--smoke" -WorkingDirectory $tmp `
       -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
-    $text = if (Test-Path $outFile) { Get-Content $outFile -Raw } else { "" }
-    if ($p.ExitCode -ne 0 -or ($text -notmatch '"interactionsOk"\s*:\s*true')) {
-      $errText = if (Test-Path $errFile) { Get-Content $errFile -Raw } else { "" }
+    $text = if (Test-Path $outFile) { Get-Content $outFile -Raw -Encoding UTF8 } else { "" }
+    if ($p.ExitCode -ne 0 -or (ConvertFrom-Json -InputObject $text).interactionsOk -ne $true) {
+      $errText = if (Test-Path $errFile) { Get-Content $errFile -Raw -Encoding UTF8 } else { "" }
       throw "Release --smoke 校验失败 (exit=$($p.ExitCode)): $text $errText"
     }
     return $text.Trim()
   } finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    $env:APPDATA, $env:LOCALAPPDATA = $roaming, $local
+    Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
   }
+}
+
+# 生成无 BOM 的 LF 清单并回读校验摘要及文件名。
+function Write-ReleaseSums([string]$installer, [string]$path, [string]$version) {
+  $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+  $name = [IO.Path]::GetFileName($installer)
+  $utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture)
+  $text = @(
+    "# LitBoard $version — SHA-256 校验和"
+    "# 生成时间: $utc"
+    "# 构建环境: Windows x64 · Rust native single-file · NSIS"
+    "# 核对方式（PowerShell）: Get-FileHash <文件> -Algorithm SHA256"
+    "# 核对方式（Linux/macOS）: sha256sum -c SHA256SUMS.txt"
+    ""
+    "$hash  $name"
+    ""
+  ) -join "`n"
+  $utf8 = [Text.UTF8Encoding]::new($false)
+  [IO.File]::WriteAllText($path, $text, $utf8)
+  $saved = $utf8.GetString([IO.File]::ReadAllBytes($path))
+  if ($saved -cne $text -or $saved -cnotmatch '(?m)^([0-9a-f]{64})  (\S+)\n\z' -or
+      $Matches[1] -cne $hash -or $Matches[2] -cne $name) {
+    throw "校验文件回读失败：$path"
+  }
+  return $hash
 }
 
 if (-not $SkipBuild) {
@@ -69,22 +115,31 @@ if (-not (Test-Path $exePath)) { throw "缺少发布主程序：$exePath" }
 $subsystem = Get-PeSubsystem $exePath
 if ($subsystem -ne 2) { throw "litboard-app.exe PE 子系统为 $subsystem，预期为 2（GUI 无黑框）" }
 
-$smokeJson = ""
+$exeInfo = Get-Item -LiteralPath $exePath
+$productVersion = $exeInfo.VersionInfo.ProductVersion
+if ($productVersion -notin @($version, "$version.0")) {
+  throw "主程序 ProductVersion 为 $productVersion，预期 $version 或 $version.0"
+}
+
+$smokeJson = "skipped"
 if (-not $SkipSmoke) { $smokeJson = Invoke-ReleaseSmoke $exePath }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 $makensis = Find-MakeNsis
 Write-Output ("Using makensis: {0}" -f $makensis)
-& $makensis "/INPUTCHARSET" "UTF8" $nsiPath
+& $makensis "/INPUTCHARSET" "UTF8" "/WX" "/DAPP_VERSION=$version" "/DOUT_FILE=$setupOut" $nsiPath
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not (Test-Path $setupOut)) { throw "未生成安装包：$setupOut" }
 
 $setupInfo = Get-Item $setupOut
-$exeInfo = Get-Item $exePath
+$hash = Write-ReleaseSums $setupOut $sumsOut $version
 $pruneScript = Join-Path $PSScriptRoot "rust-prune-target.ps1"
-if (Test-Path $pruneScript) { & $pruneScript }
+& $pruneScript -FailIfOverLimit
 Write-Output "=== LitBoard Rust Windows Installer Ready ==="
+Write-Output "Version   : $version"
 Write-Output ("Installer : {0}" -f $setupInfo.FullName)
 Write-Output ("Size      : {0:F2} MB ({1:N0} bytes)" -f ($setupInfo.Length / 1MB), $setupInfo.Length)
+Write-Output "Checksums : $sumsOut"
+Write-Output "SHA-256   : $hash"
 Write-Output ("Payload   : LitBoard.exe {0:F2} MB (PE_SUBSYSTEM={1})" -f ($exeInfo.Length / 1MB), $subsystem)
-if ($smokeJson) { Write-Output ("Smoke     : {0}" -f $smokeJson) }
+Write-Output "Smoke     : $smokeJson"

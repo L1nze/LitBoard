@@ -226,9 +226,7 @@ fn render_delim(
 /// 渲染矩阵、方程组与分段函数环境。
 fn render_matrix(
     ui: &mut Ui<'_>,
-    left: &str,
-    right: &str,
-    rows: &[Vec<MathNode>],
+    left: &str, right: &str, rows: &[Vec<MathNode>],
     size: f32,
     color: Color,
 ) {
@@ -238,11 +236,13 @@ fn render_matrix(
         if !left.is_empty() {
             ui.text(left).font(FontKind::Math).text_size(delim_sz).text_color(color);
         }
-        ui.column().gap(3).children(|ui| {
-            for row in rows {
-                ui.row().gap(10).items_center().children(|ui| {
-                    for cell in row {
-                        render_math_node(ui, cell, cell_sz, false, color);
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        ui.row().gap(10).children(|ui| {
+            for col in 0..cols {
+                ui.column().items_center().gap(3).children(|ui| {
+                    for row in rows {
+                        if let Some(cell) = row.get(col) { render_math_node(ui, cell, cell_sz, false, color); }
+                        else { ui.text(" ").text_size(cell_sz); }
                     }
                 });
             }

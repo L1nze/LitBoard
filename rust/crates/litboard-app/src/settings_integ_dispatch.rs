@@ -19,8 +19,6 @@ use crate::settings_probes::{
 use crate::settings_projection::{project_settings_view, sync_view_to_settings};
 use crate::state::{AppState, DispatchEffects};
 use litboard_platform::ClipboardAction;
-#[path = "embedding_job.rs"]
-mod embedding_job;
 use litboard_ui::{SettingsAction, UiAppearance};
 use std::path::PathBuf;
 
@@ -48,8 +46,6 @@ impl AppState {
             SettingsAction::FetchAiModels(i) => self.handle_fetch_ai_models(i, fx),
             SettingsAction::TestAiProvider(i) => self.handle_test_ai_provider(i, fx),
             SettingsAction::TestResearchSources => self.handle_test_research_sources(fx),
-            SettingsAction::TestEmbedding => self.start_embedding(false, fx),
-            SettingsAction::BuildEmbeddingIndex => self.start_embedding(true, fx),
             SettingsAction::SelectThemeId(id) => self.handle_select_theme_id(id, fx),
             SettingsAction::SelectLanguageId(id) => self.handle_select_language_id(id, fx),
             SettingsAction::SetFontScale(pct) => self.handle_set_font_scale(pct, fx),
@@ -196,18 +192,6 @@ impl AppState {
         });
     }
 
-    /// 刷新向量嵌入端点解析提示文案。
-    pub(crate) fn refresh_embed_source_hint(&mut self) {
-        let url = if !self.settings.embed_base_url.is_empty() {
-            self.settings.embed_base_url.as_str()
-        } else if self.settings.embed_provider == "ollama" {
-            "http://127.0.0.1:11434/v1"
-        } else {
-            "未配置（可选，默认不启用向量嵌入）"
-        };
-        self.view.settings.embed_source_hint = url.to_owned();
-    }
-
     /// 应用固定主题或跟随系统并落盘。
     fn handle_select_theme_id(&mut self, id: String, fx: &mut DispatchEffects) {
         self.view.settings.theme_id = id.clone();
@@ -239,9 +223,9 @@ impl AppState {
         self.save_settings_now(fx);
     }
 
-    /// 调整界面字体缩放（85–130%）并落盘。
+    /// 调整界面字体缩放（85–150%）并落盘。
     fn handle_set_font_scale(&mut self, pct: u16, fx: &mut DispatchEffects) {
-        let clamped = pct.clamp(85, 130);
+        let clamped = litboard_ui::settings_state::font_scale(pct);
         self.view.settings.font_scale_pct = clamped;
         fx.font_scale_pct = Some(clamped);
         self.save_settings_now(fx);

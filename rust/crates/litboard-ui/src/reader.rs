@@ -33,6 +33,7 @@ pub(crate) fn render_reader_view(ui: &mut Ui<'_>, state: &mut UiViewState, palet
         }
         return;
     }
+    if state.reader_tabs[pos].page_count == 0 { ui.text(palette.t("正在打开 PDF…", "Opening PDF…")); return; }
     render_pdf_view(ui, state, palette, actions, pos);
 }
 
@@ -80,7 +81,7 @@ fn render_reader_center_and_right(ui: &mut Ui<'_>, state: &mut UiViewState, tab:
     state.right_sidebar_width = right_w;
 }
 
-/// 渲染 `pdfium.dll` 降级提示与扫描件自动 OCR 提示横幅。
+/// 渲染阅读提示。
 fn render_banners(ui: &mut Ui<'_>, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     if let Some(notice) = &tab.pdfium_notice {
         ui.row().w_fill().px(10).py(5).gap(6).items_center().rounded(8).bg(palette.amber_soft).children(|ui| {
@@ -92,73 +93,75 @@ fn render_banners(ui: &mut Ui<'_>, tab: &ReaderTabView, palette: &UiPalette, act
     let border = ui.theme().border;
     ui.row().w_fill().px(10).py(6).gap(8).items_center().rounded(9).bg(palette.amber_soft).border(1, border).children(|ui| {
         ui.icon(IconName::Sparkle).size(14).text_color(palette.amber_text);
-        ui.text("本文档缺少文本层（疑似扫描件），划词与全文检索需先识别").text_sm().text_color(palette.amber_text);
+        ui.text(palette.t("本文档缺少文本层（疑似扫描件），划词与全文检索需先识别", "Run OCR to select or search text in this scan.")).text_sm().text_color(palette.amber_text);
         ui.spacer();
-        if ui.button("OCR 本页").outline().small().clicked() { actions.push(UiAction::Reader(ReaderAction::RunOcr { tab_id: tab.id.clone(), full_document: false })); }
-        if ui.button("OCR 全文").primary().small().clicked() { actions.push(UiAction::Reader(ReaderAction::RunOcr { tab_id: tab.id.clone(), full_document: true })); }
-        if ui.button("× 关闭").ghost().small().clicked() { actions.push(UiAction::Reader(ReaderAction::DismissOcrBanner { tab_id: tab.id.clone() })); }
+        if ui.button(palette.t("OCR 本页", "OCR page")).outline().small().clicked() { actions.push(UiAction::Reader(ReaderAction::RunOcr { tab_id: tab.id.clone(), full_document: false })); }
+        if ui.button(palette.t("OCR 全文", "OCR all")).primary().small().clicked() { actions.push(UiAction::Reader(ReaderAction::RunOcr { tab_id: tab.id.clone(), full_document: true })); }
+        if ui.button(palette.t("× 关闭", "Dismiss")).ghost().small().clicked() { actions.push(UiAction::Reader(ReaderAction::DismissOcrBanner { tab_id: tab.id.clone() })); }
     });
 }
 
-/// 渲染阅读器顶部工具栏（缩放、翻页、工具切换、旋转/底色/双页/外部打开与文内检索）。
+/// 渲染阅读工具栏。
 fn render_reader_toolbar(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>, focus_search: bool, toolbar_focused: &mut bool) {
-    ui.row().w_fill().px(10).py(6).gap(6).items_center().rounded(10).bg(palette.glass_panel).border(1, palette.glass_rim).children(|ui| {
+    ui.row().w_fill().px(8).py(6).gap(4).items_center().rounded(10).bg(palette.glass_panel).border(1, palette.glass_rim).children(|ui| {
         ui.row().px(6).py(2).rounded(999).bg(palette.green_soft).children(|ui| { ui.text(&tab.kind).text_sm().text_color(palette.green_text).font_semibold(); });
-        render_zoom_and_page_controls(ui, tab, actions, toolbar_focused);
+        render_zoom_and_page_controls(ui, palette, tab, actions, toolbar_focused);
         ui.vertical_separator(); render_tool_and_view_controls(ui, tab, palette, actions);
-        ui.vertical_separator(); render_layout_and_external_controls(ui, tab, actions);
+        ui.vertical_separator(); render_layout_and_external_controls(ui, palette, tab, actions);
         ui.spacer();
-        let sr = ui.text_input(&mut tab.search_query).icon(IconName::Search).placeholder("文内检索 (Ctrl+F)…").w(124).small().response();
+        let sr = ui.text_input(&mut tab.search_query).icon(IconName::Search).placeholder(palette.t("文内检索…", "Find…")).w(124).small().response();
         if focus_search { ui.focus(&sr); }
         if sr.focused() { *toolbar_focused = true; }
-        if ui.button("返回库").ghost().small().tooltip("返回文献库主视图").clicked() { actions.push(UiAction::SelectTab(None)); }
+        if ui.button(palette.t("返回库", "Library")).ghost().small().tooltip(palette.t("返回文献库主视图", "Return to library")).clicked() { actions.push(UiAction::SelectTab(None)); }
     });
 }
 
-/// 渲染两段式缩放（− / % / + / 适合宽度）与翻页/页码跳转控件。
-fn render_zoom_and_page_controls(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actions: &mut Vec<UiAction>, toolbar_focused: &mut bool) {
-    if ui.button("缩小").icon(IconName::ZoomOut).icon_only().ghost().small().disabled(tab.zoom_pct <= 50).tooltip("缩小画面 (- / Ctrl+滚轮)").clicked() { apply_zoom_preview(ui, tab, tab.zoom_pct.saturating_sub(20).max(50)); }
+/// 渲染缩放与翻页控件。
+fn render_zoom_and_page_controls(ui: &mut Ui<'_>, palette: &UiPalette, tab: &mut ReaderTabView, actions: &mut Vec<UiAction>, toolbar_focused: &mut bool) {
+    if ui.button(palette.t("缩小", "Zoom out")).icon(IconName::ZoomOut).icon_only().ghost().small().disabled(tab.zoom_pct <= 50).tooltip("缩小画面 (- / Ctrl+滚轮)").clicked() { apply_zoom_preview(ui, tab, tab.zoom_pct.saturating_sub(20).max(50)); }
     if ui.button(format!("{}%", tab.zoom_pct)).ghost().small().tooltip("适合当前窗口宽度 (0 / Ctrl+0)").clicked() { actions.push(UiAction::Reader(ReaderAction::FitWidth { tab_id: tab.id.clone() })); }
-    if ui.button("放大").icon(IconName::ZoomIn).icon_only().ghost().small().disabled(tab.zoom_pct >= 300).tooltip("放大画面 (+ / Ctrl+滚轮)").clicked() { apply_zoom_preview(ui, tab, (tab.zoom_pct + 20).min(300)); }
-    if ui.button("适合宽度").ghost().small().tooltip("贴合当前中间阅读区宽度 (0)").clicked() { actions.push(UiAction::Reader(ReaderAction::FitWidth { tab_id: tab.id.clone() })); }
+    if ui.button(palette.t("放大", "Zoom in")).icon(IconName::ZoomIn).icon_only().ghost().small().disabled(tab.zoom_pct >= 300).tooltip("放大画面 (+ / Ctrl+滚轮)").clicked() { apply_zoom_preview(ui, tab, (tab.zoom_pct + 20).min(300)); }
+    if ui.button(palette.t("适合宽度", "Fit width")).ghost().small().tooltip("贴合当前中间阅读区宽度 (0)").clicked() { actions.push(UiAction::Reader(ReaderAction::FitWidth { tab_id: tab.id.clone() })); }
     ui.vertical_separator();
-    if ui.button("上页").icon(IconName::ChevronLeft).icon_only().outline().small().disabled(tab.page_index == 0).tooltip("上一页 (← / PageUp)").clicked() { actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: tab.page_index })); }
+    if ui.button(palette.t("上页", "Previous")).icon(IconName::ChevronLeft).icon_only().outline().small().disabled(tab.page_index == 0).tooltip("上一页 (← / PageUp)").clicked() { actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: tab.page_index })); }
     let jr = ui.text_input(&mut tab.page_jump_input).w(36).small().response();
     if jr.focused() { *toolbar_focused = true; }
-    ui.text(format_args!("/ {}", tab.page_count.max(1))).text_sm().muted().tabular_nums(true);
-    if (jr.submitted() || ui.button("跳").ghost().small().clicked()) && let Ok(page) = tab.page_jump_input.trim().parse::<usize>() {
+    ui.text(format_args!("/ {}", tab.page_count.max(1))).text_sm().muted().tabular_nums(true).truncate();
+    if (jr.submitted() || ui.button(palette.t("跳", "Go")).ghost().small().clicked()) && let Ok(page) = tab.page_jump_input.trim().parse::<usize>() {
         actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: page }));
     }
-    if ui.button("下页").icon(IconName::ChevronRight).icon_only().outline().small().disabled(tab.page_index + 1 >= tab.page_count.max(1)).tooltip("下一页 (→ / PageDown)").clicked() { actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: tab.page_index + 2 })); }
+    if ui.button(palette.t("下页", "Next")).icon(IconName::ChevronRight).icon_only().outline().small().disabled(tab.page_index + 1 >= tab.page_count.max(1)).tooltip("下一页 (→ / PageDown)").clicked() { actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: tab.page_index + 2 })); }
 }
 
-/// 渲染「划词选字 / 框选识公式」、图文/纯文本切换与 OCR 按钮。
+/// 渲染选区及视图控件。
 fn render_tool_and_view_controls(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let mut tool = usize::from(tab.tool_mode == ReaderToolMode::FormulaCrop);
-    if ui.segmented(&mut tool).small().children(|g| { g.item(0, "划词选字"); g.item(1, "框选识公式"); }) {
+    if ui.segmented(&mut tool).small().children(|g| { g.item(0, palette.t("划词选字", "Select")); g.item(1, palette.t("框选识公式", "Formula")); }) {
         tab.tool_mode = if tool == 1 { ReaderToolMode::FormulaCrop } else { ReaderToolMode::TextSelect };
         (tab.drag_page_index, tab.drag_anchor_norm, tab.drag_current_norm) = (None, None, None);
     }
     let mut mode = usize::from(!tab.bitmap_mode);
-    if ui.segmented(&mut mode).small().children(|g| { g.item(0, "图文"); g.item(1, "纯文本"); }) {
+    if ui.segmented(&mut mode).small().children(|g| { g.item(0, palette.t("图文", "Layout")); g.item(1, palette.t("纯文本", "Text")); }) {
         actions.push(UiAction::Reader(ReaderAction::ToggleViewMode { tab_id: tab.id.clone(), bitmap_mode: mode == 0 }));
     }
     if tab.ocr_running {
         ui.row().px(6).py(2).rounded(999).bg(palette.amber_soft).children(|ui| { ui.text(format_args!("OCR {}%", tab.ocr_progress_pct)).text_sm().text_color(palette.amber_text); });
-        if ui.button("取消").danger().small().clicked() { actions.push(UiAction::Reader(ReaderAction::CancelOcr { tab_id: tab.id.clone() })); }
+        if ui.button(palette.t("取消", "Cancel")).danger().small().clicked() { actions.push(UiAction::Reader(ReaderAction::CancelOcr { tab_id: tab.id.clone() })); }
     } else if ui.button("OCR").icon(IconName::Sparkle).outline().small().tooltip("识别当前页并写入全文检索").clicked() {
         actions.push(UiAction::Reader(ReaderAction::RunOcr { tab_id: tab.id.clone(), full_document: false }));
     }
 }
 
-/// 渲染顺时针旋转、阅读底色切换、双页并排与外部程序打开按钮。
-fn render_layout_and_external_controls(ui: &mut Ui<'_>, tab: &ReaderTabView, actions: &mut Vec<UiAction>) {
-    if ui.button("旋转").icon(IconName::Refresh).ghost().small().tooltip("顺时针旋转 90°").clicked() { actions.push(UiAction::Reader(ReaderAction::RotateClockwise { tab_id: tab.id.clone() })); }
-    if ui.button(tab.paper_theme.label()).ghost().small().tooltip("切换阅读底色").clicked() { actions.push(UiAction::Reader(ReaderAction::CyclePaperTheme { tab_id: tab.id.clone() })); }
-    let spread_label = if tab.spread_two_page { "双页" } else { "单页" };
+/// 渲染旋转、纸色和外部打开按钮。
+fn render_layout_and_external_controls(ui: &mut Ui<'_>, palette: &UiPalette, tab: &ReaderTabView, actions: &mut Vec<UiAction>) {
+    if ui.button(palette.t("旋转", "Rotate")).icon(IconName::Refresh).icon_only().ghost().small().tooltip("顺时针旋转 90°").clicked() { actions.push(UiAction::Reader(ReaderAction::RotateClockwise { tab_id: tab.id.clone() })); }
+    use crate::reader_types::ReaderPaperTheme::*;
+    let theme = palette.t(tab.paper_theme.label(), match tab.paper_theme { Original => "Original", Sepia => "Sepia", NightInvert => "Night" });
+    if ui.button(theme).ghost().small().tooltip(palette.t("切换阅读底色", "Change paper theme")).clicked() { actions.push(UiAction::Reader(ReaderAction::CyclePaperTheme { tab_id: tab.id.clone() })); }
+    let spread_label = if tab.spread_two_page { palette.t("双页", "Spread") } else { palette.t("单页", "Single") };
     let spread_btn = if tab.spread_two_page { ui.button(spread_label).icon(IconName::Layers).primary().small() } else { ui.button(spread_label).icon(IconName::Layers).ghost().small() };
     if spread_btn.tooltip("切换单页 / 双页并排").clicked() { actions.push(UiAction::Reader(ReaderAction::ToggleSpreadMode { tab_id: tab.id.clone() })); }
-    if ui.button("外部打开").icon(IconName::ExternalLink).ghost().small().tooltip("用系统默认程序打开当前文件").clicked() { actions.push(UiAction::Reader(ReaderAction::OpenExternalReader { tab_id: tab.id.clone() })); }
+    if ui.button(palette.t("外部打开", "Open externally")).icon(IconName::ExternalLink).icon_only().ghost().small().tooltip("用系统默认程序打开当前文件").clicked() { actions.push(UiAction::Reader(ReaderAction::OpenExternalReader { tab_id: tab.id.clone() })); }
 }
 
 /// 渲染左侧页面缩略图网格与结构化可点击文档大纲导航栏。
@@ -197,7 +200,7 @@ fn apply_zoom_preview(ui: &mut Ui<'_>, tab: &mut ReaderTabView, next: u16) {
     ui.request_repaint_after(Duration::from_millis(32));
 }
 
-/// 渲染连续多页垂直滚动 PDF 流（含视口裁剪、按需 LRU 渲染、两段式缩放定稿与悬浮划词弹层）。
+/// 展示连续页面，缺图时保留画布占位。
 fn render_page_canvas_or_text(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let (border, paper_bg) = (ui.theme().border, Color::hex(tab.paper_theme.paper_bg_hex()));
     let (rows, max_row_w) = build_page_rows(tab);
@@ -205,7 +208,7 @@ fn render_page_canvas_or_text(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette:
     let est_host = Rect::new(tab.viewport_origin[0], tab.viewport_origin[1], f32::from(tab.viewport_w_px).max(600.0), f32::from(tab.viewport_h_px).max(500.0));
     let (_, host_resp) = ui.column().fill().rounded(12).bg(palette.glass_sidebar).border(1, palette.glass_rim).overflow_hidden().children_with_response(|ui| {
         let (_, sr) = ui.scroll().both_axes().fill().children_with_response(|ui| {
-            if tab.bitmap_mode && (!tab.page_bitmaps.is_empty() || tab.page_bitmap.is_some()) {
+            if tab.bitmap_mode {
                 render_continuous_rows(ui, tab, &rows, max_row_w, est_host, paper_bg, border, &mut visible_pages, &mut missing_pages, actions);
             } else {
                 render_text_selection_sheet(ui, tab, palette, border);
@@ -245,17 +248,18 @@ fn sync_viewport_and_input(ui: &mut Ui<'_>, tab: &mut ReaderTabView, host_resp: 
     }
 }
 
-/// 同步程序化滚页、滚动跨页更新当前页码、按需可见页渲染与 160ms 两段式缩放定稿。
+/// 跳页优先于旧视口滚动和预取。
 #[allow(clippy::too_many_arguments)]
 fn sync_scroll_and_zoom_settle(
     ui: &mut Ui<'_>, tab: &mut ReaderTabView, rect: Rect, scroll_resp: &cpui::Response,
     rows: &[ReaderPageRow], visible_pages: &[usize], missing_pages: &[usize], actions: &mut Vec<UiAction>,
 ) {
-    if let Some(target) = tab.pending_scroll_to_page && rect.h > 10.0 {
+    if let Some(target) = tab.pending_scroll_to_page {
+        if !tab.fit_width_applied || rect.h <= 10.0 { return; }
         let y = rows.iter().find(|r| r.items.iter().any(|(p, _, _)| *p == target)).map_or(0.0, |r| (r.top_y - 12.0).max(0.0));
         ui.set_scroll_offset(scroll_resp, y);
         (tab.scroll_y, tab.pending_scroll_to_page) = (y, None);
-    } else if ui.scroll_metrics(scroll_resp).is_some() {
+    } else if ui.scroll_metrics(scroll_resp).is_some() && !actions.iter().any(|a| matches!(a, UiAction::Reader(ReaderAction::JumpToPage { .. }))) {
         tab.scroll_y = ui.scroll_offset(scroll_resp);
         let probe = tab.scroll_y + rect.h * 0.35;
         if let Some(cur) = rows.iter().find(|r| probe >= r.top_y && probe <= r.top_y + r.height + 12.0).and_then(|r| r.items.first().map(|(p, _, _)| *p)) && cur != tab.page_index {
@@ -272,9 +276,7 @@ fn sync_scroll_and_zoom_settle(
             tab.zoom_dirty_at = None;
             let pages = if visible_pages.is_empty() { vec![tab.page_index] } else { visible_pages.to_vec() };
             actions.push(UiAction::Reader(ReaderAction::SettleZoom { tab_id: tab.id.clone(), pages }));
-        } else {
-            ui.request_repaint_after(Duration::from_millis(((ZOOM_SETTLE_SECS + 0.01 - elapsed) * 1000.0).max(16.0) as u64));
-        }
+        } else { ui.request_repaint_after(Duration::from_millis(((ZOOM_SETTLE_SECS + 0.01 - elapsed) * 1000.0).max(16.0) as u64)); }
     }
 }
 

@@ -59,7 +59,7 @@ pub struct MessageMedia {
     pub label: String,
 }
 
-/// 内部统一对话消息（兼容 `docs/rust-migration/fixtures/ai-session.json`）。
+/// 内部统一对话消息（兼容 `rust/fixtures/ai-session.json`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// 角色（`system` / `user` / `assistant` / `tool` / `error`）。

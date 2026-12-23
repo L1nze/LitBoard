@@ -15,14 +15,16 @@ pub struct ExtractedModelBundle {
     pub inference_yml: String,
 }
 
-/// 从磁盘 `.tar` 文件解包提取 `inference.onnx` 与 `inference.yml`。
+/// 限量读取模型包，保护本地缓存加载。
 pub fn extract_model_tar(tar_path: &Path) -> Result<ExtractedModelBundle, OcrError> {
-    let bytes = fs::read(tar_path)
-        .map_err(|e| OcrError::Io(format!("读取模型包 {} 失败：{e}", tar_path.display())))?;
+    let file = fs::File::open(tar_path).map_err(|e| OcrError::Io(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take((256 << 20) + 1).read_to_end(&mut bytes).map_err(|e| OcrError::Io(e.to_string()))?;
+    if bytes.len() > 256 << 20 { return Err(OcrError::Engine("模型包过大".into())); }
     extract_model_tar_bytes(&bytes)
 }
 
-/// 从内存 `.tar` 字节流解包提取 `inference.onnx` 与 `inference.yml`。
+/// 仅提取常规文件中的模型与参数。
 pub fn extract_model_tar_bytes(tar_bytes: &[u8]) -> Result<ExtractedModelBundle, OcrError> {
     let mut archive = Archive::new(Cursor::new(tar_bytes));
     let entries = archive
@@ -32,6 +34,7 @@ pub fn extract_model_tar_bytes(tar_bytes: &[u8]) -> Result<ExtractedModelBundle,
     let mut inference_yml = String::new();
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| OcrError::Engine(format!("读取 tar 项失败：{e}")))?;
+        if !entry.header().entry_type().is_file() { continue; }
         let path = entry.path().map_err(|e| OcrError::Engine(e.to_string()))?;
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name.eq_ignore_ascii_case("inference.onnx")
@@ -42,6 +45,7 @@ pub fn extract_model_tar_bytes(tar_bytes: &[u8]) -> Result<ExtractedModelBundle,
         } else if name.eq_ignore_ascii_case("inference.yml")
             || (inference_yml.is_empty() && name.ends_with(".yml"))
         {
+            if entry.size() > 8 << 20 { return Err(OcrError::Engine("字典文件过大".into())); }
             inference_yml.clear();
             entry.read_to_string(&mut inference_yml).map_err(|e| OcrError::Io(e.to_string()))?;
         }

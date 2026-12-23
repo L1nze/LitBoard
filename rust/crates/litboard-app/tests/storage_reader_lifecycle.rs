@@ -68,6 +68,7 @@ fn index_follows_library_move_and_reopen() {
     assert_eq!(index_count(&lib), 0);
     let mut app = AppState::open_library(&cfg, &lib).unwrap();
     app.dispatch(UiAction::Settings(SettingsAction::BuildFulltextIndex));
+    app.wait_for_background_jobs(std::time::Duration::from_secs(10));
     assert_eq!(index_count(&lib), 1);
     app.view.settings.library_dir = next.to_string_lossy().into_owned();
     app.dispatch(UiAction::Settings(SettingsAction::ApplyDataDirs));
@@ -75,6 +76,7 @@ fn index_follows_library_move_and_reopen() {
     app.dispatch(UiAction::Settings(SettingsAction::ClearFulltextIndex));
     assert_eq!(index_count(&next), 0);
     app.dispatch(UiAction::Settings(SettingsAction::BuildFulltextIndex));
+    app.wait_for_background_jobs(std::time::Duration::from_secs(10));
     assert_eq!(index_count(&next), 1);
     drop(app);
     let mut reopened = AppState::open_library(&cfg, &next).unwrap();

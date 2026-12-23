@@ -1,20 +1,22 @@
-﻿$ErrorActionPreference = 'Stop'
-# 打包浏览器扩展为 zip（Chrome/Edge 开发者模式可直接解压加载）
-# 共享 translator 层：把项目根 js/translators.js 复制进 extension/js/（开发期未打包加载同样生效）
-$projectDir = $PSScriptRoot
-if (-not $projectDir) { $projectDir = (Get-Location).Path }          # npm 从项目根目录调用
-if ($projectDir -match '[\\/]scripts$') { $projectDir = Split-Path -Parent $projectDir }
-$extensionDir = Join-Path $projectDir 'extension'
-if (!(Test-Path $extensionDir)) { throw "extension 目录不存在：$extensionDir" }
-$translatorsSrc = Join-Path $projectDir 'js\translators.js'
-if (!(Test-Path $translatorsSrc)) { throw "共享 translator 不存在：$translatorsSrc" }
-$translatorsDstDir = Join-Path $extensionDir 'js'
-if (!(Test-Path $translatorsDstDir)) { New-Item -ItemType Directory -Path $translatorsDstDir | Out-Null }
-Copy-Item -Path $translatorsSrc -Destination (Join-Path $translatorsDstDir 'translators.js') -Force
-$distDir = Join-Path $projectDir 'dist'
-if (!(Test-Path $distDir)) { New-Item -ItemType Directory -Path $distDir | Out-Null }
-$pkg = Get-Content -LiteralPath (Join-Path $projectDir 'package.json') -Raw | ConvertFrom-Json
-$target = Join-Path $distDir ("LitBoard-Extension-$($pkg.version).zip")
-if (Test-Path $target) { Remove-Item $target -Force }
-Compress-Archive -Path (Join-Path $extensionDir '*') -DestinationPath $target -Force
-Write-Host "Extension packed -> $target"
+﻿# 从 Rust 应用清单获取版本，直接压缩仓库中的浏览器扩展。
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$manifest = Join-Path $root 'rust\crates\litboard-app\Cargo.toml'
+$source = Join-Path $root 'extension'
+$dist = Join-Path $root 'dist'
+
+# 只接受应用包的三段版本号。
+$toml = Get-Content -LiteralPath $manifest -Encoding UTF8 -Raw
+$package = [regex]::Match($toml, '(?ms)^\[package\]\s*$(.*?)(?=^\[|\z)').Groups[1].Value
+if ($package -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*(?:#.*)?$') {
+    throw "Invalid application version in $manifest"
+}
+$target = Join-Path $dist "LitBoard-Extension-$($Matches[1]).zip"
+foreach ($file in 'manifest.json', 'js\translators.js') {
+    if (!(Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) {
+        throw "Missing extension file $file"
+    }
+}
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+Compress-Archive -Path (Join-Path $source '*') -DestinationPath $target -Force
+Write-Output "Extension packed -> $target"

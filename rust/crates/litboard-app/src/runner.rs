@@ -105,7 +105,9 @@ impl LitBoardApp {
             ui.set_appearance(app.to_cpui());
         }
         if let Some(lang) = fx.language { ui.set_language(lang.tag()); }
-        if let Some(pct) = fx.font_scale_pct { ui.set_text_scale(TextScale::Fixed(f32::from(pct) / 100.0)); }
+        if let Some(pct) = fx.font_scale_pct {
+            ui.set_text_scale(TextScale::Fixed(litboard_ui::settings_state::effective_text_scale(pct)));
+        }
         if let Some(ClipboardAction::CopyText(text)) = fx.clipboard.take() { ui.copy_text(text); }
         let (toast, quit) = (fx.toast.take(), fx.should_quit);
         self.apply_dialog_effects(ui, fx);
@@ -142,7 +144,7 @@ impl LitBoardApp {
 
     /// 接收设置、导出与 AI 附件类文件对话框回传。
     fn poll_file_dialogs(&mut self, ui: &mut Ui<'_>) {
-        for key in ["config", "library", "agent", "zotero", "backup", "bib"] {
+        for key in ["config", "library", "agent", "zotero", "bib"] {
             if let Some(paths) = ui.file_dialog_result(format!("settings-pick-{key}")) && let Some(path) = paths.first() {
                 let fx = self.state.apply_picked_settings_path(key, path);
                 self.apply_effects(ui, fx);
@@ -216,10 +218,7 @@ impl App for LitBoardApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if !self.theme_initialized {
             self.theme_initialized = true;
-            if self.state.view.settings.theme_id == "auto" {
-                ui.set_themes(litboard_light_theme(), litboard_dark_theme());
-                ui.set_appearance(cpui::Appearance::System);
-            }
+            self.apply_effects(ui, self.state.startup_effects());
         }
         self.poll_events();
         if self.state.epub_tts.is_playing() && !self.state.epub_tts.is_paused() {

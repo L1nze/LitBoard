@@ -33,6 +33,11 @@ impl AppState {
                 self.upsert_paper_and_persist(*paper);
                 toasts.push(format!("浏览器扩展已入库：{title}"));
             }
+            BridgeEvent::AssignFolder(id, folder) => {
+                let mut effects = crate::state::DispatchEffects::default();
+                self.handle_assign_folder(&id, folder, &mut effects);
+                toasts.extend(effects.toast);
+            }
             BridgeEvent::AttachPdf { paper_id, file_name, path } => {
                 if let Some(mut paper) =
                     self.workspace_ref().papers.iter().find(|p| p.id.as_str() == paper_id).cloned()
@@ -72,29 +77,36 @@ impl AppState {
 
     /// 更新版本检查状态和下载链接。
     fn apply_update_status(&mut self, status: UpdateStatus, toasts: &mut Vec<String>) {
+        let silent = self.integrations.updater.silent_check;
+        self.integrations.updater.silent_check = false;
+        self.view.integrations.update_checking = matches!(status, UpdateStatus::Checking);
         self.update_status = status.clone();
         match status {
             UpdateStatus::UpToDate { current_version } => {
                 self.view.integrations.update_release_url = None;
+                self.view.integrations.update_available_version = None;
+                self.view.integrations.update_release_notes.clear();
                 self.view.update_status_text = format!("已是最新 ({current_version})");
-                toasts.push(self.view.update_status_text.clone());
+                if !silent { toasts.push(self.view.update_status_text.clone()); }
             }
             UpdateStatus::Available { version, release_url } => {
+                let skipped = silent && self.settings.ignored_update_version == version;
                 self.view.integrations.update_release_url = Some(release_url);
+                self.view.integrations.update_available_version = Some(version.clone());
+                self.view.integrations.update_release_notes = self.integrations.updater.latest_notes.clone();
+                self.view.integrations.update_banner_dismissed = skipped;
                 self.view.update_status_text = format!("发现新版 {version}");
-                toasts.push(format!("发现新版本 {version}，可点击顶栏链接手动下载"));
+                if !skipped { toasts.push(format!("发现新版本 {version}，点击顶部更新横幅即可下载安装")); }
             }
             UpdateStatus::Error(err) => {
                 self.view.integrations.update_release_url = None;
-                self.view.update_status_text = format!("检查失败：{err}");
-                toasts.push(self.view.update_status_text.clone());
+                if !silent {
+                    self.view.update_status_text = format!("检查失败：{err}");
+                    toasts.push(self.view.update_status_text.clone());
+                }
             }
-            UpdateStatus::Checking => {
-                self.view.update_status_text = "正在检查更新…".into();
-            }
-            UpdateStatus::Idle => {
-                self.view.update_status_text = format!("v{}", crate::live_update::APP_CURRENT_VERSION);
-            }
+            UpdateStatus::Checking => { self.view.update_status_text = "正在检查更新…".into(); }
+            UpdateStatus::Idle => { self.view.update_status_text = format!("v{}", crate::live_update::APP_CURRENT_VERSION); }
         }
     }
 

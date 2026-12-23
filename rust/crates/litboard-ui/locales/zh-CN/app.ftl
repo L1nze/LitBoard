@@ -45,3 +45,7 @@ dialog-delete-body = 将把「{ $title }」移入回收站，可在后续版本�
 dialog-close-title = 存在未保存修改
 dialog-close-body = 当前工作区仍有未保存的合成改动，确认直接退出吗？
 dialog-close-confirm = 放弃并退出
+
+ai-model-picker = 服务商与模型
+ai-manage-models = 管理服务商与模型
+ai-recycle-chat = 移入回收站

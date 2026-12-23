@@ -6,15 +6,17 @@ use crate::math_symbols::{
     map_blackboard, map_calligraphic, map_symbol_command, parse_escaped_punct,
 };
 
-/// 将 LaTeX 数学字符串解析为二维排版 AST（容错降级，永不 panic）。
+/// 限制单个公式的排版开销。
 pub(crate) fn parse_latex(input: &str) -> MathNode {
-    let mut parser = Parser { src: input.trim(), pos: 0 };
+    if input.len() > 8192 { return MathNode::Styled(input.into(), MathStyle::Roman); }
+    let mut parser = Parser { src: input.trim(), pos: 0, depth: 0 };
     parser.parse_seq(&[])
 }
 
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -83,16 +85,25 @@ impl<'a> Parser<'a> {
         self.parse_atom().unwrap_or_else(|| MathNode::Seq(Vec::new()))
     }
 
-    /// 解析单个不可再分的数学原子（花括号组、命令、数字、符号或字符）。
+    /// 限制所有命令及分组的递归深度。
     fn parse_atom(&mut self) -> Option<MathNode> {
+        if self.depth >= 20 {
+            self.pos = self.src.len();
+            return None;
+        }
+        self.depth += 1;
+        let result = self.atom();
+        self.depth -= 1;
+        result
+    }
+
+    /// 读取单个数学原子。
+    fn atom(&mut self) -> Option<MathNode> {
         self.skip_ws();
         let ch = self.rest().chars().next()?;
         match ch {
             '{' => Some(self.parse_group_or_atom()),
-            '}' => {
-                self.pos += 1;
-                None
-            }
+            '}' => { self.pos += 1; None }
             '\\' => self.parse_command(),
             '0'..='9' => Some(self.parse_number()),
             '=' | '+' | '<' | '>' => {
@@ -231,11 +242,12 @@ impl<'a> Parser<'a> {
         String::new()
     }
 
-    /// 解析 `\begin{env} ... \end{env}` 矩阵与分段函数环境。
+    /// 解析多行方程、矩阵与分段函数。
     fn parse_environment(&mut self) -> MathNode {
         let env = self.take_braced_raw();
         let end_tag = format!("\\end{{{env}}}");
         let (left, right) = match env.as_str() {
+            "align" | "aligned" | "matrix" => ("", ""),
             "pmatrix" => ("(", ")"), "bmatrix" => ("[", "]"), "Bmatrix" => ("{", "}"),
             "vmatrix" => ("|", "|"), "Vmatrix" => ("‖", "‖"), "cases" => ("{", ""),
             _ => ("", ""),
@@ -243,6 +255,7 @@ impl<'a> Parser<'a> {
         let mut rows = Vec::new();
         let mut cur_row = Vec::new();
         while self.pos < self.src.len() && !self.rest().starts_with(&end_tag) {
+            if rows.len() >= 64 || cur_row.len() >= 32 { self.pos = self.src.len(); break; }
             cur_row.push(self.parse_seq(&["&", "\\\\", &end_tag]));
             if self.rest().starts_with('&') {
                 self.pos += 1;
@@ -281,3 +294,7 @@ impl<'a> Parser<'a> {
         self.src[start..self.pos].to_owned()
     }
 }
+
+#[cfg(test)]
+#[path = "math_limits.rs"]
+mod limits;

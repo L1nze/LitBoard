@@ -13,32 +13,32 @@ const HIGHLIGHT_SWATCHES: [(u32, &str); 5] = [
     (0xc084fc, "紫色高亮"),
 ];
 
-/// 在 PDF 视口内安全钳位渲染悬浮划词弹层（绝不裁出视口或被右侧栏遮挡）。
+/// 在视口内显示可滚动的划词弹层。
 pub(crate) fn render_selection_popover(ui: &mut Ui<'_>, tab: &mut ReaderTabView, host_rect: Rect, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     if !tab.popover.open || tab.excerpt_text.trim().is_empty() || host_rect.w < 220.0 || host_rect.h < 140.0 { return; }
     let has_tr = !tab.translate_result.is_empty() || !tab.translate_status.is_empty();
     let (left, top, pop_w, max_h) = compute_clamped_popover_frame(host_rect, tab.popover.anchor_vp, tab.popover.note_open, has_tr);
     let border = ui.theme().accent;
-    ui.column().absolute().left(left).top(top).w(pop_w).max_h(max_h).p(10).gap(6)
+    ui.scroll().absolute().left(left).top(top).w(pop_w).max_h(max_h).p(10).gap(6)
         .rounded(10).bg(palette.card_bg).border(1, border).shadow_lg().children(|ui| {
             render_source_header(ui, tab, palette);
             render_action_buttons_row(ui, tab, actions);
             render_colors_and_auto_row(ui, tab, border, actions);
             if tab.popover.note_open { render_inline_note_composer(ui, tab, actions); }
-            if has_tr { render_inline_translation_panel(ui, tab, palette, actions); }
+            render_inline_translation_panel(ui, tab, palette, actions);
         });
 }
 
-/// 计算并严格钳位弹层位置：优先选区下方，空间不足自动翻转上方，始终留出 12px 视口安全边距。
+/// 优先选区下方，翻转后仍保留安全边距。
 pub(crate) fn compute_clamped_popover_frame(
     host_rect: Rect,
     anchor_vp: [f32; 2],
     note_open: bool,
     has_translation: bool,
 ) -> (f32, f32, f32, f32) {
-    let pop_w = (host_rect.w - 24.0).clamp(260.0, 444.0);
-    let max_h = (host_rect.h - 24.0).clamp(116.0, 360.0);
-    let est_h = (112.0_f32 + if note_open { 108.0 } else { 0.0 } + if has_translation { 126.0 } else { 0.0 }).min(max_h);
+    let pop_w = (host_rect.w - 24.0).min(444.0);
+    let est_h = (188.0_f32 + if note_open { 112.0 } else { 0.0 } + if has_translation { 154.0 } else { 0.0 })
+        .min(host_rect.h - 24.0);
     let left = anchor_vp[0].clamp(12.0, (host_rect.w - pop_w - 12.0).max(12.0));
     let below = anchor_vp[1];
     let top = if below + est_h <= host_rect.h - 12.0 {
@@ -46,7 +46,7 @@ pub(crate) fn compute_clamped_popover_frame(
     } else {
         (below - est_h - 32.0).clamp(12.0, (host_rect.h - est_h - 12.0).max(12.0))
     };
-    (left, top, pop_w, max_h)
+    (left, top, pop_w, est_h)
 }
 
 /// 渲染选中文本精简预览（1–2 行）与右上角关闭按钮。
@@ -62,9 +62,9 @@ fn render_source_header(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPa
     });
 }
 
-/// 渲染高亮 / 下划线 / 批注 / 翻译（主按钮）/ 复制快捷动作条。
+/// 渲染标注、翻译与复制操作。
 fn render_action_buttons_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actions: &mut Vec<UiAction>) {
-    ui.row().w_fill().gap(5).items_center().children(|ui| {
+    ui.row().w_fill().flex_wrap().gap(5).items_center().children(|ui| {
         if ui.button("高亮").ghost().small().clicked() {
             emit_annotation_and_close(tab, "highlight", "", actions);
         }
@@ -76,12 +76,7 @@ fn render_action_buttons_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actions: 
             tab.popover.note_open = !tab.popover.note_open;
         }
         if ui.button("翻译").primary().small().clicked() {
-            actions.push(UiAction::Reader(ReaderAction::TranslateSelection {
-                tab_id: tab.id.clone(),
-                text: tab.excerpt_text.clone(),
-                target_lang: tab.translate_target_lang.clone(),
-                api_key: tab.translate_api_key.clone(),
-            }));
+            request_translation(tab, actions);
         }
         if ui.button("复制").ghost().small().clicked() {
             actions.push(UiAction::Reader(ReaderAction::CopyText(tab.excerpt_text.clone())));
@@ -134,16 +129,41 @@ fn render_inline_note_composer(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actions
     });
 }
 
-/// 渲染弹层内嵌学术翻译结果区（显示服务商标签、译文、`复制译文` 与 `+ 加入笔记`）。
+/// 从当前标签页提交翻译。
+fn request_translation(tab: &ReaderTabView, actions: &mut Vec<UiAction>) {
+    actions.push(UiAction::Reader(ReaderAction::TranslateSelection {
+        tab_id: tab.id.clone(), text: tab.excerpt_text.clone(),
+        target_lang: tab.translate_target_lang.clone(), api_key: tab.translate_api_key.clone(),
+    }));
+}
+
+/// 切换目标语言并立即重译当前选区。
+fn translation_header(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
+        let name = tab.translator_provider_label.trim();
+        let provider = if name.is_empty() { "学术翻译" } else { name };
+        ui.text(provider).w_fill().text_sm().font_semibold().text_color(palette.accent_text).truncate();
+        let english = tab.translate_target_lang.starts_with("en");
+        let label = if english { "译为中文" } else { "译为英文" };
+        if ui.button(label).outline().small().clicked() {
+            tab.translate_target_lang = if english { "zh-CN" } else { "en" }.into();
+            tab.translate_result.clear();
+            request_translation(tab, actions);
+        }
+    });
+}
+
+/// 让状态和译文独占可滚动的整行。
 fn render_inline_translation_panel(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let provider = if tab.translator_provider_label.trim().is_empty() { "学术翻译" } else { tab.translator_provider_label.as_str() };
     ui.column().w_fill().p(8).gap(5).rounded(8).bg(palette.surface_2).children(|ui| {
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
-            ui.text(provider).text_sm().font_semibold().text_color(palette.accent_text);
-            if !tab.translate_status.is_empty() { ui.text(&tab.translate_status).text_sm().muted().truncate(); }
-        });
+        translation_header(ui, tab, palette, actions);
+        if !tab.translate_status.is_empty() || !tab.translate_result.is_empty() {
+            ui.scroll().w_fill().max_h(100).gap(4).children(|ui| {
+                if !tab.translate_status.is_empty() { ui.text(&tab.translate_status).w_fill().text_sm().muted(); }
+                if !tab.translate_result.is_empty() { ui.text(&tab.translate_result).w_fill().text_sm(); }
+            });
+        }
         if !tab.translate_result.is_empty() {
-            ui.scroll().w_fill().max_h(104).children(|ui| { ui.text(&tab.translate_result).text_sm(); });
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 if ui.button("复制译文").ghost().small().clicked() { actions.push(UiAction::Reader(ReaderAction::CopyText(tab.translate_result.clone()))); }
                 if ui.button("+ 加入笔记").outline().small().clicked() {
@@ -184,4 +204,19 @@ fn compact_preview(raw: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// 大小视口和边缘锚点均保留安全边距。
+#[test]
+fn frame_stays_inside_viewport() {
+    for (w, h) in [(220., 140.), (400., 300.), (760., 670.)] {
+        for y in [-20., 36., 290., 700.] {
+            for note in [false, true] {
+                let (x, top, width, height) = compute_clamped_popover_frame(
+                    Rect::new(0., 0., w, h), [800., y], note, true);
+                assert!(x >= 12. && top >= 12.);
+                assert!(x + width <= w - 12. && top + height <= h - 12.);
+            }
+        }
+    }
 }

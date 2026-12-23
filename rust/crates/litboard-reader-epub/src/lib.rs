@@ -5,6 +5,7 @@
 mod cfi;
 mod container;
 mod loader;
+pub mod blocks;
 mod package;
 mod search;
 mod xhtml;
@@ -37,7 +38,7 @@ pub enum EpubError {
     #[error("EPUB is DRM encrypted")]
     Encrypted,
     /// 检测到非法 ZIP 路径穿越。
-    #[error("unsafe ZIP entry path: {0}")]
+    #[error("invalid ZIP entry path: {0}")]
     UnsafePath(String),
     /// 检测到 ZIP 膨胀炸弹或超限资源。
     #[error("ZIP safety limit exceeded: {0}")]
@@ -50,6 +51,8 @@ pub enum EpubError {
 /// 单个解析完成的 EPUB 章节。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpubChapter {
+    /// 有序富文本块。
+    pub blocks: Vec<blocks::Block>,
     /// 0 基 spine 章节索引。
     pub spine_index: usize,
     /// OPF manifest 项 ID。
@@ -93,6 +96,7 @@ impl EpubDocument {
         let opf_xml = archive
             .read_text(&opf_path)?
             .ok_or_else(|| EpubError::NoPackage(format!("missing OPF: {opf_path}")))?;
+        if opf_xml.len() > 4 << 20 { return Err(EpubError::ZipBomb("清单过大".into())); }
         let pkg = parse_opf(&opf_path, &opf_xml)?;
         let chapters = loader::load_chapters(&archive, &opf_path, &pkg)?;
         let outline = loader::load_outline(&archive, &opf_path, &pkg, &chapters)?;

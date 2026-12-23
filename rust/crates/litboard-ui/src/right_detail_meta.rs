@@ -7,7 +7,7 @@ use crate::state_types::EditPaperDraft;
 use crate::theme::{UiPalette, tag_tint};
 use cpui::{IconName, Ui};
 
-/// 渲染可选中/可复制的文献标题与结构化元数据行（作者、年份、期刊、bibkey、DOI）。
+/// 渲染可复制的文献字段。
 pub(crate) fn render_selectable_paper_header(
     ui: &mut Ui<'_>,
     paper: &PaperRowView,
@@ -21,9 +21,9 @@ pub(crate) fn render_selectable_paper_header(
         }
     });
     let yr = paper.year.map(|y| y.to_string()).unwrap_or_else(|| "—".into());
-    render_meta_row(ui, "作者", if paper.authors.is_empty() { "—" } else { &paper.authors }, None, palette, actions);
-    render_meta_row(ui, "年份", &yr, None, palette, actions);
-    render_meta_row(ui, "期刊", if paper.venue.is_empty() { "—" } else { &paper.venue }, None, palette, actions);
+    render_meta_row(ui, palette.t("作者", "Authors"), if paper.authors.is_empty() { "—" } else { &paper.authors }, None, palette, actions);
+    render_meta_row(ui, palette.t("年份", "Year"), &yr, None, palette, actions);
+    render_meta_row(ui, palette.t("期刊", "Venue"), if paper.venue.is_empty() { "—" } else { &paper.venue }, None, palette, actions);
     if !paper.citekey.is_empty() {
         render_meta_row(ui, "bibkey", &paper.citekey, Some(&paper.citekey), palette, actions);
     }
@@ -43,7 +43,7 @@ fn render_meta_row(
 ) {
     let mono = copy_text.is_some();
     ui.row().w_fill().gap(6).items_center().children(|ui| {
-        ui.text(label).text_sm().font_semibold().muted().w(44);
+        ui.text(label).text_sm().font_semibold().muted().w(60);
         if mono {
             ui.text(value).text_sm().mono().text_color(palette.text_secondary).selectable().w_fill();
         } else {
@@ -57,7 +57,7 @@ fn render_meta_row(
     });
 }
 
-/// 渲染支持原地移除（`×`）与回车快速添加的标签区（对齐发布版 `#d-tags`）。
+/// 渲染标签和编辑入口。
 pub(crate) fn render_inline_tags_block(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -65,7 +65,7 @@ pub(crate) fn render_inline_tags_block(
     actions: &mut Vec<UiAction>,
 ) {
     let is_dark = state.theme_preset.is_dark();
-    ui.text("标签").text_sm().font_semibold().muted();
+    ui.text(crate::research_view::t(state.language, "标签", "Tags")).text_sm().font_semibold().muted();
     if !paper.tags.is_empty() {
         ui.flow().w_fill().gap(4).children(|ui| {
             for tag in &paper.tags {
@@ -81,21 +81,10 @@ pub(crate) fn render_inline_tags_block(
             }
         });
     }
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
-        let inp = ui.text_input(&mut state.reader_workbench.detail_tag_input).placeholder("输入标签，回车添加…").w_fill().small().response();
-        state.reader_workbench.inline_text_focused |= inp.focused();
-        if (inp.submitted() || ui.button("+ 添加").ghost().small().clicked()) && !state.reader_workbench.detail_tag_input.trim().is_empty() {
-            let mut next = paper.tags.clone();
-            for part in state.reader_workbench.detail_tag_input.split([',', '，', ';', '；']).map(str::trim).filter(|s| !s.is_empty()) {
-                if !next.iter().any(|t| t.eq_ignore_ascii_case(part)) { next.push(part.to_owned()); }
-            }
-            state.reader_workbench.detail_tag_input.clear();
-            actions.push(UiAction::SavePaperEdits(draft_with_tags(paper, &next)));
-        }
-    });
+    add_tag(ui, state, paper, actions);
 }
 
-/// 渲染可选中/可复制摘要区与原地「编辑 / 预览」Markdown 阅读笔记区（不再跳离详情页）。
+/// 渲染摘要和阅读笔记。
 pub(crate) fn render_inline_abstract_and_notes(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -105,7 +94,7 @@ pub(crate) fn render_inline_abstract_and_notes(
 ) {
     let border = ui.theme().border;
     ui.row().w_fill().items_center().children(|ui| {
-        ui.text("摘要").text_sm().font_semibold().muted();
+        ui.text(palette.t("摘要", "Abstract")).text_sm().font_semibold().muted();
         ui.spacer();
         if !paper.abstract_text.is_empty()
             && ui.button("复制摘要").icon(IconName::Copy).icon_only().ghost().small().tooltip("复制摘要").clicked()
@@ -113,12 +102,12 @@ pub(crate) fn render_inline_abstract_and_notes(
             actions.push(UiAction::Reader(ReaderAction::CopyText(paper.abstract_text.clone())));
         }
     });
-    let abs = if paper.abstract_text.is_empty() { "暂无摘要（可点击顶栏「编辑」录入）" } else { &paper.abstract_text };
+    let abs = if paper.abstract_text.is_empty() { palette.t("暂无摘要（可点击顶栏「编辑」录入）", "No abstract yet.") } else { &paper.abstract_text };
     ui.text(abs).text_sm().selectable();
     render_inline_notes_card(ui, state, paper, palette, border, actions);
 }
 
-/// 渲染原地可编辑/可预览的阅读笔记卡片（切换文献自动同步草稿，保存直落 SQLite）。
+/// 切换笔记编辑与预览。
 fn render_inline_notes_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -132,30 +121,18 @@ fn render_inline_notes_card(
         state.reader_workbench.detail_notes_draft = paper.notes.clone();
     }
     ui.row().w_fill().items_center().children(|ui| {
-        ui.text("阅读笔记").text_sm().font_semibold().muted();
+        ui.text(palette.t("阅读笔记", "Notes")).text_sm().font_semibold().muted();
         ui.spacer();
         let mut mode = usize::from(state.notes_preview_mode);
-        if ui.segmented(&mut mode).small().children(|g| { g.item(0, "编辑"); g.item(1, "预览"); }) {
+        if ui.segmented(&mut mode).small().children(|g| { g.item(0, palette.t("编辑", "Edit")); g.item(1, palette.t("预览", "Preview")); }) {
             state.notes_preview_mode = mode == 1;
         }
     });
-    if !state.notes_preview_mode {
-        let ta = ui.textarea(&mut state.reader_workbench.detail_notes_draft).placeholder("使用 Markdown 直接记录研究问题与核心发现…").w_fill().multiline(5).response();
-        state.reader_workbench.inline_text_focused |= ta.focused();
-        ui.row().w_fill().justify_end().children(|ui| {
-            let dirty = state.reader_workbench.detail_notes_draft != paper.notes;
-            if ui.button(if dirty { "保存笔记" } else { "已保存" }).icon(IconName::Save).primary().small().disabled(!dirty).clicked() {
-                let mut draft = draft_from_paper(paper);
-                draft.notes = state.reader_workbench.detail_notes_draft.clone();
-                actions.push(UiAction::SavePaperEdits(draft));
-            }
-        });
-        return;
-    }
+    if !state.notes_preview_mode { edit_notes(ui, state, paper, actions); return; }
     ui.column().w_fill().p(10).rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
         let content = &state.reader_workbench.detail_notes_draft;
         if content.trim().is_empty() {
-            ui.text("切换至「编辑」直接编写 Markdown 阅读笔记…").text_sm().muted();
+            ui.text(palette.t("切换至「编辑」直接编写 Markdown 阅读笔记…", "Choose Edit to write Markdown notes.")).text_sm().muted();
         } else {
             render_markdown(ui, content, palette);
         }
@@ -180,4 +157,34 @@ fn draft_with_tags(p: &PaperRowView, tags: &[String]) -> EditPaperDraft {
     let mut draft = draft_from_paper(p);
     draft.tags = tags.join(", ");
     draft
+}
+
+/// 编辑并保存阅读笔记。
+fn edit_notes(ui: &mut Ui<'_>, state: &mut UiViewState, paper: &PaperRowView, actions: &mut Vec<UiAction>) {
+    let ta = ui.textarea(&mut state.reader_workbench.detail_notes_draft).placeholder("使用 Markdown 直接记录研究问题与核心发现…").w_fill().multiline(5).response();
+    state.reader_workbench.inline_text_focused |= ta.focused();
+    ui.row().w_fill().justify_end().children(|ui| {
+        let dirty = state.reader_workbench.detail_notes_draft != paper.notes;
+        if ui.button(if dirty { crate::research_view::t(state.language, "保存笔记", "Save notes") } else { crate::research_view::t(state.language, "已保存", "Saved") }).icon(IconName::Save).primary().small().disabled(!dirty).clicked() {
+            let mut draft = draft_from_paper(paper);
+            draft.notes = state.reader_workbench.detail_notes_draft.clone();
+            actions.push(UiAction::SavePaperEdits(draft));
+        }
+    });
+}
+
+/// 添加去重后的标签。
+fn add_tag(ui: &mut Ui<'_>, state: &mut UiViewState, paper: &PaperRowView, actions: &mut Vec<UiAction>) {
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        let inp = ui.text_input(&mut state.reader_workbench.detail_tag_input).placeholder(crate::research_view::t(state.language, "输入标签，回车添加…", "Enter a tag…")).w_fill().small().response();
+        state.reader_workbench.inline_text_focused |= inp.focused();
+        if (inp.submitted() || ui.button(crate::research_view::t(state.language, "+ 添加", "+ Add")).ghost().small().clicked()) && !state.reader_workbench.detail_tag_input.trim().is_empty() {
+            let mut next = paper.tags.clone();
+            for part in state.reader_workbench.detail_tag_input.split([',', '，', ';', '；']).map(str::trim).filter(|s| !s.is_empty()) {
+                if !next.iter().any(|t| t.eq_ignore_ascii_case(part)) { next.push(part.to_owned()); }
+            }
+            state.reader_workbench.detail_tag_input.clear();
+            actions.push(UiAction::SavePaperEdits(draft_with_tags(paper, &next)));
+        }
+    });
 }

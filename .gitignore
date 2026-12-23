@@ -1,23 +1,8 @@
-# ---------- 依赖 ----------
-# 本项目约定项目目录零依赖：构建工具装在 %LOCALAPPDATA%\LitBoardBuildTools。
-# 若你选择了标准 npm 流程（见 CONTRIBUTING.md），node_modules 不入库。
-node_modules/
-npm-debug.log*
-
-# ---------- 构建产物 ----------
-# 应用图标 build/icon.ico 与 build/icon-*.png 是源文件，必须入库，勿在此忽略 build/
-dist/
-build/win-unpacked/
-*.blockmap
-builder-debug.yml
-builder-effective-config.yaml
-
-# ---------- 测试与冒烟产物 ----------
-coverage/
-test/artifacts/
-test/smoke-*.json
-.tmp/
-extension/js/
+# ---------- 构建及测试产物 ----------
+/rust/target/
+/dist/
+/.tmp/
+# build/ 下的图标和 extension/js/ 下的采集器是源文件。
 
 # ---------- 本地数据（绝不入库）----------
 # 这些文件默认写在配置目录（%APPDATA%\LitBoard 或自选目录），正常不会出现在仓库里；
@@ -80,75 +65,4 @@ Desktop.ini
 /docs/releasing.md
 # 录屏原件不随演示 GIF 一起发布。
 docs/assets/gif/*.mp4
-# ---------- 一次性探针与本地调试脚本 ----------
-/scripts/one-off/
-
-/test/*
-!/test/agent-files.test.js
-!/test/agent-file-access.test.js
-!/test/agent-file-search.test.js
-!/test/agent-outputs.test.js
-!/test/agent-permissions.test.js
-!/test/agent-reference.test.js
-!/test/agent-reference-ui.test.js
-!/test/agentfork.test.js
-!/test/agent-fork-ui.test.js
-!/test/agent-session-checkpoint.test.js
-!/test/agent-session-ui.test.js
-!/test/agentchatrich.test.js
-!/test/enrich-cancel.test.js
-!/test/attachment-multipdf.test.js
-!/test/folder-delete.test.js
-!/test/folder-import-flow.test.js
-!/test/folder-drop-routing.test.js
-!/test/folder-selection.test.js
-!/test/foldertree.test.js
-!/test/library-crud.test.js
-!/test/pdf-open-race.test.js
-!/test/paper-folder-drag.test.js
-!/test/research-fetch-page.test.js
-!/test/research-semantic-search.test.js
-!/test/research-discovery-net.test.js
-!/test/research-discovery-identity.test.js
-!/test/research-discovery-ipc.test.js
-!/test/research-find.test.js
-!/test/rust-migration-baseline.test.js
-!/test/rust-migration-fixtures.test.js
-/rust/target/
-!/test/workspace-consistency.test.js
-!/test/workspace-changes.test.js
-!/test/app-modules.test.js
-!/test/agent-discovery-results.test.js
-!/test/chinese-search-browser.test.js
-!/test/chinese-page-cnki-wanfang.test.js
-!/test/chinese-page-vip-pubscholar.test.js
-!/test/chinese-discovery-identity.test.js
-!/test/fixtures/
-/test/fixtures/*
-!/test/fixtures/chinese-page-dom.cjs
-!/test/update.test.js
-!/test/update-check.test.js
-!/test/files-ipc.test.js
 .zcodeignore
-
-!test/agent-operations.test.js
-
-!test/agent-context-ui.test.js
-
-!test/agentfilecontext.test.js
-!test/agentplan.test.js
-
-!test/agentdispatch.test.js
-
-!test/agent-tool-cancel.test.js
-
-# 坚果云同步重构（对象先行/节流/断路器/备份链）的回归测试
-!test/sync-refactor.test.js
-!test/webdav-pacer.test.js
-
-!test/cloud-mirror.test.js
-
-!test/mcp-library.test.js
-!test/mcp-window.test.js
-!test/mcp-reading.test.js
-!test/auto-export-rename.test.js

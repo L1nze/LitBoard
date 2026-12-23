@@ -5,7 +5,7 @@ use crate::reader_services::{
     TranslateClient, TranslateRequest, build_annotation_snapshot, compute_fit_width_zoom,
     attachment_annotations, crop_pdf_region_to_png, primary_attachment, project_all_page_ann_overlays,
     project_attachment_annotations, recognize_formula_vlm, to_reader_annotation,
-    translate_with_settings, translator_provider_label,
+    vlm::translate_selection, translator_provider_label,
 };
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::LoadedReaderDoc;
@@ -66,11 +66,11 @@ impl AppState {
         }
     }
 
-    /// 同步设置中心的翻译配置到阅读标签页，并首次恢复阅读进度与最近阅读记录。
+    /// 同步阅读设置，异步文档自行恢复进度。
     fn reader_sync_settings(&mut self, tab_id: &str) {
         let (label, lang, auto) = (translator_provider_label(&self.settings.translator_provider), if self.settings.translator_target.starts_with("en") { "en" } else { "zh-CN" }, self.settings.auto_translate);
         if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (t.translator_provider_label, t.translate_target_lang, t.auto_translate, t.settings_synced) = (label, lang.to_owned(), auto, true); }
-        self.restore_readpos_and_touch_recent(tab_id);
+        if !self.pdf_jobs.contains_key(tab_id) { self.restore_readpos_and_touch_recent(tab_id); }
     }
 
     /// 按阅读流起止点连续划词（拖拽过程毫秒级实时高亮，松手定稿后打开悬浮弹层并按需后台翻译）。
@@ -134,7 +134,12 @@ impl AppState {
 
     /// 跳页后定位画布并保存进度。
     pub(crate) fn reader_jump_page(&mut self, tab_id: &str, page_1based: usize) {
-        let Some(count) = self.open_docs.get(tab_id).map(LoadedReaderDoc::page_count) else { return };
+        let Some(count) = self.open_docs.get(tab_id).map(LoadedReaderDoc::page_count) else {
+            if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id && t.page_count == 0) {
+                t.pending_scroll_to_page = Some(page_1based.saturating_sub(1));
+            }
+            return;
+        };
         let idx = page_1based.saturating_sub(1).min(count.saturating_sub(1));
         if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
             (t.page_index, t.page_jump_input, t.pending_scroll_to_page) = (idx, (idx + 1).to_string(), Some(idx));
@@ -158,11 +163,11 @@ impl AppState {
         }
     }
 
-    /// 同步视口宽度与显示器缩放倍率，并在首次进入且未恢复历史缩放时自动适合宽度。
+    /// 按视口和屏幕倍率确定首次渲染尺寸。
     fn reader_sync_viewport(&mut self, tab_id: &str, viewport_w_px: u16, scale_x100: u16) {
         let clamped_dpr = scale_x100.clamp(100, 250);
         let Some((need_fit, dpr_changed)) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id).map(|t| {
-            let dpr_changed = t.render_dpr_x100 != clamped_dpr;
+            let dpr_changed = t.render_dpr_x100 != clamped_dpr || (t.viewport_w_px == 0 && t.page_bitmap.is_none());
             (t.viewport_w_px, t.render_dpr_x100) = (viewport_w_px, clamped_dpr);
             let need_fit = !t.fit_width_applied && viewport_w_px >= 200;
             if need_fit { (t.zoom_pct, t.fit_width_applied) = (compute_fit_width_zoom(viewport_w_px, t.page_bounds, t.spread_two_page), true); }
@@ -235,17 +240,27 @@ impl AppState {
         fx.toast = Some(if create_new_note { "已新建摘录关联笔记" } else { "已追加摘录到阅读笔记" }.into());
     }
 
-    /// 调用设置中心翻译服务（桌面活窗口下走后台非阻塞线程，绝不卡主线程）。
+    /// 启动当前选区的翻译请求。
     fn reader_translate_selection(&mut self, tab_id: &str, text: &str, target_lang: &str, api_key: &str, fx: &mut DispatchEffects) {
-        let label = translator_provider_label(&self.settings.translator_provider);
+        let mut label = translator_provider_label(&self.settings.translator_provider);
+        if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
+            t.translate_result.clear();
+            t.translate_target_lang = target_lang.to_owned();
+        }
         let live_waker = self.settings_rt.bg.waker.as_ref().and_then(|s| s.lock().ok()?.as_ref().map(|_| ())).is_some();
         if self.translate_client.is_default_ureq() && live_waker {
             if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) { (t.translator_provider_label, t.translate_status) = (label.clone(), "正在后台翻译…".into()); }
             let (cfg, cfg_dir, tid, txt, lang, key) = (self.settings.clone(), self.settings_rt.config_dir.clone(), tab_id.to_owned(), text.to_owned(), target_lang.to_owned(), api_key.to_owned());
-            self.settings_rt.bg.spawn(move |_| { let creds = crate::cred_vault::ProtectedFileCredentialStore::open(&cfg_dir); crate::settings_bg::BgJobResult::ReaderTranslateDone { tab_id: tid, provider_label: label, result: translate_with_settings(&cfg, &creds, &txt, &lang, &key) } });
+            self.settings_rt.bg.spawn(move |_| {
+                let creds = crate::cred_vault::ProtectedFileCredentialStore::open(&cfg_dir);
+                let result = translate_selection(&cfg, &creds, &txt, &lang, &key, &mut label);
+                crate::settings_bg::BgJobResult::ReaderTranslateDone {
+                    tab_id: tid, provider_label: label, result, selection: (txt, lang),
+                }
+            });
             return;
         }
-        let result = if self.translate_client.is_default_ureq() { translate_with_settings(&self.settings, self.credentials.as_ref(), text, target_lang, api_key) }
+        let result = if self.translate_client.is_default_ureq() { translate_selection(&self.settings, self.credentials.as_ref(), text, target_lang, api_key, &mut label) }
         else { self.translate_client.translate(&TranslateRequest { text: text.to_owned(), target_lang: target_lang.to_owned(), api_key: api_key.to_owned() }).map(|t| (t, "翻译完成".into())) };
         self.apply_reader_translate_result(tab_id, &label, result, fx);
     }

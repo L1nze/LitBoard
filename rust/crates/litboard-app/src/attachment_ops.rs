@@ -252,14 +252,15 @@ impl AppState {
         fx.toast = Some(format!("已移除附件：{}", attachment_display_title(&removed, "附件")));
     }
 
-    /// 为单篇文献的全部本地 PDF/EPUB 附件构建全文索引。
+    /// 为单篇或已勾选多篇文献的本地 PDF/EPUB 在后台构建全文索引。
     pub(crate) fn handle_build_paper_fulltext(&mut self, pid: &PaperId, fx: &mut DispatchEffects) {
-        let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
-        self.ensure_fulltext_loaded();
-        let now = now_millis();
-        let count: usize = paper.attachments.iter()
-            .map(|a| index_attachment_pages(self.fulltext.as_ref(), pid.as_str(), a, None, now)).sum();
-        fx.toast = Some(if count > 0 { format!("已构建 {count} 份附件全文索引") } else { "未提取到可索引的本地 PDF/EPUB 正文".into() });
+        let bulk = self.view.gov.checked_ids.len() > 1 && self.view.gov.checked_ids.contains(pid);
+        let ids: Vec<PaperId> = if bulk {
+            self.view.gov.checked_ids.iter().cloned().collect()
+        } else {
+            vec![pid.clone()]
+        };
+        self.start_fulltext_build_job(Some(ids), !bulk, false, fx);
     }
 
     /// 解析并调用外部浏览器打开网页快照目录。

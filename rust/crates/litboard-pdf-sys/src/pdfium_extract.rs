@@ -101,7 +101,7 @@ fn trim_line_trailing_ws(line: &mut RawTextLine) {
     }
 }
 
-/// 按基线 Y 邻近度将单个字符追加到对应视觉行并更新逐字 quad。
+/// 遇到换行、栏间空隙或横向回跳时分行。
 fn append_char_to_lines(
     lines: &mut Vec<RawTextLine>,
     cur_y: &mut Option<f64>,
@@ -112,8 +112,9 @@ fn append_char_to_lines(
 ) {
     let [x0, y0, x1, y1] = r;
     let cy = (y0 + y1) * 0.5;
-    let same_line = cur_y.is_some_and(|py| (cy - py).abs() <= size * 0.65);
-    if !same_line || lines.is_empty() {
+    let adjacent = lines.last().and_then(|line| line.quads.last_chunk::<8>())
+        .is_some_and(|prev| x0 - f64::from(prev[2]) <= size * 2.2 && x0 >= f64::from(prev[0]) - size * 0.5);
+    if !adjacent || cur_y.is_none_or(|py| (cy - py).abs() > size * 0.65) {
         lines.push(RawTextLine { text: String::new(), quads: Vec::new(), sizes: Vec::new(), bbox: r, font });
         *cur_y = Some(cy);
     }
@@ -122,6 +123,13 @@ fn append_char_to_lines(
     line.quads.extend_from_slice(&[x0 as f32, y0 as f32, x1 as f32, y0 as f32, x1 as f32, y1 as f32, x0 as f32, y1 as f32]);
     line.sizes.push(size as f32);
     line.bbox = [line.bbox[0].min(x0), line.bbox[1].min(y0), line.bbox[2].max(x1), line.bbox[3].max(y1)];
+}
+
+/// 单次打开 PDF 后顺序提取各页纯文本（供全文索引后台快速建库使用）。
+pub(crate) fn extract_plain_pages(doc: &PdfDocument<'_>, max_pages: usize) -> Vec<String> {
+    doc.pages().iter().take(max_pages)
+        .map(|page| page.text().ok().map(|t| t.all()).unwrap_or_default())
+        .collect()
 }
 
 /// 从 PDFium 读取文档原生高亮/下划线/文本批注列表。
@@ -151,4 +159,14 @@ pub(crate) fn extract_pdfium_annotations(doc: &PdfDocument<'_>) -> Result<Vec<Ra
         }
     }
     Ok(out)
+}
+
+/// 验证同一基线的大间隔和回跳。
+#[test]
+fn split_across_gutters_and_backwards() {
+    let (mut lines, mut y) = (Vec::new(), None);
+    for (x, c) in [(42., '0'), (48., '.'), (340., '右'), (352., '栏'), (42., '左')] {
+        append_char_to_lines(&mut lines, &mut y, c, [x, 40., x + 6., 52.], 12., String::new());
+    }
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["0.", "右栏", "左"]);
 }

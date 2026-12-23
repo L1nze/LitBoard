@@ -27,6 +27,7 @@ fn multiline_composer_fits_narrow_sidebar_and_submits() {
     let (mut app, mut ctx, mut target) = panel();
     render(&mut app, &mut ctx, &mut target);
     let input = assert_composer(&ctx, "发送");
+    assert!(input.width() > 310.0);
     assert!((app.state.right_sidebar_width - 360.0).abs() < 1.0);
     ctx.input.pointer = Some((input.x0 as f32 + 15.0, input.y1 as f32 - 9.0));
     ctx.input.pressed = true;
@@ -49,7 +50,121 @@ fn multiline_composer_fits_narrow_sidebar_and_submits() {
     assert_queue(&mut app, &mut ctx, &mut target);
     app.state.right_sidebar_width = 340.0;
     render(&mut app, &mut ctx, &mut target);
-    assert_composer(&ctx, "停止");
+    assert!(assert_composer(&ctx, "停止").width() > 310.0);
+}
+
+#[test]
+/// 检查侧栏两端宽度下的控件布局。
+fn composer_resizes_without_overlapping_controls() {
+    let (mut app, mut ctx, mut target) = panel();
+    for width in [280.0, 460.0] {
+        app.state.right_sidebar_width = width;
+        for streaming in [true, false] {
+            app.state.agent.is_streaming = streaming;
+            render(&mut app, &mut ctx, &mut target);
+            let rect = assert_composer(&ctx, if streaming { "停止" } else { "发送" });
+            assert!(rect.width() >= f64::from(width) - 30.0);
+        }
+    }
+}
+
+#[test]
+/// 验证工具栏点击直接触发切换。
+fn toolbar_cycles_in_place_and_opens_only_the_model_picker() {
+    let (mut app, mut ctx, mut target) = panel();
+    app.state.agent.model_name = "deepseek/deepseek-flash".into();
+    render(&mut app, &mut ctx, &mut target);
+    click(&mut app, &mut ctx, &mut target, "自动批准");
+    assert!(matches!(app.actions.pop(), Some(UiAction::CycleAgentPermissionMode)));
+    click(&mut app, &mut ctx, &mut target, "推理 · 默认");
+    assert!(matches!(app.actions.pop(), Some(UiAction::Agent(AgentAction::CycleReasoningEffort))));
+    assert!(!app.state.agent.provider_picker_open);
+    click(&mut app, &mut ctx, &mut target, "deepseek-flash");
+    assert!(app.state.agent.provider_picker_open);
+    render(&mut app, &mut ctx, &mut target);
+    assert_composer(&ctx, "发送");
+}
+
+/// 在指定的控件中心按下并释放鼠标。
+fn click(app: &mut Panel, ctx: &mut Context, target: &mut Offscreen, text: &str) {
+    let tree = ctx.accessibility();
+    let rect = tree.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some(text)
+        && n.bounds().is_some_and(|r| r.x0 > 900.0)).unwrap_or_else(|| panic!("missing {text}")).1.bounds().unwrap();
+    ctx.input.pointer = Some(((rect.x0 + rect.x1) as f32 / 2.0, (rect.y0 + rect.y1) as f32 / 2.0));
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(target, app);
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(target, app);
+}
+
+#[test]
+/// 验证最窄英文侧栏在高用量下可用。
+fn narrow_english_toolbar_fits_large_usage() {
+    let (mut app, mut ctx, mut target) = panel();
+    app.state.language = litboard_ui::UiLanguage::EnUs;
+    app.state.agent.permission_mode = "权限：完全访问".into();
+    app.state.agent.total_tokens = 1_200_000;
+    app.state.right_sidebar_width = 280.0;
+    render(&mut app, &mut ctx, &mut target);
+    let tree = ctx.accessibility();
+    let usage = bound(&tree.nodes, "1.2M tok");
+    let full = bound(&tree.nodes, "Full access");
+    let effort = bound(&tree.nodes, "Effort · Default");
+    let compact = bound(&tree.nodes, "Compact");
+    assert!(full.x1 <= effort.x0 && effort.x1 <= compact.x0 && compact.x1 <= usage.x0);
+    assert!(usage.x1 < 1280.0 && usage.width() >= 42.0, "{usage:?}");
+}
+
+#[test]
+/// 删除按钮只操作目标行，取消不触发会话切换。
+fn history_delete_requires_inline_confirmation() {
+    let (mut app, mut ctx, mut target) = panel();
+    app.state.agent.history_open = true;
+    app.state.right_sidebar_width = 280.0;
+    app.state.agent.sessions = (0..12).map(|n| litboard_ui::AgentSessionSummaryView {
+        id: format!("s{n}"), title: format!("第{n}条很长很长的会话标题用于侧栏测试"),
+        msg_count: 123, updated_at: String::new(),
+    }).collect();
+    render(&mut app, &mut ctx, &mut target);
+    let trash = bound(&ctx.accessibility().nodes, "删除会话");
+    assert!(trash.x1 < 1280.0);
+    click(&mut app, &mut ctx, &mut target, "删除会话");
+    assert_eq!(app.state.agent.pending_history_delete, ["s0"]);
+    render(&mut app, &mut ctx, &mut target);
+    click(&mut app, &mut ctx, &mut target, "取消");
+    assert!(app.state.agent.pending_history_delete.is_empty());
+    assert!(app.actions.is_empty());
+    render(&mut app, &mut ctx, &mut target);
+    click(&mut app, &mut ctx, &mut target, "删除会话");
+    render(&mut app, &mut ctx, &mut target);
+    click(&mut app, &mut ctx, &mut target, "移入回收站");
+    assert!(matches!(&app.actions[..], [UiAction::Agent(AgentAction::DeleteSessions(ids))] if ids == &["s0"]));
+    assert!(app.state.agent.history_open);
+}
+
+#[test]
+/// 批量删除必须再次确认数量。
+fn bulk_history_delete_confirms_selection() {
+    let (mut app, mut ctx, mut target) = panel();
+    app.state.agent.history_open = true;
+    app.state.agent.model_name = "deepseek/deepseek-flash".into();
+    app.state.agent.active_session_id = Some("1".into());
+    app.state.agent.sessions = ["对照样本与研究方法", "论文局限与未来方向", "文献整理"].iter()
+        .enumerate().map(|(i, title)| litboard_ui::AgentSessionSummaryView {
+            id: i.to_string(), title: title.to_string(), msg_count: 26 - i * 9, updated_at: String::new(),
+        }).collect();
+    render(&mut app, &mut ctx, &mut target);
+    save_png(&target, "history");
+    let ids: Vec<_> = app.state.agent.sessions.iter().map(|s| s.id.clone()).collect();
+    assert!(!ids.is_empty());
+    for text in ["多选", "全选", "删除所选", "移入回收站"] {
+        render(&mut app, &mut ctx, &mut target);
+        assert!(app.actions.is_empty(), "{text} {:?}", app.actions);
+        click(&mut app, &mut ctx, &mut target, text);
+    }
+    assert!(matches!(&app.actions[..], [UiAction::Agent(AgentAction::DeleteSessions(list))] if list == &ids));
 }
 
 /// 验证快捷排队遵守生成期间的设置。
@@ -93,7 +208,7 @@ fn streaming_scroll_follows_until_the_user_scrolls_away() {
     render(&mut app, &mut ctx, &mut target);
     assert!(app.state.agent.message_scroll.auto_scroll_bottom);
     assert_composer(&ctx, "停止");
-    save_png(&target);
+    save_png(&target, "panel");
 }
 
 /// 创建宽度固定的离屏聊天工作区。
@@ -125,13 +240,17 @@ fn assert_composer(ctx: &Context, action: &str) -> Rect {
     let tokens = bound(&tree.nodes, "5.6k tok");
     let button = bound(&tree.nodes, action);
     let permission = bound(&tree.nodes, "自动批准");
-    assert!(input.width() > 310.0 && input.height() >= 60.0, "{input:?}");
+    assert!(input.height() >= 60.0 && input.width() >= 250.0, "{input:?}");
     assert!(tokens.width() >= 36.0, "{tokens:?}");
-    for bounds in [tokens, button, permission] {
-        assert!(bounds.x0 >= input.x0 && bounds.x1 <= input.x1 + 1.0, "{bounds:?} outside {input:?}");
+    let reasoning = bound(&tree.nodes, "推理 · 默认");
+    let compact = bound(&tree.nodes, "压缩");
+    for bounds in [tokens, button, permission, reasoning, compact] {
+        assert!(bounds.x0 >= input.x0 - 6.0 && bounds.x1 <= input.x1 + 6.0, "{bounds:?} outside {input:?}");
         assert!(bounds.y0 >= input.y1 && bounds.y1 < 820.0, "{bounds:?} outside controls row");
     }
-    assert!(button.x0 >= tokens.x1, "{button:?} overlaps {tokens:?}");
+    assert!(button.y1 <= permission.y0);
+    assert!(permission.x1 <= reasoning.x0 && reasoning.x1 <= compact.x0 && compact.x1 <= tokens.x0);
+    assert!(tree.nodes.iter().all(|(_, n)| n.label() != Some("向量索引")));
     input
 }
 
@@ -160,8 +279,8 @@ fn grow(app: &mut Panel, paragraphs: usize) {
 }
 
 /// 保存离屏截图供人工检视。
-fn save_png(target: &Offscreen) {
-    let path: PathBuf = std::env::temp_dir().join(format!("litboard-ai-panel-{}.png", std::process::id()));
+fn save_png(target: &Offscreen, name: &str) {
+    let path: PathBuf = std::env::temp_dir().join(format!("litboard-ai-{name}-{}.png", std::process::id()));
     let snap = target.snapshot();
     let mut png = png::Encoder::new(std::fs::File::create(&path).unwrap(), snap.width, snap.height);
     png.set_color(png::ColorType::Rgba);

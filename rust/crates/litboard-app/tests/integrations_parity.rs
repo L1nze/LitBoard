@@ -126,25 +126,41 @@ fn github_release_update_check_handles_up_to_date_available_and_error() {
 
     let newer = Arc::new(StaticClient {
         status: 200,
-        body: r#"{"tag_name":"v0.3.2","html_url":"https://github.com/L1nze/LitBoard/releases/tag/v0.3.2"}"#.into(),
+        body: r####"{"tag_name":"v2.1.0","html_url":"https://github.com/L1nze/LitBoard/releases/tag/v2.1.0","body":"### 新增\n- 更醒目的更新横幅与红点胶囊"}"####.into(),
         fail_err: None, recorded: Mutex::new(Vec::new()),
     });
     assert_eq!(
-        check_github_release_sync(newer.as_ref(), "0.2.0"),
+        check_github_release_sync(newer.as_ref(), "2.0.0"),
         UpdateStatus::Available {
-            version: "v0.3.2".into(),
-            release_url: "https://github.com/L1nze/LitBoard/releases/tag/v0.3.2".into(),
+            version: "v2.1.0".into(),
+            release_url: "https://github.com/L1nze/LitBoard/releases/tag/v2.1.0".into(),
         }
     );
 
-    let broken = StaticClient { status: 503, body: String::new(), fail_err: Some("offline".into()), recorded: Mutex::new(Vec::new()) };
-    assert!(matches!(check_github_release_sync(&broken, "0.2.0"), UpdateStatus::Error(_)));
+    let broken = Arc::new(StaticClient { status: 503, body: String::new(), fail_err: Some("offline".into()), recorded: Mutex::new(Vec::new()) });
+    assert!(matches!(check_github_release_sync(broken.as_ref(), "2.0.0"), UpdateStatus::Error(_)));
 
     let mut state = AppState::with_synthetic_count(4);
-    state.set_update_client(newer);
+    state.set_update_client(broken);
+    state.schedule_startup_update_check(0);
+    wait_until(|| { state.poll_background_integrations(); !matches!(state.update_status, UpdateStatus::Checking) });
+    assert!(state.view.update_status_text.starts_with("v2."), "silent error must not clutter status: {}", state.view.update_status_text);
+
+    state.set_update_client(newer.clone());
     state.dispatch(UiAction::CheckUpdates);
     wait_until(|| { state.poll_background_integrations(); state.view.integrations.update_release_url.is_some() });
-    assert_eq!(state.view.update_status_text, "发现新版 v0.3.2");
+    assert_eq!(state.view.update_status_text, "发现新版 v2.1.0");
+    assert_eq!(state.view.integrations.update_available_version.as_deref(), Some("v2.1.0"));
+    assert!(state.view.integrations.update_release_notes.contains("更新横幅"));
+    assert!(!state.view.integrations.update_banner_dismissed);
+
+    state.dispatch(UiAction::Integration(IntegrationAction::SkipUpdateVersion("v2.1.0".into())));
+    assert_eq!(state.settings.ignored_update_version, "v2.1.0");
+    assert!(state.view.integrations.update_banner_dismissed);
+    state.set_update_client(newer);
+    state.schedule_startup_update_check(0);
+    wait_until(|| { state.poll_background_integrations(); !matches!(state.update_status, UpdateStatus::Checking) });
+    assert!(state.view.integrations.update_banner_dismissed, "skipped version must stay dismissed on silent check");
 }
 
 /// ④ 验证凭据透传、防 SSRF 拦截、`%PDF-` 魔数校验与本地 `127.0.0.1` OA PDF 下载挂入 SQLite。

@@ -4,6 +4,18 @@ use crate::PdfDocument;
 use litboard_pdf_sys::PdfBackend;
 use litboard_reader_core::{OutlineNode, PageBitmap, ReaderDocument, ReaderError, RenderOptions};
 
+impl PdfDocument<litboard_pdf_sys::AutoPdfBackend> {
+    /// 批量读取页面尺寸，失败时逐页回退。
+    pub fn page_layout_bounds(&self) -> Vec<[f64; 4]> {
+        let count = self.page_count().max(1);
+        if let Some(bounds) = self.backend.page_sizes(self.handle.id).filter(|v| v.len() == count) {
+            return bounds;
+        }
+        (0..count).map(|page| self.viewport(page, 1.0, 0)
+            .map(|v| [0.0, 0.0, v.width, v.height]).unwrap_or([0.0, 0.0, 595.0, 842.0])).collect()
+    }
+}
+
 /// 带层级深度的扁平 PDF 大纲条目（支持点击直达 0 基目标页）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineItem {

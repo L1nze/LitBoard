@@ -183,57 +183,45 @@ pub fn resolve_href(base_path: &str, href: &str) -> Result<String, EpubError> {
 pub fn parse_ncx_toc(ncx_xml: &str, ncx_path: &str) -> Result<Vec<OutlineNode>, EpubError> {
     let mut reader = Reader::from_str(ncx_xml);
     let mut stack: Vec<OutlineNode> = Vec::new();
-    let mut roots: Vec<OutlineNode> = Vec::new();
+    let mut roots = Vec::new();
     let mut in_text = false;
-    let mut buf = Vec::new();
-
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let name = local_name(e.name().as_ref());
-                if name == "navPoint" {
-                    stack.push(OutlineNode {
-                        title: String::new(),
-                        page: None,
-                        href: String::new(),
-                        children: Vec::new(),
-                    });
-                } else if name == "text" {
-                    in_text = true;
-                } else if name == "content" {
-                    apply_ncx_content(&e, ncx_path, &mut stack)?;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match local_name(e.name().as_ref()).as_str() {
+                "navPoint" => {
+                    if stack.len() >= 64 { return Err(EpubError::ZipBomb("目录嵌套过深".into())); }
+                    stack.push(OutlineNode { title: String::new(), page: None, href: String::new(), children: Vec::new() });
                 }
-            }
-            Ok(Event::Empty(e)) if local_name(e.name().as_ref()) == "content" => {
-                apply_ncx_content(&e, ncx_path, &mut stack)?;
-            }
+                "text" => in_text = true,
+                "content" => apply_ncx_content(&e, ncx_path, &mut stack)?,
+                _ => {}
+            },
+            Ok(Event::Empty(e)) if local_name(e.name().as_ref()) == "content" =>
+                apply_ncx_content(&e, ncx_path, &mut stack)?,
             Ok(Event::Text(t)) if in_text => {
-                if let Some(top) = stack.last_mut() {
-                    top.title
-                        .push_str(crate::xhtml::decode_html_entities(t.as_ref()).trim());
-                }
+                if let Some(top) = stack.last_mut() { top.title.push_str(crate::xhtml::decode_html_entities(t.as_ref()).trim()); }
             }
-            Ok(Event::End(e)) => {
-                let name = local_name(e.name().as_ref());
-                if name == "text" {
-                    in_text = false;
-                } else if name == "navPoint"
-                    && let Some(done) = stack.pop()
-                {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(done);
-                    } else {
-                        roots.push(done);
-                    }
-                }
-            }
-            Ok(Event::Eof) => break,
+            Ok(Event::End(e)) => finish_node(&local_name(e.name().as_ref()), &mut stack, &mut roots, &mut in_text),
+            Ok(Event::Eof) => return Ok(roots),
             Err(e) => return Err(EpubError::Parse(e.to_string())),
             _ => {}
         }
-        buf.clear();
     }
-    Ok(roots)
+}
+
+/// 将已结束的目录项挂到父项。
+fn finish_node(name: &str, stack: &mut Vec<OutlineNode>, roots: &mut Vec<OutlineNode>, text: &mut bool) {
+    if name == "text" { *text = false; }
+    if name == "navPoint" && let Some(done) = stack.pop() {
+        if let Some(parent) = stack.last_mut() { parent.children.push(done); }
+        else { roots.push(done); }
+    }
+}
+
+/// 拒绝可使目录遍历栈溢出的输入。
+#[test]
+fn reject_deep_outline() {
+    assert!(parse_ncx_toc(&"<navPoint>".repeat(1000), "toc.ncx").is_err());
 }
 
 /// 将 `<content src="..."/>` 绑定到当前 `navPoint`。

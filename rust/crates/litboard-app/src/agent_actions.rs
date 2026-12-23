@@ -106,7 +106,6 @@ impl AppState {
                 let next = self.agent_bridge.provider.reasoning_effort.next();
                 self.agent_bridge.provider.reasoning_effort = next;
                 self.view.agent.reasoning_effort = next;
-                fx.toast = Some(format!("推理强度：{}", next.label()));
             }
             AgentAction::DeleteSessions(ids) => self.delete_agent_sessions(&ids, fx),
             AgentAction::RenameSession { session_id, new_title } => self.rename_agent_session(&session_id, &new_title, fx),
@@ -221,12 +220,13 @@ impl AppState {
 
     /// 批量删除历史会话并刷新面板状态。
     fn delete_agent_sessions(&mut self, ids: &[String], fx: &mut DispatchEffects) {
+        if self.agent_bridge.running_in(ids) {
+            fx.toast = Some("请先停止生成，再删除该会话".into());
+            return;
+        }
         match self.agent_store.delete_many(ids) {
-            Ok(n) => {
-                let keep = self.view.agent.active_session_id.clone().filter(|id| !ids.contains(id));
-                self.refresh_agent_panel(keep.as_deref());
-                fx.toast = Some(format!("已删除 {n} 个历史会话"));
-            }
+            Ok(n) if n > 0 => self.refresh_after_deletion(ids),
+            Ok(_) => fx.toast = Some("未找到要删除的会话".into()),
             Err(err) => fx.toast = Some(format!("删除会话失败：{err}")),
         }
     }

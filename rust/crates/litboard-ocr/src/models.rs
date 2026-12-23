@@ -105,15 +105,21 @@ impl HttpModelDownloader {
             name: name.to_owned(),
             reason: format!("URL 被安全策略拦截：{e}"),
         })?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(self.timeout_secs))
-            .user_agent("LitBoard-OCR/0.2")
-            .build();
-        let resp = agent.get(&parsed.raw).call().map_err(|e| OcrError::DownloadFailed {
+        let req = if OCR_MODEL_SPECS.iter().any(|spec| spec.url == url) {
+            litboard_net::builtin_request("GET", url, self.timeout_secs)
+                .map_err(|reason| OcrError::DownloadFailed { name: name.into(), reason })?
+        } else {
+            ureq::AgentBuilder::new().redirects(0).resolver(public_resolver(self.policy))
+                .timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(self.timeout_secs))
+                .user_agent("LitBoard-OCR/0.2").build().get(&parsed.raw)
+        };
+        let resp = req.call().map_err(|e| OcrError::DownloadFailed {
             name: name.to_owned(),
             reason: e.to_string(),
         })?;
+        if resp.status() != 200 { return Err(OcrError::DownloadFailed {
+            name: name.to_owned(), reason: format!("HTTP {}",resp.status()),
+        }); }
         let total = resp.header("content-length").and_then(|s| s.parse::<usize>().ok());
         read_bounded_stream(name, resp.into_reader(), total, self.on_chunk.as_ref())
     }
@@ -169,7 +175,7 @@ pub fn check_model_status(model_dir: &Path) -> OcrDataStatus {
     OcrDataStatus { ready: missing.is_empty(), dir: model_dir.to_path_buf(), missing }
 }
 
-/// 幂等补齐缺失的模型文件（已存在非空文件直接跳过，采用 `.part` 临时文件原子落盘）。
+/// 原子安装缺失的模型文件。
 pub fn ensure_model_files<D, F>(
     model_dir: &Path,
     downloader: &D,
@@ -186,10 +192,28 @@ where
             continue;
         }
         let bytes = downloader.download(&spec)?;
-        let temp = model_dir.join(format!("{}.part", spec.file_name));
-        fs::write(&temp, &bytes).map_err(|e| OcrError::Io(e.to_string()))?;
-        fs::rename(&temp, &target).map_err(|e| OcrError::Io(e.to_string()))?;
+        if bytes.is_empty() || bytes.len() > MAX_MODEL_TAR_BYTES {
+            return Err(OcrError::DownloadFailed { name: spec.file_name.into(), reason: "模型包长度无效".into() });
+        }
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(model_dir).map_err(|e| OcrError::Io(e.to_string()))?;
+        temp.write_all(&bytes).map_err(|e| OcrError::Io(e.to_string()))?;
+        temp.persist(&target).map_err(|e| OcrError::Io(e.to_string()))?;
         on_progress(ModelDownloadProgress { name: spec.file_name.to_owned(), bytes: bytes.len() });
     }
     Ok(check_model_status(model_dir))
+}
+
+/// 在实际连接时拒绝 DNS 返回的内网地址。
+fn public_resolver(policy: UrlPolicy) -> impl Fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    move |addr| {
+        let ips: Vec<_> = addr.to_socket_addrs()?.collect();
+        let local = policy == UrlPolicy::HttpsOrLocalhost
+            && addr.rsplit_once(':').is_some_and(|(host, _)| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
+        if ips.is_empty() || ips.iter().any(|a| !(litboard_net::is_public_ip(a.ip()) || local && a.ip().is_loopback())) {
+            return Err(std::io::Error::other("拒绝非公网模型地址"));
+        }
+        Ok(ips)
+    }
 }

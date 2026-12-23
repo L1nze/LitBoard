@@ -32,20 +32,15 @@ impl Default for ZipSafetyLimits {
 
 /// 通过安全校验后的内存 EPUB 归档视图。
 pub(crate) struct EpubArchive {
-    entries: HashMap<String, Vec<u8>>,
+    pub(crate) entries: HashMap<String, Vec<u8>>,
 }
 
 impl EpubArchive {
-    /// 打开并全量校验 EPUB ZIP 容器（含路径、膨胀炸弹与 DRM 检查）。
+    /// 逐条核验路径及解压配额。
     pub(crate) fn open(bytes: &[u8], limits: ZipSafetyLimits) -> Result<Self, EpubError> {
-        let mut archive = ZipArchive::new(Cursor::new(bytes))
-            .map_err(|e| EpubError::NotZip(e.to_string()))?;
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|e| EpubError::NotZip(e.to_string()))?;
         if archive.len() > limits.max_entries {
-            return Err(EpubError::ZipBomb(format!(
-                "entry count {} exceeds limit {}",
-                archive.len(),
-                limits.max_entries
-            )));
+            return Err(EpubError::ZipBomb(format!("entry count {} exceeds limit {}", archive.len(), limits.max_entries)));
         }
         let mut entries = HashMap::new();
         let mut total_bytes = 0u64;
@@ -58,16 +53,13 @@ impl EpubArchive {
                 continue;
             }
             let compressed = file.compressed_size();
-            let data = read_capped(&mut file, limits.max_entry_bytes)?;
+            let cap = limits.max_entry_bytes.min(limits.max_total_bytes.saturating_sub(total_bytes));
+            let data = read_capped(&mut file, cap)?;
             check_ratio(data.len() as u64, compressed, limits.max_compression_ratio)?;
             total_bytes = total_bytes.saturating_add(data.len() as u64);
-            if total_bytes > limits.max_total_bytes {
-                return Err(EpubError::ZipBomb(format!(
-                    "total uncompressed size exceeds {}",
-                    limits.max_total_bytes
-                )));
+            if entries.insert(safe_name.clone(), data).is_some() {
+                return Err(EpubError::UnsafePath(safe_name));
             }
-            entries.insert(safe_name, data);
         }
         check_drm_encryption(&entries)?;
         Ok(Self { entries })
@@ -123,7 +115,7 @@ fn check_ratio(uncompressed: u64, compressed: u64, max_ratio: u64) -> Result<(),
         return Ok(());
     }
     let denom = compressed.max(1);
-    if uncompressed / denom > max_ratio {
+    if uncompressed > denom.saturating_mul(max_ratio) {
         return Err(EpubError::ZipBomb(format!(
             "compression ratio {}x exceeds limit {}x",
             uncompressed / denom,

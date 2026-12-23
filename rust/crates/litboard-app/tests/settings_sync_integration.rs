@@ -1,4 +1,4 @@
-//! 设置中心持久化、凭据隔离、备份恢复、全文索引、Zotero、WebDAV 同步与截图集成测试。
+//! 设置中心持久化、凭据隔离、全文索引、Zotero、WebDAV 同步与截图集成测试。
 
 mod common;
 
@@ -9,7 +9,7 @@ use litboard_app::cred_vault::{
     cred_translator_key,
 };
 use litboard_app::settings_ops::{
-    export_bibtex_to_path_op, generate_mcp_config_json, validate_backup_dir,
+    export_bibtex_to_path_op, generate_mcp_config_json,
 };
 use litboard_app::{AppState, LitBoardApp};
 use litboard_model::PaperSnapshot;
@@ -21,16 +21,13 @@ use std::fs;
 use std::path::PathBuf;
 
 #[test]
-fn settings_persist_across_restart_and_isolate_secrets_from_json_and_backups() {
+fn settings_persist_across_restart_and_isolate_secrets_from_json() {
     let root = unique_temp_dir("litboard-set-persist");
     let cfg = root.join("cfg");
     let lib = root.join("lib");
-    let bak = root.join("backups");
     let bib = root.join("export.bib");
 
     let mut state = AppState::open_library(&cfg, &lib).expect("open");
-    state.view.settings.backup_dir = bak.to_string_lossy().into_owned();
-    state.view.settings.backup_keep_limit = "5".into();
     state.view.settings.webdav_user = "scholar@example.com".into();
     state.view.settings.webdav_password_draft = "TOP_SECRET_WEBDAV_PASS".into();
     state.view.settings.webdav_pacing = "pro".into();
@@ -40,28 +37,26 @@ fn settings_persist_across_restart_and_isolate_secrets_from_json_and_backups() {
     state.view.settings.rank_provider = "easyscholar".into();
     state.view.settings.rank_key_draft = "SECRET_RANK_KEY".into();
     state.view.settings.elsevier_key_draft = "SECRET_ELSEVIER_KEY".into();
-    state.view.settings.embed_key_draft = "SECRET_EMBED_KEY".into();
+    // 旧版凭据在保存其他设置后仍然保留。
+    state.credentials.set(CRED_EMBED, "SECRET_EMBED_KEY").unwrap();
     state.view.settings.providers[0].api_key_draft = "SECRET_AI_KEY".into();
     state.dispatch(UiAction::Settings(SettingsAction::AddAiProvider));
     state.dispatch(UiAction::Settings(SettingsAction::SelectThemeId("dark-tokyonight".into())));
     state.dispatch(UiAction::Settings(SettingsAction::SetFontScale(115)));
     state.dispatch(UiAction::Settings(SettingsAction::SaveNow));
-    state.dispatch(UiAction::Settings(SettingsAction::CreateBackup));
     state.dispatch(UiAction::Settings(SettingsAction::ExportBibNow));
     drop(state);
 
-    // 验证明文密钥不出现在 settings.json、导出 .bib 与备份目录任何文件中
+    // 验证明文密钥不出现在 settings.json 与导出 .bib 中
     let settings_raw = fs::read_to_string(cfg.join("settings.json")).expect("settings.json");
     for secret in ["TOP_SECRET_WEBDAV_PASS", "SECRET_TRANS_KEY", "SECRET_RANK_KEY", "SECRET_ELSEVIER_KEY", "SECRET_EMBED_KEY", "SECRET_AI_KEY"] {
         assert!(!settings_raw.contains(secret), "secret leaked into settings.json: {secret}");
     }
     let bib_raw = fs::read_to_string(&bib).expect("bib");
     assert!(!bib_raw.contains("TOP_SECRET_WEBDAV_PASS"));
-    assert!(!bak.join(".litboard-credentials.vault").exists());
 
     // 重启重新加载，确认设置与凭据均保留
     let reopened = AppState::open_library(&cfg, &lib).expect("reopen");
-    assert_eq!(reopened.settings.backup_keep_limit, 5);
     assert_eq!(reopened.settings.webdav_user, "scholar@example.com");
     assert_eq!(reopened.settings.webdav_pacing, "pro");
     assert_eq!(reopened.settings.theme_preset, "dark-tokyonight");
@@ -78,19 +73,12 @@ fn settings_persist_across_restart_and_isolate_secrets_from_json_and_backups() {
 }
 
 #[test]
-fn backup_nesting_guard_restore_fulltext_zotero_mcp_and_data_move() {
+fn fulltext_zotero_mcp_and_data_move() {
     let root = unique_temp_dir("litboard-set-ops");
     let cfg = root.join("cfg");
     let lib = root.join("lib");
-    let bak = root.join("bak");
     let zot = root.join("zotero");
     create_sample_zotero_sqlite(&zot);
-
-    // 校验备份目录禁止与配置/文献库目录互相嵌套
-    assert!(validate_backup_dir(&cfg.join("nested"), &cfg, &lib).is_err());
-    assert!(validate_backup_dir(&lib, &cfg, &lib).is_err());
-    assert!(validate_backup_dir(&root, &cfg, &lib).is_err());
-    assert!(validate_backup_dir(&bak, &cfg, &lib).is_ok());
 
     let mut state = AppState::open_library(&cfg, &lib).expect("open");
     state.view.settings.zotero_dir = zot.to_string_lossy().into_owned();
@@ -98,19 +86,9 @@ fn backup_nesting_guard_restore_fulltext_zotero_mcp_and_data_move() {
     assert_eq!(state.view.visible_papers.len(), 1);
     assert!(state.view.visible_papers[0].title.contains("Zotero Imported Rust Paper"));
 
-    // 备份 -> 删文献 -> 从备份恢复
-    state.view.settings.backup_dir = bak.to_string_lossy().into_owned();
-    state.dispatch(UiAction::Settings(SettingsAction::CreateBackup));
-    assert_eq!(state.view.settings.backups.len(), 1);
-    let snap_id = state.view.settings.backups[0].snapshot_id.clone();
-    let pid = state.view.visible_papers[0].id.clone();
-    state.dispatch(UiAction::ConfirmDeletePaper(pid));
-    assert_eq!(state.view.visible_papers.len(), 0);
-    state.dispatch(UiAction::Settings(SettingsAction::RestoreBackup(snap_id)));
-    assert_eq!(state.view.visible_papers.len(), 1);
-
     // 全文索引构建与清除
     state.dispatch(UiAction::Settings(SettingsAction::BuildFulltextIndex));
+    state.wait_for_background_jobs(std::time::Duration::from_secs(10));
     assert!(state.view.settings.pdf_index_status.contains("构建完成"));
     state.dispatch(UiAction::Settings(SettingsAction::ClearFulltextIndex));
     assert!(state.view.settings.pdf_index_status.contains("已清除"));

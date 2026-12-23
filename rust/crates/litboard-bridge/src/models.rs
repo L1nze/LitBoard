@@ -37,35 +37,57 @@ pub struct BridgeCheckResponse {
 #[serde(rename_all = "camelCase")]
 pub struct BridgeSaveRequest {
     /// DOI。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub doi: String,
     /// 标题。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub title: String,
     /// 页面 URL。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub url: String,
     /// 作者列表。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub authors: Vec<String>,
     /// 年份。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_year")]
     pub year: Option<i64>,
     /// 期刊或会议名。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub venue: String,
     /// 摘要。
-    #[serde(rename = "abstract", default)]
+    #[serde(rename = "abstract", default, deserialize_with = "nullable")]
     pub abstract_text: String,
     /// 标签列表。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub tags: Vec<String>,
     /// 可选目标文件夹 ID。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub folder_id: String,
 }
 
-/// 浏览器扩展「一键保存」响应载荷（对齐 `electron/bridge-server.js` 超集契约）。
+/// 接受旧扩展的年份、完整日期和空值。
+fn deserialize_year<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i64>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    let year = match value {
+        serde_json::Value::Number(number) => number.as_i64(),
+        serde_json::Value::String(text) => text.split(|ch: char| !ch.is_ascii_digit())
+            .find(|part| part.len() == 4)
+            .and_then(|part| part.parse().ok()),
+        _ => None,
+    };
+    Ok(year.filter(|year| (1000..=2999).contains(year)))
+}
+
+/// 缺少可选元数据时沿用默认值。
+fn nullable<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(input)?.unwrap_or_default())
+}
+
+/// 浏览器扩展收藏响应。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeSaveResponse {
@@ -167,9 +189,7 @@ pub fn decode_base64_pdf(input: &str) -> Result<Vec<u8>, String> {
         let v2 = b64_val(chunk[2])?;
         out.push((v1 << 4) | (v2 >> 2));
         if chunk[3] == b'=' {
-            if !is_last {
-                return Err("Base64 填充非法".into());
-            }
+            if !is_last { return Err("Base64 填充非法".into()); }
             continue;
         }
         let v3 = b64_val(chunk[3])?;

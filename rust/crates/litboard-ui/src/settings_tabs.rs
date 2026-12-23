@@ -1,4 +1,4 @@
-//! 设置中心「数据与备份」分组 6 张卡片表单渲染（并转发云同步/偏好渲染入口）。
+//! 设置中心「数据管理」分组 5 张卡片表单渲染（并转发云同步/偏好渲染入口）。
 
 use crate::settings_actions::SettingsAction;
 use crate::settings_dialog::{inline_status, setting_text_field, settings_card};
@@ -8,7 +8,7 @@ use cpui::Ui;
 
 pub(crate) use crate::settings_cloud_prefs_tab::{render_cloud_tab, render_prefs_tab};
 
-/// 渲染「数据与备份」分组全部 6 张卡片。
+/// 渲染「数据管理」分组全部 5 张卡片。
 pub(crate) fn render_storage_tab(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -18,7 +18,6 @@ pub(crate) fn render_storage_tab(
     render_data_dirs_card(ui, state, palette, actions);
     render_agent_session_card(ui, state, palette, actions);
     render_zotero_card(ui, state, palette, actions);
-    render_backup_card(ui, state, palette, actions);
     render_fulltext_card(ui, state, palette, actions);
     render_research_card(ui, state, palette, actions);
 }
@@ -30,14 +29,14 @@ fn render_data_dirs_card(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, "本地数据位置", palette, |ui| {
-        path_picker_row(ui, "配置与缓存目录", &mut state.settings.config_dir, "config", actions);
-        path_picker_row(ui, "文献库目录", &mut state.settings.library_dir, "library", actions);
-        ui.text("配置目录放设置、同步附件与批注图片；文献库目录放数据库、全文索引和备份。目标须为空目录或当前目录。")
+    settings_card(ui, palette.t("本地数据位置", "Local data"), palette, |ui| {
+        path_picker_row(palette, ui, palette.t("配置与缓存目录", "Settings and cache"), &mut state.settings.config_dir, "config", actions);
+        path_picker_row(palette, ui, palette.t("文献库目录", "Library"), &mut state.settings.library_dir, "library", actions);
+        ui.text(palette.t("配置目录放设置、同步附件与批注图片；文献库目录放数据库、全文索引和备份。目标须为空目录或当前目录。", "Settings include synced files and annotation images. The library holds the database, search index and backups. Choose an empty folder or the current one."))
             .text_sm()
             .muted();
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if ui.button("应用并搬移").primary().small().clicked() {
+            if ui.button(palette.t("应用并搬移", "Move data")).primary().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::ApplyDataDirs));
             }
             inline_status(ui, &state.settings.data_path_status, palette);
@@ -47,6 +46,7 @@ fn render_data_dirs_card(
 
 /// 渲染带「选择…」按钮的目录输入框行。
 fn path_picker_row(
+    palette: &UiPalette,
     ui: &mut Ui<'_>,
     label: &str,
     value: &mut String,
@@ -56,10 +56,10 @@ fn path_picker_row(
     ui.column().w_fill().gap(3).children(|ui| {
         ui.text(label).text_sm().muted();
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            if ui.text_input(value).placeholder("选择或输入目录路径").w_fill().small().changed() {
+            if ui.text_input(value).placeholder(palette.t("选择或输入目录路径", "Choose or enter a path")).w_fill().small().changed() {
                 actions.push(UiAction::Settings(SettingsAction::SaveNow));
             }
-            if ui.button("选择…").outline().small().clicked() {
+            if ui.button(palette.t("选择…", "Browse…")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::PickPath(key.to_owned())));
             }
         });
@@ -73,49 +73,49 @@ fn render_agent_session_card(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, "会话记录（AI 助手）", palette, |ui| {
+    settings_card(ui, palette.t("会话记录（AI 助手）", "AI chat history"), palette, |ui| {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             if ui.text_input(&mut state.settings.agent_session_root)
-                .placeholder("默认：文档\\LitBoard")
+                .placeholder(palette.t("默认：文档\\LitBoard", "Default folder in Documents"))
                 .w_fill()
                 .small()
                 .changed()
             {
                 actions.push(UiAction::Settings(SettingsAction::SaveNow));
             }
-            if ui.button("选择").outline().small().clicked() {
+            if ui.button(palette.t("选择", "Browse")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::PickPath("agent".into())));
             }
-            if ui.button("打开").outline().small().clicked() {
+            if ui.button(palette.t("打开", "Open")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::OpenFolder("agent".into())));
             }
         });
-        ui.text("会话目录保存对话、工具结果与生成文件，不随缓存清理。").text_sm().muted();
+        ui.text(palette.t("会话目录保存对话、工具结果与生成文件，不随缓存清理。", "Clearing the cache keeps chats, tool results and generated files.")).text_sm().muted();
     });
 }
 
-/// 渲染 Zotero 只读导入（支持两步扫描预览向导 + 兼容一键导入）与云端 PDF 迁移卡片。
+/// 显示只读导入与云端附件迁移。
 fn render_zotero_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, "Zotero 文献库（可选，只读）", palette, |ui| {
-        setting_text_field(ui, "Zotero 云附件子目录", &mut state.settings.zotero_webdav_folder, "zotero", actions);
-        path_picker_row(ui, "本机数据目录", &mut state.settings.zotero_dir, "zotero", actions);
+    settings_card(ui, palette.t("Zotero 文献库（可选，只读）", "Zotero library (optional, read-only)"), palette, |ui| {
+        setting_text_field(ui, palette.t("Zotero 云附件子目录", "Zotero cloud folder"), &mut state.settings.zotero_webdav_folder, "zotero", actions);
+        path_picker_row(palette, ui, palette.t("本机数据目录", "Local folder"), &mut state.settings.zotero_dir, "zotero", actions);
         ui.flow().w_fill().gap(6).children(|ui| {
-            if ui.button("自动检测").outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::DetectZotero)); }
-            if ui.button("扫描预览（两步向导）").primary().small().clicked() { actions.push(UiAction::Settings(SettingsAction::ScanZoteroPreview)); }
-            if ui.button("直接导入").outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::ImportZotero)); }
-            if ui.button("导入 Zotero 云端 PDF").outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::MigrateZoteroCloud)); }
+            if ui.button(palette.t("自动检测", "Detect")).outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::DetectZotero)); }
+            if ui.button(palette.t("扫描预览（两步向导）", "Preview")).primary().small().clicked() { actions.push(UiAction::Settings(SettingsAction::ScanZoteroPreview)); }
+            if ui.button(palette.t("直接导入", "Import")).outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::ImportZotero)); }
+            if ui.button(palette.t("导入 Zotero 云端 PDF", "Import cloud PDFs")).outline().small().clicked() { actions.push(UiAction::Settings(SettingsAction::MigrateZoteroCloud)); }
         });
         render_zotero_preview_card(ui, state, palette, actions);
         inline_status(ui, &state.settings.zotero_status, palette);
     });
 }
 
-/// 渲染 Zotero 两步向导第 2 步预览卡片（统计摘要、示例标题与导入开关）。
+/// 显示导入预览。
 fn render_zotero_preview_card(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -155,88 +155,49 @@ fn render_zotero_preview_card(
     });
 }
 
-/// 渲染完整备份与快照恢复卡片（路径操作与保留策略分两行整齐排布）。
-fn render_backup_card(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    settings_card(ui, "完整备份（自动轮换，含全部附件）", palette, |ui| {
-        ui.column().w_fill().gap(3).children(|ui| {
-            ui.text("备份目录（须独立于配置与文献库目录）").text_sm().muted();
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                if ui.text_input(&mut state.settings.backup_dir).placeholder("选择或输入独立备份目录").w_fill().small().changed() {
-                    actions.push(UiAction::Settings(SettingsAction::SaveNow));
-                }
-                if ui.button("选择…").outline().small().clicked() {
-                    actions.push(UiAction::Settings(SettingsAction::PickPath("backup".into())));
-                }
-                if ui.button("打开目录").outline().small().disabled(state.settings.backup_dir.trim().is_empty()).clicked() {
-                    actions.push(UiAction::Settings(SettingsAction::OpenFolder("backup".into())));
-                }
-            });
-        });
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text("保留份数").text_sm().muted();
-            if ui.text_input(&mut state.settings.backup_keep_limit).placeholder("7").w(60).small().changed() {
-                actions.push(UiAction::Settings(SettingsAction::SaveNow));
-            }
-            ui.text("份").text_sm().muted();
-            ui.spacer();
-            if ui.button("刷新快照").outline().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::RefreshBackups));
-            }
-            if ui.button("立即完整备份").primary().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::CreateBackup));
-            }
-        });
-        ui.text("包含数据库、附件与批注截图；绝不包含 WebDAV / API 凭据及扩展令牌。").text_sm().muted();
-        render_backup_list(ui, state, palette, actions);
-        inline_status(ui, &state.settings.backup_status, palette);
-    });
-}
-
-/// 渲染已有备份快照列表及一键恢复按钮。
-fn render_backup_list(
-    ui: &mut Ui<'_>,
-    state: &UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    for item in state.settings.backups.iter().take(5) {
-        ui.row().w_fill().px(8).py(5).gap(8).items_center().rounded(6).bg(palette.surface_2).children(|ui| {
-            ui.text(&item.snapshot_id).text_sm().mono();
-            ui.text(format_args!("{} · 附件 {}", item.created_at, item.asset_count)).text_sm().muted();
-            ui.spacer();
-            if ui.button("恢复").outline().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::RestoreBackup(item.snapshot_id.clone())));
-            }
-        });
-    }
-}
-
-/// 渲染 PDF/EPUB 全文索引管理卡片。
+/// 渲染 PDF/EPUB 全文索引管理卡片（支持后台进度条与取消）。
 fn render_fulltext_card(
     ui: &mut Ui<'_>,
     state: &UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, "全文索引（PDF / EPUB）", palette, |ui| {
+    let running = state.settings.pdf_index_running;
+    settings_card(ui, palette.t("全文索引（PDF / EPUB）", "Full-text index (PDF / EPUB)"), palette, |ui| {
         ui.text(&state.settings.pdf_index_stats).text_sm().muted();
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            if ui.button("更新统计数字").outline().small().clicked() {
+            if ui.button(palette.t("更新统计数字", "Refresh")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::RefreshFulltextStats));
             }
-            if ui.button("构建索引").primary().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::BuildFulltextIndex));
-            }
-            if ui.button("清除索引").danger().small().clicked() {
-                actions.push(UiAction::Settings(SettingsAction::ClearFulltextIndex));
+            if running {
+                if ui.button(palette.t("取消构建", "Cancel")).danger().small().clicked() {
+                    actions.push(UiAction::Settings(SettingsAction::CancelFulltextIndex));
+                }
+            } else {
+                if ui.button(palette.t("构建索引", "Build index")).primary().small().clicked() {
+                    actions.push(UiAction::Settings(SettingsAction::BuildFulltextIndex));
+                }
+                if ui.button(palette.t("清除索引", "Clear index")).danger().small().clicked() {
+                    actions.push(UiAction::Settings(SettingsAction::ClearFulltextIndex));
+                }
             }
         });
+        if running { render_fulltext_progress_bar(ui, state, palette); }
         inline_status(ui, &state.settings.pdf_index_status, palette);
+    });
+}
+
+/// 渲染后台全文索引的百分比进度条。
+fn render_fulltext_progress_bar(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette) {
+    let (done, total) = (state.settings.pdf_index_done, state.settings.pdf_index_total);
+    let ratio = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
+    let pct = (ratio * 100.0).round() as u32;
+    let fill_w = (ui.available_width().max(120.0) * ratio).max(if done > 0 { 4.0 } else { 0.0 });
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.row().w_fill().h(6).rounded(999).bg(palette.surface_2).overflow_hidden().children(|ui| {
+            ui.row().w(fill_w).h(6).rounded(999).bg(palette.bar_fill).children(|_| {});
+        });
+        ui.text(format_args!("{pct}%")).text_sm().text_color(palette.accent_text).tabular_nums(true);
     });
 }
 
@@ -247,16 +208,16 @@ fn render_research_card(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    settings_card(ui, "调研库（AI 助手）", palette, |ui| {
+    settings_card(ui, palette.t("调研库（AI 助手）", "Research database"), palette, |ui| {
         ui.text(&state.settings.research_stats_text).text_sm().muted();
         ui.row().w_fill().gap(6).items_center().children(|ui| {
-            if ui.button("刷新统计").outline().small().clicked() {
+            if ui.button(palette.t("刷新统计", "Refresh")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::RefreshResearchStats));
             }
-            if ui.button("补全摘要").outline().small().clicked() {
+            if ui.button(palette.t("补全摘要", "Find abstracts")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::BackfillResearchAbstracts));
             }
-            if ui.button("文献库关联调研库").outline().small().clicked() {
+            if ui.button(palette.t("文献库关联调研库", "Link library")).outline().small().clicked() {
                 actions.push(UiAction::Settings(SettingsAction::RegisterLibraryResearch));
             }
         });

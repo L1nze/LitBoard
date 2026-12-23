@@ -15,7 +15,6 @@ use litboard_ui::epub_reader::{
     EpubAction, EpubReaderViewState, EpubSearchHitView, EpubTocItemView, EpubViewPrefs,
 };
 use std::sync::Arc;
-
 /// 可注入测试替身的纯 Rust 朗读后端接口。
 pub trait TtsBackend: Send + Sync {
     #[doc = "以指定语速倍率（×10，8..=20）朗读单句。"] fn speak(&self, text: &str, rate_x10: u8) -> Result<(), String>;
@@ -25,7 +24,6 @@ pub trait TtsBackend: Send + Sync {
     /// 非阻塞检查当前句是否播完。
     fn try_poll_finished(&self) -> Result<bool, String> { Ok(false) }
 }
-
 /// 朗读推进单句后的状态转换结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TtsAdvanceOutcome {
@@ -33,7 +31,6 @@ pub enum TtsAdvanceOutcome {
     #[doc = "自动翻至下一非空章节。"] AdvancedChapter(usize),
     #[doc = "全书朗读完毕。"] BookFinished,
 }
-
 /// 纯 Rust 可测 EPUB 朗读控制器（语速 `0.8x..2.0x`、分句、暂停/继续/停止与自动翻章）。
 pub struct EpubTtsController {
     backend: Arc<dyn TtsBackend>, owner: Option<String>, sentences: Vec<String>, index: usize,
@@ -117,7 +114,6 @@ impl EpubTtsController {
         view.tts_current_sentence = self.sentences.get(self.index).cloned().unwrap_or_default();
     }
 }
-
 /// 按中英文句末标点与换行拆分朗读句子列表（忽略单字噪声）。
 pub fn split_tts_sentences(text: &str) -> Vec<String> {
     let (mut out, mut buf) = (Vec::new(), String::new());
@@ -129,14 +125,12 @@ pub fn split_tts_sentences(text: &str) -> Vec<String> {
     push_sentence_if_valid(&mut out, &mut buf);
     out
 }
-
 /// 将非空且长度大于 1 字符的句子缓冲区推入结果集并重置。
 fn push_sentence_if_valid(out: &mut Vec<String>, buf: &mut String) {
     let trimmed = buf.trim();
     if trimmed.chars().count() > 1 { out.push(trimmed.to_owned()); }
     buf.clear();
 }
-
 /// 优先按标签键识别电子书附件。
 fn epub_attachment(paper: &PaperSnapshot, tab: &str) -> String {
     let mut books = paper.attachments.iter().filter(|a| a.kind == "epub");
@@ -144,12 +138,11 @@ fn epub_attachment(paper: &PaperSnapshot, tab: &str) -> String {
         .or_else(|| books.next()).map(|a| a.id.as_str().to_owned())
         .unwrap_or_else(|| format!("att_epub_{}", paper.id.as_str()))
 }
-
 /// 创建独立附件的章节阅读视图。
 pub fn build_epub_view_state(doc: &EpubDocument, paper: &PaperSnapshot, tab_id: &str) -> EpubReaderViewState {
     let mut view = EpubReaderViewState {
         tab_id: tab_id.to_owned(), paper_id: paper.id.clone(), title: if doc.title().is_empty() { paper.title.clone() } else { doc.title().to_owned() },
-        chapter_index: 0, chapter_count: doc.chapters().len().max(1), chapter_title: String::new(), chapter_paragraphs: Vec::new(),
+        chapter_index: 0, chapter_count: doc.chapters().len().max(1), chapter_title: String::new(), chapter_paragraphs: Vec::new(), blocks: Vec::new(),
         toc_items: extract_toc_items(doc), prefs: EpubViewPrefs::default(), search_query: String::new(), search_matches: Vec::new(), match_index: 0,
         selected_para_idx: None, selected_text: String::new(), selected_cfi: String::new(), popover_open: false, popover_color_hex: 0xffd400, popover_comment: String::new(),
         annotations: project_attachment_annotations(paper, &epub_attachment(paper, tab_id)), tts_playing: false, tts_paused: false, tts_sentence_index: 0, tts_sentence_total: 0, tts_current_sentence: String::new(),
@@ -157,7 +150,6 @@ pub fn build_epub_view_state(doc: &EpubDocument, paper: &PaperSnapshot, tab_id: 
     epub_load_chapter(doc, &mut view, 0);
     view
 }
-
 /// 抽取 EPUB 目录条目（大纲为空时自动回退章节序号）。
 fn extract_toc_items(doc: &EpubDocument) -> Vec<EpubTocItemView> {
     let (outline, max_idx) = (doc.outline().unwrap_or_default(), doc.chapters().len().saturating_sub(1));
@@ -166,7 +158,6 @@ fn extract_toc_items(doc: &EpubDocument) -> Vec<EpubTocItemView> {
     }
     doc.chapters().iter().enumerate().map(|(i, c)| EpubTocItemView { title: if c.id.is_empty() { format!("第 {} 章", i + 1) } else { format!("第 {} 章 · {}", i + 1, c.id) }, chapter_index: i }).collect()
 }
-
 /// 加载章节并重置选区锚点。
 pub fn epub_load_chapter(doc: &EpubDocument, view: &mut EpubReaderViewState, chapter_idx: usize) {
     let clamped = chapter_idx.min(doc.chapters().len().saturating_sub(1));
@@ -176,10 +167,11 @@ pub fn epub_load_chapter(doc: &EpubDocument, view: &mut EpubReaderViewState, cha
     view.chapter_title = view.toc_items.iter().find(|t| t.chapter_index == clamped)
         .map(|t| t.title.clone()).unwrap_or_else(|| format!("第 {} 章", clamped + 1));
     let plain = doc.chapters().get(clamped).map(|c| c.plain_text.as_str()).unwrap_or("");
-    view.chapter_paragraphs = split_chapter_paragraphs(plain);
+    view.blocks = doc.chapters().get(clamped).map(|ch| ch.blocks.clone()).unwrap_or_default();
+    view.chapter_paragraphs = if view.blocks.is_empty() { split_chapter_paragraphs(plain) }
+        else { view.blocks.iter().map(|b| b.text().split_whitespace().collect::<Vec<_>>().join(" ")).collect() };
     (view.selected_para_idx, view.popover_open) = (None, false);
 }
-
 /// 将章节纯文本拆分为可读段落列表（优先按换行，单行长文按句组切段）。
 fn split_chapter_paragraphs(plain: &str) -> Vec<String> {
     let by_line: Vec<String> = plain.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
@@ -190,12 +182,22 @@ fn split_chapter_paragraphs(plain: &str) -> Vec<String> {
     if sents.len() <= 2 { vec![trimmed.to_owned()] } else { sents.chunks(2).map(|c| c.join(" ")).collect() }
 }
 
-/// 选中当前章指定段落，计算真实 EPUB CFI 锚点并打开批注浮条。
+/// 选择完整段落。
 pub fn epub_select_paragraph(doc: &EpubDocument, view: &mut EpubReaderViewState, para_idx: usize) {
-    let (Some(para), Some(ch)) = (view.chapter_paragraphs.get(para_idx).cloned(), doc.chapters().get(view.chapter_index)) else { return };
-    let start = ch.plain_text[..ch.plain_text.find(&para).unwrap_or(0)].chars().count();
-    view.selected_cfi = build_chapter_cfi(ch.spine_index, &ch.id, start, start + para.chars().count());
-    (view.selected_para_idx, view.selected_text, view.popover_open) = (Some(para_idx), para, true);
+    let end = view.chapter_paragraphs.get(para_idx).map_or(0, |s| s.chars().count());
+    epub_select_range(doc, view, para_idx, 0, end);
+}
+
+/// 按章节纯文本顺序定位块内字符区间。
+pub fn epub_select_range(doc: &EpubDocument, view: &mut EpubReaderViewState, idx: usize, lo: usize, hi: usize) {
+    let Some(ch) = doc.chapters().get(view.chapter_index) else { return };
+    let Some(para) = view.chapter_paragraphs.get(idx) else { return };
+    if lo >= hi || hi > para.chars().count() { return; }
+    let Some((start,end)) = selection::offsets(ch, &view.chapter_paragraphs, idx, lo, hi) else { return };
+    view.selected_cfi = build_chapter_cfi(ch.spine_index, &ch.id, start, end);
+    view.selected_text = para.chars().skip(lo).take(hi - lo).collect();
+    view.selected_para_idx = Some(idx);
+    view.popover_open = true;
     view.popover_comment.clear();
 }
 
@@ -233,7 +235,7 @@ impl AppState {
         let mut paper = self.workspace_ref().papers.iter().find(|p| &p.id == paper_id)?.clone();
         let (now, ann_id) = (now_millis(), format!("ann_epub_{}_{}", now_millis(), self.next_seq()));
         let att_id = epub_attachment(&paper, tab);
-        let (prefix, suffix) = extract_anchor_context(doc, chapter_idx, clean);
+        let (prefix, suffix) = selection::context(doc, chapter_idx, cfi, clean);
         paper.pdf_annotations.push(AnnotationSnapshot {
             id: ann_id.clone(), attachment_id: att_id, source_library_id: None, zotero_key: None,
             kind: match kind { "underline" | "note" => kind, _ => "highlight" }.into(),
@@ -259,6 +261,7 @@ impl AppState {
             EpubAction::Search(q) => epub_search_book(doc, view, &q),
             EpubAction::PrevMatch => epub_step_match(doc, view, -1),
             EpubAction::NextMatch => epub_step_match(doc, view, 1),
+            EpubAction::SelectRange(i, lo, hi) => epub_select_range(doc, view, i, lo, hi),
             EpubAction::SelectParagraph { para_idx, .. } => epub_select_paragraph(doc, view, para_idx),
             EpubAction::SaveAnnotation { kind, color_hex, text, comment, cfi } => {
                 if self.save_epub_for_tab(&view.tab_id, &view.paper_id, &kind, color_hex, &text, &comment, &cfi, Some(doc), view.chapter_index, fx).is_some() {
@@ -277,11 +280,5 @@ impl AppState {
     }
 }
 
-/// 从章节纯文本中提取批注摘录的前后各 32 字符作为 `textAnchor` 上下文。
-fn extract_anchor_context(doc: Option<&EpubDocument>, chapter_idx: usize, exact: &str) -> (String, String) {
-    let Some(plain) = doc.and_then(|d| d.chapters().get(chapter_idx)).map(|c| c.plain_text.as_str()) else { return (String::new(), String::new()); };
-    let Some(pos) = plain.find(exact) else { return (String::new(), String::new()); };
-    let prefix: String = plain[..pos].chars().rev().take(32).collect::<Vec<_>>().into_iter().rev().collect();
-    let suffix: String = plain[pos + exact.len()..].chars().take(32).collect();
-    (prefix, suffix)
-}
+#[path = "epub_selection.rs"]
+mod selection;

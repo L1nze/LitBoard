@@ -118,6 +118,11 @@ fn render_normal_bulk_buttons(
     if ui.button("重命名 PDF").icon(IconName::FileText).ghost().small().tooltip("按模板批量重命名本地 PDF 文件").clicked() {
         state.gov.bulk_rename_open = true;
     }
+    if ui.button("建索引").icon(IconName::FileSearch).ghost().small().tooltip("在后台为已选文献构建全文索引").clicked()
+        && let Some(first) = state.gov.checked_ids.iter().next().cloned()
+    {
+        actions.push(UiAction::BuildPaperFulltext(first));
+    }
     if ui.button("BibTeX").icon(IconName::Upload).ghost().small().tooltip("批量导出已选 BibTeX").clicked() {
         actions.push(UiAction::Governance(GovAction::BulkExport(ExportFormat::Bibtex)));
     }
@@ -129,7 +134,7 @@ fn render_normal_bulk_buttons(
     }
 }
 
-/// 渲染右侧详情面板内的「相关文献」双向互链区块（支持点击跳转与新增/解除互链）。
+/// 展示双向文献关联。
 pub(crate) fn render_related_papers_block(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -138,33 +143,17 @@ pub(crate) fn render_related_papers_block(
     actions: &mut Vec<UiAction>,
 ) {
     ui.row().w_fill().items_center().children(|ui| {
-        ui.text(format_args!("相关文献 ({})", state.gov.selected_related.len())).text_sm().font_semibold().muted();
+        ui.text(format_args!("{} ({})", palette.t("相关文献","Related papers"), state.gov.selected_related.len())).text_sm().font_semibold().muted();
         ui.spacer();
-        if ui.button("关联").icon(IconName::Link).ghost().small().tooltip("添加或管理本库相关文献互链").clicked() {
+        if ui.button(palette.t("关联", "Link")).icon(IconName::Link).ghost().small().tooltip("添加或管理本库相关文献互链").clicked() {
             state.gov.related_picker_open = true;
         }
     });
     if state.gov.selected_related.is_empty() {
-        ui.text("暂无关联文献，点击「关联」建立双向互链。").text_sm().muted();
+        ui.text(palette.t("暂无关联文献，点击「关联」建立双向互链。", "Choose Link to connect related papers.")).text_sm().muted();
         return;
     }
-    let related = state.gov.selected_related.clone();
-    for rel in &related {
-        ui.row().w_fill().px(8).py(4).gap(6).items_center().rounded(7).bg(palette.surface_2).children(|ui| {
-            let yr = rel.year.map(|y| format!(" ({y})")).unwrap_or_default();
-            let label = format!("{}{yr}", truncate_str(&rel.title, 26));
-            if ui.button(&label).link().small().clicked() {
-                actions.push(UiAction::SelectPaper(Some(rel.id.clone())));
-            }
-            ui.spacer();
-            if ui.button("解除").icon(IconName::Unlink).icon_only().ghost().small().tooltip("解除双向互链").clicked() {
-                actions.push(UiAction::Governance(GovAction::UnlinkRelatedPaper {
-                    source_id: paper.id.clone(),
-                    target_id: rel.id.clone(),
-                }));
-            }
-        });
-    }
+    related_rows(ui, state, paper, palette, actions);
 }
 
 /// 渲染全库标签管理弹窗（重命名、合并标签、改色持久化与删除）。
@@ -277,4 +266,25 @@ fn truncate_str(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() { format!("{head}…") } else { head }
+}
+
+/// 渲染已关联的文献。
+fn related_rows(ui: &mut Ui<'_>, state: &mut UiViewState, paper: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let related = state.gov.selected_related.clone();
+    for rel in &related {
+        ui.row().w_fill().px(8).py(4).gap(6).items_center().rounded(7).bg(palette.surface_2).children(|ui| {
+            let yr = rel.year.map(|y| format!(" ({y})")).unwrap_or_default();
+            let label = format!("{}{yr}", truncate_str(&rel.title, 26));
+            if ui.button(&label).link().small().clicked() {
+                actions.push(UiAction::SelectPaper(Some(rel.id.clone())));
+            }
+            ui.spacer();
+            if ui.button("解除").icon(IconName::Unlink).icon_only().ghost().small().tooltip("解除双向互链").clicked() {
+                actions.push(UiAction::Governance(GovAction::UnlinkRelatedPaper {
+                    source_id: paper.id.clone(),
+                    target_id: rel.id.clone(),
+                }));
+            }
+        });
+    }
 }

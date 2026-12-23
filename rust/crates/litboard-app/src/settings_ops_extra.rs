@@ -41,8 +41,8 @@ pub fn research_stats_op(config_dir: &Path) -> String {
     let dir = config_dir.join("research");
     match ResearchDb::open(&dir).and_then(|db| db.stats()) {
         Ok(st) => format!(
-            "调研库共 {} 篇文献（含摘要 {} 篇 · 向量 {} 条 · 来源 {} 个）",
-            st.total, st.with_abstract, st.vectors, st.sources
+            "调研库共 {} 篇文献（含摘要 {} 篇 · 来源 {} 个）",
+            st.total, st.with_abstract, st.sources
         ),
         Err(e) => format!("调研库统计读取失败：{e}"),
     }

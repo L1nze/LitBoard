@@ -176,7 +176,7 @@ impl TranslationService {
         Self::default()
     }
 
-    /// 执行划词翻译（相同 `(provider, target, text)` 命中 LRU 缓存）。
+    /// 按服务端点和模型隔离翻译缓存。
     pub fn translate<T: HttpTransport>(
         &mut self,
         transport: &mut T,
@@ -186,7 +186,7 @@ impl TranslationService {
         if normalized.is_empty() {
             return Err(IntegrationError::InvalidInput("请选择需要翻译的文字".into()));
         }
-        let key = format!("{:?}|{:?}|{normalized}", req.provider, req.target);
+        let key = format!("{:?}", (req.provider, req.target, &req.endpoint, &req.model, &normalized));
         if let Some(cached) = self.cache_get(&key) {
             return Ok(TranslationResult {
                 provider: req.provider,
@@ -261,6 +261,10 @@ impl TranslationService {
         }
     }
 }
+
+#[path = "translation_fallback.rs"]
+mod fallback;
+pub use fallback::with_fallback;
 
 #[cfg(test)]
 mod normalize_tests {

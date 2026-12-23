@@ -55,6 +55,8 @@ pub enum AgentRunEvent {
         id: String,
         /// 工具名。
         tool: String,
+        /// 修改前后片段。
+        diff: Vec<String>,
         /// 供用户确认的摘要信息。
         summary: String,
     },
@@ -268,9 +270,10 @@ pub(crate) fn truncate_tool_output(text: &str, cap: usize) -> String {
 
 /// 截取审批摘要用的简短参数预览。
 pub(crate) fn short_args(raw: &str) -> String {
-    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut s: String = clean.chars().take(80).collect();
-    if clean.chars().count() > 80 {
+    let mut preview = raw.split_whitespace().flat_map(|word| word.chars().chain([' ']));
+    let mut s: String = preview.by_ref().take(80).collect();
+    if s.ends_with(' ') { s.pop(); }
+    if preview.next().is_some_and(|c| c != ' ') || preview.next().is_some() {
         s.push('…');
     }
     s

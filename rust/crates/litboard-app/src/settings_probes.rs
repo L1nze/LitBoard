@@ -49,7 +49,7 @@ pub struct BackfillReport {
     pub cancelled: bool,
 }
 
-/// 真实探测划词翻译连通性（绕过缓存发起实际 HTTP 请求）。
+/// 绕过缓存探测指定翻译服务。
 pub fn probe_translator_real(
     provider_id: &str,
     target_id: &str,
@@ -61,17 +61,20 @@ pub fn probe_translator_real(
     let (provider, default_ep) = map_translator_provider(provider_id);
     let target = if target_id.eq_ignore_ascii_case("en") { TargetLang::En } else { TargetLang::Zh };
     let req = TranslationRequest {
-        provider,
-        target,
-        text: String::new(),
+        provider, target, text: String::new(),
         endpoint: default_ep.to_owned(),
         model: model.to_owned(),
         api_key: api_key.to_owned(),
     };
-    let mut transport = UreqHttpTransport::new(cancel, endpoints.url_rewrites.clone());
-    let res = TranslationService::new()
-        .test_connection(&mut transport, &req)
-        .map_err(|e| e.to_string())?;
+    let service = TranslationService::new();
+    let res = if endpoints.url_rewrites.is_empty() {
+        let mut transport = crate::live_update::guarded_http::TranslationTransport {
+            local: false, builtin: provider.is_free(), cancel,
+        };
+        service.test_connection(&mut transport, &req)
+    } else {
+        service.test_connection(&mut UreqHttpTransport::new(cancel, endpoints.url_rewrites.clone()), &req)
+    }.map_err(|e| e.to_string())?;
     let sample: String = res.translation.chars().take(48).collect();
     Ok(format!("翻译连接正常 [{provider_id}]：{sample}"))
 }

@@ -9,9 +9,13 @@ license.workspace = true
 [dependencies]
 litboard-protocol = { path = "../litboard-protocol" }
 litboard-types = { path = "../litboard-types" }
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ureq.workspace = true
+ureq = { workspace = true, features = ["socks-proxy"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
 
 [lints]
 workspace = true

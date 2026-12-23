@@ -228,3 +228,13 @@ fn create_directory_link(target: &Path, link: &Path) {
 fn create_directory_link(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
+
+/// 缺失保存位置必须先询问，禁止自行选择路径。
+#[test]
+fn edit_needs_destination() {
+    let files = Files::new("missing-destination");
+    for args in [json!({"newText":"内容"}), json!({"path":" ", "newText":"内容"})] {
+        let err = files.call(PermissionMode::Full, "edit_file", args, false).unwrap_err();
+        assert!(err.to_string().contains("保存文件夹"));
+    }
+}

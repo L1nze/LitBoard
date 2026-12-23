@@ -84,19 +84,9 @@ impl BridgeBackend for MemoryBridgeBackend {
         let Ok(guard) = self.state.lock() else {
             return empty_check_resp();
         };
-        let doi = clean_doi(&req.doi).to_ascii_lowercase();
-        if !doi.is_empty()
-            && let Some(p) = guard.papers.iter().find(|p| p.deleted_at.is_none() && clean_doi(&p.doi).eq_ignore_ascii_case(&doi))
-        {
-            return matched_check_resp(p, "doi");
-        }
-        let title_norm = normalize_title(&req.title);
-        if !title_norm.is_empty()
-            && let Some(p) = guard.papers.iter().find(|p| p.deleted_at.is_none() && normalize_title(&p.title) == title_norm)
-        {
-            return matched_check_resp(p, "title");
-        }
-        empty_check_resp()
+        find_duplicate(&guard.papers, &clean_doi(&req.doi), &req.title)
+            .map(|(i, by)| matched_check_resp(&guard.papers[i], by))
+            .unwrap_or_else(empty_check_resp)
     }
 
     fn save_paper(&self, req: &BridgeSaveRequest) -> Result<BridgeSaveResponse, String> {
@@ -106,15 +96,10 @@ impl BridgeBackend for MemoryBridgeBackend {
             return Err("缺少标题或 DOI".into());
         }
         let mut guard = self.state.lock().map_err(|_| "内部状态锁定失败".to_owned())?;
-        if let Some(existing) = find_duplicate(&guard.papers, &doi, title) {
-            return Ok(BridgeSaveResponse {
-                ok: true,
-                id: existing.id.as_str().to_owned(),
-                title: existing.title.clone(),
-                duplicated: true,
-                pdf_attached: has_pdf(existing),
-                enrich_pending: false,
-            });
+        if let Some((i, _)) = find_duplicate(&guard.papers, &doi, title) {
+            let existing = &mut guard.papers[i];
+            req.merge_folder(existing);
+            return Ok(BridgeSaveResponse::duplicate(existing));
         }
         guard.next_seq += 1;
         let id_str = format!("p_bridge_{}", guard.next_seq);
@@ -151,12 +136,8 @@ impl BridgeBackend for MemoryBridgeBackend {
                 path: path_str.clone(),
                 fingerprint: String::new(),
                 cloud_name: String::new(),
-                sync_signature: String::new(),
-                source_library_id: String::new(),
-                zotero_key: None,
-                cloud_hash: None,
-                cloud_size: None,
-                added_at: 0,
+                sync_signature: String::new(), source_library_id: String::new(),
+                zotero_key: None, cloud_hash: None, cloud_size: None, added_at: 0,
             });
         }
         paper.pdf_path = path_str;
@@ -205,17 +186,38 @@ fn walk_folders(
     }
 }
 
-fn find_duplicate<'a>(papers: &'a [PaperSnapshot], doi: &str, title: &str) -> Option<&'a PaperSnapshot> {
+/// 以 DOI 优先、规范化标题次之匹配活跃文献。
+pub fn find_duplicate(papers: &[PaperSnapshot], doi: &str, title: &str) -> Option<(usize, &'static str)> {
     if !doi.is_empty()
-        && let Some(p) = papers.iter().find(|p| p.deleted_at.is_none() && clean_doi(&p.doi).eq_ignore_ascii_case(doi))
+        && let Some(i) = papers.iter().position(|p| p.deleted_at.is_none() && clean_doi(&p.doi).eq_ignore_ascii_case(doi))
     {
-        return Some(p);
+        return Some((i, "doi"));
     }
     let norm = normalize_title(title);
-    if !norm.is_empty() {
-        return papers.iter().find(|p| p.deleted_at.is_none() && normalize_title(&p.title) == norm);
+    if norm.is_empty() { return None; }
+    papers.iter().position(|p| p.deleted_at.is_none() && normalize_title(&p.title) == norm)
+        .map(|i| (i, "title"))
+}
+
+impl BridgeSaveRequest {
+    /// 重复收藏仅追加尚未归入的目标文件夹。
+    pub fn merge_folder(&self, paper: &mut PaperSnapshot) -> bool {
+        if self.folder_id.trim().is_empty() || paper.folder_ids.contains(&self.folder_id) {
+            return false;
+        }
+        paper.folder_ids.push(self.folder_id.clone());
+        true
     }
-    None
+}
+
+impl BridgeSaveResponse {
+    /// 重复命中仅返回已有快照的标识和状态。
+    pub fn duplicate(paper: &PaperSnapshot) -> Self {
+        Self {
+            ok: true, id: paper.id.as_str().to_owned(), title: paper.title.clone(),
+            duplicated: true, pdf_attached: has_pdf(paper), enrich_pending: false,
+        }
+    }
 }
 
 fn matched_check_resp(paper: &PaperSnapshot, matched_by: &str) -> BridgeCheckResponse {

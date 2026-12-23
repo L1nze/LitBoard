@@ -1,5 +1,6 @@
 //! 左侧文献库导航栏（磨砂悬浮卡片）：顶层导航、支持拖动排序/嵌套/根级落区的目录树、右键菜单与标签胶囊。
 
+use crate::research_view::t;
 use crate::governance_types::GovAction;
 use crate::state::{UiAction, UiViewState};
 use crate::state_actions::FolderDropMode;
@@ -7,7 +8,6 @@ use crate::state_types::{FolderItemView, LibraryScope};
 use crate::theme::{UiPalette, tag_tint};
 use crate::{DragFolder, DragPaper};
 use cpui::{Color, CursorIcon, IconName, Ui};
-
 /// 渲染展开态左侧文献库主体（填充 `ui.resizable` 第一栏）。
 pub(crate) fn render_left_sidebar_body(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let (_, sidebar_resp) = ui.column().fill().p(10).gap(8).rounded(12).bg(palette.glass_sidebar).border(1, palette.glass_rim).children_with_response(|ui| {
@@ -28,25 +28,23 @@ pub(crate) fn render_left_sidebar_body(ui: &mut Ui<'_>, state: &mut UiViewState,
         });
     });
 }
-
 /// 渲染左侧顶部标题与新建文件夹按钮。
 fn render_library_header(ui: &mut Ui<'_>, state: &mut UiViewState) {
     ui.row().w_fill().items_center().children(|ui| {
-        ui.text("文献库").text_sm().font_semibold().muted();
+        ui.text(t(state.language, "文献库", "Library")).text_sm().font_semibold().muted();
         ui.spacer();
-        if ui.button("新建文件夹").icon(IconName::FolderPlus).icon_only().ghost().small().tooltip("新建文件夹").clicked() {
+        if ui.button(t(state.language, "新建文件夹", "New folder")).icon(IconName::FolderPlus).icon_only().ghost().small().tooltip(t(state.language, "新建文件夹", "New folder")).clicked() {
             state.new_folder_open = !state.new_folder_open;
         }
     });
 }
-
 /// 渲染四项顶层导航（支持拖拽文献直接投入回收站软删除）。
 fn render_scope_nav(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let items = [
-        (LibraryScope::All, "全部文献", IconName::Files, state.stats.total_active),
-        (LibraryScope::Unfiled, "未分类", IconName::Inbox, state.stats.unfiled_count),
-        (LibraryScope::Recent, "最近阅读", IconName::History, state.stats.recent_count),
-        (LibraryScope::Trash, "回收站", IconName::Trash, state.stats.trash_count),
+        (LibraryScope::All, t(state.language, "全部文献", "All papers"), IconName::Files, state.stats.total_active),
+        (LibraryScope::Unfiled, t(state.language, "未分类", "Unfiled"), IconName::Inbox, state.stats.unfiled_count),
+        (LibraryScope::Recent, t(state.language, "最近阅读", "Recently read"), IconName::History, state.stats.recent_count),
+        (LibraryScope::Trash, t(state.language, "回收站", "Trash"), IconName::Trash, state.stats.trash_count),
     ];
     ui.column().w_fill().gap(2).children(|ui| {
         for (scope, label, icon, count) in items {
@@ -62,14 +60,13 @@ fn render_scope_nav(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, a
         }
     });
 }
-
 /// 渲染单行整行可点击导航项。
 fn render_nav_row(ui: &mut Ui<'_>, label: &str, icon: IconName, count: usize, active: bool, palette: &UiPalette) -> cpui::Response {
     let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
     let hover_bg = if active { palette.accent_soft } else { palette.surface_2 };
     let fg = if active { palette.accent_text } else { ui.theme().foreground };
     let (_, resp) = ui
-        .row().w_fill().h(28).px(8).gap(6).items_center().rounded(7).bg(bg)
+        .row().w_fill().h(30).px(8).gap(6).items_center().rounded(7).bg(bg)
         .hover(|s| s.bg(hover_bg)).active(|s| s.opacity(0.86))
         .children_with_response(|ui| {
             ui.icon(icon).size(14).text_color(fg);
@@ -82,13 +79,12 @@ fn render_nav_row(ui: &mut Ui<'_>, label: &str, icon: IconName, count: usize, ac
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     resp
 }
-
-/// 渲染「我的文件夹」层级目录列表（支持文件夹拖放排序/嵌套/根级落区与文献拖放归类）。
+/// 渲染文件夹树和拖放区域。
 fn render_folders_section(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let (_, header_resp) = ui.row().w_fill().items_center().children_with_response(|ui| {
-        ui.text("我的文件夹").text_sm().font_semibold().muted();
+        ui.text(t(state.language, "我的文件夹", "Folders")).text_sm().font_semibold().muted();
         ui.spacer();
-        if state.selected_folder.is_some() && ui.button("全部").ghost().small().clicked() {
+        if state.selected_folder.is_some() && ui.button(t(state.language, "全部", "All")).ghost().small().clicked() {
             actions.push(UiAction::SelectFolder(None));
         }
     });
@@ -96,10 +92,10 @@ fn render_folders_section(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &Ui
     if state.new_folder_open {
         render_new_folder_form(ui, state, palette, actions);
     }
-    let folders = state.folders.clone();
+    let folders = std::mem::take(&mut state.folders);
     ui.scroll().fill().pr(4).gap(2).children(|ui| {
         if folders.is_empty() {
-            ui.text("点击 + 新建文件夹整理主题").text_sm().muted();
+            ui.text(t(state.language, "点击 + 新建文件夹整理主题", "Click + to add a folder")).text_sm().muted();
             return;
         }
         render_folder_rows(ui, &folders, "", 0, state, palette, actions);
@@ -110,8 +106,8 @@ fn render_folders_section(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &Ui
         });
         handle_root_folder_drop(ui, &tail_resp, palette, actions);
     });
+    state.folders = folders;
 }
-
 /// 接收拖到标题或底部空区的文件夹，移回根目录末尾。
 fn handle_root_folder_drop(ui: &mut Ui<'_>, resp: &cpui::Response, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let (hovered, dropped) = {
@@ -123,7 +119,6 @@ fn handle_root_folder_drop(ui: &mut Ui<'_>, resp: &cpui::Response, palette: &UiP
         actions.push(UiAction::MoveFolder { source_id: drag.folder_id, target_id: None, mode: FolderDropMode::RootEnd });
     }
 }
-
 /// 递归渲染支持拖放排序、嵌套子目录、展开折叠与右键菜单的层级目录行。
 fn render_folder_rows(
     ui: &mut Ui<'_>, folders: &[FolderItemView], parent: &str, depth: usize,
@@ -150,7 +145,6 @@ fn render_folder_rows(
         }
     }
 }
-
 /// 渲染单行文件夹内容（含展开折叠小箭头、缩进与右侧不截断计数）。
 fn render_single_folder_row(
     ui: &mut Ui<'_>, folder: &FolderItemView, depth: usize, has_children: bool, open: bool,
@@ -163,7 +157,7 @@ fn render_single_folder_row(
     let icon_fg = if active { ui.theme().accent } else { ui.theme().muted_foreground };
     let mut toggled = false;
     let (_, resp) = ui
-        .row().w_fill().h(27).pl(indent).pr(8).gap(4).items_center().rounded(6)
+        .row().w_fill().h(29).pl(indent).pr(8).gap(4).items_center().rounded(6)
         .bg(bg).hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.85))
         .children_with_response(|ui| {
             if has_children {
@@ -183,7 +177,6 @@ fn render_single_folder_row(
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     (resp, toggled)
 }
-
 /// 挂载文献拖入与文件夹拖放（前插 / 嵌套 / 后插三区判定与可视化落点提示）。
 fn attach_folder_drop_targets(
     ui: &mut Ui<'_>, resp: &cpui::Response, folder: &FolderItemView, blocked: bool,
@@ -221,7 +214,6 @@ fn attach_folder_drop_targets(
         actions.push(UiAction::MoveFolder { source_id: drag.folder_id, target_id: Some(folder.id.clone()), mode: m });
     }
 }
-
 /// 渲染文件夹右键菜单（新建子文件夹、上移/下移排序、移到根目录、删除）。
 fn attach_folder_context_menu(
     ui: &mut Ui<'_>, resp: &cpui::Response, folder: &FolderItemView,
@@ -250,7 +242,6 @@ fn attach_folder_context_menu(
         });
     });
 }
-
 /// 检测 `candidate_id` 是否等于 `source_id` 或位于其后代子树中（防止循环嵌套）。
 fn is_self_or_descendant(folders: &[FolderItemView], source_id: &str, candidate_id: &str) -> bool {
     let (mut cur, mut hops) = (candidate_id, 0usize);
@@ -261,14 +252,13 @@ fn is_self_or_descendant(folders: &[FolderItemView], source_id: &str, candidate_
     }
     false
 }
-
 /// 渲染行内新建文件夹输入框与提交按钮。
 fn render_new_folder_form(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border_strong;
     ui.column().w_fill().p(6).gap(6).rounded(7).bg(palette.card_bg).border(1, border).children(|ui| {
         let submit = ui.text_input(&mut state.new_folder_name).placeholder("输入文件夹名称…").w_fill().small().response().submitted();
         ui.row().w_fill().gap(6).justify_end().children(|ui| {
-            if ui.button("取消").ghost().small().clicked() { state.new_folder_open = false; state.new_folder_name.clear(); }
+            if ui.button(t(state.language, "取消", "Cancel")).ghost().small().clicked() { state.new_folder_open = false; state.new_folder_name.clear(); }
             if (ui.button("创建").primary().small().clicked() || submit) && !state.new_folder_name.trim().is_empty() {
                 let parent_id = state.selected_folder.clone().unwrap_or_default();
                 actions.push(UiAction::CreateFolder { name: state.new_folder_name.trim().to_owned(), parent_id });
@@ -278,30 +268,26 @@ fn render_new_folder_form(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &Ui
         });
     });
 }
-
-/// 渲染底部可折叠「常用标签」色彩胶囊区（右侧提供标签管理弹窗入口）。
+/// 渲染常用标签。
 fn render_tags_section(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let caret = if state.tags_collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
     ui.row().w_fill().items_center().gap(4).children(|ui| {
-        if ui.button("常用标签").icon(caret).ghost().small().clicked() { state.tags_collapsed = !state.tags_collapsed; }
+        if ui.button(t(state.language, "常用标签", "Tags")).icon(caret).ghost().small().clicked() { state.tags_collapsed = !state.tags_collapsed; }
         ui.spacer();
         ui.text(format_args!("{}", state.tags.len())).text_sm().muted().tabular_nums(true);
-        if ui.button("管理").icon(IconName::Tag).icon_only().ghost().small().tooltip("标签管理：重命名/合并/改色").clicked() {
+        if ui.button(t(state.language, "管理", "Manage")).icon(IconName::Tag).icon_only().ghost().small().tooltip("标签管理：重命名/合并/改色").clicked() {
             actions.push(UiAction::Governance(GovAction::OpenTagManager));
         }
     });
     if state.tags_collapsed { return; }
     let is_dark = state.theme_preset.is_dark();
-    ui.scroll().w_fill().max_h(112).children(|ui| {
+    ui.scroll().w_fill().max_h(140).children(|ui| {
         ui.flow().w_fill().gap(4).children(|ui| {
             for tag in state.tags.iter().take(16) {
                 let active = state.selected_tag.as_deref() == Some(tag.name.as_str());
                 let (bg, fg) = tag_tint(&tag.name, tag.color_hex, is_dark);
                 let border = if active { fg } else { Color::hex(0).alpha(0.0) };
-                let (_, resp) = ui.row().px(7).py(3).gap(4).items_center().rounded(999)
-                    .bg(if active { palette.accent_soft } else { bg }).border(1, border)
-                    .hover(|s| s.border(1, fg)).active(|s| s.opacity(0.8))
-                    .children_with_response(|ui| {
+                let (_, resp) = ui.row().px(7).py(3).gap(4).items_center().rounded(999).bg(if active { palette.accent_soft } else { bg }).border(1, border).hover(|s| s.border(1, fg)).active(|s| s.opacity(0.8)).children_with_response(|ui| {
                         ui.text(&tag.name).text_sm().text_color(fg).font_medium();
                         ui.text(tag.count).text_sm().muted().tabular_nums(true);
                     });

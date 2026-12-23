@@ -38,5 +38,5 @@ body:
       label: 约束确认（LitBoard 的硬性设计约束）
       options:
         - label: 该功能可以完全离线工作，或只访问已有白名单主机（OpenAlex / Semantic Scholar / Crossref / PubMed / OpenLibrary）
-        - label: 该功能不需要引入 node_modules 依赖（可 vendor 的单文件库除外）
+        - label: 该功能无需引入 Node.js 或 Electron 运行时
         - label: 该功能不需要项目自建服务器

@@ -13,7 +13,7 @@ mod pdfium_extract;
 mod raster;
 mod types;
 
-pub use auto_backend::AutoPdfBackend;
+pub use auto_backend::{AutoPdfBackend, extract_pdf_plain_text_pages};
 pub use pdfium_backend::{PdfiumBackend, init_pdfium, pdfium_status};
 pub use raster::{SamplePageSpec, build_sample_pdf};
 pub use types::{

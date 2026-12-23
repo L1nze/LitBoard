@@ -1,6 +1,6 @@
 [package]
 name = "litboard-app"
-version = "0.1.0"
+version = "2.0.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -41,6 +41,9 @@ serde_json.workspace = true
 sha2.workspace = true
 ureq = { workspace = true, features = ["json"] }
 zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

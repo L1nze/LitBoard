@@ -1,4 +1,4 @@
-//! 设置中心后端执行器：路径校验与搬移、完整备份恢复、全文索引管理与 Zotero 两步扫描导入。
+//! 设置中心后端执行器：路径校验与搬移、全文索引管理与 Zotero 两步扫描导入。
 
 pub use crate::settings_ops_extra::{
     export_bibtex_to_path_op, generate_mcp_config_json, open_folder_in_explorer,
@@ -7,11 +7,11 @@ pub use crate::settings_ops_extra::{
 use litboard_integrations::{merge_zotero_into_workspace, read_zotero_sqlite};
 use litboard_library::WorkspaceService;
 use litboard_model::{FolderSnapshot, PaperSnapshot, WorkspaceSnapshot};
+use litboard_pdf_sys::extract_pdf_plain_text_pages;
 use litboard_reader_core::ReaderDocument;
 use litboard_reader_epub::EpubDocument;
-use litboard_reader_pdf::PdfDocument;
 use litboard_search::{FulltextEntry, FulltextStore};
-use litboard_ui::{BackupEntryView, settings_state::ZoteroPreviewView};
+use litboard_ui::settings_state::ZoteroPreviewView;
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, path::{Component, Path, PathBuf}};
 
@@ -52,14 +52,6 @@ fn resolve_with_existing_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// 校验备份目录：必须非空且不得与配置目录或文献库目录相同/互相嵌套。
-pub fn validate_backup_dir(backup_dir: &Path, config_dir: &Path, library_dir: &Path) -> Result<(), String> {
-    if backup_dir.as_os_str().is_empty() { return Err("请先设置备份目录".into()); }
-    if paths_are_nested(backup_dir, config_dir) { return Err("备份目录不可与配置目录相同或互相嵌套".into()); }
-    if paths_are_nested(backup_dir, library_dir) { return Err("备份目录不可与文献库目录相同或互相嵌套".into()); }
-    Ok(())
-}
-
 /// 校验并切换数据库与受管资产。
 pub fn validate_and_move_data_dirs(cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path,
     svc: Option<&mut WorkspaceService>) -> Result<String, String> {
@@ -97,32 +89,6 @@ fn ensure_target_dir_empty_or_same(current: &Path, target: &Path) -> Result<(), 
     let mut entries = fs::read_dir(target).map_err(|e| format!("读取目标目录失败：{e}"))?;
     if entries.next().is_some() { return Err(format!("目标目录非空，请选择空目录：{}", target.display())); }
     Ok(())
-}
-
-/// 执行完整备份（带路径嵌套校验），返回摘要与最新快照视图列表。
-pub fn create_backup_op(
-    svc: &WorkspaceService, backup_dir: &Path, config_dir: &Path, library_dir: &Path, keep_limit: usize,
-) -> Result<(String, Vec<BackupEntryView>), String> {
-    validate_backup_dir(backup_dir, config_dir, library_dir)?;
-    let manifest = svc.create_backup(backup_dir, keep_limit.clamp(1, 100))?;
-    let list = list_backups_op(svc, backup_dir)?;
-    Ok((format!("备份完成：{}（含 {} 个附件）", manifest.snapshot_id, manifest.assets.len()), list))
-}
-
-/// 列出备份目录中的已有快照并转为 UI 列表。
-pub fn list_backups_op(svc: &WorkspaceService, backup_dir: &Path) -> Result<Vec<BackupEntryView>, String> {
-    if backup_dir.as_os_str().is_empty() || !backup_dir.exists() { return Ok(Vec::new()); }
-    let items = svc.list_backups(backup_dir)?;
-    Ok(items.into_iter().map(|m| BackupEntryView {
-        snapshot_id: m.snapshot_id, created_at: m.created_at.to_string(),
-        asset_count: m.assets.len(), paper_count: m.database.db_size as usize,
-    }).collect())
-}
-
-/// 从指定快照恢复备份。
-pub fn restore_backup_op(svc: &mut WorkspaceService, backup_dir: &Path, snapshot_id: &str) -> Result<String, String> {
-    svc.restore_backup(backup_dir, snapshot_id)?;
-    Ok(format!("已从快照 {snapshot_id} 恢复文献库（{} 篇文献）", svc.workspace().papers.len()))
 }
 
 /// 统计当前工作区 PDF/EPUB 附件总数与全文索引已索引条数。
@@ -173,16 +139,17 @@ fn index_paper_attachments(store: &FulltextStore, paper: &PaperSnapshot, now: i6
     Ok(count)
 }
 
-/// 优先从真实 PDF/EPUB 文件提取每页正文，文件缺失时回退文献摘要与笔记。
+/// 优先从真实 PDF/EPUB 文件单次提取每页正文，文件缺失时回退文献摘要与笔记。
 fn extract_pages_or_fallback(paper: &PaperSnapshot, path: &str) -> Vec<String> {
     if let Ok(bytes) = fs::read(path) {
         let lower = path.to_ascii_lowercase();
-        if lower.ends_with(".pdf") && let Ok(doc) = PdfDocument::open(&bytes) {
-            let pages: Vec<String> = (0..doc.page_count()).filter_map(|i| doc.page_plain_text(i).ok()).collect();
-            if !pages.is_empty() { return pages; }
+        if lower.ends_with(".pdf") && let Ok(pages) = extract_pdf_plain_text_pages(&bytes, 400)
+            && !pages.is_empty()
+        {
+            return pages;
         }
         if lower.ends_with(".epub") && let Ok(doc) = EpubDocument::open(&bytes) {
-            let pages: Vec<String> = (0..doc.page_count()).filter_map(|i| doc.page_plain_text(i).ok()).collect();
+            let pages: Vec<String> = (0..doc.page_count().min(400)).filter_map(|i| doc.page_plain_text(i).ok()).collect();
             if !pages.is_empty() { return pages; }
         }
     }

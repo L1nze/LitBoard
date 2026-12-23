@@ -16,62 +16,61 @@ pub(crate) fn render_approval_bar(ui: &mut Ui<'_>, approval: &AgentApprovalView,
     ui.column().w_fill().p(9).gap(6).bg(palette.amber_soft).border(1, border).children(|ui| {
         ui.row().gap(6).items_center().children(|ui| {
             ui.icon(IconName::Shield).size(14).text_color(palette.amber_text);
-            ui.text(format_args!("待审批操作：{}", approval.tool)).text_sm().font_semibold().text_color(palette.amber_text);
+            ui.text(format_args!("{}  {}", palette.t("待审批操作","Approval required"), approval.tool)).text_sm().font_semibold().text_color(palette.amber_text);
         });
         ui.text(&approval.summary).text_sm();
+        for line in &approval.diff {
+            let color = if line.starts_with('-') { ui.theme().danger } else { ui.theme().success };
+            ui.text(line).mono().text_sm().text_color(color).w_fill().truncate();
+        }
         ui.row().w_fill().gap(6).justify_end().children(|ui| {
-            if ui.button("拒绝").icon(IconName::Close).outline().small().clicked() { actions.push(UiAction::Agent(AgentAction::DenyToolCall(approval.id.clone()))); }
-            if ui.button("批准本次").icon(IconName::Check).primary().small().clicked() { actions.push(UiAction::Agent(AgentAction::ApproveToolCall(approval.id.clone()))); }
+            if ui.button(palette.t("拒绝","Deny")).icon(IconName::Close).outline().small().clicked() { actions.push(UiAction::Agent(AgentAction::DenyToolCall(approval.id.clone()))); }
+            if ui.button(palette.t("批准本次","Approve once")).icon(IconName::Check).primary().small().clicked() { actions.push(UiAction::Agent(AgentAction::ApproveToolCall(approval.id.clone()))); }
         });
     });
 }
 
-/// 渲染服务商/模型预设快捷切换与自定义端点/密钥配置面板。
+/// 渲染模型切换面板和设置入口。
 pub(crate) fn render_provider_picker(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
-    let presets = state.agent.provider_presets.clone();
-    let active_idx = state.agent.active_preset_index;
     ui.column().w_fill().p(8).gap(5).bg(palette.page_bg).border(1, border).children(|ui| {
         ui.row().w_fill().items_center().children(|ui| {
-            ui.text("切换服务商与模型").text_sm().font_semibold();
+            ui.text(palette.t("服务商与模型", "Providers and models")).text_sm().font_semibold();
             ui.spacer();
-            if ui.button("关闭").icon(IconName::Close).icon_only().ghost().small().clicked() {
+            if ui.button(palette.t("关闭", "Close")).icon(IconName::Close).icon_only().ghost().small().tooltip(palette.t("关闭", "Close")).clicked() {
                 state.agent.provider_picker_open = false;
             }
         });
-        ui.scroll().w_fill().max_h(190).gap(2).children(|ui| {
-            for (idx, preset) in presets.iter().enumerate() {
-                let active = idx == active_idx;
-                let bg = if active { palette.accent_soft } else { palette.page_bg };
-                let (_, row) = ui.row().w_fill().px(8).py(5).gap(6).items_center().rounded(6)
-                    .bg(bg).hover(|s| s.bg(palette.surface_2))
-                    .children_with_response(|ui| {
-                        if active {
-                            ui.text(&preset.label).text_sm().font_semibold().text_color(palette.accent_text).truncate();
-                        } else {
-                            ui.text(&preset.label).text_sm().truncate();
-                        }
-                        ui.spacer();
-                        if active { ui.icon(IconName::Check).size(12).text_color(palette.accent_text); }
-                    });
-                if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-                if row.clicked() {
-                    actions.push(UiAction::Agent(AgentAction::SelectProviderPreset(idx)));
-                    state.agent.provider_picker_open = false;
-                }
-            }
-        });
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
-            ui.text("推理强度").text_sm().muted();
-            ui.spacer();
-            if ui.button(state.agent.reasoning_effort.label()).outline().small().clicked() {
-                actions.push(UiAction::Agent(AgentAction::CycleReasoningEffort));
-            }
-        });
-        if ui.button("在设置中心管理服务商与拉取模型…").icon(IconName::Settings).outline().small().w_fill().clicked() {
+        render_presets(ui, state, palette, actions);
+        if ui.button(palette.t("管理服务商与模型", "Manage providers and models")).icon(IconName::Settings).ghost().small().w_fill().clicked() {
             state.agent.provider_picker_open = false;
             state.settings.active_tab = crate::SettingsTab::Integrations;
             actions.push(UiAction::OpenSettings);
+        }
+    });
+}
+
+/// 展示模型列表并切换到选中项。
+fn render_presets(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    ui.scroll().w_fill().max_h(190).gap(2).children(|ui| {
+        for (idx, preset) in state.agent.provider_presets.iter().enumerate() {
+            let active = idx == state.agent.active_preset_index;
+            let bg = if active { palette.accent_soft } else { palette.page_bg };
+            let (_, row) = ui.row().w_fill().px(8).py(5).gap(6).items_center().rounded(6)
+                .bg(bg).hover(|s| s.bg(palette.surface_2))
+                .children_with_response(|ui| {
+                    if active {
+                        ui.text(&preset.label).text_sm().font_semibold().text_color(palette.accent_text).w_fill().truncate();
+                    } else {
+                        ui.text(&preset.label).text_sm().w_fill().truncate();
+                    }
+                    if active { ui.icon(IconName::Check).size(12).text_color(palette.accent_text); }
+                });
+            if row.hovered() { ui.set_cursor(CursorIcon::Pointer); }
+            if row.clicked() {
+                actions.push(UiAction::Agent(AgentAction::SelectProviderPreset(idx)));
+                state.agent.provider_picker_open = false;
+            }
         }
     });
 }
@@ -83,12 +82,13 @@ pub(crate) fn render_ai_composer(ui: &mut Ui<'_>, state: &mut UiViewState, palet
     if !dropped.is_empty() {
         actions.push(UiAction::AttachAgentPaths(dropped.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()));
     }
-    ui.column().w_fill().p(8).gap(4).bg(palette.surface_2).border(1, border).children(|ui| {
+    ui.column().w_fill().px(8).py(6).gap(5).children(|ui| {
         render_steering_queue_bar(ui, state, actions);
         render_pending_attachment_chips(ui, state, actions);
-        ui.column().w_fill().p(6).gap(4).rounded(10).bg(palette.page_bg).border(1, border).children(|ui| {
+        ui.column().w_fill().px(6).py(8).gap(6).rounded(12).bg(palette.card_bg).border(1, border).children(|ui| {
             ai_composer_controls::render(ui, state, actions);
         });
+        ai_composer_controls::render_options(ui, state, actions);
     });
 }
 
@@ -177,13 +177,13 @@ pub(crate) fn render_tool_card(ui: &mut Ui<'_>, state: &mut UiViewState, tool: &
     }
 }
 
-/// 提取工具调用 JSON 参数的极简内联预览（如 `limit=5`），避免占据多余高度。
+/// 截取工具参数，避免复制完整内容。
 fn compact_tool_arg_hint(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "{}" { return String::new(); }
-    let clean: String = trimmed.trim_start_matches('{').trim_end_matches('}').replace('"', "");
-    let short: String = clean.chars().take(28).collect();
-    if clean.chars().count() > 28 { format!("{short}…") } else { short }
+    let mut chars = trimmed.trim_start_matches('{').trim_end_matches('}').chars().filter(|c| *c != '"');
+    let short: String = chars.by_ref().take(28).collect();
+    if chars.next().is_some() { format!("{short}…") } else { short }
 }
 
 /// 渲染默认折叠的单行调研计划进度条（点击展开步骤与 `[cN]` 证据徽标）。

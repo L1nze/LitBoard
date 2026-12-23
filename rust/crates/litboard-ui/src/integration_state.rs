@@ -173,14 +173,25 @@ impl Default for CitationGraphViewState {
 /// 外部集成聚合视图状态（挂载于 `UiViewState`）。
 #[derive(Debug, Clone, Default)]
 pub struct IntegrationViewState {
+    /// 文献发现状态。
+    pub discovery: crate::research_view::DiscoveryView,
     #[doc = "浏览器扩展接收桥状态。"] pub bridge: BridgeViewState,
     #[doc = "Word 写作面板状态。"] pub word: WordViewState,
     #[doc = "在线检索与批量补全状态。"] pub enrich: EnrichViewState,
     #[doc = "引文网络图弹窗状态。"] pub graph: CitationGraphViewState,
     #[doc = "更新下载选项弹窗。"] pub update_open: bool,
+    /// 正在检查更新中。
+    pub update_checking: bool,
+    /// 发现新版本时的语义版本号（如 `v2.1.0`）。
+    pub update_available_version: Option<String>,
+    /// GitHub Release 更新说明 Markdown。
+    pub update_release_notes: String,
+    /// 当前会话已暂时关闭顶部更新横幅。
+    pub update_banner_dismissed: bool,
+    /// 已有通过校验的安装包。
+    pub install_ready: bool,
     #[doc = "更新包正在下载。"] pub download_busy: bool,
     #[doc = "校验完成的安装包或错误提示。"] pub download_status: String,
-    #[doc = "向量嵌入配置弹窗。"] pub embedding_open: bool,
     #[doc = "发现新版本时的 GitHub Release 手动下载链接。"] pub update_release_url: Option<String>,
 }
 
@@ -219,7 +230,11 @@ pub enum IntegrationAction {
     #[doc = "请求弹出原生保存对话框导出 Word（带可刷新引文 `.docx`）。"] RequestExportWordDocx,
     #[doc = "将带可刷新引文域的 `.docx` 写入目标路径。"] ExportWordDocxTo(String),
     #[doc = "为指定文献一键检索并下载开放获取 PDF 附件。"] FetchPaperOaPdf(litboard_types::PaperId),
+    /// 用户确认启动安装包。
+    InstallUpdate,
     #[doc = "下载并校验发行附件。"] DownloadUpdate,
+    /// 跳过指定新版本的自动提醒并持久化。
+    SkipUpdateVersion(String),
     #[doc = "弹出原生文献导出保存框。"] RequestLibraryExport(crate::ExportFormat),
     #[doc = "写入选定格式的文献文件。"] ExportLibraryTo(crate::ExportFormat, std::path::PathBuf),
     #[doc = "打开或复制最新版本 GitHub Release 手动下载链接。"] OpenUpdateReleaseUrl,

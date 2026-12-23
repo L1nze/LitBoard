@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod builtin;
+pub use builtin::builtin_request;
 pub mod cancel;
 pub mod client;
 pub mod error;

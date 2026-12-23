@@ -55,6 +55,11 @@ impl AgentBridge {
     /// 返回当前是否有正在运行中的后台流式任务。
     pub fn is_running(&self) -> bool { self.active_run.is_some() }
 
+    /// 判断待删除列表是否含正在运行的会话。
+    pub(crate) fn running_in(&self, ids: &[String]) -> bool {
+        self.active_run.as_ref().is_some_and(|run| ids.contains(&run.session_id))
+    }
+
     /// 触发当前后台任务的 `CancelToken`，若存在运行中任务返回 `true`。
     pub(crate) fn cancel_active(&self) -> bool {
         self.active_run.as_ref().is_some_and(|r| { r.cancel.cancel(); true })
@@ -92,6 +97,21 @@ impl AppState {
         self.agent_bridge.provider.sync_to_view(&mut panel);
         self.view.agent = panel;
         self.sync_advanced_notes();
+    }
+
+    /// 删除其他会话时保留当前输入和生成状态。
+    pub(crate) fn refresh_after_deletion(&mut self, ids: &[String]) {
+        let panel = &mut self.view.agent;
+        if panel.active_session_id.as_ref().is_some_and(|id| ids.contains(id)) {
+            self.pending_agent_files.clear();
+            panel.plan = None;
+            panel.latest_graph_summary = None;
+            panel.pending_steering.clear();
+            (panel.prompt_tokens, panel.completion_tokens, panel.total_tokens) = (0, 0, 0);
+            self.refresh_agent_panel(None);
+        } else {
+            panel.sessions.retain(|s| !ids.contains(&s.id));
+        }
     }
 
     /// 统一检查显式排队及生成中发送的权限。
@@ -195,9 +215,9 @@ impl AppState {
                 self.view.agent.streaming_tools.push(AgentToolCallView { id, name, args, summary: String::new(), finished: false });
             }
             AgentRunEvent::ToolCallFinished { id, summary, .. } => self.mark_tool_finished(&id, summary),
-            AgentRunEvent::ApprovalRequired { id, tool, summary } => {
+            AgentRunEvent::ApprovalRequired { id, tool, summary, diff } => {
                 self.view.agent.status_text = format!("等待审批：{tool}");
-                self.view.agent.pending_approval = Some(AgentApprovalView { id, tool, summary });
+                self.view.agent.pending_approval = Some(AgentApprovalView { id, tool, summary, diff });
             }
             AgentRunEvent::DomainCommandEmitted { command, .. } => return self.apply_agent_domain_command(command),
             AgentRunEvent::UsageUpdate { prompt_tokens, completion_tokens, total_tokens } => {

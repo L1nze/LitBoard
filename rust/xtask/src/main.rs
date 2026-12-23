@@ -4,6 +4,7 @@
 
 mod legacy_normalize;
 mod parity;
+mod release_check;
 mod sqlite_reader;
 
 use litboard_protocol::AnnotationSnapshot;
@@ -18,7 +19,7 @@ use std::process::ExitCode;
 
 /// 解析阶段 0 fixtures 所在目录。
 fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/rust-migration/fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures")
 }
 
 /// 用给定 SQL 种子初始化内存 SQLite 并读取工作区快照。
@@ -91,7 +92,13 @@ fn run_cli(args: &[String]) -> Result<(), String> {
             println!("Stage 0 Rust fixture parity OK");
             Ok(())
         }
-        _ => Err("usage: xtask <read-sqlite|check-sqlite|check-fixtures>".into()),
+        Some("check-release") => {
+            let dir = args.get(1).ok_or("usage: xtask check-release <portable-dir>")?;
+            release_check::verify_release_bundle(Path::new(dir))?;
+            println!("Stage 6 release bundle verified OK");
+            Ok(())
+        }
+        _ => Err("usage: xtask <read-sqlite|check-sqlite|check-fixtures|check-release>".into()),
     }
 }
 
@@ -161,5 +168,20 @@ mod tests {
         let snap = read_workspace_snapshot(&conn).expect("snapshot");
         assert_eq!(snap.folders[0].parent_id, "");
         assert_eq!(snap.folders[1].parent_id, "f_a");
+    }
+
+    #[test]
+    fn release_check_rejects_electron_or_preload_artifacts() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).expect("time").as_nanos();
+        let dir = std::env::temp_dir().join(format!("litboard-relchk-{nanos}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        for name in ["litboard-app.exe", "litboard-mcp.exe", "LICENSE", "THIRD-PARTY.md", "SHA256SUMS.txt", "release-manifest.json"] {
+            fs::write(dir.join(name), b"ok").expect("write");
+        }
+        fs::write(dir.join("preload.js"), b"legacy").expect("preload");
+        let err = release_check::verify_release_bundle(&dir).expect_err("must reject preload.js");
+        assert!(err.contains("forbidden legacy runtime artifact"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

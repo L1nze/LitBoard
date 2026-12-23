@@ -79,7 +79,7 @@ pub fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';').filter(|&i| i <= 12) {
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|b| *b == b';') {
             let entity = &after[..semi];
             if let Some(decoded) = decode_single_entity(entity) {
                 out.push_str(&decoded);
@@ -113,38 +113,39 @@ fn decode_single_entity(body: &str) -> Option<String> {
     Some(named.to_owned())
 }
 
-/// 移除指定成对标签及其内部全部内容。
+/// 每个标签只遍历一次正文，避免反复搬移后缀。
 fn strip_tag_blocks(input: &str, tags: &[&str]) -> String {
-    let mut cur = input.to_owned();
+    let mut text = input.to_owned();
     for tag in tags {
-        let open_pat = format!("<{tag}");
-        let close_pat = format!("</{tag}>");
-        loop {
-            let lower = cur.to_ascii_lowercase();
-            let Some(start) = lower.find(&open_pat) else { break };
-            let after_name = lower.as_bytes().get(start + open_pat.len());
-            if !after_name.is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
-                break;
-            }
-            let end = lower[start..]
-                .find(&close_pat)
-                .map_or(cur.len(), |rel| start + rel + close_pat.len());
-            cur.replace_range(start..end, " ");
-        }
+        text = strip_regions(&text, &format!("<{tag}"), &format!("</{tag}>"));
     }
-    cur
+    text
 }
 
-/// 移除 HTML 注释 `<!-- ... -->`。
-fn strip_comments(input: &str) -> String {
-    let mut cur = input.to_owned();
-    while let Some(start) = cur.find("<!--") {
-        let end = cur[start + 4..]
-            .find("-->")
-            .map_or(cur.len(), |rel| start + 4 + rel + 3);
-        cur.replace_range(start..end, " ");
+/// 线性跳过注释和不参与排版的内容。
+fn strip_regions(input: &str, open: &str, close: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while let Some(index) = lower[pos..].find(open) {
+        let start = pos + index;
+        let after = start + open.len();
+        if open != "<!--" && !lower.as_bytes().get(after).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+            out.push_str(&input[pos..after]);
+            pos = after;
+            continue;
+        }
+        out.push_str(&input[pos..start]);
+        out.push(' ');
+        pos = lower[after..].find(close).map_or(input.len(), |i| after + i + close.len());
     }
-    cur
+    out.push_str(&input[pos..]);
+    out
+}
+
+/// 移除网页注释。
+fn strip_comments(input: &str) -> String {
+    strip_regions(input, "<!--", "-->")
 }
 
 /// 在块级结束标签与 `<br>` 处插入换行标记。
