@@ -29,6 +29,8 @@ jobs:
       - name: Test workspace
         # Use a long path. Windows 8.3 aliases fail the agent's canonical path check.
         env:
+          # Avoid competing with other UI tests during frame timing.
+          RUST_TEST_THREADS: "1"
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: cargo test --manifest-path rust/Cargo.toml --workspace
