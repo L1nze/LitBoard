@@ -37,7 +37,7 @@ fn write_embedded_pdfium_stub(src: &Path) {
         let mut gz = GzEncoder::new(fs::File::create(out.join("pdfium.dll.gz")).unwrap(), Compression::best());
         gz.write_all(&bytes).unwrap();
         gz.finish().unwrap();
-        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let hash = hex::encode(Sha256::digest(&bytes));
         format!(r#"Some((include_bytes!("pdfium.dll.gz"), {}, "{hash}"))"#, bytes.len())
     } else {
         "None".into()

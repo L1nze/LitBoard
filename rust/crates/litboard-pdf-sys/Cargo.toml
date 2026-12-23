@@ -7,6 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+digest-io.workspace = true
+hex.workspace = true
 sha2.workspace = true
 flate2.workspace = true
 pdfium-render.workspace = true
@@ -17,6 +19,7 @@ tempfile.workspace = true
 
 [build-dependencies]
 flate2.workspace = true
+hex.workspace = true
 sha2.workspace = true
 
 [lints]

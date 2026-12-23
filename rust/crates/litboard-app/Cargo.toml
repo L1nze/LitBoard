@@ -38,6 +38,8 @@ png.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+digest-io.workspace = true
+hex.workspace = true
 sha2.workspace = true
 ureq = { workspace = true, features = ["json"] }
 zip.workspace = true

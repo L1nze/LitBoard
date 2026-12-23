@@ -28,8 +28,8 @@ fn checked(path: &Path, len: u64, expected: &str) -> std::io::Result<fs::File> {
     if !meta.is_file() || meta.len() != len {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let mut hash = Sha256::new();
-    if std::io::copy(&mut file, &mut hash)? != len || format!("{:x}", hash.finalize()) != expected {
+    let mut hash = digest_io::IoWrapper(Sha256::new());
+    if std::io::copy(&mut file, &mut hash)? != len || hex::encode(hash.0.finalize()) != expected {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     Ok(file)
@@ -71,7 +71,7 @@ fn runtime_cache_dir() -> PathBuf {
 fn cache_reuse() {
     use std::io::{Read, repeat};
     use sha2::{Digest, Sha256};
-    let hash = format!("{:x}", Sha256::digest([1; 20]));
+    let hash = hex::encode(Sha256::digest([1; 20]));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.dll");
     let mut bytes = Vec::new();

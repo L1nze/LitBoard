@@ -137,7 +137,7 @@ fn verify_stream(mut src: impl Read, mut file: File, expected: &str, cancel: &Ca
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         hash.update(&buf[..n]);
     }
-    if bytes == 0 || format!("{:x}", hash.finalize()) != expected { return Err("SHA-256 校验失败".into()); }
+    if bytes == 0 || hex::encode(hash.finalize()) != expected { return Err("SHA-256 校验失败".into()); }
     file.sync_all().map_err(|e| e.to_string())
 }
 
@@ -172,9 +172,9 @@ impl Receipt {
         #[cfg(windows)]
         std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
         let mut file = options.open(&self.path).map_err(|e| e.to_string())?;
-        let mut hash = Sha256::new();
+        let mut hash = digest_io::IoWrapper(Sha256::new());
         std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
-        if format!("{:x}", hash.finalize()) != self.expected { return Err("安装包已被修改".into()); }
+        if hex::encode(hash.0.finalize()) != self.expected { return Err("安装包已被修改".into()); }
         Ok(file)
     }
 }
@@ -254,7 +254,7 @@ fn reject_invalid_tags_and_manifest_urls() {
 fn installer_guard() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("LitBoard-Rust-Setup.exe");
-    let receipt = Receipt { path: path.clone(), expected: format!("{:x}", Sha256::digest(b"good")) };
+    let receipt = Receipt { path: path.clone(), expected: hex::encode(Sha256::digest(b"good")) };
     assert!(launch_verified_installer(None).is_err());
     assert!(receipt.checked_file().is_err());
     fs::write(&path, b"good").unwrap();

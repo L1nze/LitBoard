@@ -924,6 +924,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "digest-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2de63d600bc7fab91180bc17385f29b342468dc8ef2af09dceba450a293de3da"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1775,6 +1784,8 @@ dependencies = [
  "aes-gcm",
  "base64 0.23.1",
  "cpui",
+ "digest-io",
+ "hex",
  "litboard-agent",
  "litboard-assets",
  "litboard-bridge",
@@ -1803,7 +1814,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "tempfile",
  "ureq",
  "windows-dpapi",
@@ -1819,7 +1830,7 @@ dependencies = [
  "litboard-model",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1955,6 +1966,8 @@ dependencies = [
 name = "litboard-ocr"
 version = "0.1.0"
 dependencies = [
+ "digest-io",
+ "hex",
  "image",
  "litboard-net",
  "litboard-reader-core",
@@ -1962,7 +1975,7 @@ dependencies = [
  "ndarray",
  "ort",
  "serde",
- "sha2",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -1974,10 +1987,12 @@ dependencies = [
 name = "litboard-pdf-sys"
 version = "0.1.0"
 dependencies = [
+ "digest-io",
  "flate2",
+ "hex",
  "pdfium-render",
  "serde",
- "sha2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -2037,7 +2052,7 @@ dependencies = [
  "litboard-pdf-sys",
  "litboard-reader-core",
  "png",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2083,7 +2098,7 @@ dependencies = [
  "scrypt",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "tempfile",
  "zip",
 ]
@@ -3137,7 +3152,7 @@ dependencies = [
  "password-hash",
  "pbkdf2",
  "salsa20",
- "sha2",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3239,6 +3254,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4455,7 +4481,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]

@@ -18,9 +18,9 @@ impl AppState {
     /// 同时覆盖内存编辑和其他连接的写入。
     fn workspace_revision(&self) -> Result<Revision, String> {
         let version = self.library.as_ref().map(|svc| svc.data_version()).transpose().map_err(|e| e.to_string())?;
-        let mut digest = Sha256::new();
+        let mut digest = digest_io::IoWrapper(Sha256::new());
         serde_json::to_writer(&mut digest, self.workspace_ref()).map_err(|e| e.to_string())?;
-        Ok(Revision(digest.finalize().into(), version))
+        Ok(Revision(digest.0.finalize().into(), version))
     }
 
     /// 记录任务版本，拒绝重复提交与过期预览。
