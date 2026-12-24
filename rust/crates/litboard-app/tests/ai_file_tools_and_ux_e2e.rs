@@ -4,6 +4,8 @@
 
 #[path = "ai_file_tools_and_ux/bridge.rs"]
 mod bridge;
+#[path = "ai_file_tools_and_ux/summary.rs"]
+mod summary;
 #[path = "ai_file_tools_and_ux/visual.rs"]
 mod visual;
 

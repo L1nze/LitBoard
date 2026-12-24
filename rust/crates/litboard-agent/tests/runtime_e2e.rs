@@ -158,8 +158,8 @@ fn three_protocols_stream_live_over_loopback_sse() {
     let _ = handle.join();
 }
 
-#[test]
-fn multi_turn_local_read_tools_and_approval_gated_write_command() {
+/// 构造读取工具、写入工具和最终回复的 SSE 夹具。
+fn multi_turn_responses() -> Vec<Vec<String>> {
     let step1_read_tools = vec![
         r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_read","function":{"name":"read_paper_fulltext","arguments":"{\"paperId\":\"p_demo_1\",\"fromPage\":1,\"fromChar\":210,\"capChars\":200}"}}]}}]}"#.into(),
         r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c_meta","function":{"name":"list_folders_and_tags","arguments":"{}"}}]}}]}"#.into(),
@@ -173,7 +173,27 @@ fn multi_turn_local_read_tools_and_approval_gated_write_command() {
         r#"data: {"choices":[{"delta":{"content":"已读取续读片段并更新标签。"}}]}"#.into(),
         "data: [DONE]".into(),
     ];
-    let (base, handle) = spawn_sse_sequence(vec![step1_read_tools, step2_write_tool, step3_final], 0);
+    vec![step1_read_tools, step2_write_tool, step3_final]
+}
+
+/// 校验续读结果、写入审批、领域命令回执与最终回复。
+fn assert_multi_turn_results(messages: &[ChatMessage], events: &[AgentRunEvent], approval_prompts: usize) {
+    assert_eq!(approval_prompts, 1, "write tool must pause for user approval in Auto mode");
+    let tool_msg = messages.iter().find(|m| m.name.as_deref() == Some("read_paper_fulltext")).unwrap();
+    assert!(tool_msg.content.contains("TARGET_CONTINUATION_SEGMENT"), "fromChar continuation must work");
+    assert!(events.iter().any(|e| matches!(e, AgentRunEvent::ApprovalRequired { tool, .. } if tool == "update_paper_tags")));
+    assert!(events.iter().any(|e| matches!(e, AgentRunEvent::DomainCommandEmitted { command, .. } if command.channel == "library:update-paper-tags")));
+    let write = messages.iter().find(|m| m.name.as_deref() == Some("update_paper_tags")).unwrap();
+    let receipt: serde_json::Value = serde_json::from_str(&write.content).unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["paperId"], "p_demo_1");
+    assert_eq!(messages.last().unwrap().content, "已读取续读片段并更新标签。");
+}
+
+/// 验证多轮本地工具读取及审批后的写入命令。
+#[test]
+fn multi_turn_local_read_tools_and_approval_gated_write_command() {
+    let (base, handle) = spawn_sse_sequence(multi_turn_responses(), 0);
     let (ws, ft) = sample_workspace_and_fulltext();
     let reg = build_local_tool_registry(ws, Some(ft));
     let defs = local_tool_definitions();
@@ -185,7 +205,12 @@ fn multi_turn_local_read_tools_and_approval_gated_write_command() {
     let out = rt.run_turn(
         &runtime_cfg(base, ApiDialect::Chat, PermissionMode::Auto),
         &history, AgentToolSet::simple(&reg, &defs), &CancelToken::new(),
-        &mut |e| events.push(e),
+        &mut |e| {
+            if let AgentRunEvent::DomainCommandEmitted { receipt, .. } = &e {
+                receipt.complete(Ok(serde_json::json!({"ok":true,"paperId":"p_demo_1","summary":"测试宿主已提交"})));
+            }
+            events.push(e);
+        },
         &mut |_, tool, _, _| {
             approval_prompts += 1;
             assert_eq!(tool, "update_paper_tags");
@@ -193,12 +218,7 @@ fn multi_turn_local_read_tools_and_approval_gated_write_command() {
         },
     ).expect("multi-turn run ok");
 
-    assert_eq!(approval_prompts, 1, "write tool must pause for user approval in Auto mode");
-    let tool_msg = out.generated_messages.iter().find(|m| m.name.as_deref() == Some("read_paper_fulltext")).unwrap();
-    assert!(tool_msg.content.contains("TARGET_CONTINUATION_SEGMENT"), "fromChar continuation must work");
-    assert!(events.iter().any(|e| matches!(e, AgentRunEvent::ApprovalRequired { tool, .. } if tool == "update_paper_tags")));
-    assert!(events.iter().any(|e| matches!(e, AgentRunEvent::DomainCommandEmitted { command, .. } if command.channel == "library:update-paper-tags")));
-    assert_eq!(out.generated_messages.last().unwrap().content, "已读取续读片段并更新标签。");
+    assert_multi_turn_results(&out.generated_messages, &events, approval_prompts);
     let _ = handle.join();
 }
 

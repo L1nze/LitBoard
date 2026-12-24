@@ -61,7 +61,7 @@ fn open_read(path: &Path) -> std::io::Result<File> {
 }
 
 /// 校验文本大小并排除二进制控制符。
-fn check_text(text: &str) -> Result<(), AgentError> {
+pub(super) fn check_text(text: &str) -> Result<(), AgentError> {
     if text.len() as u64 > MAX_BYTES
         || text.bytes().any(|c| matches!(c, 0..=8 | 11 | 12 | 14..=31 | 127))
     {
@@ -144,13 +144,26 @@ fn stage(target: &Path) -> Result<(StagedFile, File), AgentError> {
 /// 发布前复核现有文件或独占发布新文件。
 fn publish(temp: &Path, path: &Path, before: Option<&str>) -> Result<(), AgentError> {
     if let Some(before) = before {
-        if load(path)? != before { return Err(invalid("文件已变更，请重新读取")); }
-        fs::rename(temp, path)?;
+        replace_checked(path, before, || fs::rename(temp, path))?;
     } else {
         Target::inspect(path)?;
         fs::hard_link(temp, path)?;
     }
     Ok(())
+}
+
+/// 短暂占用时重试，每次重新核对原文及路径。
+fn replace_checked(path: &Path, before: &str, mut rename: impl FnMut() -> std::io::Result<()>) -> Result<(), AgentError> {
+    for wait in [0, 10, 25, 50, 100, 200] {
+        if wait > 0 { std::thread::sleep(std::time::Duration::from_millis(wait)); }
+        if load(path)? != before { return Err(invalid("文件已变更，请重新读取")); }
+        match rename() {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && wait < 200 && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(invalid("文件正被占用，请稍后重试"))
 }
 
 /// 生成可复制的 Markdown 文件链接。
@@ -168,4 +181,27 @@ fn markdown_link(path: &Path) -> String {
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("文件").replace(['[', ']'], "");
     format!("[{name}]({url})")
+}
+
+/// 模拟短暂占用，验证重试不覆盖并发修改。
+#[cfg(all(test, windows))]
+#[test]
+fn sharing_retry_rechecks_the_original() {
+    let dir = std::env::temp_dir();
+    let (path, mut file) = stage(&dir.join("placeholder.txt")).unwrap();
+    file.write_all(b"original").unwrap();
+    drop(file);
+    let mut calls = 0;
+    replace_checked(&path.0, "original", || {
+        calls += 1;
+        if calls == 1 { return Err(std::io::Error::from_raw_os_error(5)); }
+        Ok(())
+    }).unwrap();
+    assert_eq!(calls, 2);
+    let result = replace_checked(&path.0, "original", || {
+        fs::write(&path.0, b"another edit")?;
+        Err(std::io::Error::from_raw_os_error(32))
+    });
+    assert!(matches!(result, Err(AgentError::InvalidInput(_))));
+    assert_eq!(fs::read(&path.0).unwrap(), b"another edit");
 }

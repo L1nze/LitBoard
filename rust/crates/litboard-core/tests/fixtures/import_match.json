@@ -1,0 +1,227 @@
+{
+  "matches": [
+    {
+      "target": {
+        "id": "t1",
+        "title": "Attention Is All You Need",
+        "year": 2017,
+        "authors": [
+          "Ashish Vaswani"
+        ]
+      },
+      "candidate": {
+        "id": "n1",
+        "title": "attention is ALL you need!",
+        "year": 2017
+      },
+      "matched": false
+    },
+    {
+      "target": {
+        "id": "t1",
+        "title": "A Shared Research Title",
+        "doi": "10.1/aaa"
+      },
+      "candidate": {
+        "id": "n1",
+        "title": "A Shared Research Title",
+        "doi": "10.1/bbb"
+      },
+      "matched": false
+    },
+    {
+      "target": {
+        "id": "t1",
+        "title": "Same Synthetic Title",
+        "pdfPath": "/tmp/same.pdf"
+      },
+      "candidate": {
+        "id": "n1",
+        "title": "Same Synthetic Title",
+        "pdfPath": "/tmp/same.pdf"
+      },
+      "matched": false
+    },
+    {
+      "target": {
+        "id": "t1",
+        "title": "Paper With Secondary PDF",
+        "attachments": [
+          {
+            "id": "main",
+            "kind": "pdf",
+            "fingerprint": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          },
+          {
+            "id": "supp",
+            "kind": "pdf",
+            "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      },
+      "candidate": {
+        "id": "n1",
+        "attachments": [
+          {
+            "id": "incoming",
+            "kind": "pdf",
+            "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      },
+      "matched": true
+    },
+    {
+      "target": {
+        "id": "t1",
+        "doi": "  https://doi.org/10.1039/C5EE00111K  "
+      },
+      "candidate": {
+        "id": "n1",
+        "doi": "10.1039/c5ee00111k"
+      },
+      "matched": true
+    },
+    {
+      "target": {
+        "id": "t1",
+        "doi": "10.1000/deleted",
+        "deletedAt": 1
+      },
+      "candidate": {
+        "id": "n1",
+        "doi": "10.1000/deleted"
+      },
+      "matched": false
+    }
+  ],
+  "attachments": [
+    {
+      "target": {
+        "id": "t1",
+        "attachments": [
+          {
+            "id": "a1",
+            "kind": "pdf",
+            "path": "C:/Lib/Main.pdf",
+            "fingerprint": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        ]
+      },
+      "candidate": {
+        "id": "n1",
+        "attachments": [
+          {
+            "id": "x1",
+            "kind": "pdf",
+            "path": "D:/elsewhere/copy.pdf",
+            "fingerprint": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE"
+          },
+          {
+            "id": "x2",
+            "kind": "pdf",
+            "path": "c:/lib/main.pdf"
+          },
+          {
+            "id": "a1",
+            "kind": "pdf",
+            "path": "D:/other.pdf"
+          },
+          {
+            "id": "chain",
+            "kind": "pdf",
+            "path": "D:/elsewhere/copy.pdf"
+          },
+          {
+            "id": "x3",
+            "kind": "pdf",
+            "path": "D:/really-new.pdf",
+            "fingerprint": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          }
+        ]
+      },
+      "ids": [
+        "a1",
+        "x3"
+      ]
+    },
+    {
+      "target": {
+        "id": "t1",
+        "attachments": [
+          {
+            "id": "keep",
+            "kind": "pdf",
+            "path": "C:/library/paper.pdf",
+            "fingerprint": "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+          },
+          {
+            "id": "duplicate",
+            "kind": "pdf",
+            "path": "D:/folder/copy.pdf",
+            "fingerprint": "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+          }
+        ]
+      },
+      "candidate": {
+        "id": "n1"
+      },
+      "ids": [
+        "keep"
+      ]
+    },
+    {
+      "target": {
+        "id": "t1",
+        "attachments": [
+          {
+            "id": "s1",
+            "kind": "supp",
+            "fileName": "supp.zip"
+          }
+        ]
+      },
+      "candidate": {
+        "id": "n1",
+        "attachments": [
+          {
+            "id": "n1",
+            "kind": "pdf",
+            "path": "C:/new.pdf",
+            "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      },
+      "ids": [
+        "n1",
+        "s1"
+      ]
+    },
+    {
+      "target": {
+        "id": "t1",
+        "attachments": [
+          {
+            "id": "v1",
+            "kind": "pdf",
+            "fingerprint": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh"
+          }
+        ]
+      },
+      "candidate": {
+        "id": "n1",
+        "attachments": [
+          {
+            "id": "v2",
+            "kind": "pdf",
+            "fingerprint": "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii"
+          }
+        ]
+      },
+      "ids": [
+        "v1",
+        "v2"
+      ]
+    }
+  ]
+}

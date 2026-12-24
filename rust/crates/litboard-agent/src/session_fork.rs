@@ -2,20 +2,17 @@
 
 use crate::convert::ChatMessage;
 use crate::error::AgentError;
-use crate::session_fs::resolve_safe_attachment_path;
-use crate::session_store::SessionStore;
+use crate::session_fs::{read_json_with_backup, resolve_safe_attachment_path};
+use crate::session_store::{SessionStore, lock_session_store, same_conversation};
 use crate::session_types::{
     ForkOrigin, SessionDocument, SessionIndexEntry, generate_session_id, sanitize_session_for_disk,
     utc_date_and_iso_now,
 };
 use std::fs;
 
-/// 对纯内存会话文档执行分叉，校验消息配对完整性并重写内嵌会话引用。
+/// 校验分叉边界并保留前缀。
 pub fn fork_document(
-    source: &SessionDocument,
-    new_id: &str,
-    new_title: Option<&str>,
-    message_index: Option<usize>,
+    source: &SessionDocument, new_id: &str, new_title: Option<&str>, message_index: Option<usize>,
 ) -> Result<SessionDocument, AgentError> {
     if source.id.is_empty() || new_id.is_empty() || source.id == new_id {
         return Err(AgentError::InvalidInput("无效的分叉会话身份".to_string()));
@@ -25,11 +22,7 @@ pub fn fork_document(
     }
     let (kept_messages, cutoff) = slice_valid_messages(&source.messages, message_index)?;
     let (_, now_iso) = utc_date_and_iso_now();
-    let title = new_title
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect())
-        .unwrap_or_else(|| source.title.clone());
+    let title = fork_title(source, new_title);
     let mut doc = source.clone();
     doc.id = new_id.to_string();
     doc.title = title;
@@ -41,8 +34,17 @@ pub fn fork_document(
     doc.checkpoint_phase.clear();
     doc.forked_from = Some(ForkOrigin { session_id: source.id.clone(), message_index: cutoff });
     doc.messages = kept_messages;
+    doc.plan_archives.clear();
+    doc.edit_history.clear();
+    doc.turn_attachments.retain(|id, _| doc.messages.iter().any(|m| m.turn_id.as_ref() == Some(id)));
     rewrite_session_refs(&mut doc, &source.id, new_id);
     Ok(doc)
+}
+
+/// 限制分叉名称长度。
+fn fork_title(source: &SessionDocument, new_title: Option<&str>) -> String {
+    new_title.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(80).collect())
+        .unwrap_or_else(|| source.title.clone())
 }
 
 /// 截取到目标消息并自动延展包含紧随的 `tool` 结果组，随后校验配对完整性。
@@ -95,7 +97,7 @@ fn verify_tool_call_pairing(messages: &[ChatMessage]) -> Result<(), AgentError> 
 }
 
 /// 将文档正文与工具参数中指向旧会话的引用改写为新会话 ID。
-fn rewrite_session_refs(doc: &mut SessionDocument, old_id: &str, new_id: &str) {
+pub(crate) fn rewrite_session_refs(doc: &mut SessionDocument, old_id: &str, new_id: &str) {
     let replace = |text: &mut String| {
         *text = text
             .replace(&format!("session:{old_id}|"), &format!("session:{new_id}|"))
@@ -114,43 +116,55 @@ fn rewrite_session_refs(doc: &mut SessionDocument, old_id: &str, new_id: &str) {
 }
 
 impl SessionStore {
-    /// 在磁盘上分叉会话：安全复制 `附件/` 文件并写入新 `session.json`，失败自动回滚目录。
+    /// 分叉会话并复制已登记文件。
     pub fn fork(
-        &self,
-        source_id: &str,
-        new_title: Option<&str>,
-        message_index: Option<usize>,
+        &self, source_id: &str, new_title: Option<&str>, message_index: Option<usize>,
     ) -> Result<(SessionIndexEntry, SessionDocument), AgentError> {
+        self.fork_source(source_id, new_title, message_index, None)
+    }
+
+    /// 只从用户看到的会话版本分叉。
+    pub fn fork_if_unchanged(
+        &self, expected: &SessionDocument, new_title: Option<&str>, message_index: Option<usize>,
+    ) -> Result<(SessionIndexEntry, SessionDocument), AgentError> {
+        self.fork_source(&expected.id, new_title, message_index, Some(expected))
+    }
+
+    /// 校验分叉来源后提交副本。
+    fn fork_source(
+        &self, source_id: &str, new_title: Option<&str>, message_index: Option<usize>, expected: Option<&SessionDocument>,
+    ) -> Result<(SessionIndexEntry, SessionDocument), AgentError> {
+        let _guard = lock_session_store();
         let src_entry = self.find_entry(source_id)?;
-        let src_doc = self.read(source_id)?;
+        let src_doc: SessionDocument = read_json_with_backup(&self.session_json_path(&src_entry.dir))?;
+        if expected.is_some_and(|expected| !same_conversation(expected, &src_doc)) {
+            return Err(AgentError::SessionBusy("会话已更改，请刷新后再操作".into()));
+        }
         let new_id = generate_session_id();
         let forked = fork_document(&src_doc, &new_id, new_title, message_index)?;
         let (date_dir, _) = utc_date_and_iso_now();
         let new_rel = self.reserve_dir(&date_dir, &forked.title)?;
         let src_dir = self.sessions_root().join(&src_entry.dir);
         let dst_dir = self.sessions_root().join(&new_rel);
-        let copy_res = copy_attachments(&src_dir, &dst_dir, &forked);
-        if let Err(err) = copy_res {
-            let _ = fs::remove_dir_all(&dst_dir);
-            return Err(err);
-        }
+        let result = self.persist_fork(&src_dir, &dst_dir, new_rel, forked);
+        if result.is_err() { let _ = fs::remove_dir_all(&dst_dir); }
+        result
+    }
+
+    /// 复制附件并登记新分支，失败交由调用方回滚。
+    fn persist_fork(
+        &self, src_dir: &std::path::Path, dst_dir: &std::path::Path, new_rel: String, forked: SessionDocument,
+    ) -> Result<(SessionIndexEntry, SessionDocument), AgentError> {
+        copy_attachments(src_dir, dst_dir, &forked)?;
+        crate::file_tools::session_links::copy_registered_outputs(src_dir, dst_dir, &forked.file_outputs)?;
         let clean = sanitize_session_for_disk(forked, 12_000);
-        if let Err(err) = self.write_session_file(&new_rel, &clean) {
-            let _ = fs::remove_dir_all(&dst_dir);
-            return Err(err);
-        }
+        self.write_session_file(&new_rel, &clean)?;
         let entry = SessionIndexEntry {
-            id: clean.id.clone(),
-            title: clean.title.clone(),
-            dir: new_rel,
-            created_at: clean.created_at.clone(),
-            updated_at: clean.updated_at.clone(),
+            id: clean.id.clone(), title: clean.title.clone(), dir: new_rel,
+            created_at: clean.created_at.clone(), updated_at: clean.updated_at.clone(),
             msg_count: clean.messages.len(),
         };
-        if let Err(err) = self.upsert_index_entry(entry.clone()) {
-            let _ = fs::remove_dir_all(&dst_dir);
-            return Err(err);
-        }
+        self.upsert_index_entry(entry.clone())?;
         Ok((entry, clean))
     }
 }

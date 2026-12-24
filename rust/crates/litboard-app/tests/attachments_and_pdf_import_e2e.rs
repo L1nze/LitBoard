@@ -74,7 +74,8 @@ fn setup_multi_att_fixture(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     write_real_pdf(&main_pdf, "Main Doc", &["MainPaperUniqueBodyToken"]);
     write_real_pdf(&supp_pdf, "Supp Doc", &["SupplementAppendixUniqueToken"]);
     std::fs::create_dir_all(&snap_dir).expect("snap dir");
-    std::fs::write(snap_dir.join("index.html"), "<html><body>Snapshot</body></html>").expect("snap html");
+    std::fs::write(snap_dir.join("index.html"), concat!("<html><head><style>hidden</style></head><body>",
+        "<script>hidden()</script><img src='https://example.com/x'><p>Snapshot</p></body></html>")).expect("snap html");
     std::fs::write(&csv_file, "a,b\n1,2\n").expect("csv");
     let mut svc = WorkspaceService::open(dir, dir).expect("open svc");
     let mut paper = make_paper("p_multi_1", "multi2025", "Multi Attachment Study");
@@ -139,11 +140,16 @@ fn verify_snapshot_csv_and_reveal(
     state: &mut AppState, pid: &PaperId, launcher: &MockLauncher, snap_dir: &Path, csv_file: &Path, main_pdf: &Path,
 ) {
     state.dispatch(UiAction::OpenAttachment { paper_id: pid.clone(), attachment_id: "att_snap".into() });
+    let preview = state.view.reader_workbench.snapshot_preview.as_ref().expect("内置只读预览");
+    assert_eq!(preview.1[0], "Snapshot");
+    assert!(launcher.opened.lock().expect("lock").is_empty());
+    state.dispatch(UiAction::OpenAttachmentExternal { paper_id: pid.clone(), attachment_id: Some("att_snap".into()) });
     state.dispatch(UiAction::OpenAttachment { paper_id: pid.clone(), attachment_id: "att_csv".into() });
     state.dispatch(UiAction::RevealAttachmentInFolder { paper_id: pid.clone(), attachment_id: Some("att_main".into()) });
     assert_eq!(state.view.reader_tabs.len(), 2);
     let opened = launcher.opened.lock().expect("lock");
-    assert_eq!((opened[0].as_path(), opened[1].as_path()), (snap_dir.join("index.html").as_path(), csv_file));
+    let entry = snap_dir.join("index.html").canonicalize().expect("快照入口的规范路径");
+    assert_eq!(opened.as_slice(), &[entry, csv_file.to_path_buf()]);
     assert_eq!(launcher.revealed.lock().expect("lock")[0], main_pdf);
     let fx_start = state.dispatch(UiAction::BuildPaperFulltext(pid.clone()));
     assert!(fx_start.toast.as_deref().unwrap_or("").contains("后台开始构建"));

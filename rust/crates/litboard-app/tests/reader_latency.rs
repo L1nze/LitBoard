@@ -86,6 +86,10 @@ fn open_and_jump_latency() {
         paint(&mut ctx, &mut target, &mut app, *pages.last().unwrap(), start);
     }
     verify_bitmap(&app);
+    let outline = control_center(&ctx, "目录");
+    click_at(&mut ctx, &mut target, &mut app, outline);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
     for page in [10, 6, 10, 11] { click_thumb(&mut ctx, &mut target, &mut app, page); }
     verify_bitmap(&app);
 }
@@ -103,9 +107,24 @@ fn verify_bitmap(app: &LitBoardApp) {
 
 /// 用实际鼠标事件点击左侧页面缩略图。
 fn click_thumb(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp, page: usize) {
-    let x = if page.is_multiple_of(2) { 195.0 } else { 110.0 };
-    let y = 200.0 + ((page - 1) / 2) as f32 * 140.0;
-    ctx.input.pointer = Some((x, y));
+    let point = control_center(ctx, &format!("页码 {page}"));
+    let start = click_at(ctx, target, app, point);
+    println!("mouse page={page} release={:.2?}", start.elapsed());
+    assert_eq!(app.state.view.reader_tabs[0].page_index, page - 1);
+    paint(ctx, target, app, page, start);
+}
+
+/// 获取无障碍树中控件的坐标。
+fn control_center(ctx: &Context, label: &str) -> (f32, f32) {
+    let bounds = ctx.accessibility().nodes.iter().find_map(|(_, node)| {
+        (node.label() == Some(label) || node.value() == Some(label)).then(|| node.bounds()).flatten()
+    }).unwrap_or_else(|| panic!("找不到 {label}"));
+    (((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+}
+
+/// 执行按下与松手并返回松手时间。
+fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp, point: (f32, f32)) -> Instant {
+    ctx.input.pointer = Some(point);
     ctx.input.down = true;
     ctx.input.pressed = true;
     ctx.frame(target, app);
@@ -115,9 +134,7 @@ fn click_thumb(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp,
     let start = Instant::now();
     ctx.frame(target, app);
     ctx.input.released = false;
-    println!("mouse page={page} release={:.2?}", start.elapsed());
-    assert_eq!(app.state.view.reader_tabs[0].page_index, page - 1);
-    paint(ctx, target, app, page, start);
+    start
 }
 
 /// 校验后台打开期间关闭和重新定位。

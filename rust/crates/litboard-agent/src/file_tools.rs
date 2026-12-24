@@ -6,8 +6,12 @@ mod paths;
 mod schema;
 #[path = "file_tools_search.rs"]
 mod search;
+#[path = "session_links.rs"]
+pub mod session_links;
 #[path = "file_tools_text.rs"]
 mod text;
+#[path = "file_tools_summary.rs"]
+pub mod summary;
 
 pub use schema::file_tool_definitions;
 
@@ -35,6 +39,7 @@ struct FileTools {
     workspace: Arc<WorkspaceSnapshot>,
     store: SessionStore,
     transcript: SharedTranscriptSlot,
+    summary: Option<summary::SummarySave>,
 }
 
 /// 注册本地搜索、读取和编辑工具。
@@ -45,7 +50,21 @@ pub fn register_file_tools(
     store: SessionStore,
     transcript: SharedTranscriptSlot,
 ) {
-    let tools = Arc::new(FileTools { roots, workspace, store, transcript });
+    register(registry, FileTools { roots, workspace, store, transcript, summary: None });
+}
+
+/// 注册由宿主审批总结保存的文件工具。
+pub fn register_file_tools_with_summary_save(
+    registry: &mut ToolRegistry, roots: FileToolRoots, workspace: Arc<WorkspaceSnapshot>,
+    store: SessionStore, transcript: SharedTranscriptSlot, intent: summary::SummaryIntent,
+    submit: summary::SummarySaveHandler,
+) {
+    register(registry, FileTools { roots, workspace, store, transcript, summary: Some(summary::SummarySave { intent, submit }) });
+}
+
+/// 注册按真实目标检查权限的处理器。
+fn register(registry: &mut ToolRegistry, tools: FileTools) {
+    let tools = Arc::new(tools);
     let reader = Arc::clone(&tools);
     registry.register_file_tool("read_file", move |args, ctx| reader.read(args, ctx));
     let searcher = Arc::clone(&tools);
@@ -79,26 +98,19 @@ impl FileTools {
         search::run(target, args, &self.roots, ctx, sensitive)
     }
 
-    /// 编辑本地文本或保存到会话目录。
+    /// 路由总结保存或普通本地文件编辑。
     fn edit(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, AgentError> {
+        if let Some(save) = &self.summary && let Some(request) = save.prepare(self, args, ctx)? {
+            return (save.submit)(request, ctx);
+        }
+        self.edit_local(args, ctx)
+    }
+
+    /// 编辑本地文本并写入会话回执。
+    fn edit_local(&self, args: &Value, ctx: &mut ToolExecutionContext<'_>) -> Result<Value, AgentError> {
         let _guard = text::WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let session_output = args.get("useSessionFolder").and_then(Value::as_bool) == Some(true);
-        let path = if session_output {
-            if optional(args, "path")?.is_some() {
-                return Err(invalid("请在 path 与 useSessionFolder 中选择一种"));
-            }
-            let name = required(args, "fileName")?;
-            if !paths::valid_name(name) || paths::reserved_session_name(name) {
-                return Err(invalid("会话文件名无效或与内建文件重名"));
-            }
-            paths::Target::inspect(self.store.sessions_root())?;
-            let entry = self.store.find_entry(ctx.session_id)?;
-            self.store.sessions_root().join(entry.dir).join(name)
-        } else {
-            let path = optional(args, "path")?.filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| invalid("请先指定保存文件夹及文件名，或选择会话文件夹并提供 fileName"))?;
-            self.roots.resolve(path)?
-        };
+        let path = self.edit_path(args, ctx.session_id, session_output)?;
         let target = paths::Target::inspect(&path)?;
         if target.directory() || paths::protected_session_file(self.store.sessions_root(), &target.path)? {
             return Err(invalid("不能写入目录或会话保留文件"));
@@ -108,7 +120,34 @@ impl FileTools {
         approve(ctx, "edit_file", &target.path, true, sensitive)?;
         ctx.cancel.check()?;
         let content = self.edit_content(args)?;
-        text::edit(&target, args, &content)
+        let mut result = text::edit(&target, args, &content)?;
+        match self.store.record_file_output(ctx.session_id, ctx.turn_id, &target.path, session_output) {
+            Ok(url) => {
+                result["openLink"] = url.into();
+                result["fileName"] = target.name().into();
+            }
+            Err(error) => result["linkError"] = error.to_string().into(),
+        }
+        Ok(result)
+    }
+
+    /// 验证编辑文件的明确目标。
+    fn edit_path(&self, args: &Value, session: &str, session_output: bool) -> Result<PathBuf, AgentError> {
+        if !session_output {
+            let path = optional(args, "path")?.filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| invalid("请先指定保存文件夹及文件名，或选择会话文件夹并提供 fileName"))?;
+            return self.roots.resolve(path);
+        }
+        if optional(args, "path")?.is_some() {
+            return Err(invalid("请在 path 与 useSessionFolder 中选择一种"));
+        }
+        let name = required(args, "fileName")?;
+        if !paths::valid_name(name) || paths::reserved_session_name(name) {
+            return Err(invalid("会话文件名无效或与内建文件重名"));
+        }
+        paths::Target::inspect(self.store.sessions_root())?;
+        let entry = self.store.find_entry(session)?;
+        Ok(self.store.sessions_root().join(entry.dir).join(name))
     }
 
     /// 按活动文献和附件标识定位文件。

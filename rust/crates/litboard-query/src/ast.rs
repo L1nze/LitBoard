@@ -39,6 +39,18 @@ pub struct SubCond {
     pub negated: bool,
 }
 
+/// 组内条件的目标对象类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ObjectScope {
+    /// 批注。
+    Annotation,
+    /// 笔记。
+    Note,
+    /// 附件。
+    Attachment,
+}
+
 /// 版本化查询表达式树节点。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -63,6 +75,11 @@ pub enum QueryExpr {
         /// 检索词。
         value: String,
     },
+    /// 正则表达式（不折叠 Unicode 原文）。
+    Regex {
+        /// 已验证的正则模式。
+        pattern: crate::QueryRegex,
+    },
     /// 字段条件（支持 `:` / `>=` / `>` / `<=` / `<`）。
     Field {
         /// 规范化字段名。
@@ -71,6 +88,15 @@ pub enum QueryExpr {
         op: CmpOp,
         /// 目标值。
         value: String,
+    },
+    /// 数量比较。
+    Count {
+        /// 对象集合。
+        target: String,
+        /// 比较符。
+        op: CmpOp,
+        /// 目标数量。
+        value: i64,
     },
     /// 存在性判断（`has:pdf|notes|doi|abstract|annotations|epub`）。
     Has {
@@ -92,6 +118,11 @@ pub enum QueryExpr {
         /// 文件夹名称或 ID。
         name: String,
     },
+    /// 按稳定文件夹 ID 匹配其子树。
+    FolderId {
+        /// 文件夹 ID。
+        id: String,
+    },
     /// 批注跨层级条件组（组内所有条件须由同一批注满足）。
     AnnGroup {
         /// 批注子条件集合。
@@ -101,6 +132,13 @@ pub enum QueryExpr {
     NoteGroup {
         /// 笔记子条件集合。
         conds: Vec<SubCond>,
+    },
+    /// 同一对象内执行任意布尔表达式。
+    ObjectGroup {
+        /// 对象类型。
+        scope: ObjectScope,
+        /// 组内表达式。
+        child: Box<QueryExpr>,
     },
 }
 

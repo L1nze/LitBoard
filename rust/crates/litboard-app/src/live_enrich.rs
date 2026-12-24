@@ -1,16 +1,29 @@
 //! 可中断后台批量元数据补全与 OA PDF 下载协调器：支持凭据配置、断点续跑、增量落盘与 SharedWaker 唤醒。
 
+#[path = "pdf_lookup.rs"]
+mod pdf_lookup;
+#[path = "enrich_batch.rs"]
+mod batch;
+#[path = "bridge_supplement.rs"]
+mod bookmark;
+pub(crate) use bookmark::merge_bookmark_result;
+#[path = "enrich_ledger.rs"]
+mod ledger;
+#[path = "enrich_merge.rs"]
+mod merge;
+pub use merge::{needs_metadata_enrich, merge_enriched_into_paper};
+
 use crate::actions_library::now_millis;
 pub use crate::live_enrich_http::{
     EnrichCredentials, EnrichHttpClient, EnrichedMetadata, JOURNAL_RANK_SKIP_MS, JournalRankConfig,
     UreqHttpClient, lookup_metadata, query_journal_rank_with_cooldown,
 };
-use crate::live_oa_pdf::{DownloadedPdf, fetch_and_save_oa_pdf};
+use crate::live_oa_pdf::{DownloadedPdf, download};
+use litboard_research::acquisition::PdfAccess;
 use crate::runner::SharedWaker;
 use litboard_model::{JournalRankSnapshot, PaperSnapshot};
-use litboard_net::{CancelToken, HostThrottle, HostThrottlePolicy, SystemClock, UrlPolicy};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use litboard_net::{CancelToken, UrlPolicy};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -18,12 +31,18 @@ use std::thread;
 #[derive(Debug, Clone)]
 pub enum EnrichEvent {
     /// 「添加文献」单篇在线检索完成。
-    SingleLookup(Result<EnrichedMetadata, String>),
+    SingleLookup {
+        /// 发起检索的输入。
+        query: String,
+        /// 题录结果或检索错误。
+        result: Result<Box<EnrichedMetadata>, String>,
+    },
     /// 批量补全命中单篇元数据（增量立即持久化）。
     PaperPatched {
         #[doc = "文献 ID。"] paper_id: String,
+        #[doc = "查询时的本地文献签名。"] baseline: String,
         #[doc = "命中的元数据补丁。"] meta: Box<EnrichedMetadata>,
-        #[doc = "可选更新的期刊分区。"] journal_rank: Option<Box<JournalRankSnapshot>>,
+        #[doc = "可选更新的期刊分区。"] journal_rank: Option<(Box<JournalRankSnapshot>, i64)>,
         #[doc = "当前已完成篇数。"] done: usize,
         #[doc = "本批总待补篇数。"] total: usize,
         #[doc = "本批已更新篇数。"] updated: usize,
@@ -41,6 +60,12 @@ pub enum EnrichEvent {
         #[doc = "已命中更新篇数。"] updated: usize,
         #[doc = "是否由用户点击「中断补全」停止。"] cancelled: bool,
     },
+    /// 扩展收藏后台任务完成。
+    Bookmark {
+        #[doc = "请求发出时的文献快照。"] baseline: Box<PaperSnapshot>,
+        #[doc = "补充题录。"] meta: Option<Box<EnrichedMetadata>>,
+        #[doc = "新下载文件。"] files: Vec<DownloadedPdf>,
+    },
     /// 单篇开放获取 PDF 后台下载结果。
     OaPdfFetched {
         #[doc = "目标文献 ID。"] paper_id: String,
@@ -50,11 +75,16 @@ pub enum EnrichEvent {
 
 /// 后台可中断元数据补全与 OA PDF 下载协调器。
 pub struct LiveEnrichService {
+    pdf: Option<pdf_lookup::PdfLookups>,
+    bookmarks: Option<mpsc::SyncSender<bookmark::Job>>,
     client: Arc<dyn EnrichHttpClient>,
     credentials: EnrichCredentials,
     oa_url_policy: UrlPolicy,
+    pub(crate) oa_cancel: Option<CancelToken>,
     cancel: Option<CancelToken>,
-    attempted_ids: HashSet<String>,
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    attempted: ledger::Ledger,
+    pub(crate) add_lookup_baseline: Option<(litboard_ui::AddPaperDraft, String, bool, String)>,
     tx: mpsc::Sender<EnrichEvent>,
     rx: mpsc::Receiver<EnrichEvent>,
     waker: SharedWaker,
@@ -70,9 +100,10 @@ impl LiveEnrichService {
     pub fn with_client(client: Arc<dyn EnrichHttpClient>, waker: SharedWaker) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            client, credentials: EnrichCredentials::default(),
-            oa_url_policy: UrlPolicy::PublicHttpsOnly,
-            cancel: None, attempted_ids: HashSet::new(), tx, rx, waker,
+            pdf: None, bookmarks: None, client, credentials: EnrichCredentials::default(),
+            oa_url_policy: UrlPolicy::PublicHttpsOnly, oa_cancel: None,
+            cancel: None, paused: Arc::default(), attempted: ledger::Ledger::default(),
+            add_lookup_baseline: None, tx, rx, waker,
         }
     }
 
@@ -95,65 +126,72 @@ impl LiveEnrichService {
         let tx = self.tx.clone();
         let waker = Arc::clone(&self.waker);
         thread::spawn(move || {
-            let res = lookup_metadata(client.as_ref(), &query, &creds);
-            let _ = tx.send(EnrichEvent::SingleLookup(res));
+            let res = lookup_metadata(client.as_ref(), &query, &creds).map(Box::new);
+            let _ = tx.send(EnrichEvent::SingleLookup { query, result: res });
             wake_ui(&waker);
         });
     }
 
     /// 异步启动单篇文献开放获取 PDF 下载（`d-fetch-pdf`）。
-    pub fn start_fetch_oa_pdf(&self, paper: PaperSnapshot, pdf_dir: PathBuf) {
+    pub fn start_fetch_oa_pdf(&mut self, paper: PaperSnapshot, pdf_dir: PathBuf, mut access: PdfAccess) {
+        if let Some(token) = self.oa_cancel.take() { token.cancel(); }
+        let cancel = CancelToken::new();
+        self.oa_cancel = Some(cancel.clone());
         let paper_id = paper.id.as_str().to_owned();
-        let client = Arc::clone(&self.client);
-        let creds = self.credentials.clone();
-        let policy = self.oa_url_policy;
+        access.allow_loopback = self.oa_url_policy == UrlPolicy::HttpsOrLocalhost;
+        let mock = access.allow_loopback.then(|| self.client.clone());
         let tx = self.tx.clone();
         let waker = Arc::clone(&self.waker);
         thread::spawn(move || {
-            let result = fetch_and_save_oa_pdf(client.as_ref(), &paper, &creds, &pdf_dir, policy);
-            let _ = tx.send(EnrichEvent::OaPdfFetched { paper_id, result });
-            wake_ui(&waker);
+            let result = download(&paper, &pdf_dir, &access, mock, &cancel, true);
+            if !cancel.is_cancelled() && tx.send(EnrichEvent::OaPdfFetched { paper_id, result }).is_ok() {
+                wake_ui(&waker);
+            }
         });
     }
 
     /// 启动可中断后台批量补全（仅处理缺摘要/DOI/期刊/年份的文献，支持断点续跑）。
     pub fn start_batch(&mut self, papers: Vec<PaperSnapshot>, creds: EnrichCredentials) -> usize {
-        self.credentials = creds.clone();
-        let targets: Vec<PaperSnapshot> = papers
-            .into_iter()
-            .filter(|p| p.deleted_at.is_none() && needs_metadata_enrich(p))
-            .filter(|p| !self.attempted_ids.contains(p.id.as_str()))
-            .collect();
-        if targets.is_empty() {
-            self.attempted_ids.clear();
-            return 0;
-        }
-        let total = targets.len();
-        let token = CancelToken::new();
-        self.cancel = Some(token.clone());
-        let client = Arc::clone(&self.client);
-        let tx = self.tx.clone();
-        let waker = Arc::clone(&self.waker);
-        thread::spawn(move || {
-            run_batch_loop(client.as_ref(), &targets, &creds, &token, &tx, &waker);
-        });
-        total
+        self.launch_batch(papers, creds, false, false)
+    }
+
+    /// 显式重查选定题录。
+    pub(crate) fn start_forced_batch(&mut self, papers: Vec<PaperSnapshot>, creds: EnrichCredentials) -> usize {
+        self.launch_batch(papers, creds, false, true)
+    }
+
+    /// 读取当前文献库的尝试台账。
+    pub(crate) fn use_attempt_ledger(&mut self, root: Option<&Path>) -> Result<(),String> {
+        self.attempted.use_library(root, now_millis())
+    }
+
+    /// 查询尚未落地的结果是否已被取消。
+    pub(crate) fn batch_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }
 
     /// 中断正在进行的批量补全（已命中结果会保留在库中，下次从断点继续）。
     pub fn cancel_batch(&mut self) {
         if let Some(tok) = &self.cancel { tok.cancel(); }
+        self.pause_batch(false);
     }
 
-    /// 标记指定文献已在本断点周期处理过。
-    pub fn mark_attempted(&mut self, paper_id: &str) {
-        self.attempted_ids.insert(paper_id.to_owned());
+    /// 记录当前已处理版本。
+    pub fn mark_attempted(&mut self, paper: &PaperSnapshot) -> Result<(), String> {
+        self.attempted.mark(paper, now_millis())
     }
 
-    /// 清空断点记录（整批完成后调用）。
+    /// 库切换时丢弃内存状态。
     pub fn reset_checkpoint(&mut self) {
-        self.attempted_ids.clear();
+        self.attempted = Default::default();
         self.cancel = None;
+        self.add_lookup_baseline = None;
+    }
+
+    /// 批次结束后释放取消令牌。
+    pub(crate) fn finish_batch(&mut self) {
+        self.cancel = None;
+        self.attempted.close();
     }
 
     /// 查询单篇文献期刊分区（7 天内已查项自动跳过）。
@@ -173,69 +211,7 @@ impl LiveEnrichService {
     }
 }
 
-/// 判断文献是否缺失关键元数据字段（摘要、DOI、期刊或年份）。
-pub fn needs_metadata_enrich(p: &PaperSnapshot) -> bool {
-    p.abstract_text.trim().is_empty()
-        || p.doi.trim().is_empty()
-        || p.venue.trim().is_empty()
-        || p.year.is_none()
-}
-
-/// 将 `EnrichedMetadata` 增量合并到 `PaperSnapshot`（仅补空字段，不破坏已有内容）。
-pub fn merge_enriched_into_paper(paper: &mut PaperSnapshot, meta: &EnrichedMetadata) -> bool {
-    let mut changed = false;
-    if paper.title.trim().is_empty() && !meta.title.is_empty() { paper.title = meta.title.clone(); changed = true; }
-    if paper.authors.is_empty() && !meta.authors.is_empty() { paper.authors = meta.authors.clone(); changed = true; }
-    if paper.year.is_none() && meta.year.is_some() { paper.year = meta.year; changed = true; }
-    if paper.venue.trim().is_empty() && !meta.venue.is_empty() { paper.venue = meta.venue.clone(); changed = true; }
-    if paper.doi.trim().is_empty() && !meta.doi.is_empty() { paper.doi = meta.doi.clone(); changed = true; }
-    if paper.abstract_text.trim().is_empty() && !meta.abstract_text.is_empty() {
-        paper.abstract_text = meta.abstract_text.clone(); changed = true;
-    }
-    if paper.url.trim().is_empty() && !meta.url.is_empty() { paper.url = meta.url.clone(); changed = true; }
-    if paper.citations.is_none() && meta.citations.is_some() { paper.citations = meta.citations; changed = true; }
-    changed
-}
-
-/// 批量后台循环：按序查元数据与可选期刊分区，每篇命中即刻推送增量更新并检查取消令牌。
-fn run_batch_loop(
-    client: &dyn EnrichHttpClient,
-    targets: &[PaperSnapshot],
-    creds: &EnrichCredentials,
-    cancel: &CancelToken,
-    tx: &mpsc::Sender<EnrichEvent>,
-    waker: &SharedWaker,
-) {
-    let total = targets.len();
-    let jcfg = creds.journal_config();
-    let throttle = HostThrottle::new(HostThrottlePolicy { concurrency: 2, min_interval_ms: 80 });
-    let clock = SystemClock;
-    let (mut done, mut updated) = (0usize, 0usize);
-    for paper in targets {
-        if cancel.is_cancelled() || throttle.acquire("api.crossref.org", &clock, cancel).is_err() {
-            let _ = tx.send(EnrichEvent::BatchFinished { done, total, updated, cancelled: true });
-            wake_ui(waker);
-            return;
-        }
-        let query = if !paper.doi.trim().is_empty() { paper.doi.as_str() } else { paper.title.as_str() };
-        let meta = lookup_metadata(client, query, creds).ok();
-        let rank = query_journal_rank_with_cooldown(client, paper, &jcfg, now_millis()).ok().flatten();
-        done += 1;
-        if let Some(m) = meta {
-            updated += 1;
-            let _ = tx.send(EnrichEvent::PaperPatched {
-                paper_id: paper.id.as_str().to_owned(), meta: Box::new(m),
-                journal_rank: rank.map(Box::new), done, total, updated,
-            });
-        } else {
-            let _ = tx.send(EnrichEvent::Progress { done, total, updated });
-        }
-        wake_ui(waker);
-    }
-    let _ = tx.send(EnrichEvent::BatchFinished { done, total, updated, cancelled: false });
-    wake_ui(waker);
-}
-
+/// 唤醒主窗口消费队列。
 fn wake_ui(waker: &SharedWaker) {
     if let Ok(guard) = waker.lock() && let Some(w) = guard.as_ref() {
         w.wake();

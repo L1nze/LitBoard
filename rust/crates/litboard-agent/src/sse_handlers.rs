@@ -55,8 +55,8 @@ impl StreamAccumulator {
             if let Some(name) = frag.pointer("/function/name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 slot.name = name.to_string();
             }
-            if let Some(args) = frag.pointer("/function/arguments").and_then(Value::as_str) {
-                slot.args.push_str(args);
+            if let Some(args) = frag.pointer("/function/arguments") {
+                slot.push_arguments(args);
             }
             if !slot.name.is_empty() && !slot.announced {
                 slot.announced = true;
@@ -77,28 +77,16 @@ impl StreamAccumulator {
         }
         let mut events = Vec::new();
         match ev_type {
-            "response.output_text.delta" | "response.refusal.delta" => {
-                if let Some(t) = json.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.content.push_str(t);
-                    self.emitted_any_delta = true;
-                    events.push(StreamEvent::Delta(t.to_string()));
-                }
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(r) = json.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.reasoning.push_str(r);
-                    self.emitted_any_delta = true;
-                    events.push(StreamEvent::ReasoningDelta(r.to_string()));
-                }
-            }
+            "response.output_text.delta" | "response.refusal.delta" => self.push_responses_text(json, false, &mut events),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => self.push_responses_text(json, true, &mut events),
             "response.output_item.added" => self.handle_responses_item_added(json, &mut events),
             "response.function_call_arguments.delta" => {
                 let key = self.resolve_item_key(json.get("item_id").and_then(Value::as_str).unwrap_or(""));
-                self.slot_mut(&key).args.push_str(json.get("delta").and_then(Value::as_str).unwrap_or(""));
+                self.slot_mut(&key).push_arguments(&json["delta"]);
             }
             "response.function_call_arguments.done" => {
                 let key = self.resolve_item_key(json.get("item_id").and_then(Value::as_str).unwrap_or(""));
-                self.slot_mut(&key).args = json.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
+                self.slot_mut(&key).args = json.get("arguments").and_then(Value::as_str).unwrap_or_default().to_string();
             }
             "response.completed" | "response.incomplete" => {
                 self.close_responses_stream(json, ev_type == "response.incomplete", &mut events);
@@ -106,6 +94,19 @@ impl StreamAccumulator {
             _ => {}
         }
         Ok(events)
+    }
+
+    /// 接收正文或推理碎片。
+    fn push_responses_text(&mut self, json: &Value, reasoning: bool, events: &mut Vec<StreamEvent>) {
+        let Some(text) = json.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
+        self.emitted_any_delta = true;
+        if reasoning {
+            self.reasoning.push_str(text);
+            events.push(StreamEvent::ReasoningDelta(text.to_string()));
+        } else {
+            self.content.push_str(text);
+            events.push(StreamEvent::Delta(text.to_string()));
+        }
     }
 
     /// 登记 Responses API 新增的 `function_call` 槽位。
@@ -166,21 +167,21 @@ impl StreamAccumulator {
             }
             "content_block_start" => self.handle_anthropic_block_start(json, &mut events),
             "content_block_delta" => self.handle_anthropic_delta(json, &mut events),
+            "content_block_stop" => self.handle_anthropic_block_stop(json),
             "message_delta" => self.handle_anthropic_message_delta(json),
-            "message_stop" => {
-                self.saw_closed = true;
-                if self.finish_reason.is_empty() {
-                    self.finish_reason = if self.slots.values().any(|s| !s.name.is_empty()) {
-                        "tool_calls".to_string()
-                    } else {
-                        "stop".to_string()
-                    };
-                }
-                events.push(StreamEvent::Closed);
-            }
+            "message_stop" => self.close_anthropic_stream(&mut events),
             _ => {}
         }
         Ok(events)
+    }
+
+    /// 收尾 Messages 流并归纳停止原因。
+    fn close_anthropic_stream(&mut self, events: &mut Vec<StreamEvent>) {
+        self.saw_closed = true;
+        if self.finish_reason.is_empty() {
+            self.finish_reason = if self.slots.values().any(|s| !s.name.is_empty()) { "tool_calls" } else { "stop" }.into();
+        }
+        events.push(StreamEvent::Closed);
     }
 
     /// 登记 Anthropic `tool_use` 块起始。
@@ -192,12 +193,19 @@ impl StreamAccumulator {
         let slot = self.slot_mut(&key);
         slot.id = json.pointer("/content_block/id").and_then(Value::as_str).unwrap_or("").to_string();
         slot.name = json.pointer("/content_block/name").and_then(Value::as_str).unwrap_or("").to_string();
+        slot.initial_args = json.pointer("/content_block/input").filter(|input| input.is_object()).map(Value::to_string);
         if !slot.name.is_empty() && !slot.announced {
             slot.announced = true;
             let name = slot.name.clone();
             self.emitted_any_delta = true;
             events.push(StreamEvent::ToolCallStart(name));
         }
+    }
+
+    /// 标记工具块已结束。
+    fn handle_anthropic_block_stop(&mut self, json: &Value) {
+        let key = format!("block_{}", json.get("index").and_then(Value::as_u64).unwrap_or(0));
+        if let Some(slot) = self.slots.get_mut(&key) { slot.block_stopped = true; }
     }
 
     /// 处理 Anthropic `content_block_delta` 文本、思考和工具 JSON 碎片。
@@ -219,10 +227,8 @@ impl StreamAccumulator {
                 }
             }
             "input_json_delta" => {
-                if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
-                    let key = format!("block_{}", json.get("index").and_then(Value::as_u64).unwrap_or(0));
-                    self.slot_mut(&key).args.push_str(part);
-                }
+                let key = format!("block_{}", json.get("index").and_then(Value::as_u64).unwrap_or(0));
+                self.slot_mut(&key).push_arguments(&delta["partial_json"]);
             }
             _ => {}
         }

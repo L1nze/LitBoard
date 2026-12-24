@@ -2,7 +2,7 @@
 
 use crate::envelope::{SYNC_VERSION, strip_local_note_fields, strip_local_paper_fields};
 use crate::pins::{evaluate_sync_pins, pin_key, same_optional_content};
-use crate::plan_merge::{merge_fields_three_way, propagate_last_read_at};
+use crate::plan_merge::{merge_fields_three_way, propagate_times};
 pub use crate::plan_types::{
     BulkDeleteGuard, ConflictChoice, EntityCollection, EntityPlan, EntityStatus, SyncConflict,
     SyncMode, SyncPlan, SyncPlanInput,
@@ -103,10 +103,12 @@ fn finalize_plan(input: &SyncPlanInput, entities: Vec<EntityPlan>) -> SyncPlan {
     let bulk_delete_guard = compute_bulk_delete_guard(&input.remote, &entities);
     let requires_resolution = !conflicts.is_empty() || bulk_delete_guard.triggered;
     SyncPlan {
+        review_warning: None,
         version: SYNC_VERSION,
         mode: input.mode,
         now: input.now,
         remote_etag: input.remote_etag.clone(),
+        remote_hash: crate::envelope::workspace_content_hash(&input.remote),
         entities,
         conflicts,
         bulk_delete_guard,
@@ -118,13 +120,16 @@ fn finalize_plan(input: &SyncPlanInput, entities: Vec<EntityPlan>) -> SyncPlan {
 /// 计算批量删除安全保护阈值（`removed >= max(3, ceil(remote * 10%))`）。
 fn compute_bulk_delete_guard(remote: &WorkspaceSnapshot, entities: &[EntityPlan]) -> BulkDeleteGuard {
     let remote_active = remote.papers.iter().filter(|p| p.deleted_at.is_none()).count();
-    let merged_active = entities
-        .iter()
-        .filter(|e| e.collection == EntityCollection::Papers)
-        .filter_map(|e| e.merged.as_ref())
-        .filter(|v| v.get("deletedAt").is_none_or(Value::is_null))
-        .count();
-    let removed = remote_active.saturating_sub(merged_active);
+    let mut merged_active = 0;
+    let mut removed = 0;
+    let active = |value: &Value| value.get("deletedAt").is_none_or(Value::is_null);
+    for entry in entities.iter().filter(|e| e.collection == EntityCollection::Papers) {
+        if entry.merged.as_ref().is_some_and(active) {
+            merged_active += 1;
+        } else if entry.cloud_remote.as_ref().is_some_and(active) {
+            removed += 1;
+        }
+    }
     let threshold = 3usize.max(remote_active.div_ceil(10));
     BulkDeleteGuard {
         triggered: remote_active > 0 && removed >= threshold,
@@ -199,8 +204,8 @@ fn plan_both_present(
 ) -> EntityPlan {
     if same_optional_content(Some(local), Some(remote)) {
         plan.status = EntityStatus::Unchanged;
-        let mut merged = plan.local.clone().unwrap_or_else(|| local.clone());
-        propagate_last_read_at(&mut merged, local, remote);
+        let mut merged = remote.clone();
+        propagate_times(&mut merged, base, local, remote, 0);
         plan.merged = Some(merged);
         return plan;
     }

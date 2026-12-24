@@ -1,6 +1,7 @@
 //! 逐跳验证 GitHub 发布附件，校验后原子发布。
 #![forbid(unsafe_code)]
 use super::guarded_http::{client, target};
+use super::identity::{packages, stable_version, candidates};
 use litboard_net::{CancelToken, UrlPolicy, resolve_redirect};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -31,23 +32,18 @@ impl ReleaseAsset {
     }
 }
 
-/// 限定稳定版标签并拒绝前导零与溢出。
-fn stable_version(tag: &str) -> Option<&str> {
-    let version = tag.strip_prefix('v').unwrap_or(tag);
-    let valid = version.split('.').all(|part| {
-        (part == "0" || !part.starts_with('0')) && part.bytes().all(|b| b.is_ascii_digit())
-            && part.parse::<u64>().is_ok()
-    });
-    (valid && version.split('.').count() == 3).then_some(version)
-}
-
-/// 统一元数据与下载入口的文件名约束。
-fn packages(version: &str) -> [String; 3] {
-    [
-        format!("LitBoard-Setup-{version}-x64.exe"),
-        "LitBoard-Rust-Setup.exe".to_owned(),
-        format!("LitBoard-Portable-{version}-x64.exe"),
-    ]
+/// 检查官方路径与版本绑定。
+impl ReleaseAsset {
+    /// 拒绝不同版本和非法下载来源。
+    pub(super) fn official_tag(&self) -> Result<&str, String> {
+        let path = self.url.strip_prefix(&format!("{ROOT}/")).ok_or("更新来源无效")?;
+        let (tag, name) = path.split_once('/').ok_or("更新路径无效")?;
+        let version = stable_version(tag).ok_or("更新版本无效")?;
+        if name != self.name || !packages(version).contains(&self.name) { return Err("更新路径无效".into()); }
+        if self.digest.is_none() && !["SHA256SUMS", "SHA256SUMS.txt"].iter()
+            .any(|name| self.sums_url == format!("{ROOT}/{tag}/{name}")) { return Err("校验清单来源无效".into()); }
+        Ok(tag)
+    }
 }
 
 /// 限定已上传的官方同版本附件。
@@ -58,6 +54,11 @@ fn uploaded(a: &Value, root: &str, name: &str) -> bool {
 
 /// 匹配当前版本的官方安装包或便携包。
 pub(super) fn select_asset(release: &Value) -> Option<ReleaseAsset> {
+    select_for(release, None)
+}
+
+/// 按当前形态过滤正式附件。
+pub(super) fn select_for(release: &Value, portable: Option<bool>) -> Option<ReleaseAsset> {
     let tag = release["tag_name"].as_str()?;
     let version = stable_version(tag)?;
     if release["draft"] == true || release["prerelease"] == true { return None; }
@@ -68,7 +69,7 @@ pub(super) fn select_asset(release: &Value) -> Option<ReleaseAsset> {
     } else {
         "SHA256SUMS"
     };
-    for name in packages(version) {
+    for name in candidates(version, portable) {
         let url = format!("{root}/{name}");
         if let Some(a) = assets.iter().find(|a| uploaded(a, &root, &name)) {
             let digest = if a["digest"].is_null() { None } else { Some(a["digest"].as_str()?.to_owned()) };
@@ -106,7 +107,7 @@ fn get(url: &str, local: bool) -> Result<ureq::Response, String> {
 }
 
 /// 严格匹配唯一文件名和完整 SHA-256。
-fn expected_hash(asset: &ReleaseAsset, local: bool) -> Result<String, String> {
+pub(super) fn expected_hash(asset: &ReleaseAsset, local: bool) -> Result<String, String> {
     let hash = if let Some(digest) = &asset.digest {
         digest.strip_prefix("sha256:").ok_or("更新摘要算法错误")?.to_owned()
     } else {
@@ -149,23 +150,48 @@ pub fn download_verified_update(asset: &ReleaseAsset, dir: &Path, policy: UrlPol
 /// 仅由完整校验生成的下载记录。
 #[derive(Debug, Clone)]
 pub struct Receipt {
-    path: PathBuf,
-    expected: String,
+    pub(super) path: PathBuf,
+    pub(super) expected: String,
+    pub(crate) tag: String,
+    pub(crate) trusted: bool,
 }
 
 impl Receipt {
     /// 返回已下载的路径。
     pub fn path(&self) -> &Path { &self.path }
 
-    /// 限制为安装包并重新校验磁盘内容。
-    fn checked_file(&self) -> Result<File, String> {
+    /// 获取已验证文件名。
+    pub(super) fn name(&self) -> &str { self.path.file_name().and_then(|s| s.to_str()).unwrap_or("") }
+
+    /// 判断是否只需定位文件。
+    pub(crate) fn portable(&self) -> bool { self.name().starts_with("LitBoard-Portable-") }
+
+    /// 比对当前发布与同版本缓存。
+    pub(crate) fn matches(&self, asset: &ReleaseAsset) -> bool {
+        self.name() == asset.name && asset.official_tag().ok() == Some(&self.tag)
+    }
+
+    /// 重开后仅允许已核对官方摘要的包。
+    pub(crate) fn prepare(&self) -> Result<File, String> {
+        if !self.trusted { return Err("请联网检查更新并核对官方摘要".into()); }
+        self.checked_file()
+    }
+
+    /// 创建测试回执。
+    #[cfg(test)]
+    pub(crate) fn test_receipt(path: PathBuf) -> Self {
+        Self { path, expected: hex::encode(Sha256::digest(b"update")), tag: "v2.1.0".into(), trusted: true }
+    }
+
+    /// 限定发行包并重新校验磁盘内容。
+    pub(super) fn checked_file(&self) -> Result<File, String> {
         let meta = self.path.symlink_metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > LIMIT || !self.path.is_absolute() {
             return Err("安装路径无效".into());
         }
-        let name = self.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if !(name == "LitBoard-Rust-Setup.exe" || name.starts_with("LitBoard-Setup-")) {
-            return Err("仅支持启动安装包".into());
+        let version = stable_version(&self.tag).ok_or("更新版本无效")?;
+        if !packages(version).iter().any(|name| name == self.name()) {
+            return Err("更新文件名无效".into());
         }
         let mut options = File::options();
         options.read(true);
@@ -179,12 +205,12 @@ impl Receipt {
     }
 }
 
-/// 持有只读句柄直到进程创建完成。
-pub(crate) fn launch_verified_installer(receipt: Option<&Receipt>) -> Result<String, String> {
+/// 验证安装入口拒绝空回执和便携包。
+#[cfg(test)]
+fn launch_verified_installer(receipt: Option<&Receipt>) -> Result<File, String> {
     let receipt = receipt.ok_or("尚未验证安装包")?;
-    let _guard = receipt.checked_file()?;
-    std::process::Command::new(&receipt.path).spawn().map_err(|e| e.to_string())?;
-    Ok("安装程序已启动".into())
+    if receipt.portable() { return Err("仅支持启动安装包".into()); }
+    receipt.prepare()
 }
 
 /// 校验后保留来源摘要。
@@ -193,14 +219,7 @@ pub(crate) fn download_receipt(asset: &ReleaseAsset, dir: &Path, policy: UrlPoli
     if asset.name.len() > 180 || !asset.name.starts_with("LitBoard-") || !asset.name.ends_with(".exe")
         || !asset.name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
         || !asset.url.ends_with(&format!("/{}", asset.name)) { return Err("不安全的更新文件名".into()); }
-    if !local {
-        let path = asset.url.strip_prefix(&format!("{ROOT}/")).ok_or("更新来源无效")?;
-        let (tag, name) = path.split_once('/').ok_or("更新路径无效")?;
-        let version = stable_version(tag).ok_or("更新版本无效")?;
-        if name != asset.name || !packages(version).contains(&asset.name) { return Err("更新路径无效".into()); }
-        if asset.digest.is_none() && !["SHA256SUMS", "SHA256SUMS.txt"].iter()
-            .any(|name| asset.sums_url == format!("{ROOT}/{tag}/{name}")) { return Err("校验清单来源无效".into()); }
-    }
+    let tag = if local { String::new() } else { asset.official_tag()?.to_owned() };
     target(&asset.url, local)?;
     cancel.check().map_err(|e| e.to_string())?;
     let expected = expected_hash(asset, local)?;
@@ -212,7 +231,7 @@ pub(crate) fn download_receipt(asset: &ReleaseAsset, dir: &Path, policy: UrlPoli
     let result = verify_stream(resp.into_reader(), file, &expected, cancel)
         .and_then(|_| fs::rename(&stage, &ready).map_err(|e| e.to_string()));
     if result.is_err() { let _ = fs::remove_file(stage); }
-    result.map(|_| Receipt { path: ready, expected })
+    result.map(|_| Receipt { path: ready, expected, tag, trusted: !local })
 }
 
 /// 验证发布元数据与官方附件路径严格绑定。
@@ -254,7 +273,7 @@ fn reject_invalid_tags_and_manifest_urls() {
 fn installer_guard() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("LitBoard-Rust-Setup.exe");
-    let receipt = Receipt { path: path.clone(), expected: hex::encode(Sha256::digest(b"good")) };
+    let receipt = Receipt { path: path.clone(), expected: hex::encode(Sha256::digest(b"good")), tag: "v2.1.0".into(), trusted: true };
     assert!(launch_verified_installer(None).is_err());
     assert!(receipt.checked_file().is_err());
     fs::write(&path, b"good").unwrap();

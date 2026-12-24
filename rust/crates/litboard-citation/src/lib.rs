@@ -4,12 +4,21 @@
 
 pub mod bibtex;
 pub mod csl;
+mod csl_compile;
+mod csl_document;
+mod csl_guard;
+mod csl_html;
+mod csl_item;
+mod csl_legacy;
+mod csl_presets;
+mod csl_suffix;
 pub mod csl_xml;
 pub mod ris;
 pub mod rtf;
 
 pub use bibtex::{export_bibtex, parse_bibtex};
 pub use csl::{JsonImportPayload, export_csl_json, format_gbt7714, parse_json_import};
+pub use csl_document::{CslCite, CslRendered, render_csl_document};
 pub use csl_xml::{
     CslCitationFormat, CslStyle, format_csl_bibliography, format_csl_bibliography_rtf,
     format_csl_citation, format_csl_citation_rtf, parse_csl_xml, preset_csl_style,
@@ -21,6 +30,7 @@ pub use rtf::{html_or_csl_to_rtf, html_or_csl_to_rtf_fragment};
 mod tests {
     use super::*;
 
+    /// 验证引文导入、RIS和CSL往返、国标及中文续行。
     #[test]
     fn bibtex_ris_and_csl_round_trip() {
         let bib = r#"@article{smith2025, title = {Rust Craft}, author = {Smith, Alice and Chen, Wei}, journal = {JSC}, year = {2025}, pages = {10-20}, doi = {10.1000/a}}"#;
@@ -43,7 +53,7 @@ mod tests {
         let utf8_ris = "TY  - JOUR\nTI  - 第一篇\n中文续行测试\nER  -\nTY  - CONF\nTI  - 第二篇\nER  - ";
         let items = parse_ris(utf8_ris);
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].title, "第一篇");
+        assert_eq!(items[0].title, "第一篇 中文续行测试");
         assert_eq!(items[1].title, "第二篇");
     }
 }

@@ -1,7 +1,7 @@
 //! WebDAV 逐层 PROPFIND 列举、递归 MKCOL、HEAD 回退、503 限流甄别与条件写校验。
 
 use crate::SyncError;
-use crate::envelope::{create_sync_envelope, parse_sync_envelope, workspace_content_hash};
+use crate::envelope::{create_sync_envelope, parse_with_presence, workspace_content_hash};
 use crate::pacer::{PacingProfile, RateLimitPause, WINDOW_MS, WebDavPacer, unix_now_ms};
 use crate::propfind_xml;
 use litboard_protocol::WorkspaceSnapshot;
@@ -14,6 +14,10 @@ pub use crate::webdav_types::{
     WebDavTransport,
 };
 pub use propfind_xml::{PROPFIND_BODY, PropfindListing, parse_propfind_entries};
+#[path = "webdav_scope.rs"]
+mod scope;
+pub use scope::probe_or_list_assets;
+pub(crate) use scope::{AssetHead, head_asset, scoped_asset_versions};
 
 const PROPFIND_PAGE_SIZE: usize = 750;
 const PROPFIND_MAX_DEPTH: usize = 8;
@@ -62,15 +66,15 @@ pub fn read_remote_library<T: WebDavTransport>(transport: &mut T, opts: &WebDavO
     if resp.status == 404 || resp.status == 409 {
         let empty = create_sync_envelope(&empty_workspace());
         return Ok(RemoteLibraryState {
-            exists: false, path_conflict: resp.status == 409,
+            omitted: Vec::new(), exists: false, path_conflict: resp.status == 409,
             remote_hash: workspace_content_hash(&empty.to_workspace()),
             envelope: empty, etag: resp.header("etag").map(str::to_owned),
         });
     }
     if !resp.is_success() { return Err(SyncError::Transport(format!("读取远端库失败（HTTP {}）", resp.status))); }
-    let envelope = parse_sync_envelope(resp.text()?)?;
+    let (envelope, omitted) = parse_with_presence(resp.text()?)?;
     let remote_hash = workspace_content_hash(&envelope.to_workspace());
-    Ok(RemoteLibraryState { exists: true, path_conflict: false, envelope, etag: resp.header("etag").map(str::to_owned), remote_hash })
+    Ok(RemoteLibraryState { omitted, exists: true, path_conflict: false, envelope, etag: resp.header("etag").map(str::to_owned), remote_hash })
 }
 
 /// 写入后带 `Cache-Control: no-cache` 立即回读远端库并核验内容哈希一致。
@@ -150,16 +154,16 @@ pub fn walk_remote_assets<T: WebDavTransport>(
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::from([String::new()]);
     while let Some(folder) = queue.pop_front() {
-        if !visited.insert(folder.clone()) || visited.len() > PROPFIND_MAX_FOLDERS {
-            continue;
-        }
-        if !folder.is_empty() && folder.split('/').count() > PROPFIND_MAX_DEPTH {
+        if !visited.insert(folder.clone()) { continue; }
+        if visited.len() > PROPFIND_MAX_FOLDERS || (!folder.is_empty() && folder.split('/').count() > PROPFIND_MAX_DEPTH) {
+            if verify_listing { return Ok(None); }
             continue;
         }
         let url = join_url(&opts.attachments_url, &folder);
         let Some(listing) = propfind_folder(transport, opts, &url, verify_listing)? else {
             return Ok(None);
         };
+        if verify_listing && listing.files.keys().any(|name| files.contains_key(name)) { return Ok(None); }
         files.extend(listing.files);
         for sub in listing.folders {
             if !visited.contains(&sub) && wanted_folders.is_none_or(|w| w.contains(&sub)) {
@@ -187,15 +191,23 @@ fn propfind_folder<T: WebDavTransport>(
             method: WebDavMethod::Propfind, url: folder_url.to_owned(), headers, body: PROPFIND_BODY.as_bytes().to_vec(),
         })?;
         check_rate_limit(&resp, None, unix_now_ms())?;
-        if resp.status == 404 || resp.status == 409 { return Ok(if verify_listing && page > 0 { None } else { Some(combined) }); }
+        if resp.status == 404 || resp.status == 409 {
+            return Ok(if verify_listing && (page > 0 || resp.status != 404 || folder_url != opts.attachments_url) { None } else { Some(combined) });
+        }
         if matches!(resp.status, 403 | 405 | 501) { return Ok(None); }
         if !resp.is_success() { return Err(SyncError::Transport(format!("PROPFIND 失败（HTTP {}）", resp.status))); }
-        let Some(parsed) = parse_propfind_entries(resp.text()?, &opts.attachments_url, verify_listing) else { return Ok(None); };
+        let Some(parsed) = propfind_xml::parse_folder_entries(resp.text()?, &opts.attachments_url, folder_url, verify_listing) else { return Ok(None); };
+        if verify_listing && (page == 0 && parsed.response_count == 0 || listing_overlaps(&combined, &folder_set, &parsed)) { return Ok(None); }
         let fresh = merge_listing_page(&mut combined, &mut folder_set, &parsed);
         if opts.pacing == PacingProfile::Unlimited || parsed.response_count < PROPFIND_PAGE_SIZE { return Ok(Some(combined)); }
         if fresh == 0 { return Ok(if verify_listing { None } else { Some(combined) }); }
     }
     Ok(if verify_listing { None } else { Some(combined) })
+}
+
+/// 拒绝分页重复对象或目录与文件冲突。
+fn listing_overlaps(target: &PropfindListing, folders: &BTreeSet<String>, page: &PropfindListing) -> bool {
+    page.files.keys().chain(page.folders.iter()).any(|name| target.files.contains_key(name) || folders.contains(name))
 }
 
 /// 合并单页 PROPFIND 条目并返回新增数量。
@@ -211,31 +223,6 @@ fn merge_listing_page(target: &mut PropfindListing, folder_set: &mut BTreeSet<St
         }
     }
     fresh
-}
-
-/// 少量对象优先 HEAD 核验；遇 403/405/501 自动回退至 PROPFIND 逐层列举。
-pub fn probe_or_list_assets<T: WebDavTransport>(
-    transport: &mut T,
-    opts: &WebDavOptions,
-    candidates: &BTreeSet<String>,
-) -> Result<Option<BTreeSet<String>>, SyncError> {
-    if candidates.is_empty() { return Ok(Some(BTreeSet::new())); }
-    let mut existing = BTreeSet::new();
-    for name in candidates {
-        let resp = transport.execute(WebDavRequest {
-            method: WebDavMethod::Head, url: join_url(&opts.attachments_url, name),
-            headers: opts.headers.clone(), body: Vec::new(),
-        })?;
-        check_rate_limit(&resp, None, unix_now_ms())?;
-        if matches!(resp.status, 403 | 405 | 501) {
-            return Ok(walk_remote_assets(transport, opts, false, None)?.map(|m| m.into_keys().collect()));
-        }
-        if resp.is_success() { existing.insert(name.clone()); }
-        else if resp.status != 404 {
-            return Err(SyncError::Transport(format!("HEAD 核验失败（HTTP {}）", resp.status)));
-        }
-    }
-    Ok(Some(existing))
 }
 
 /// 条件写（If-Match / If-None-Match: *）；412 与条件 409 均映射为 `RemoteChanged`。

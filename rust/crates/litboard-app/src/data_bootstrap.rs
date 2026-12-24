@@ -2,7 +2,11 @@
 
 #[path = "bootstrap_recovery.rs"]
 mod recovery;
-pub use recovery::{import_legacy_library, open_bootstrapped_library, recover_corrupt_library};
+#[path = "bootstrap_pending.rs"]
+mod pending;
+pub use pending::{finish_locator_tasks, needs_rebase};
+pub use recovery::{import_legacy_library, library_damaged, open_bootstrapped_library, open_confirmed_library,
+    recover_corrupt_library, restore_selected};
 
 use crate::cred_vault::atomic_write_bytes;
 use rusqlite::{Connection, OpenFlags};
@@ -69,9 +73,43 @@ pub fn default_user_data_dir() -> PathBuf {
     }
 }
 
-/// 读取 `<default_dir>/data-paths.json` 解析启动配置与库目录。
+/// 读取定位文件的兼容解析接口，供历史调用方使用。
 pub fn resolve_startup_data_paths(default_dir: &Path) -> StartupDataPaths {
-    let raw = read_raw_locator(default_dir);
+    paths_from_locator(default_dir, read_raw_locator(default_dir))
+}
+
+/// 正式启动时拒绝损坏或无效的定位文件，允许尚未建立定位文件的初始目录。
+pub fn resolve_startup_data_paths_checked(default_dir: &Path) -> Result<StartupDataPaths, String> {
+    let path = default_dir.join(LOCATOR_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
+            return Ok(paths_from_locator(default_dir, RawLocator::default()));
+        }
+        Err(err) => return Err(format!("读取定位文件失败（{}）：{err}", path.display())),
+    };
+    parse_checked_locator(default_dir, &path, &bytes)
+}
+
+/// 检查旧版当前路径及未完成任务。
+fn parse_checked_locator(default_dir: &Path, path: &Path, bytes: &[u8]) -> Result<StartupDataPaths, String> {
+    let invalid = |err| format!("定位文件损坏（{}）：{err}", path.display());
+    let object: Map<String, Value> = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
+    let raw: RawLocator = serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))?;
+    for (field, value) in [("configDir", &raw.config_dir), ("libraryDir", &raw.library_dir), ("backupDir", &raw.legacy_backup_dir)] {
+        if let Some(value) = value.as_deref().filter(|v| !v.trim().is_empty())
+            && valid_abs_dir(Some(value)).is_none() {
+            return Err(invalid(format!("{field} 必须为绝对路径")));
+        }
+    }
+    let paths = paths_from_locator(default_dir, raw);
+    pending::check(&paths, &object).map_err(invalid)?;
+    Ok(paths)
+}
+
+/// 将合法的绝对目录和旧版可选字段转换为启动路径。
+fn paths_from_locator(default_dir: &Path, raw: RawLocator) -> StartupDataPaths {
     let config_dir = valid_abs_dir(raw.config_dir.as_deref()).unwrap_or_else(|| default_dir.to_path_buf());
     let library_dir = valid_abs_dir(raw.library_dir.as_deref()).unwrap_or_else(|| default_dir.to_path_buf());
     StartupDataPaths {

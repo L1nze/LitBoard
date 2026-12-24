@@ -2,7 +2,7 @@
 
 use crate::research_view::t;
 use crate::dialogs::sync_dialog_flag;
-use crate::settings_actions::SettingsAction;
+use crate::settings_actions::{SecretField, SettingsAction};
 use crate::settings_integrations_tab::render_integrations_tab;
 use crate::settings_state::SettingsTab;
 use crate::settings_tabs::{render_cloud_tab, render_prefs_tab, render_storage_tab};
@@ -24,7 +24,6 @@ pub(crate) fn render_settings_dialog(
             .children(|ui| render_settings_shell(ui, state, palette, actions));
         if ui.dialog_dismissed("settings") {
             state.settings_open = false;
-            actions.push(UiAction::Settings(SettingsAction::SaveNow));
             actions.push(UiAction::CloseSettings);
         }
     });
@@ -103,13 +102,9 @@ fn render_settings_footer(
             ui.text(t(state.language, "改动即时自动保存", "Changes save automatically")).text_sm().muted();
         }
         ui.spacer();
-        if ui.button(t(state.language, "立即保存", "Save now")).outline().small().clicked() {
-            actions.push(UiAction::Settings(SettingsAction::SaveNow));
-        }
         if ui.button(t(state.language, "关闭", "Close")).primary().small().clicked() {
             ui.close_dialog("settings");
             state.settings_open = false;
-            actions.push(UiAction::Settings(SettingsAction::SaveNow));
             actions.push(UiAction::CloseSettings);
         }
     });
@@ -152,25 +147,32 @@ pub(crate) fn setting_text_field(
     });
 }
 
-/// 渲染密文凭据输入框（已保存时提示留空保持原值）。
+/// 空框显示保存后的首尾提示，复制只传递凭据标识。
 pub(crate) fn setting_secret_field(
-    ui: &mut Ui<'_>,
-    label: &str,
-    draft: &mut String,
-    saved: bool,
-    actions: &mut Vec<UiAction>,
+    ui: &mut Ui<'_>, label: &str, draft: &mut String, field: SecretField,
+    hints: &std::collections::BTreeMap<SecretField, String>, palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
-    ui.column().w_fill().gap(3).children(|ui| {
-        let tag = if saved { "已加密保存" } else { "未配置" };
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.text(label).text_sm().muted();
-            ui.spacer();
-            ui.text(tag).text_sm().muted();
+    let hint = hints.get(&field);
+    ui.key(("credential", &field), |ui| {
+        ui.column().w_fill().gap(3).children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.text(label).text_sm().muted();
+                ui.spacer();
+                ui.text(if hint.is_some() { palette.t("已保存", "Saved") } else { palette.t("未配置", "Not configured") }).text_sm().muted();
+            });
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                let placeholder = hint.map(String::as_str).unwrap_or(palette.t("输入后回车或移开焦点保存", "Press Enter or leave the field to save"));
+                let input = ui.text_input(draft).password().revealable().placeholder(placeholder).w_fill().small().response();
+                if !draft.trim().is_empty() && (input.lost_focus() || input.submitted()) {
+                    actions.push(UiAction::Settings(SettingsAction::SaveNow));
+                }
+                let copy = if palette.language == crate::UiLanguage::EnUs { format!("Copy {label}") } else { format!("复制{label}") };
+                if ui.button(&copy).icon(cpui::IconName::Copy).icon_only().small().ghost()
+                    .disabled(hint.is_none()).tooltip(palette.t("复制已保存的完整凭据", "Copy the full saved credential")).clicked() {
+                    actions.push(UiAction::Settings(SettingsAction::CopySecret(field.clone())));
+                }
+            });
         });
-        let ph = if saved { "已保存（留空则保持原值）" } else { "输入新密钥后即时安全保存" };
-        if ui.text_input(draft).password().revealable().placeholder(ph).w_fill().small().changed() {
-            actions.push(UiAction::Settings(SettingsAction::SaveNow));
-        }
     });
 }
 

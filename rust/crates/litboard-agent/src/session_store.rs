@@ -1,17 +1,29 @@
 //! 会话磁盘持久化引擎：`<root>/会话记录/<YYYYMMDD>/<标题 NN>/{session.json, 会话记录.md, 附件/}`。
 
 use crate::error::AgentError;
-use crate::session_fs::{
-    atomic_write_text, recycle_sessions, read_json_with_backup, reserve_unique_filename,
-    resolve_safe_attachment_path, split_safe_filename,
-};
+#[path = "session_commit.rs"]
+mod session_commit;
+#[path = "session_reference_store.rs"]
+mod reference_store;
+
+pub(crate) use session_commit::same_conversation;
+
+use crate::session_fs::{atomic_write_text, recycle_sessions, read_json_with_backup};
 use crate::session_types::{
-    SessionAttachment, SessionDocument, SessionIndex, SessionIndexEntry, generate_session_id,
-    render_session_markdown, sanitize_session_for_disk, session_dir_name, session_title_from,
+    SessionDocument, SessionIndex, SessionIndexEntry, generate_session_id,
+    render_session_markdown, session_dir_name, session_title_from,
     utc_date_and_iso_now,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+static SESSION_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 串行化进程内会话索引与附件登记的事务。
+pub(crate) fn lock_session_store() -> MutexGuard<'static, ()> {
+    SESSION_STORE_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 /// 会话磁盘存储管理器（主进程独占 `attachments` 登记）。
 #[derive(Debug, Clone)]
@@ -40,8 +52,9 @@ impl SessionStore {
         self.sessions_root.join("index.json")
     }
 
-    /// 创建新会话目录、写入初始 `session.json` 并刷新 `index.json`。
+    /// 新建会话文档并刷新索引。
     pub fn create(&self, title_hint: &str, model: &str) -> Result<(SessionIndexEntry, SessionDocument), AgentError> {
+        let _guard = lock_session_store();
         fs::create_dir_all(&self.sessions_root)?;
         let title = session_title_from(title_hint);
         let (date_dir, now_iso) = utc_date_and_iso_now();
@@ -52,7 +65,8 @@ impl SessionStore {
             created_at: now_iso.clone(), updated_at: now_iso.clone(),
             model: model.to_string(), turn_id: String::new(),
             streaming: false, compact_busy: false, checkpoint_phase: String::new(),
-            forked_from: None, messages: Vec::new(), attachments: Vec::new(),
+            forked_from: None, messages: Vec::new(), attachments: Vec::new(), file_outputs: Vec::new(),
+            turn_attachments: Default::default(), edit_history: Vec::new(), plan_archives: Vec::new(),
         };
         self.write_session_file(&rel_dir, &doc)?;
         let entry = SessionIndexEntry {
@@ -64,6 +78,7 @@ impl SessionStore {
 
     /// 读取全部有效会话索引，若 `index.json` 缺失或损坏则全盘扫描重建。
     pub fn list(&self) -> Result<Vec<SessionIndexEntry>, AgentError> {
+        let _guard = lock_session_store();
         let mut index = self.load_or_rebuild_index()?;
         let before = index.sessions.len();
         index.sessions.retain(|s| self.session_json_path(&s.dir).exists());
@@ -75,34 +90,22 @@ impl SessionStore {
 
     /// 读取指定会话的事实源文档（主文件损坏时自动回退 `.bak`）。
     pub fn read(&self, session_id: &str) -> Result<SessionDocument, AgentError> {
+        let _guard = lock_session_store();
         let entry = self.find_entry(session_id)?;
         read_json_with_backup(&self.session_json_path(&entry.dir))
     }
 
-    /// 提交会话文档快照：强制保留主进程独占的 `attachments` 登记，防止调用方旧快照覆盖附件。
-    pub fn commit(&self, session_id: &str, mut incoming: SessionDocument) -> Result<SessionDocument, AgentError> {
+    /// 以磁盘登记为准提交会话快照。
+    pub fn commit(&self, session_id: &str, incoming: SessionDocument) -> Result<SessionDocument, AgentError> {
+        let _guard = lock_session_store();
         let entry = self.find_entry(session_id)?;
         let existing = read_json_with_backup::<SessionDocument>(&self.session_json_path(&entry.dir))?;
-        let (_, now_iso) = utc_date_and_iso_now();
-        incoming.id = session_id.to_string();
-        incoming.updated_at = now_iso;
-        // 主进程独占 `attachments` 所有权：以磁盘权威登记为准。
-        incoming.attachments = existing.attachments;
-        let clean = sanitize_session_for_disk(incoming, 12_000);
-        self.write_session_file(&entry.dir, &clean)?;
-        self.upsert_index_entry(SessionIndexEntry {
-            id: clean.id.clone(),
-            title: clean.title.clone(),
-            dir: entry.dir,
-            created_at: clean.created_at.clone(),
-            updated_at: clean.updated_at.clone(),
-            msg_count: clean.messages.len(),
-        })?;
-        Ok(clean)
+        self.commit_document(entry, existing, incoming, false)
     }
 
     /// 重命名会话目录并同步更新 `session.json` 与 `index.json`（稳定 ID 不变）。
     pub fn rename(&self, session_id: &str, new_title: &str) -> Result<SessionIndexEntry, AgentError> {
+        let _guard = lock_session_store();
         let entry = self.find_entry(session_id)?;
         let mut doc = read_json_with_backup::<SessionDocument>(&self.session_json_path(&entry.dir))?;
         let date_dir = entry.dir.split('/').next().unwrap_or("19700101");
@@ -129,49 +132,14 @@ impl SessionStore {
 
     /// 移入本地回收站，索引写入失败则回滚。
     pub fn delete_many(&self, session_ids: &[String]) -> Result<usize, AgentError> {
+        let _guard = lock_session_store();
         let mut index = self.load_or_rebuild_index()?;
         recycle_sessions(&self.sessions_root, &mut index, session_ids, |next| self.write_index(next))
     }
 
-    /// 唯一合法的会话附件写入与登记入口：消毒文件名、防碰撞落盘 `附件/` 并登记到 `session.json`。
-    pub fn save_attachment(
-        &self,
-        session_id: &str,
-        raw_name: &str,
-        bytes: &[u8],
-        mime: &str,
-        label: &str,
-    ) -> Result<SessionAttachment, AgentError> {
-        if bytes.is_empty() {
-            return Err(AgentError::InvalidInput("附件内容不能为空".to_string()));
-        }
-        let entry = self.find_entry(session_id)?;
-        let session_dir = self.sessions_root.join(&entry.dir);
-        let att_dir = session_dir.join("附件");
-        fs::create_dir_all(&att_dir)?;
-        let (stem, ext) = split_safe_filename(raw_name);
-        let final_name = reserve_unique_filename(&att_dir, &stem, &ext);
-        let target = resolve_safe_attachment_path(&session_dir, &final_name)?;
-        fs::write(&target, bytes)?;
-        let (_, now_iso) = utc_date_and_iso_now();
-        let mut doc = read_json_with_backup::<SessionDocument>(&self.session_json_path(&entry.dir))?;
-        let att = SessionAttachment {
-            id: format!("sa_{}", doc.attachments.len() + 1),
-            name: final_name.clone(),
-            rel_path: format!("附件/{final_name}"),
-            label: label.to_string(),
-            mime: mime.to_string(),
-            size: bytes.len() as u64,
-            added_at: now_iso.clone(),
-        };
-        doc.attachments.push(att.clone());
-        doc.updated_at = now_iso;
-        self.write_session_file(&entry.dir, &doc)?;
-        Ok(att)
-    }
-
     /// 导出只读生成物 `会话记录.md`（不反向影响 `session.json`）。
     pub fn export_markdown(&self, session_id: &str) -> Result<PathBuf, AgentError> {
+        let _guard = lock_session_store();
         let entry = self.find_entry(session_id)?;
         let doc = read_json_with_backup::<SessionDocument>(&self.session_json_path(&entry.dir))?;
         let md = render_session_markdown(&doc);
@@ -182,6 +150,12 @@ impl SessionStore {
 
     /// 全盘扫描 `<YYYYMMDD>/<标题 NN>/session.json` 重建 `index.json`。
     pub fn rebuild_index(&self) -> Result<SessionIndex, AgentError> {
+        let _guard = lock_session_store();
+        self.rebuild_index_unlocked()
+    }
+
+    /// 已持有会话事务锁时重建索引。
+    fn rebuild_index_unlocked(&self) -> Result<SessionIndex, AgentError> {
         fs::create_dir_all(&self.sessions_root)?;
         let mut sessions = Vec::new();
         for date_entry in fs::read_dir(&self.sessions_root)? {
@@ -190,32 +164,33 @@ impl SessionStore {
             if date_name.len() != 8 || !date_name.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
-            if !date_entry.file_type()?.is_dir() {
-                continue;
-            }
-            for sess_entry in fs::read_dir(date_entry.path())? {
-                let sess_entry = sess_entry?;
-                if !sess_entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let dir_name = sess_entry.file_name().to_string_lossy().to_string();
-                let rel_dir = format!("{date_name}/{dir_name}");
-                if let Ok(doc) = read_json_with_backup::<SessionDocument>(&self.session_json_path(&rel_dir)) {
-                    sessions.push(SessionIndexEntry {
-                        id: doc.id,
-                        title: if doc.title.is_empty() { dir_name } else { doc.title },
-                        dir: rel_dir,
-                        created_at: doc.created_at,
-                        updated_at: doc.updated_at,
-                        msg_count: doc.messages.len(),
-                    });
-                }
+            if date_entry.file_type()?.is_dir() {
+                self.scan_index_date(&date_name, &date_entry.path(), &mut sessions)?;
             }
         }
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
         let index = SessionIndex { version: 1, sessions };
         self.write_index(&index)?;
         Ok(index)
+    }
+
+    /// 扫描当天有效会话事实源。
+    fn scan_index_date(&self, day: &str, path: &Path, sessions: &mut Vec<SessionIndexEntry>) -> Result<(), AgentError> {
+        for sess_entry in fs::read_dir(path)? {
+            let sess_entry = sess_entry?;
+            if !sess_entry.file_type()?.is_dir() { continue; }
+            let dir_name = sess_entry.file_name().to_string_lossy().to_string();
+            let rel_dir = format!("{day}/{dir_name}");
+            if let Ok(doc) = read_json_with_backup::<SessionDocument>(&self.session_json_path(&rel_dir)) {
+                sessions.push(SessionIndexEntry {
+                    id: doc.id,
+                    title: if doc.title.is_empty() { dir_name } else { doc.title },
+                    dir: rel_dir, created_at: doc.created_at, updated_at: doc.updated_at,
+                    msg_count: doc.messages.len(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// 返回指定会话的索引条目。
@@ -271,7 +246,7 @@ impl SessionStore {
         {
             return Ok(index);
         }
-        self.rebuild_index()
+        self.rebuild_index_unlocked()
     }
 
     /// 原子写出 `index.json`。

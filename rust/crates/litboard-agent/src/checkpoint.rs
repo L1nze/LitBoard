@@ -4,7 +4,10 @@ use crate::error::AgentError;
 use crate::session_store::SessionStore;
 use crate::session_types::SessionDocument;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+
+#[path = "session_recovery.rs"]
+mod recovery;
+pub(crate) use recovery::seal_tool_batches;
 
 /// 对话轮次中的四个关键 checkpoint 节点（对齐 `docs/agent.md`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,9 +79,7 @@ impl CheckpointManager {
         phase: CheckpointPhase,
         mut doc: SessionDocument,
     ) -> Result<(CheckpointRecord, SessionDocument), AgentError> {
-        doc.turn_id = turn_id.to_string();
-        doc.checkpoint_phase = phase.as_str().to_string();
-        doc.streaming = !matches!(phase, CheckpointPhase::TurnEnd);
+        prepare_checkpoint(&mut doc, turn_id, phase);
         let saved = self.store.commit(session_id, doc)?;
         let record = CheckpointRecord {
             session_id: session_id.to_string(),
@@ -89,39 +90,43 @@ impl CheckpointManager {
         Ok((record, saved))
     }
 
-    /// 从磁盘读取会话并执行安全恢复（清除流式脏标，如实列出未完成调用且不自动重放）。
+    /// 确认版本后保存应用检查点。
+    pub fn commit_checked(&self, expected: &SessionDocument, turn_id: &str, phase: CheckpointPhase, mut next: SessionDocument) -> Result<SessionDocument, AgentError> {
+        prepare_checkpoint(&mut next, turn_id, phase);
+        self.store.commit_if_unchanged(expected, next)
+    }
+
+    /// 从磁盘读取会话并持久化安全恢复结果。
     pub fn load_and_recover(&self, session_id: &str) -> Result<RecoveryReport, AgentError> {
         let doc = self.store.read(session_id)?;
-        Ok(recover_session(doc))
+        let preview = recover_session(doc.clone());
+        if doc == preview.document { return Ok(preview); }
+        let _lock = self.store.try_run_lock(session_id)?;
+        self.recover_locked(session_id)
     }
-}
 
-/// 对已加载的会话文档执行重启恢复分析，绝不自动重放任何写入类工具。
-pub fn recover_session(mut doc: SessionDocument) -> RecoveryReport {
-    let unfinished = find_unfinished_tool_calls(&doc);
-    let was_interrupted = doc.streaming || !unfinished.is_empty();
-    doc.streaming = false;
-    doc.compact_busy = false;
-    RecoveryReport { document: doc, was_interrupted, unfinished_tool_call_ids: unfinished }
-}
-
-/// 查找会话中已由助手发出但尚无对应 `role == "tool"` 结果的调用 ID。
-fn find_unfinished_tool_calls(doc: &SessionDocument) -> Vec<String> {
-    let resolved: HashSet<&str> = doc
-        .messages
-        .iter()
-        .filter(|m| m.role == "tool")
-        .filter_map(|m| m.tool_call_id.as_deref())
-        .collect();
-    let mut unfinished = Vec::new();
-    for msg in &doc.messages {
-        if msg.role == "assistant" {
-            for call in &msg.tool_calls {
-                if !resolved.contains(call.id.as_str()) {
-                    unfinished.push(call.id.clone());
-                }
-            }
+    /// 使用已持有的运行锁完成中断恢复。
+    pub fn recover_locked(&self, session_id: &str) -> Result<RecoveryReport, AgentError> {
+        let doc = self.store.read(session_id)?;
+        let mut report = recover_session(doc.clone());
+        if doc != report.document {
+            report.document = self.store.commit_if_unchanged(&doc, report.document)?;
         }
+        Ok(report)
     }
-    unfinished
+}
+
+/// 对已加载文档修补中断，不触发工具。
+pub fn recover_session(doc: SessionDocument) -> RecoveryReport {
+    recovery::recover(doc)
+}
+
+/// 填写检查点阶段并封闭终态工具批次。
+fn prepare_checkpoint(doc: &mut SessionDocument, turn_id: &str, phase: CheckpointPhase) {
+    doc.turn_id = turn_id.to_owned();
+    doc.checkpoint_phase = phase.as_str().to_owned();
+    doc.streaming = phase != CheckpointPhase::TurnEnd;
+    if !doc.streaming {
+        seal_tool_batches(&mut doc.messages, "执行未完成或结果未确认，请勿自动重复写入。");
+    }
 }

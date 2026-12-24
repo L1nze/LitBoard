@@ -5,7 +5,7 @@ mod common;
 use common::{MockWebDavServer, create_sample_zotero_sqlite, render_app_png, unique_temp_dir};
 use cpui::{Context, Key, Offscreen};
 use litboard_app::cred_vault::{
-    CRED_ELSEVIER, CRED_EMBED, CRED_RANK_EASYSCHOLAR, CRED_WEBDAV_PASS, cred_ai_provider_key,
+    CRED_ELSEVIER, CRED_RANK_EASYSCHOLAR, CRED_WEBDAV_PASS, cred_ai_provider_key,
     cred_translator_key,
 };
 use litboard_app::settings_ops::{
@@ -18,16 +18,13 @@ use litboard_ui::{
     install_translations, litboard_light_theme,
 };
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[test]
-fn settings_persist_across_restart_and_isolate_secrets_from_json() {
-    let root = unique_temp_dir("litboard-set-persist");
-    let cfg = root.join("cfg");
-    let lib = root.join("lib");
-    let bib = root.join("export.bib");
+// 旧版私有凭据保留在本机，不再参与任何功能。
+const CRED_EMBED: &str = "embed:api_key";
 
-    let mut state = AppState::open_library(&cfg, &lib).expect("open");
+/// 写入待持久化的设置、测试凭据并导出 BibTeX。
+fn save_persistence_fixture(state: &mut AppState, bib: &Path) {
     state.view.settings.webdav_user = "scholar@example.com".into();
     state.view.settings.webdav_password_draft = "TOP_SECRET_WEBDAV_PASS".into();
     state.view.settings.webdav_pacing = "pro".into();
@@ -37,7 +34,6 @@ fn settings_persist_across_restart_and_isolate_secrets_from_json() {
     state.view.settings.rank_provider = "easyscholar".into();
     state.view.settings.rank_key_draft = "SECRET_RANK_KEY".into();
     state.view.settings.elsevier_key_draft = "SECRET_ELSEVIER_KEY".into();
-    // 旧版凭据在保存其他设置后仍然保留。
     state.credentials.set(CRED_EMBED, "SECRET_EMBED_KEY").unwrap();
     state.view.settings.providers[0].api_key_draft = "SECRET_AI_KEY".into();
     state.dispatch(UiAction::Settings(SettingsAction::AddAiProvider));
@@ -45,6 +41,33 @@ fn settings_persist_across_restart_and_isolate_secrets_from_json() {
     state.dispatch(UiAction::Settings(SettingsAction::SetFontScale(115)));
     state.dispatch(UiAction::Settings(SettingsAction::SaveNow));
     state.dispatch(UiAction::Settings(SettingsAction::ExportBibNow));
+}
+
+/// 验证重启后设置及凭据均保留。
+fn assert_reopened_settings(reopened: &AppState, settings_raw: &str) {
+    assert_eq!(reopened.settings.webdav_user, "scholar@example.com");
+    assert_eq!(reopened.settings.webdav_pacing, "pro");
+    assert_eq!(reopened.settings.theme_preset, "dark-tokyonight");
+    assert_eq!(reopened.settings.font_scale_pct, 115);
+    assert_eq!(reopened.settings.providers.len(), 2);
+    assert_eq!(reopened.credentials.get(CRED_WEBDAV_PASS).unwrap().as_deref(), Some("TOP_SECRET_WEBDAV_PASS"));
+    assert_eq!(reopened.credentials.get(&cred_translator_key("deepseek")).unwrap().as_deref(), Some("SECRET_TRANS_KEY"));
+    assert_eq!(reopened.credentials.get(CRED_RANK_EASYSCHOLAR).unwrap().as_deref(), Some("SECRET_RANK_KEY"));
+    assert_eq!(reopened.credentials.get(CRED_ELSEVIER).unwrap().as_deref(), Some("SECRET_ELSEVIER_KEY"));
+    assert!(!settings_raw.contains("embedProvider"));
+    assert_eq!(reopened.credentials.get(CRED_EMBED).unwrap().as_deref(), Some("SECRET_EMBED_KEY"));
+    assert_eq!(reopened.credentials.get(&cred_ai_provider_key("openai")).unwrap().as_deref(), Some("SECRET_AI_KEY"));
+}
+
+/// 验证设置持久化与明文凭据隔离。
+#[test]
+fn settings_persist_across_restart_and_isolate_secrets_from_json() {
+    let root = unique_temp_dir("litboard-set-persist");
+    let cfg = root.join("cfg");
+    let lib = root.join("lib");
+    let bib = root.join("export.bib");
+    let mut state = AppState::open_library(&cfg, &lib).expect("open");
+    save_persistence_fixture(&mut state, &bib);
     drop(state);
 
     // 验证明文密钥不出现在 settings.json 与导出 .bib 中
@@ -55,19 +78,8 @@ fn settings_persist_across_restart_and_isolate_secrets_from_json() {
     let bib_raw = fs::read_to_string(&bib).expect("bib");
     assert!(!bib_raw.contains("TOP_SECRET_WEBDAV_PASS"));
 
-    // 重启重新加载，确认设置与凭据均保留
     let reopened = AppState::open_library(&cfg, &lib).expect("reopen");
-    assert_eq!(reopened.settings.webdav_user, "scholar@example.com");
-    assert_eq!(reopened.settings.webdav_pacing, "pro");
-    assert_eq!(reopened.settings.theme_preset, "dark-tokyonight");
-    assert_eq!(reopened.settings.font_scale_pct, 115);
-    assert_eq!(reopened.settings.providers.len(), 2);
-    assert_eq!(reopened.credentials.get(CRED_WEBDAV_PASS).unwrap().as_deref(), Some("TOP_SECRET_WEBDAV_PASS"));
-    assert_eq!(reopened.credentials.get(&cred_translator_key("deepseek")).unwrap().as_deref(), Some("SECRET_TRANS_KEY"));
-    assert_eq!(reopened.credentials.get(CRED_RANK_EASYSCHOLAR).unwrap().as_deref(), Some("SECRET_RANK_KEY"));
-    assert_eq!(reopened.credentials.get(CRED_ELSEVIER).unwrap().as_deref(), Some("SECRET_ELSEVIER_KEY"));
-    assert_eq!(reopened.credentials.get(CRED_EMBED).unwrap().as_deref(), Some("SECRET_EMBED_KEY"));
-    assert_eq!(reopened.credentials.get(&cred_ai_provider_key("openai")).unwrap().as_deref(), Some("SECRET_AI_KEY"));
+    assert_reopened_settings(&reopened, &settings_raw);
     drop(reopened);
     let _ = fs::remove_dir_all(&root);
 }

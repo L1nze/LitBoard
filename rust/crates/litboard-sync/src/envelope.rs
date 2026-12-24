@@ -1,10 +1,10 @@
 //! 同步信封构建、版本兼容校验、本机路径剥离/恢复与内容哈希计算。
 
 use crate::SyncError;
-use litboard_protocol::{NoteSnapshot, PaperSnapshot, WorkspaceSnapshot};
+use litboard_protocol::{NoteSnapshot, PaperSnapshot, TagColorRecordSnapshot, WorkspaceSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// 当前最高同步协议版本（对齐 `js/sync.js` `SYNC_VERSION = 6`）。
 pub const SYNC_VERSION: u16 = 6;
@@ -74,18 +74,20 @@ pub fn strip_local_note_fields(note: &NoteSnapshot) -> NoteSnapshot {
     out
 }
 
-/// 按附件 ID 与截图批注 ID 回填远端文献中的本机路径和同步签名。
+/// 按附件身份回填本机路径和同步签名。
 pub fn restore_local_paper_fields(remote: &PaperSnapshot, local: &PaperSnapshot) -> PaperSnapshot {
     let mut out = strip_local_paper_fields(remote);
-    let local_atts: HashMap<&str, (&str, &str)> = local
-        .attachments
-        .iter()
-        .map(|a| (a.id.as_str(), (a.path.as_str(), a.sync_signature.as_str())))
-        .collect();
+    let mut local_atts: HashMap<&str, &litboard_protocol::AttachmentSnapshot> = HashMap::new();
+    for att in &local.attachments {
+        local_atts.entry(att.id.as_str()).or_insert(att);
+    }
     for att in &mut out.attachments {
-        if let Some((path, sig)) = local_atts.get(att.id.as_str()) {
-            att.path = (*path).to_owned();
-            att.sync_signature = (*sig).to_owned();
+        if let Some(old) = local_atts.get(att.id.as_str())
+            && same_asset_content(att.cloud_hash.as_deref(), old.cloud_hash.as_deref(), &att.fingerprint, &old.fingerprint,
+                &att.cloud_name, &old.cloud_name)
+        {
+            att.path.clone_from(&old.path);
+            att.sync_signature.clone_from(&old.sync_signature);
         }
     }
     restore_snapshot_paths(&mut out, local);
@@ -93,17 +95,32 @@ pub fn restore_local_paper_fields(remote: &PaperSnapshot, local: &PaperSnapshot)
     out
 }
 
+/// 云端内容变更时不能把旧本机文件绑定到新附件，避免反向覆盖。
+fn same_asset_content(next_hash: Option<&str>, old_hash: Option<&str>, next_fp: &str, old_fp: &str,
+    next_name: &str, old_name: &str) -> bool {
+    let next_hash = next_hash.unwrap_or_default();
+    let old_hash = old_hash.unwrap_or_default();
+    if !next_fp.is_empty() && !old_fp.is_empty() && !next_fp.eq_ignore_ascii_case(old_fp) {
+        return false;
+    }
+    if !next_hash.is_empty() && !old_hash.is_empty() {
+        return next_hash.eq_ignore_ascii_case(old_hash);
+    }
+    if !next_fp.is_empty() && !old_fp.is_empty() { return true; }
+    next_hash.is_empty() && old_hash.is_empty() && next_name == old_name
+}
+
 /// 回填截图批注的本机图片路径。
 fn restore_snapshot_paths(target: &mut PaperSnapshot, local: &PaperSnapshot) {
-    let local_snaps: HashMap<&str, &str> = local
-        .pdf_annotations
-        .iter()
-        .filter(|a| a.kind == "snapshot")
-        .filter_map(|a| a.image_path.as_deref().map(|p| (a.id.as_str(), p)))
-        .collect();
+    let mut local_snaps = HashMap::new();
+    for ann in local.pdf_annotations.iter().filter(|a| a.kind == "snapshot") {
+        local_snaps.entry((ann.id.as_str(), ann.attachment_id.as_str())).or_insert(ann);
+    }
     for ann in &mut target.pdf_annotations {
-        if ann.kind == "snapshot" {
-            ann.image_path = local_snaps.get(ann.id.as_str()).map(|p| (*p).to_owned());
+        if ann.kind == "snapshot" && let Some(old) = local_snaps.get(&(ann.id.as_str(), ann.attachment_id.as_str()))
+            && same_asset_content(ann.cloud_hash.as_deref(), old.cloud_hash.as_deref(), "", "",
+                ann.cloud_name.as_deref().unwrap_or(""), old.cloud_name.as_deref().unwrap_or("")) {
+            ann.image_path.clone_from(&old.image_path);
         }
     }
 }
@@ -130,11 +147,13 @@ pub fn restore_local_note_fields(remote: &NoteSnapshot, local: &NoteSnapshot) ->
     let mut out = strip_local_note_fields(remote);
     let local_assets = local.assets.as_deref().unwrap_or(&[]);
     if let Some(assets) = &mut out.assets {
+        let mut used = BTreeSet::new();
         for asset in assets {
-            if let Some(found) = local_assets
-                .iter()
-                .find(|c| c.file_name == asset.file_name && c.cloud_name == asset.cloud_name)
-            {
+            if let Some((index, found)) = local_assets.iter().enumerate().find(|(index, c)| {
+                !used.contains(index) && c.file_name == asset.file_name && c.cloud_name == asset.cloud_name
+                    && same_asset_content(Some(&asset.cloud_hash), Some(&c.cloud_hash), "", "", &asset.cloud_name, &c.cloud_name)
+            }) {
+                used.insert(index);
                 asset.path = found.path.clone();
             }
         }
@@ -142,11 +161,16 @@ pub fn restore_local_note_fields(remote: &NoteSnapshot, local: &NoteSnapshot) ->
     out
 }
 
-/// 将工作区快照转换为 `SYNC_VERSION = 6` 同步信封。
+/// 构建云端信封并归一标签颜色。
 pub fn create_sync_envelope(workspace: &WorkspaceSnapshot) -> SyncEnvelope {
     let papers = workspace.papers.iter().map(strip_local_paper_fields).collect();
     let notes = workspace.notes.iter().map(strip_local_note_fields).collect();
-    let tag_colors = rebuild_tag_colors(&workspace.tag_color_records, &workspace.tag_colors);
+    let tag_color_records = if workspace.tag_color_records.is_empty() {
+        legacy_tag_color_records(&workspace.tag_colors)
+    } else {
+        workspace.tag_color_records.clone()
+    };
+    let tag_colors = rebuild_tag_colors(&tag_color_records, &BTreeMap::new());
     SyncEnvelope {
         sync_version: Some(SYNC_VERSION),
         papers,
@@ -154,8 +178,24 @@ pub fn create_sync_envelope(workspace: &WorkspaceSnapshot) -> SyncEnvelope {
         folders: workspace.folders.clone(),
         saved_searches: workspace.saved_searches.clone(),
         tag_colors,
-        tag_color_records: workspace.tag_color_records.clone(),
+        tag_color_records,
     }
+}
+
+/// 用旧版固定时间补建合法标签颜色记录。
+fn legacy_tag_color_records(colors: &BTreeMap<String, String>) -> Vec<TagColorRecordSnapshot> {
+    let mut records = BTreeMap::new();
+    for (tag, color) in colors {
+        let tag = tag.trim();
+        if !tag.is_empty() && let Some(hex) = color.strip_prefix('#')
+            && hex.len() == 6 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            records.insert(tag.to_owned(), TagColorRecordSnapshot {
+                tag: tag.to_owned(), color: color.to_ascii_lowercase(), updated_at: 1, deleted_at: None,
+            });
+        }
+    }
+    records.into_values().collect()
 }
 
 /// 从标签记录表重建有效标签颜色映射。
@@ -177,17 +217,29 @@ pub(crate) fn rebuild_tag_colors(
 
 /// 解析并校验 JSON 文本为同步信封，拒绝大于 v6 或小于 v3 的版本。
 pub fn parse_sync_envelope(raw: &str) -> Result<SyncEnvelope, SyncError> {
+    parse_with_presence(raw).map(|(envelope, _)| envelope)
+}
+
+/// 记录缺失集合并迁移旧标签颜色。
+pub(crate) fn parse_with_presence(raw: &str) -> Result<(SyncEnvelope, Vec<String>), SyncError> {
     let value: Value =
         serde_json::from_str(raw).map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
     if !value.is_object() {
         return Err(SyncError::InvalidPayload("同步文件根节点须为 JSON 对象".into()));
     }
-    let envelope: SyncEnvelope =
+    let legacy_colors = value.get("tagColorRecords").is_none();
+    let omitted = ["papers", "notes", "folders", "savedSearches", "tagColorRecords"]
+        .into_iter().filter(|key| value.get(*key).is_none()).map(str::to_owned).collect();
+    let mut envelope: SyncEnvelope =
         serde_json::from_value(value).map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
     if !is_supported_sync_version(envelope.sync_version) {
         return Err(SyncError::UnsupportedVersion(envelope.sync_version.unwrap_or(0)));
     }
-    Ok(envelope)
+    if legacy_colors {
+        envelope.tag_color_records = legacy_tag_color_records(&envelope.tag_colors);
+    }
+    envelope.tag_colors = rebuild_tag_colors(&envelope.tag_color_records, &BTreeMap::new());
+    Ok((envelope, omitted))
 }
 
 impl SyncEnvelope {

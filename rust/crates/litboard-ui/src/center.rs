@@ -1,59 +1,75 @@
 //! 中间筛选栏与文献矩阵虚拟化 8 列表格（支持拖拽列宽、拖拽行归类与 Winc 风格右键菜单）。
 
-use crate::{DragPaper, research_view::t};
-use crate::center_views::{
-    handle_table_keyboard, render_empty_state, render_entity_hits_body, render_row_context_menu,
-    render_table_footer,
-};
+use crate::research_view::t;
+#[path = "center_rows.rs"]
+mod rows;
+#[path = "center_table.rs"]
+mod paper_table;
+use crate::center_views::{render_empty_state, render_entity_hits_body, render_table_footer};
 use crate::{governance_bars::render_bulk_action_bar, governance_types::GovAction};
-use crate::paper_row::{
-    TableDisplayModel, TableDisplayRow, format_fulltext_badge, format_ts_date,
-    handle_table_selection, render_attachment_subrow,
-};
-use crate::state::{PaperRowView, UiAction, UiViewState};
-use crate::state_types::{FolderItemView, LibraryScope, ResultViewMode, StatusFilter};
-use crate::theme::{UiPalette, rank_chip_colors};
-use cpui::{Align, IconName, TableColumn, Ui};
+use crate::paper_row::TableDisplayModel;
+use crate::state::{ExtraTableColumn, UiAction, UiViewState, table_sort};
+use crate::state_actions::SelectionAction;
+use crate::state_types::{ResultViewMode, StatusFilter};
+use crate::{UiPalette, WorkspaceAction};
+use cpui::{Align, IconName, Sort, TableColumn, Ui};
 use litboard_types::PaperId;
-/// 渲染智能检索与状态/结果视图筛选条。
-pub(crate) fn render_filter_bar(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.row().w_fill().gap(6).items_center().children(|ui| {
-        search_field(ui, state, actions);
-        if ui.button("BibKey").icon(IconName::Key).icon_only().ghost().small().tooltip("按 bibkey 检索").clicked() {
-            state.gov.bibkey_search_open = true;
-        }
-        if ui.button(t(state.language, "语法", "Syntax")).icon(IconName::Help).icon_only().ghost().small().tooltip("检索语法速查").clicked() {
-            state.search_help_open = true;
-        }
-        if ui.button(t(state.language, "快捷键", "Shortcuts")).icon(IconName::Keyboard).icon_only().ghost().small().tooltip("键盘快捷键速查 (?)").clicked() {
-            state.gov.shortcuts_open = true;
-        }
-        let all_checked = !state.visible_papers.is_empty() && state.gov.checked_ids.len() >= state.visible_papers.len();
-        if ui.button(t(state.language, "全选", "Select all")).icon(IconName::SquareCheck).icon_only().ghost().small().tooltip(if all_checked { "清空选择" } else { "全选当前筛选文献" }).clicked() {
-            actions.push(UiAction::Governance(if all_checked { GovAction::ClearChecked } else { GovAction::SelectAllVisible }));
-        }
-        render_fulltext_toggle(ui, state, palette, actions);
-        render_status_and_view_segs(ui, state, actions);
-        if state.has_active_filters()
-            && ui.button(t(state.language, "清除", "Clear")).icon(IconName::Close).ghost().small().tooltip("清除所有筛选条件").clicked()
-        {
-            actions.push(UiAction::ClearAllFilters);
+/// 按中栏宽度分配搜索与筛选行。
+pub(crate) fn render_filter_bar(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>, focused: bool) {
+    let width = ui.available_width();
+    let base = if state.language == crate::UiLanguage::EnUs { 750.0 } else { 602.0 };
+    let extra = if state.has_active_filters() { 60.0 } else { 0.0 };
+    let enlarged = f32::from(state.settings.font_scale_pct.saturating_sub(100));
+    let split = width < base + extra + 3.0 * enlarged || !state.fulltext_status.is_empty() && state.fulltext_enabled;
+    let compact = width < 970.0;
+    let gap = if !split && width < 720.0 { 3 } else { 6 };
+    ui.column().w_fill().gap(4).children(|ui| {
+        ui.row().w_fill().gap(gap).items_center().children(|ui| {
+            search_field(ui, state, actions, compact, focused);
+            render_search_tools(ui, state, palette, actions, compact);
+            if !split { render_filter_switches(ui, state, actions); }
+        });
+        if split {
+            ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                render_filter_switches(ui, state, actions);
+                render_fulltext_status(ui, state, palette);
+            });
         }
     });
 }
-/// 渲染全文检索开关按钮与命中提示。
-fn render_fulltext_toggle(
-    ui: &mut Ui<'_>,
-    state: &UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    let compact = ui.window_size().0 < 1680.;
+
+/// 渲染检索与选择快捷按钮。
+fn render_search_tools(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>, compact: bool) {
+    if ui.button("BibKey").icon(IconName::Key).icon_only().ghost().small().tooltip(palette.t("按 bibkey 检索", "Search by BibKey")).clicked() {
+        state.gov.bibkey_search_open = true;
+    }
+    if ui.button(palette.t("语法", "Syntax")).icon(IconName::Help).icon_only().ghost().small().tooltip(palette.t("检索语法速查", "Search syntax")).clicked() {
+        state.search_help_open = true;
+    }
+    if ui.button(palette.t("快捷键", "Shortcuts")).icon(IconName::Keyboard).icon_only().ghost().small().tooltip(palette.t("键盘快捷键速查 (?)", "Keyboard shortcuts (?)")).clicked() {
+        state.gov.shortcuts_open = true;
+    }
+    let all = !state.visible_papers.is_empty() && state.gov.checked_ids.len() >= state.visible_papers.len();
+    let select = if all { palette.t("清空选择", "Clear selection") } else { palette.t("全选当前筛选文献", "Select all results") };
+    if ui.button(select).icon(IconName::SquareCheck).icon_only().ghost().small().tooltip(select).clicked() {
+        actions.push(UiAction::Governance(if all { GovAction::ClearChecked } else { GovAction::SelectAllVisible }));
+    }
+    render_fulltext_toggle(ui, state, palette, actions, compact);
+}
+
+/// 渲染筛选选项与清除入口。
+fn render_filter_switches(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+    render_status_and_view_segs(ui, state, actions);
+    let clear = t(state.language, "清除", "Clear");
+    if state.has_active_filters() && ui.button(clear).icon(IconName::Close).ghost().small()
+        .tooltip(t(state.language, "清除所有筛选条件", "Clear all filters")).clicked()
+    {
+        actions.push(UiAction::ClearAllFilters);
+    }
+}
+
+/// 渲染全文检索开关。
+fn render_fulltext_toggle(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>, compact: bool) {
     let btn = if state.fulltext_enabled {
         ui.button(t(state.language, "全文检索", "Full text")).icon(IconName::FileSearch).primary().small()
     } else {
@@ -63,12 +79,17 @@ fn render_fulltext_toggle(
     if btn.tooltip(palette.t("全文检索", "Full text search")).clicked() {
         actions.push(UiAction::ToggleFulltextSearch);
     }
+}
+
+/// 让全文命中提示跟随筛选项换行。
+fn render_fulltext_status(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette) {
     if state.fulltext_enabled && !state.fulltext_status.is_empty() {
         ui.row().px(6).py(2).rounded(999).bg(palette.accent_soft).children(|ui| {
             ui.text(&state.fulltext_status).text_sm().text_color(palette.accent_text);
         });
     }
 }
+
 /// 切换状态和结果视图。
 fn render_status_and_view_segs(
     ui: &mut Ui<'_>,
@@ -107,7 +128,11 @@ pub(crate) fn render_table_card(
         .border(1, palette.glass_rim)
         .overflow_hidden()
         .children(|ui| {
-            render_bulk_action_bar(ui, state, palette, actions);
+            if let Some(reason) = &state.search_error {
+                let label = palette.t("检索语法有误，已按普通子串搜索", "Invalid syntax. Searching for literal text");
+                ui.text(format!("{label} · {reason}")).text_sm().text_color(palette.amber_text);
+            }
+            if state.result_view == ResultViewMode::Papers { render_bulk_action_bar(ui, state, palette, actions); }
             match state.result_view {
                 ResultViewMode::Papers => render_papers_body(ui, state, palette, actions),
                 _ => render_entity_hits_body(ui, state, palette, actions),
@@ -116,167 +141,113 @@ pub(crate) fn render_table_card(
         });
 }
 
-/// 按语言构建文献表头。
-fn build_table_columns(state: &UiViewState, compact: bool, extra_cols: (bool, bool, bool, bool)) -> Vec<TableColumn<'static>> {
+/// 按语言和中栏宽度构建文献表头。
+fn build_table_columns(state: &UiViewState, width: f32, extra_cols: (bool, bool, bool, bool)) -> Vec<TableColumn<'static>> {
     let en = state.language == crate::UiLanguage::EnUs;
+    let compact = width < 875.0;
+    let (status, authors, year, venue) = match (compact, en) {
+        (true, true) if width < 690.0 => (64, 66, 50, 58),
+        (true, true) => (84, 84, 60, 70),
+        (true, false) => (54, 60, 50, 70),
+        (false, true) => (84, 110, 60, 116),
+        (false, false) => (66, 110, 58, 116),
+    };
     let title = TableColumn::new(t(state.language, "标题", "Title")).sortable().resizable();
+    // 两侧面板挤压中栏时保留题名空间，右侧各列仍可横向滚动。
+    let title = if extra_cols != (false, false, false, false) { title.w(240) }
+        else if compact { title.w(160) } else { title.w_fill() };
     let mut columns = vec![
-        TableColumn::new("PDF").w(68).align(Align::Center),
-        if extra_cols == (false, false, false, false) { title.w_fill() } else { title.w(240) },
-        TableColumn::new(t(state.language, "状态", "Status")).w(if en { 84 } else { 66 }).sortable(),
-        TableColumn::new(t(state.language, "作者", "Authors")).w(if compact { if en { 84 } else { 72 } } else { 110 }).sortable().resizable(),
-        TableColumn::new(t(state.language, "年份", "Year")).w(58).align(Align::End).sortable(),
-        TableColumn::new(t(state.language, "期刊 / 会议", "Venue")).w(if compact { 84 } else { 116 }).sortable().resizable(),
+        TableColumn::new("PDF").w(if compact { 50 } else { 68 }).align(Align::Center),
+        title,
+        TableColumn::new(t(state.language, "状态", "Status")).w(status).sortable().resizable(),
+        TableColumn::new(t(state.language, "作者", "Authors")).w(authors).sortable().resizable(),
+        TableColumn::new(t(state.language, "年份", "Year")).w(year).align(Align::End).sortable().resizable(),
+        TableColumn::new(t(state.language, if compact { "期刊/会议" } else { "期刊 / 会议" }, "Venue")).w(venue).sortable().resizable(),
         TableColumn::new(t(state.language, "分区", "Rank")).w(if compact { 92 } else { 122 }).sortable().resizable(),
-        TableColumn::new(t(state.language, "评分", "Rating")).w(76).sortable(),
+        TableColumn::new(t(state.language, "评分", "Rating")).w(76).sortable().resizable(),
     ];
-    if extra_cols.0 { columns.push(TableColumn::new(t(state.language, "标签", "Tags")).w(100).resizable()); }
-    if extra_cols.1 { columns.push(TableColumn::new(t(state.language, "添加时间", "Added")).w(82)); }
-    if extra_cols.2 { columns.push(TableColumn::new(t(state.language, "修改时间", "Modified")).w(82)); }
-    if extra_cols.3 { columns.push(TableColumn::new("DOI").w(116).resizable()); }
+    let mut index = 0;
+    columns.retain(|_| { index += 1; state.column_layout.shown(index - 1) });
+    columns.extend(table_sort::visible_extra_columns(extra_cols).map(|column| extra_table_header(state, column)));
     columns
 }
 
+/// 渲染扩展表头并启用排序。
+fn extra_table_header(state: &UiViewState, column: ExtraTableColumn) -> TableColumn<'static> {
+    let lang = state.language;
+    match column {
+        ExtraTableColumn::Tags => TableColumn::new(t(lang, "标签", "Tags")).w(100).resizable(),
+        ExtraTableColumn::Added => TableColumn::new(t(lang, "添加时间", "Added")).w(82),
+        ExtraTableColumn::Updated => TableColumn::new(t(lang, "修改时间", "Modified")).w(82),
+        ExtraTableColumn::Doi => TableColumn::new("DOI").w(116).resizable(),
+    }.sortable().resizable()
+}
+
 /// 渲染文献表格和选择。
-fn render_papers_body(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    if state.visible_papers.is_empty() { render_empty_state(ui, state, palette, actions); return; }
-    if !state.gov.any_dialog_open() { handle_table_keyboard(ui, state, actions); }
-    let extra_cols = (state.gov.show_col_tags, state.gov.show_col_added, state.gov.show_col_updated, state.gov.show_col_doi);
-    let columns = build_table_columns(state, ui.available_width() < 790.0 || ui.window_size().0 < 1380.0, extra_cols);
-    let display = TableDisplayModel::build(&state.visible_papers, &state.expanded_paper_ids);
-    let mut display_sel = state.selected_row.and_then(|pi| display.paper_to_display(pi));
-    let (prev_disp, in_trash, is_dark) = (display_sel, state.scope == LibraryScope::Trash, state.theme_preset.is_dark());
-    let (checked_ids, expanded_ids, folders) = (&state.gov.checked_ids, &state.expanded_paper_ids, &state.folders);
-    let mut toggle_expand: Option<PaperId> = None;
-    let resp = ui.table(&columns, display.len()).row_height(34).h_fill().selected(&mut display_sel).sort(&mut state.table_sort).show(|row, d_idx| match display.get(d_idx) {
-        Some(TableDisplayRow::Paper(pi)) => {
-            let (p, row_resp) = (&state.visible_papers[pi], row.response());
-            let flags = (pi % 2 == 1 && state.selected_row != Some(pi), in_trash, is_dark, checked_ids.contains(&p.id));
-            render_table_row(row, p, palette, &row_resp, flags, extra_cols, folders, expanded_ids.contains(&p.id), &mut toggle_expand, actions);
-        }
-        Some(TableDisplayRow::Attachment { paper_idx, att_idx }) => {
-            let p = &state.visible_papers[paper_idx];
-            if let Some(att) = p.attachments.get(att_idx) { render_attachment_subrow(row, &p.id, att, palette, extra_cols, actions); }
-        }
-        None => {}
-    });
-    if let Some(pid) = toggle_expand && !state.expanded_paper_ids.remove(&pid) { state.expanded_paper_ids.insert(pid); }
-    handle_table_selection(state, &display, prev_disp, display_sel, resp.activated(), actions);
-}
-
-/// 渲染文献行、附件入口和右键菜单。
-#[allow(clippy::too_many_arguments)]
-fn render_table_row(
-    row: &mut cpui::TableRow<'_, '_>, p: &PaperRowView, palette: &UiPalette, row_resp: &cpui::Response,
-    flags: (bool, bool, bool, bool), extra_cols: (bool, bool, bool, bool), folders: &[FolderItemView],
-    is_expanded: bool, toggle_expand: &mut Option<PaperId>, actions: &mut Vec<UiAction>,
+fn render_papers_body(
+    ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
-    let (is_alt, in_trash, is_dark, mut checked) = flags;
-    let stripe_w = row_resp.rect().w.max(960.0);
-    row.cell(|ui| {
-        ui.row().w_fill().h(34).gap(2).items_center().children(|ui| {
-            if is_alt { ui.column().absolute().left(-12).top(0).w(stripe_w).h(34).bg(palette.row_alt); }
-            if ui.checkbox(&mut checked, "").changed() { actions.push(UiAction::Governance(GovAction::ToggleCheckPaper(p.id.clone()))); }
-            if p.attachments.is_empty() { ui.column().w(16); }
-            else if ui.button(if is_expanded { "⌄" } else { "›" }).w(16).ghost().small()
-                .tooltip(palette.t("展开/收起附件列表", "Toggle files")).clicked() { *toggle_expand = Some(p.id.clone()); }
-            render_pdf_badge(ui, p, palette);
-        });
-    });
-    render_title_cell(row, p, palette, actions);
-    row.cell(|ui| render_status_dot(ui, &p.status, palette));
-    row.text(&p.authors).muted().truncate();
-    row.text(p.year.map(|y| y.to_string()).unwrap_or_default()).muted().tabular_nums(true);
-    row.text(&p.venue).muted().truncate();
-    row.cell(|ui| render_rank_pill(ui, &p.journal_rank, is_dark));
-    row.cell(|ui| {
-        render_rating_stars(ui, p.rating, palette);
-        ui.drag_source(row_resp, || DragPaper { paper_id: p.id.clone(), title: p.title.clone() });
-        render_row_context_menu(ui, row_resp, p, folders, in_trash, actions);
-    });
-    render_extra_cells(row, p, extra_cols);
-}
-
-/// 只为已开启的附加列格式化数据。
-fn render_extra_cells(row: &mut cpui::TableRow<'_, '_>, p: &PaperRowView, extra_cols: (bool, bool, bool, bool)) {
-    if extra_cols.0 { row.text(p.tags.join(", ")).muted().truncate(); }
-    if extra_cols.1 { row.text(format_ts_date(p.added_at)).muted().tabular_nums(true); }
-    if extra_cols.2 { row.text(format_ts_date(p.updated_at)).muted().tabular_nums(true); }
-    if extra_cols.3 { row.text(&p.doi).muted().truncate(); }
-}
-
-/// 渲染标题单元格（全文检索命中时在右侧追加可点击 `全文 ×N（第 1,3 页）` 胶囊且不挤压后续列）。
-fn render_title_cell(row: &mut cpui::TableRow<'_, '_>, p: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    if p.fulltext_hit_pages.is_empty() {
-        row.text(&p.title).truncate();
+    if state.visible_papers.is_empty() {
+        render_empty_state(ui, state, palette, actions);
         return;
     }
-    let badge = format_fulltext_badge(&p.fulltext_hit_pages);
-    let target_page = p.fulltext_hit_pages[0].saturating_sub(1);
-    row.cell(|ui| {
-        ui.row().w_fill().gap(6).items_center().overflow_hidden().children(|ui| {
-            ui.text(&p.title).w_fill().truncate();
-            let (_, pill) = ui.row().px(6).py(1).rounded(999).bg(palette.accent_soft).children_with_response(|ui| {
-                ui.text(badge).text_size(11).text_color(palette.accent_text).font_semibold();
-            });
-            if pill.clicked() {
-                actions.push(UiAction::OpenPaperAtPage { paper_id: p.id.clone(), page_index: target_page });
-            }
-        });
-    });
+    let extra_cols = state.extra_columns();
+    let columns = build_table_columns(state, ui.available_width(), extra_cols);
+    render_sorted_table(ui, state, palette, &columns, extra_cols, actions);
 }
 
-/// 渲染 PDF 本地/在线图标状态（严格对齐发布版 `.attachment-state`）。
-fn render_pdf_badge(ui: &mut Ui<'_>, p: &PaperRowView, palette: &UiPalette) {
-    if p.has_local_pdf {
-        ui.icon(IconName::FileText).size(14).text_color(palette.bar_fill);
-    } else if p.has_online_link {
-        ui.icon(IconName::Globe).size(13).text_color(palette.accent_text);
-    } else {
-        ui.text("—").text_sm().muted();
+/// 在固定字段与可见表头之间转换排序。
+fn render_sorted_table(
+    ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette,
+    columns: &[TableColumn<'static>], extra_cols: (bool, bool, bool, bool), actions: &mut Vec<UiAction>,
+) {
+    let previous = state.table_sort;
+    let keys = state.column_layout.visible_keys(extra_cols);
+    let visible = previous.filter(|_| !state.search_relevance_order)
+        .and_then(|sort| table_sort::visible_sort(sort, extra_cols))
+        .and_then(|mut sort| {
+            let key = crate::state::table_preferences::KEYS.get(previous?.column)?;
+            sort.column = keys.iter().position(|k| k == key)?;
+            Some(sort)
+        });
+    state.table_sort = visible;
+    let display = TableDisplayModel::build(&state.visible_papers, &state.expanded_paper_ids);
+    paper_table::render(ui, state, palette, columns, extra_cols, &display, actions);
+    let clicked = state.table_sort;
+    state.table_sort = previous;
+    if clicked != visible {
+        actions.push(UiAction::Workspace(WorkspaceAction::SortLibrary(clicked_sort(clicked, previous, extra_cols, &keys))));
     }
 }
 
-/// 显示阅读状态。
-fn render_status_dot(ui: &mut Ui<'_>, status: &str, palette: &UiPalette) {
-    let reading = status == "reading";
-    let dot_color = if reading { palette.bar_fill } else { ui.theme().muted_foreground };
-    let label = if reading { palette.t("在读", "Reading") } else { palette.t("未读", "Unread") };
-    ui.row().gap(5).items_center().children(|ui| {
-        ui.column().w(7).h(7).rounded(999).bg(dot_color);
-        ui.text(label).text_sm().text_color(palette.text_secondary);
+/// 将可见列号映射回固定排序字段。
+fn clicked_sort(clicked: Option<Sort>, previous: Option<Sort>, extras: (bool, bool, bool, bool), keys: &[&str]) -> Option<Sort> {
+    let fields = &crate::state::table_preferences::KEYS;
+    let hidden = 8 - keys.iter().filter(|key| fields[..8].contains(key)).count();
+    let clicked = clicked.map(|mut sort| {
+        let key = keys[sort.column];
+        let fixed = fields.iter().position(|k| *k == key).unwrap_or_default();
+        sort.column = if fixed < 8 { fixed } else { sort.column + hidden };
+        sort
     });
+    table_sort::clicked_sort(clicked, previous, extras)
 }
 
-/// 显示期刊分区，悬停时再格式化提示。
-fn render_rank_pill(ui: &mut Ui<'_>, rank: &str, is_dark: bool) {
-    let mut tokens = rank.split(" | ").map(str::trim).filter(|s| !s.is_empty()).peekable();
-    if tokens.peek().is_none() { ui.text("—").text_sm().muted(); return; }
-    let has_non_if = tokens.clone().filter(|t| !t.starts_with("IF ")).nth(1).is_some();
-    let limit = if ui.window_size().0 < 1380.0 { 2 } else { 3 };
-    let (_, resp) = ui.row().gap(2).items_center().children_with_response(|ui| {
-        for chip in tokens.filter(|t| !(has_non_if && t.starts_with("IF "))).take(limit) {
-            let (bg, border, fg) = rank_chip_colors(chip, is_dark);
-            ui.row().px(4).py(1).rounded(4).bg(bg).border(1, border).children(|ui| {
-                ui.text(chip).text_size(10).text_color(fg).font_semibold();
-            });
-        }
+/// 即使焦点行未变化，Ctrl 点击也必须交给稳定 ID 选区处理。
+fn paper_click_selection(ui: &Ui<'_>, clicked: Option<(PaperId, bool)>, prev: Option<usize>, current: Option<usize>) -> (Option<usize>, Option<UiAction>) {
+    let Some((id, secondary)) = clicked else { return (prev, None); };
+    let action = UiAction::Selection(SelectionAction::Paper {
+        id, additive: !secondary && ui.input().command, range: !secondary && ui.input().shift,
     });
-    if resp.hovered() { ui.tooltip(&resp, rank.replace(" | ", " · ")); }
-}
-
-/// 渲染 5 级星级评分文本（零堆分配常量查找表）。
-fn render_rating_stars(ui: &mut Ui<'_>, rating: u8, palette: &UiPalette) {
-    const STARS: [&str; 6] = ["☆☆☆☆☆", "★☆☆☆☆", "★★☆☆☆", "★★★☆☆", "★★★★☆", "★★★★★"];
-    let filled = rating.min(5) as usize;
-    let color = if filled > 0 { palette.amber_text } else { ui.theme().muted_foreground };
-    ui.text(STARS[filled]).text_sm().text_color(color);
+    (current, Some(action))
 }
 
 /// 渲染关键词与筛选入口。
-fn search_field(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+fn search_field(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>, compact: bool, focused: bool) {
     let prev = state.search_query.len();
-    let compact = ui.window_size().0 < 1680.;
+    let show_help = state.search_focused && !crate::shortcuts_handler::dialog_open(ui, state)
+        && crate::shortcuts_handler::question_key(ui);
+    let original = show_help.then(|| state.search_query.clone());
     let search_resp = ui
         .text_input(&mut state.search_query)
         .icon(IconName::Search)
@@ -285,16 +256,30 @@ fn search_field(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAc
         .w_fill()
         .small()
         .response();
-    if state.reader_workbench.focus_search_requested {
+    if focused && state.reader_workbench.focus_search_requested {
         state.reader_workbench.focus_search_requested = false;
         ui.focus(&search_resp);
     }
-    state.search_focused = search_resp.focused();
-    if search_resp.changed() || state.search_query.len() != prev {
+    state.search_focused = search_resp.focused() || search_resp.lost_focus();
+    if let Some(original) = original {
+        state.search_query = original;
+        state.search_help_open = true;
+    } else if search_resp.changed() || state.search_query.len() != prev {
         actions.push(UiAction::SearchChanged(state.search_query.clone()));
     }
+    advanced_search(ui, state, actions, compact);
+}
+
+/// 用修饰键选择高级检索的打开位置。
+fn advanced_search(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>, compact: bool) {
     let filter = ui.button(t(state.language, "条件", "Filters")).icon(IconName::Filter).ghost().small();
-    if (if compact { filter.icon_only() } else { filter }).tooltip(t(state.language, "条件查询", "Filters")).clicked() {
+    let tip = t(state.language, "高级检索（Ctrl：新标签，Shift：新窗口）", "Advanced search (Ctrl: new tab, Shift: new window)");
+    if !(if compact { filter.icon_only() } else { filter }).tooltip(tip).clicked() { return; }
+    if ui.input().shift {
+        actions.push(UiAction::Workspace(WorkspaceAction::AdvancedSearchInNewWindow));
+    } else if ui.input().command {
+        actions.push(UiAction::Workspace(WorkspaceAction::AdvancedSearchInNewTab));
+    } else {
         state.gov.query_builder_open = true;
     }
 }

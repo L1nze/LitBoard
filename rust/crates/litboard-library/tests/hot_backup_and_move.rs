@@ -104,3 +104,28 @@ fn move_config_dir_persists_rebased_paths_across_restart() {
     drop(reopened);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// 搬移配置时停用旧索引，既不打开它也不带走或删除它。
+#[test]
+fn catalog_move_leaves_retired_cache_at_the_source() {
+    for mode in 0..3 {
+        let (root, cfg, lib, _) = iso_root("no-vector");
+        let src = cfg.join("research");
+        let target = root.join("target");
+        fs::create_dir_all(&src).unwrap();
+        let names = ["vec.db", "vec.db-wal", "vec.db-shm", "vec.db-journal"];
+        for name in names { fs::write(src.join(name), name).unwrap(); }
+        fs::write(src.join("sample.json"), b"research data").unwrap();
+        match mode {
+            0 => { WorkspaceService::open(&cfg, &lib).unwrap().move_config_dir(&target).unwrap(); }
+            1 => { WorkspaceService::move_unbound_config(&cfg, &target, &lib).unwrap(); }
+            _ => { litboard_assets::move_managed_dirs(&cfg, &target).unwrap(); }
+        }
+        for name in names {
+            assert_eq!(fs::read_to_string(src.join(name)).unwrap(), name);
+            assert!(!target.join("research").join(name).exists());
+        }
+        assert_eq!(fs::read(target.join("research/sample.json")).unwrap(), b"research data");
+        fs::remove_dir_all(root).unwrap();
+    }
+}

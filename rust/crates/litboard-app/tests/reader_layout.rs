@@ -3,7 +3,7 @@
 use cpui::{Context, Offscreen, TextScale};
 use litboard_app::{LitBoardApp, app_settings::{AppSettings, save_settings_atomic}};
 use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
-use litboard_ui::{ReaderAction, SettingsAction, SettingsTab, UiAction, UiLanguage, install_translations, litboard_light_theme};
+use litboard_ui::{ReaderAction, SettingsAction, SettingsTab, UiAction, UiLanguage, WorkspaceAction, install_translations, litboard_light_theme};
 use std::path::Path;
 use litboard_app::reader_services::{TranslateClient, TranslateRequest};
 
@@ -126,6 +126,7 @@ fn library_and_settings() {
     let mut target = Offscreen::new(1600., 900., 1.).unwrap();
     let mut ctx = Context::new(litboard_light_theme());
     let mut app = LitBoardApp::with_synthetic_count(219);
+    assert_library_pin_can_be_toggled(&mut app);
     app.state.view.stats.reading_count = 3;
     app.state.view.stats.unread_count = 216;
     app.state.view.stats.missing_doi_count = 2;
@@ -136,15 +137,50 @@ fn library_and_settings() {
     assert!(nodes.iter().any(|(_, n)| n.label() == Some("检查更新")));
     app.state.view.settings_open = true;
     app.state.view.settings.active_tab = SettingsTab::Prefs;
-    shot(&mut app, &mut ctx, &mut target, "settings");
-    let reset = ctx.accessibility().nodes.iter().find(|(_, n)| n.label() == Some("A")).unwrap().1.bounds().unwrap();
+    app.state.settings.font_scale_pct = 145;
     app.state.view.settings.font_scale_pct = 145;
+    shot(&mut app, &mut ctx, &mut target, "settings");
+    let reset = reveal_font_reset(&mut app, &mut ctx, &mut target);
     click(&mut app, &mut ctx, &mut target, reset);
     assert_eq!(app.state.settings.font_scale_pct, 100);
     assert_eq!(app.state.view.settings.font_scale_pct, 100);
     app.state.view.settings_open = false;
     app.state.view.language = UiLanguage::EnUs;
     shot(&mut app, &mut ctx, &mut target, "library-en");
+}
+
+/// 验证初始库标签可手工固定和取消。
+fn assert_library_pin_can_be_toggled(app: &mut LitBoardApp) {
+    let initial = app.state.view.workspace.active().cloned().unwrap();
+    assert!(!app.state.view.workspace.is_pinned(&initial));
+    app.state.dispatch(UiAction::Workspace(WorkspaceAction::TogglePinned(initial.clone())));
+    assert!(app.state.view.workspace.is_pinned(&initial));
+    app.state.dispatch(UiAction::Workspace(WorkspaceAction::TogglePinned(initial.clone())));
+    assert!(!app.state.view.workspace.is_pinned(&initial));
+}
+
+/// 在偏好设置内滚动到字号重置按钮。
+fn reveal_font_reset(app: &mut LitBoardApp, ctx: &mut Context, target: &mut Offscreen) -> cpui::accesskit::Rect {
+    let button = |ctx: &Context, label: &str| {
+        ctx.accessibility().nodes.iter().find_map(|(_, node)| {
+            (node.role() == cpui::accesskit::Role::Button && node.label() == Some(label))
+                .then(|| node.bounds()).flatten()
+        }).unwrap_or_else(|| panic!("missing settings button {label}"))
+    };
+    let before = button(ctx, "A");
+    let close = button(ctx, "关闭");
+    if before.y1 < close.y0 { return before; }
+    let appearance = ctx.accessibility().nodes.iter().find_map(|(_, node)| {
+        (node.label() == Some("界面与外观") || node.value() == Some("界面与外观"))
+            .then(|| node.bounds()).flatten()
+    }).expect("appearance section within the settings scroll area");
+    ctx.input.pointer = Some((((appearance.x0 + appearance.x1) / 2.) as f32, ((appearance.y0 + appearance.y1) / 2.) as f32));
+    ctx.input.scroll = 720.0;
+    ctx.frame(target, app);
+    ctx.frame(target, app);
+    let reset = button(ctx, "A");
+    assert!(reset.y1 < close.y0 && reset.y0 < before.y0, "font reset button is clipped: {reset:?}");
+    reset
 }
 
 /// 断言右栏正文与高亮框不包含左侧刻度。
@@ -158,9 +194,10 @@ fn right_column_popover() {
     ctx.frame(&mut target, &mut app);
     let tab_id = app.state.view.active_tab_id.clone().unwrap();
     app.state.dispatch(UiAction::Reader(ReaderAction::SelectTextStream {
-        tab_id, start_norm_bp: [5460, 1300], end_norm_bp: [7800, 1870], finalize: true,
+        tab_id, page_index: 0, start_norm_bp: [5460, 1300], end_norm_bp: [7800, 1870], finalize: true,
     }));
     let tab = &mut app.state.view.reader_tabs[0];
+    assert_eq!(tab.selection_page_index, 0);
     assert_eq!(tab.excerpt_text, "随着加载频率的逐步增加，结构的响应振幅逐渐降低，计算结果与试验数据吻合。");
     assert_eq!(tab.selection_rects.len(), 3);
     assert!(tab.selection_rects.iter().all(|r| r[0] >= 320.));

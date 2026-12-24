@@ -2,15 +2,19 @@
 
 #![forbid(unsafe_code)]
 
+mod bibtex;
 pub mod folder;
 pub mod zotero;
 
-use litboard_citation::{JsonImportPayload, parse_bibtex, parse_json_import, parse_ris};
-use litboard_core::{DedupeIndex, merge_into_base};
+use litboard_citation::{JsonImportPayload, parse_json_import, parse_ris};
+use litboard_core::{DedupeIndex, dedupe_import_attachments, merge_import_into_base};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot, assign_citation_keys};
 use litboard_types::PaperId;
-use std::collections::HashSet;
+use std::collections::{HashSet, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use bibtex::{decode_bibtex, decode_import_text, import_bibtex_into_folder, import_references_into_folder};
 pub use folder::{FolderScanResult, scan_folder};
 pub use zotero::{ZoteroImportStats, import_zotero_sqlite};
 
@@ -25,18 +29,33 @@ pub struct BatchImportStats {
     pub replaced_workspace: bool,
 }
 
-/// 使用一次建立的全库查重索引批量追加并合并重复文献（增量维护索引且避免重复导入 ID 碰撞）。
+/// 批量追加可信快照并查重补缺。
 pub fn add_papers_deduped(workspace: &mut WorkspaceSnapshot, incoming: Vec<PaperSnapshot>) -> BatchImportStats {
+    append_deduped(workspace, incoming, false)
+}
+
+/// 题录解析标识仅用于解析，新增时分配持久身份。
+fn add_references_deduped(workspace: &mut WorkspaceSnapshot, incoming: Vec<PaperSnapshot>) -> BatchImportStats {
+    append_deduped(workspace, incoming, true)
+}
+
+/// 使用增量查重索引，保留命中条目的身份。
+fn append_deduped(workspace: &mut WorkspaceSnapshot, incoming: Vec<PaperSnapshot>, references: bool) -> BatchImportStats {
     let mut index = DedupeIndex::build(&workspace.papers);
     let mut used_ids: HashSet<String> = workspace.papers.iter().map(|p| p.id.as_str().to_owned()).collect();
     let mut stats = BatchImportStats::default();
     for mut paper in incoming {
         if let Some(pos) = index.find_match(&paper) {
-            merge_into_base(&mut workspace.papers[pos], &paper);
+            merge_import_into_base(&mut workspace.papers[pos], &paper);
             index.insert(pos, &workspace.papers[pos]);
             stats.merged += 1;
         } else {
-            ensure_unique_paper_id(&mut paper, &mut used_ids);
+            if references {
+                paper.id = fresh_reference_id(&mut used_ids);
+            } else {
+                ensure_unique_paper_id(&mut paper, &mut used_ids);
+            }
+            dedupe_import_attachments(&mut paper);
             let pos = workspace.papers.len();
             index.insert(pos, &paper);
             workspace.papers.push(paper);
@@ -47,7 +66,21 @@ pub fn add_papers_deduped(workspace: &mut WorkspaceSnapshot, incoming: Vec<Paper
     stats
 }
 
-/// 若新导入文献 ID 与现有库冲突，则自动分配不碰撞的派生 `PaperId`。
+/// 混合随机种子与时钟生成跨设备低碰撞标识。
+fn fresh_reference_id(used: &mut HashSet<String>) -> PaperId {
+    loop {
+        let seed = RandomState::new();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let first = seed.hash_one((nanos, 0u8));
+        let second = seed.hash_one((nanos, 1u8));
+        let candidate = format!("p_ref_{first:016x}{second:016x}");
+        if used.insert(candidate.clone()) {
+            return PaperId::new(candidate).expect("reference id");
+        }
+    }
+}
+
+/// 为冲突的可信快照分配不碰撞的派生标识。
 fn ensure_unique_paper_id(paper: &mut PaperSnapshot, used_ids: &mut HashSet<String>) {
     if used_ids.insert(paper.id.as_str().to_owned()) {
         return;
@@ -68,18 +101,18 @@ fn ensure_unique_paper_id(paper: &mut PaperSnapshot, used_ids: &mut HashSet<Stri
 
 /// 从 BibTeX 文本去重导入到工作区。
 pub fn import_bibtex(workspace: &mut WorkspaceSnapshot, text: &str) -> BatchImportStats {
-    add_papers_deduped(workspace, parse_bibtex(text))
+    import_bibtex_into_folder(workspace, text, None)
 }
 
 /// 从 RIS 文本去重导入到工作区。
 pub fn import_ris(workspace: &mut WorkspaceSnapshot, text: &str) -> BatchImportStats {
-    add_papers_deduped(workspace, parse_ris(text))
+    add_references_deduped(workspace, parse_ris(text))
 }
 
 /// 从 CSL-JSON（追加去重）或整库备份 JSON（替换工作区）导入。
 pub fn import_json(workspace: &mut WorkspaceSnapshot, text: &str) -> Result<BatchImportStats, String> {
     match parse_json_import(text)? {
-        JsonImportPayload::AppendPapers(papers) => Ok(add_papers_deduped(workspace, papers)),
+        JsonImportPayload::AppendPapers(papers) => Ok(add_references_deduped(workspace, papers)),
         JsonImportPayload::ReplaceWorkspace(next) => {
             let count = next.papers.len();
             *workspace = next;

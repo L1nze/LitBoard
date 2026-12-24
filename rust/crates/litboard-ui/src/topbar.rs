@@ -1,21 +1,36 @@
-//! Winc 风格一体化顶部标签标题栏（38px）：左侧栏顶栏放常用操作，中央独占标签页，右上角放轻量状态开关与窗口控制。
+//! 顶栏品牌、标签和工作区快捷操作。
+#[path = "topbar_window.rs"]
+mod window_controls;
+
 use crate::research_view::t;
 use crate::integration_state::IntegrationAction;
 use crate::state::{UiAction, UiViewState};
-use crate::theme::UiPalette;
+use crate::{UiPalette, WorkspaceAction};
+use crate::workspace_layout::{RAIL_WIDTH, SPLIT_HANDLE, WorkspaceWidths};
 use cpui::{Color, CursorIcon, IconName, Ui};
-/// `cpui::Resizable` 拖拽分隔柄逻辑宽度（与 `cpui-0.4.1` 保持像素级对齐）。
-const RESIZABLE_HANDLE_W: f32 = 5.0;
-/// 渲染 38px Winc 风格一体化顶栏（Logo + 版本更新 + 中央标签区 + 右上工具与窗口控制）。
+/// 渲染顶部标签栏与窗口操作。
 pub(crate) fn render_winc_titlebar(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
-    let has_split_panes = !state.graph_view.open;
-    ui.row().w_fill().h(40).pl(0).pr(0).gap(0).items_center().drag_window().children(|ui| {
+    let window = ui.window_size().0;
+    let widths = WorkspaceWidths::workspace(window, state);
+    let left = widths.left.filter(|_| !state.graph_view.open && !state.integrations.discovery.open);
+    let right = widths.right.filter(|_| !state.graph_view.open && !state.integrations.discovery.open);
+    ui.row().w_fill().h(40).items_center().drag_window().children(|ui| {
         render_brand_logo(ui, state, palette, actions);
-        if has_split_panes && !state.left_sidebar_collapsed { render_left_sidebar_header_slot(ui, state, palette, actions); }
-        else { render_compact_history_nav(ui, state, palette, actions); }
+        if let Some(left) = left {
+            render_left_sidebar_header_slot(ui, state, left.shown, palette, actions);
+        } else { render_compact_history_nav(ui, state, palette, actions); }
         render_center_tabs_zone(ui, state, palette, actions);
-        render_right_titlebar_zone(ui, state, has_split_panes, palette, border, actions);
+        render_right_titlebar_zone(ui, state, right.map(|pane| pane.shown), palette, border, actions);
+    });
+    if state.demo_mode { render_demo_notice(ui, palette); }
+}
+
+/// 预留独立位置显示演示会话提示。
+fn render_demo_notice(ui: &mut Ui<'_>, palette: &UiPalette) {
+    ui.row().w_fill().py(3).center().bg(palette.amber_soft).children(|ui| {
+        ui.text(palette.t("演示模式 · 退出不保存", "Demo mode · Changes are discarded on exit"))
+            .text_sm().text_color(palette.amber_text);
     });
 }
 
@@ -27,23 +42,23 @@ fn brand_logo_bitmap() -> Option<&'static cpui::Bitmap> {
 
 /// 渲染最左 42×38 官方应用 Logo 位（与下方 42px 左侧功能轨垂直对齐，点击回文献库主标签）。
 fn render_brand_logo(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let (_, resp) = ui.row().w(42).h(38).center().hover(|s| s.bg(palette.surface_2)).children_with_response(|ui| {
+    let (_, resp) = ui.row().w(RAIL_WIDTH).h(38).center().hover(|s| s.bg(palette.surface_2)).children_with_response(|ui| {
         if let Some(bmp) = brand_logo_bitmap() {
             ui.image(bmp).size(26, 26);
         }
     });
-    ui.tooltip(&resp, format!("LitBoard {} · 纯 Rust 文献看板（点击回到文献库）", state.app_version));
+    ui.tooltip(&resp, format!("LitBoard {} · {}", state.app_version, palette.t("纯 Rust 文献看板（点击回到文献库）", "Return to library")));
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     if resp.clicked() { state.graph_view.open = false; actions.push(UiAction::SelectTab(None)); }
 }
 
-/// 渲染左上角品牌名、版本号胶囊与检查更新入口。
-fn render_left_sidebar_header_slot(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let compact = state.left_sidebar_width < 212.0;
-    ui.row().w(state.left_sidebar_width).h(40).pl(8).pr(6).gap(4).items_center().children(|ui| {
+/// 对齐左栏与顶部品牌入口。
+fn render_left_sidebar_header_slot(ui: &mut Ui<'_>, state: &mut UiViewState, width: f32, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let compact = width < 212.0 || (width < 228.0 && state.settings.font_scale_pct > 115);
+    ui.row().w(width).h(40).pl(8).pr(6).gap(4).items_center().children(|ui| {
         render_brand_version_and_update(ui, state, compact, palette, actions);
     });
-    ui.row().w(RESIZABLE_HANDLE_W).h(38);
+    ui.row().w(SPLIT_HANDLE).h(38);
 }
 
 /// 侧栏收起时在左上角保留品牌、版本号与检查更新入口。
@@ -78,7 +93,11 @@ fn render_brand_version_and_update(ui: &mut Ui<'_>, state: &mut UiViewState, com
 /// 发现新版本时在左上角渲染带醒目红点的高对比胶囊入口。
 fn render_new_version_pill(ui: &mut Ui<'_>, state: &mut UiViewState, compact: bool, new_ver: &str, palette: &UiPalette) {
     let tip = format!("{}（{}）", state.update_status_text, t(state.language, "点击查看更新说明与校验下载", "Click for release notes and verified download"));
-    let text = if state.integrations.install_ready { t(state.language, "立即安装", "Install").to_owned() } else if compact { new_ver.to_owned() } else { format!("{} {new_ver}", t(state.language, "新版", "New")) };
+    let text = if state.integrations.install_ready && state.integrations.portable_update {
+        t(state.language, "定位新文件", "Show File").to_owned()
+    } else if state.integrations.install_ready {
+        t(state.language, "立即安装", "Install").to_owned()
+    } else if compact { new_ver.to_owned() } else { format!("{} {new_ver}", t(state.language, "新版", "New")) };
     let (_, resp) = ui.row().h(24).px(7).gap(5).items_center().rounded(999)
         .bg(palette.amber_soft).border(1, palette.amber_text.alpha(0.65))
         .hover(|s| s.opacity(0.9)).active(|s| s.opacity(0.8))
@@ -98,29 +117,39 @@ fn render_center_tabs_zone(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let border = ui.theme().border;
-    let lib_active = !state.integrations.discovery.open && state.active_tab_id.is_none() && !state.graph_view.open;
-    ui.row().w_fill().h(40).pl(6).pr(6).gap(4).items_center().children(|ui| {
-        if render_winc_tab_item(ui, t(state.language, "文献库", "Library"), IconName::Files, lib_active, false, palette).0 {
-            state.integrations.discovery.open = false;
-            state.graph_view.open = false;
-            actions.push(UiAction::SelectTab(None));
-        }
-        if !lib_active && !state.reader_tabs.is_empty() { tab_hairline(ui, border); }
-        reader_tabs(ui, state, palette, actions);
+    ui.row().w_fill().h(40).pl(6).pr(6).gap(4).items_center().overflow_hidden().children(|ui| {
         if state.graph_view.open && render_winc_tab_item(ui, t(state.language, "引文网络", "Citation graph"), IconName::Share, true, true, palette).1 {
             state.graph_view.open = false;
         }
         render_quick_add_tab_btn(ui, state, palette);
+        let list = palette.t("标签页列表", "Tab list");
+        if bar_icon_btn(ui, list, IconName::List, list, false, false, palette) {
+            ui.open_dialog(crate::workspace_view::LIST_DIALOG);
+        }
+        render_window_menu(ui, palette, actions);
         ui.spacer();
     });
 }
 
-/// 渲染右侧栏头顶区域：放轻量状态快捷开关（云同步 / 通知 / 主题）与齐平窗口控制按钮。
+/// 提供新窗口和显式退出动作。
+fn render_window_menu(ui: &mut Ui<'_>, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let label = palette.t("窗口", "Window");
+    let button = ui.button(label).icon(IconName::More).icon_only().ghost().small().tooltip(label).response();
+    ui.dropdown_menu(&button).children(|ui| {
+        if ui.menu_item(palette.t("新建窗口", "New window")).icon(IconName::WindowRestore).clicked() {
+            actions.push(UiAction::Workspace(WorkspaceAction::NewWindow));
+        }
+        if ui.menu_item(palette.t("退出 LitBoard", "Quit LitBoard")).icon(IconName::LogOut).clicked() {
+            actions.push(UiAction::Workspace(WorkspaceAction::QuitApplication));
+        }
+    });
+}
+
+/// 给右上角快捷工具与窗口按钮留位。
 fn render_right_titlebar_zone(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
-    in_library: bool,
+    sidebar_width: Option<f32>,
     palette: &UiPalette,
     border: Color,
     actions: &mut Vec<UiAction>,
@@ -128,10 +157,10 @@ fn render_right_titlebar_zone(
     let inner = |ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>| {
         render_running_enrich_pill(ui, state, palette, actions);
         render_top_right_quick_tools(ui, state, palette, border, actions);
-        render_window_controls(ui, palette);
+        window_controls::render(ui, palette);
     };
-    if in_library && !state.right_sidebar_collapsed {
-        let right_zone_w = (state.right_sidebar_width + RESIZABLE_HANDLE_W + 42.0).max(232.0);
+    if let Some(width) = sidebar_width {
+        let right_zone_w = (width + SPLIT_HANDLE + RAIL_WIDTH).max(232.0);
         ui.row().w(right_zone_w).h(38).items_center().children(|ui| {
             ui.spacer();
             inner(ui, state, actions);
@@ -150,13 +179,13 @@ fn render_top_right_quick_tools(
     actions: &mut Vec<UiAction>,
 ) {
     let issue_n = state.gov.issues.len();
-    let bell_tip = if issue_n == 0 { "通知中心（暂无错误或警告）".into() } else { format!("通知中心（{issue_n} 条最近记录）") };
+    let bell_tip = notification_tooltip(issue_n, palette);
     let theme_icon = if state.theme_preset.is_dark() { IconName::Moon } else { IconName::Sun };
-    let theme_tip = format!("切换主题（当前：{}）", state.theme_preset.label());
+    let theme_tip = theme_tooltip(state.theme_preset, palette.language);
     ui.row().h(38).pr(4).gap(2).items_center().children(|ui| {
-        if bar_icon_btn(ui, t(state.language, "撤销", "Undo"), IconName::Undo, "撤销 (Ctrl+Z)", false, !state.can_undo, palette) { actions.push(UiAction::Undo); }
-        if bar_icon_btn(ui, t(state.language, "重做", "Redo"), IconName::Redo, "前进 / 重做 (Ctrl+Y)", false, !state.can_redo, palette) { actions.push(UiAction::Redo); }
-        if bar_icon_btn(ui, t(state.language, "导入", "Import"), IconName::FolderOpen, "导入 .bib / .ris / .pdf / .json 文件", false, false, palette) { actions.push(UiAction::RequestImportDialog); }
+        if bar_icon_btn(ui, t(state.language, "撤销", "Undo"), IconName::Undo, palette.t("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"), false, !state.can_undo, palette) { actions.push(UiAction::Undo); }
+        if bar_icon_btn(ui, t(state.language, "重做", "Redo"), IconName::Redo, palette.t("前进 / 重做 (Ctrl+Y)", "Redo (Ctrl+Y)"), false, !state.can_redo, palette) { actions.push(UiAction::Redo); }
+        if bar_icon_btn(ui, t(state.language, "导入", "Import"), IconName::FolderOpen, palette.t("导入 .bib / .ris / .pdf / .json 文件", "Import .bib, .ris, .pdf, or .json files"), false, false, palette) { actions.push(UiAction::RequestImportDialog); }
         ui.row().w(1).h(14).mx(2).bg(border);
         if bar_icon_btn(ui, t(state.language, "同步", "Sync"), IconName::Sync, &state.sync_status, state.settings.sync_running, false, palette) {
             actions.push(UiAction::TriggerSyncCheck);
@@ -169,6 +198,26 @@ fn render_top_right_quick_tools(
         }
     });
     ui.row().w(1).h(16).bg(border);
+}
+
+/// 在提示中显示当前实际主题。
+fn theme_tooltip(theme: crate::ThemePreset, language: crate::UiLanguage) -> String {
+    let name = theme.display_name(language);
+    match language {
+        crate::UiLanguage::ZhCn => format!("切换主题（当前：{name}）"),
+        crate::UiLanguage::EnUs => format!("Change theme (current: {name})"),
+    }
+}
+
+/// 显示通知数量或无通知提示。
+fn notification_tooltip(count: usize, palette: &UiPalette) -> String {
+    if count == 0 {
+        palette.t("通知中心（暂无错误或警告）", "Notifications (no errors or warnings)").into()
+    } else if palette.language == crate::UiLanguage::EnUs {
+        format!("Notifications ({count} recent)")
+    } else {
+        format!("通知中心（{count} 条最近记录）")
+    }
 }
 
 /// 渲染单个 Winc / Orca 风格悬浮磨砂标签胶囊（激活态半透明磨砂 + 1px 微光边缘 + 轻投影）。
@@ -205,7 +254,7 @@ fn render_winc_tab_item(
 fn render_inline_tab_close(ui: &mut Ui<'_>, palette: &UiPalette) -> bool {
     let (_, resp) = ui.row().size(16, 16).center().rounded(4).hover(|s| s.bg(palette.surface_2))
         .children_with_response(|ui| { ui.icon(IconName::Close).size(10).text_color(palette.text_secondary); });
-    ui.tooltip(&resp, "关闭标签页");
+    ui.tooltip(&resp, palette.t("关闭标签页", "Close tab"));
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     resp.clicked()
 }
@@ -227,74 +276,14 @@ fn bar_icon_btn(ui: &mut Ui<'_>, label: &str, icon: IconName, tip: &str, active:
         .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().disabled(disabled).tooltip(tip).clicked())
 }
 
-/// 绘制非激活标签间的 1×14 细竖分割线。
-fn tab_hairline(ui: &mut Ui<'_>, border: Color) {
-    ui.row().w(1).h(14).mb(11).bg(border);
-}
-
 /// 后台批量补全运行中时在标题栏右侧轻提示进度与中断按钮。
 fn render_running_enrich_pill(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let enrich = &state.integrations.enrich;
     if !enrich.running { return; }
     ui.row().h(24).mr(6).px(8).gap(6).items_center().rounded(999).bg(palette.accent_soft).children(|ui| {
-        ui.text(format_args!("补全 {}/{}", enrich.done, enrich.total)).text_sm().text_color(palette.accent_text).tabular_nums(true);
-        if ui.button("中断").icon(IconName::Stop).ghost().small().clicked() {
+        ui.text(format_args!("{} {}/{}", palette.t("补全", "Enriching"), enrich.done, enrich.total)).text_sm().text_color(palette.accent_text).tabular_nums(true);
+        if ui.button(palette.t("中断", "Stop")).icon(IconName::Stop).ghost().small().clicked() {
             actions.push(UiAction::Integration(IntegrationAction::CancelBatchEnrich));
         }
     });
-}
-
-/// 渲染与标签齐平的右上角自绘窗口控制按钮（最小化 / 最大化还原 / 关闭，42×38）。
-fn render_window_controls(ui: &mut Ui<'_>, palette: &UiPalette) {
-    let (fg, hover_bg, maximized) = (palette.text_secondary, palette.surface_2, ui.window_maximized());
-    ui.row().h(38).gap(0).items_center().children(|ui| {
-        if win_ctrl_btn(ui, hover_bg, fg, "最小化", |p, c| p.line((1.0, 5.5), (10.0, 5.5), 1.1, c)) { ui.minimize_window(); }
-        let max_tip = if maximized { "还原窗口" } else { "最大化" };
-        if win_ctrl_btn(ui, hover_bg, fg, max_tip, |p, c| {
-            p.line((1.5, 1.5), (9.5, 1.5), 1.1, c); p.line((9.5, 1.5), (9.5, 9.5), 1.1, c);
-            p.line((9.5, 9.5), (1.5, 9.5), 1.1, c); p.line((1.5, 9.5), (1.5, 1.5), 1.1, c);
-        }) { ui.set_window_maximized(!maximized); }
-        if win_ctrl_btn(ui, palette.danger_soft, fg, "关闭", |p, c| {
-            p.line((1.5, 1.5), (9.5, 9.5), 1.1, c); p.line((9.5, 1.5), (1.5, 9.5), 1.1, c);
-        }) { ui.request_close(); }
-    });
-}
-
-/// 绘制单个 42×38 矢量窗口控制按钮并返回是否被点击。
-fn win_ctrl_btn(ui: &mut Ui<'_>, hover_bg: Color, fg: Color, tip: &str, draw: impl FnOnce(&mut cpui::Painter<'_>, Color)) -> bool {
-    let (_, resp) = ui.row().w(42).h(38).center().hover(|s| s.bg(hover_bg))
-        .children_with_response(|ui| { ui.canvas(11, 11).pointer_events_none().paint(|p| draw(p, fg)); });
-    ui.tooltip(&resp, tip);
-    if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-    resp.clicked()
-}
-
-/// 按字符数截断过长标签标题以保持标题栏紧凑整洁。
-fn truncate_label(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() { format!("{head}…") } else { head }
-}
-
-/// 渲染阅读器标签。
-fn reader_tabs(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let border = ui.theme().border;
-    let tab_count = state.reader_tabs.len();
-    for idx in 0..tab_count {
-        let tab = &state.reader_tabs[idx];
-        let active = !state.integrations.discovery.open && !state.graph_view.open && state.active_tab_id.as_deref() == Some(tab.id.as_str());
-        let label = format!("{} · {}", tab.kind, truncate_label(&tab.title, 20));
-        let (clicked, closed) = render_winc_tab_item(ui, &label, IconName::FileText, active, true, palette);
-        if closed {
-            actions.push(UiAction::CloseReaderTab(tab.id.clone()));
-        } else if clicked {
-            state.integrations.discovery.open = false;
-            state.graph_view.open = false;
-            actions.push(UiAction::SelectTab(Some(tab.id.clone())));
-        }
-        let next_active = idx + 1 < tab_count
-            && !state.graph_view.open
-            && state.active_tab_id.as_deref() == Some(state.reader_tabs[idx + 1].id.as_str());
-        if !active && !next_active && idx + 1 < tab_count { tab_hairline(ui, border); }
-    }
 }

@@ -6,8 +6,8 @@
 use cpui::{Context, Key, Offscreen};
 use litboard_app::{AppState, LitBoardApp};
 use litboard_library::WorkspaceService;
-use litboard_model::{AnnotationSnapshot, AttachmentSnapshot, FolderSnapshot, NoteSnapshot, PaperSnapshot};
-use litboard_types::{AttachmentId, PaperId};
+use litboard_model::PaperSnapshot;
+use litboard_types::PaperId;
 use litboard_ui::{
     BulkEditDraft, ExportFormat, GovAction, LibraryScope, QueryCondRow, QueryField, QueryJoin,
     UiAction, build_query_expression,
@@ -38,85 +38,8 @@ fn make_paper(id: &str, title: &str, authors: &[&str], year: Option<i64>, doi: &
     p
 }
 
-#[test]
-fn dedupe_scan_lossless_merge_and_undo_persist_across_reopen() {
-    let dir = temp_lib_dir("dedupe");
-    let mut svc = WorkspaceService::open(&dir, &dir).expect("open svc");
-    svc.upsert_folder(FolderSnapshot {
-        id: "f1".into(), name: "F1".into(), parent_id: String::new(), sort_index: 0, updated_at: 1, deleted_at: None,
-    });
-    svc.upsert_folder(FolderSnapshot {
-        id: "f2".into(), name: "F2".into(), parent_id: String::new(), sort_index: 1, updated_at: 1, deleted_at: None,
-    });
-
-    let mut p1 = make_paper("p_dup_1", "Local First Rust Architecture", &["Chen, Wei"], Some(2025), "10.1000/dup1");
-    p1.tags = vec!["Rust".into()];
-    p1.folder_ids = vec!["f1".into()];
-    p1.attachments.push(AttachmentSnapshot {
-        id: AttachmentId::new("att_1").expect("att"), kind: "pdf".into(), file_name: "a.pdf".into(),
-        path: "a.pdf".into(), fingerprint: "a".repeat(64), cloud_name: String::new(),
-        sync_signature: String::new(), source_library_id: String::new(), zotero_key: None,
-        cloud_hash: None, cloud_size: None, added_at: 1,
-    });
-    let mut p2 = make_paper("p_dup_2", "Local First Rust Architecture (Preprint)", &["Chen, Wei"], Some(2025), "https://doi.org/10.1000/DUP1");
-    p2.tags = vec!["SQLite".into()];
-    p2.folder_ids = vec!["f2".into()];
-    p2.abstract_text = "Merged abstract content".into();
-    let ann: AnnotationSnapshot = serde_json::from_str(
-        r##"{"id":"ann_dup","attachmentId":"att_2","type":"highlight","color":"#ffd400","text":"important finding","comment":"key","position":{"pageIndex":0,"rects":[[0,0,1,1]]},"createdAt":10,"updatedAt":10}"##,
-    ).expect("ann");
-    p2.pdf_annotations.push(ann);
-    let p3 = make_paper("p_ty_1", "Graph Neural Networks: A Survey!", &["Li, Ming"], Some(2024), "");
-    let p4 = make_paper("p_ty_2", "graph neural networks a survey", &["Li, Ming"], Some(2024), "");
-
-    for p in [p1, p2, p3, p4] { svc.upsert_paper(p); }
-    svc.upsert_note(NoteSnapshot {
-        id: "n_dup_2".into(), paper_id: "p_dup_2".into(), source_library_id: None, zotero_key: None,
-        title: "重复项笔记".into(), content: "无损保留内容".into(), format: "markdown".into(),
-        source_markdown: None, source_html: None, source_meta: None, assets: None,
-        created_at: 20, updated_at: 20, deleted_at: None,
-    });
-    svc.save_incremental().expect("seed save");
-    drop(svc);
-
-    let mut state = AppState::open_library(&dir, &dir).expect("open app");
-    state.dispatch(UiAction::Governance(GovAction::OpenDedupe));
-    assert_eq!(state.view.gov.dedupe_groups.len(), 2);
-
-    let keep_id = PaperId::new("p_dup_1").expect("id");
-    let dup_id = PaperId::new("p_dup_2").expect("id");
-    state.dispatch(UiAction::Governance(GovAction::MergeDedupeGroup {
-        keep_id: keep_id.clone(),
-        dup_ids: vec![dup_id.clone()],
-    }));
-    drop(state);
-
-    let mut reopened = AppState::open_library(&dir, &dir).expect("reopen after merge");
-    assert_eq!(reopened.view.stats.total_active, 3);
-    assert_eq!(reopened.view.stats.trash_count, 1);
-    let kept = reopened.view.visible_papers.iter().find(|p| p.id == keep_id).expect("kept");
-    assert!(kept.tags.contains(&"Rust".to_owned()) && kept.tags.contains(&"SQLite".to_owned()));
-    assert!(kept.folder_ids.contains(&"f1".to_owned()) && kept.folder_ids.contains(&"f2".to_owned()));
-    assert_eq!(kept.abstract_text, "Merged abstract content");
-    assert_eq!(kept.annotations.len(), 1);
-    reopened.dispatch(UiAction::SelectPaper(Some(keep_id.clone())));
-    assert!(reopened.view.selected_paper_notes.iter().any(|n| n.content.contains("无损保留内容")));
-
-    // 验证合并后可撤销恢复重复项（同一会话内撤销）
-    let mut undo_state = AppState::open_library(&dir, &dir).expect("reopen for undo");
-    let ty1 = PaperId::new("p_ty_1").expect("ty1");
-    let ty2 = PaperId::new("p_ty_2").expect("ty2");
-    undo_state.dispatch(UiAction::Governance(GovAction::MergeDedupeGroup {
-        keep_id: ty1,
-        dup_ids: vec![ty2],
-    }));
-    assert_eq!(undo_state.view.stats.total_active, 2);
-    undo_state.dispatch(UiAction::Undo);
-    assert_eq!(undo_state.view.stats.total_active, 3);
-    drop(undo_state);
-    drop(reopened);
-    let _ = std::fs::remove_dir_all(&dir);
-}
+#[path = "governance_persistence/dedupe.rs"]
+mod dedupe;
 
 #[test]
 fn author_merge_and_tag_manager_persist_across_reopen() {

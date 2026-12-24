@@ -1,232 +1,229 @@
-//! WebDAV PROPFIND 多状态 XML 解析器：严格依据 `resourcetype` 识别目录而非仅凭尾斜杠。
+//! WebDAV 多状态清单解析，区分成功属性、失败响应与完整页。
 
 use crate::sanitize::safe_cloud_name;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::collections::BTreeMap;
 
-/// 标准 WebDAV PROPFIND 请求体（只请求 `resourcetype` 与 `getetag`）。
+/// 请求目录类型与对象版本。
 pub const PROPFIND_BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>";
 
 /// 单层 PROPFIND 解析结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PropfindListing {
-    /// 相对路径到 `getetag` 的映射（无 ETag 时为空串）。
+    /// 对象相对路径及成功属性返回的版本。
     pub files: BTreeMap<String, String>,
-    /// 子目录相对路径列表（按 `resourcetype` 识别）。
+    /// 子目录相对路径。
     pub folders: Vec<String>,
-    /// 本页原始 `<response>` 块计数（用于分页停止判定）。
+    /// 本页原始响应数。
     pub response_count: usize,
 }
 
-/// 单个 `<response>` 块的解析累积态。
+#[derive(Default)]
+struct Properties {
+    etag: String,
+    collection: Option<bool>,
+    status: String,
+}
+
 #[derive(Default)]
 struct ResponseState {
     href: String,
-    etag: String,
-    is_collection: bool,
-    in_resourcetype: bool,
-    statuses: Vec<u16>,
-    active_tag: String,
+    status: String,
+    properties: Vec<Properties>,
 }
 
-/// 解析 WebDAV multistatus XML；开启 `verify_listing` 时遇到非 2xx/404 条目返回 `None`。
-pub fn parse_propfind_entries(
-    xml: &str,
-    base_url: &str,
-    verify_listing: bool,
-) -> Option<PropfindListing> {
-    let base_path = normalize_base_path(base_url);
+/// 解析基目录的一层清单。
+pub fn parse_propfind_entries(xml: &str, base_url: &str, verify_listing: bool) -> Option<PropfindListing> {
+    parse_folder_entries(xml, base_url, base_url, verify_listing)
+}
+
+/// 核验指定子目录的一层响应。
+pub(crate) fn parse_folder_entries(xml: &str, base_url: &str, folder_url: &str, strict: bool) -> Option<PropfindListing> {
     let responses = collect_responses(xml)?;
-    if verify_listing && responses.is_empty() {
-        return None;
-    }
-    let mut listing = PropfindListing {
-        files: BTreeMap::new(),
-        folders: Vec::new(),
-        response_count: responses.len(),
-    };
-    for resp in responses {
-        if verify_listing && !verify_response_statuses(&resp.statuses)? {
+    let mut listing = PropfindListing { response_count: responses.len(), ..Default::default() };
+    let mut seen_self = false;
+    for response in responses {
+        let Some(relative) = relative_href_path(&response.href, folder_url) else {
+            if strict { return None; }
+            continue;
+        };
+        let Some(properties) = successful_properties(&response, strict) else {
+            if strict { return None; }
+            continue;
+        };
+        if relative.is_empty() {
+            if strict && (seen_self || properties.collection != Some(true)) { return None; }
+            seen_self = true;
             continue;
         }
-        apply_response_entry(&resp, &base_path, &mut listing);
+        let path = relative_href_path(&response.href, base_url)?;
+        if !insert_entry(&mut listing, &path, &relative, &properties, strict) { return None; }
     }
     Some(listing)
 }
 
-/// 校验单个 `<response>` 的状态行列表：有 2xx 返回 `Some(true)`，全 404 返回 `Some(false)`，其余返回 `None`。
-fn verify_response_statuses(statuses: &[u16]) -> Option<bool> {
-    if statuses.iter().any(|&s| (200..300).contains(&s)) {
-        return Some(true);
-    }
-    if statuses.is_empty() || statuses.iter().any(|&s| s != 404) {
-        return None;
-    }
-    Some(false)
-}
-
-/// 将单条已通过校验的 `<response>` 归类进 `files` 或 `folders`。
-fn apply_response_entry(resp: &ResponseState, base_path: &str, listing: &mut PropfindListing) {
-    let Some(rel) = relative_href_path(&resp.href, base_path) else {
-        return;
-    };
-    if rel.is_empty() {
-        return;
-    }
-    if resp.is_collection || rel.ends_with('/') {
-        if let Some(folder) = safe_cloud_name(rel.trim_end_matches('/')) {
-            listing.folders.push(folder);
+/// 只合并成功 propstat 的属性。
+fn successful_properties(response: &ResponseState, strict: bool) -> Option<Properties> {
+    if strict && !response.status.is_empty() { return None; }
+    let mut merged = Properties::default();
+    for prop in &response.properties {
+        let status = parse_http_status(&prop.status);
+        if !status.is_some_and(|s| (200..300).contains(&s)) {
+            if strict && status.is_none() { return None; }
+            continue;
         }
-        return;
+        if strict && ((!merged.etag.is_empty() && !prop.etag.is_empty() && merged.etag != prop.etag)
+            || (merged.collection.is_some() && prop.collection.is_some() && merged.collection != prop.collection)) {
+            return None;
+        }
+        if !prop.etag.is_empty() { merged.etag = prop.etag.clone(); }
+        if prop.collection.is_some() { merged.collection = prop.collection; }
     }
-    if let Some(name) = safe_cloud_name(&rel) {
-        listing.files.insert(name, resp.etag.trim().to_owned());
-    }
+    if strict && merged.collection.is_none() { return None; }
+    Some(merged)
 }
 
-/// 遍历 XML 事件提取所有 `<response>` 块。
+/// 拒绝重复路径、越界与无法安全分类的条目。
+fn insert_entry(listing: &mut PropfindListing, path: &str, relative: &str, prop: &Properties, strict: bool) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let Some(name) = safe_cloud_name(trimmed) else { return !strict; };
+    if strict && (name != trimmed || relative.trim_end_matches('/').contains('/')
+        || listing.files.contains_key(&name) || listing.folders.contains(&name)) {
+        return false;
+    }
+    if prop.collection == Some(true) || (!strict && path.ends_with('/')) {
+        listing.folders.push(name);
+    } else {
+        if strict && path.ends_with('/') { return false; }
+        listing.files.insert(name, prop.etag.trim().to_owned());
+    }
+    true
+}
+
+/// 读取闭合的单个 multistatus 文档。
 fn collect_responses(xml: &str) -> Option<Vec<ResponseState>> {
     let mut reader = Reader::from_str(xml);
-    let mut buf = Vec::new();
     let mut out = Vec::new();
-    let mut current: Option<ResponseState> = None;
+    let mut stack = Vec::new();
+    let mut current = ResponseState::default();
+    let mut root_seen = false;
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => handle_start(&local_name(e.name().as_ref()), &mut current),
-            Ok(Event::Empty(e)) => handle_empty(&local_name(e.name().as_ref()), &mut current),
-            Ok(Event::Text(e)) => {
-                let decoded = quick_xml::escape::unescape(e.as_ref()).ok()?;
-                handle_text(&decoded, &mut current);
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                let tag = local_name(e.name().as_ref());
+                visit_start(&mut current, &stack, &tag, &mut root_seen)?;
+                stack.push(tag);
             }
-            Ok(Event::End(e)) => handle_end(&local_name(e.name().as_ref()), &mut current, &mut out),
-            Ok(Event::Eof) => break,
-            Err(_) => return None,
+            Event::Empty(e) => visit_empty(&mut current, &stack, &local_name(e.name().as_ref()), &mut root_seen)?,
+            Event::Text(e) => add_text(&mut current, &stack, e.as_ref())?,
+            Event::CData(e) => add_text(&mut current, &stack, e.as_ref())?,
+            Event::GeneralRef(e) => {
+                let entity = format!("&{};", e.as_ref());
+                add_text(&mut current, &stack, &quick_xml::escape::unescape(&entity).ok()?)?;
+            }
+            Event::End(_) => if stack.pop()?.as_str() == "response" { out.push(std::mem::take(&mut current)); },
+            Event::Eof => return (root_seen && stack.is_empty()).then_some(out),
+            Event::DocType(_) => return None,
             _ => {}
         }
-        buf.clear();
-    }
-    Some(out)
-}
-
-/// 处理开始标签。
-fn handle_start(tag: &str, current: &mut Option<ResponseState>) {
-    if tag == "response" {
-        *current = Some(ResponseState::default());
-        return;
-    }
-    let Some(state) = current.as_mut() else {
-        return;
-    };
-    if tag == "resourcetype" {
-        state.in_resourcetype = true;
-    } else if state.in_resourcetype && tag == "collection" {
-        state.is_collection = true;
-    }
-    state.active_tag = tag.to_owned();
-}
-
-/// 处理自闭合标签（如 `<d:collection/>`）。
-fn handle_empty(tag: &str, current: &mut Option<ResponseState>) {
-    if let Some(state) = current.as_mut()
-        && state.in_resourcetype
-        && tag == "collection"
-    {
-        state.is_collection = true;
     }
 }
 
-/// 处理标签文本内容。
-fn handle_text(text: &str, current: &mut Option<ResponseState>) {
-    let Some(state) = current.as_mut() else {
-        return;
-    };
-    match state.active_tag.as_str() {
-        "href" => state.href.push_str(text),
-        "getetag" => state.etag.push_str(text),
-        "status" => {
-            if let Some(code) = parse_http_status(text) {
-                state.statuses.push(code);
-            }
-        }
+/// 空响应缺少 href，不能作为完整条目。
+fn visit_empty(current: &mut ResponseState, stack: &[String], tag: &str, root_seen: &mut bool) -> Option<()> {
+    if tag == "response" { return None; }
+    visit_start(current, stack, tag, root_seen)
+}
+
+/// 校验文档只有一个 multistatus 根节点。
+fn visit_start(current: &mut ResponseState, stack: &[String], tag: &str, root_seen: &mut bool) -> Option<()> {
+    if stack.is_empty() {
+        if *root_seen || tag != "multistatus" { return None; }
+        *root_seen = true;
+        return Some(());
+    }
+    start_tag(current, stack, tag)
+}
+
+/// 在合法响应与属性块内记录目录类型。
+fn start_tag(current: &mut ResponseState, stack: &[String], tag: &str) -> Option<()> {
+    let parent = stack.last().map(String::as_str);
+    match tag {
+        "response" if stack.len() != 1 => return None,
+        "href" if parent != Some("response") || !current.href.is_empty() => return None,
+        "propstat" if parent == Some("response") => current.properties.push(Properties::default()),
+        "propstat" => return None,
+        "resourcetype" if parent == Some("prop") && stack.iter().rev().nth(1).is_some_and(|s| s == "propstat") => current.properties.last_mut()?.collection = Some(false),
+        "collection" if parent == Some("resourcetype") => current.properties.last_mut()?.collection = Some(true),
         _ => {}
     }
+    Some(())
 }
 
-/// 处理结束标签并在 `</response>` 时封存记录。
-fn handle_end(tag: &str, current: &mut Option<ResponseState>, out: &mut Vec<ResponseState>) {
-    if tag == "response" {
-        if let Some(done) = current.take() {
-            out.push(done);
-        }
-        return;
+/// 按所属 propstat 记录属性文本。
+fn add_text(current: &mut ResponseState, stack: &[String], text: &str) -> Option<()> {
+    if stack.is_empty() && !text.trim().is_empty() { return None; }
+    let tag = stack.last().map(String::as_str);
+    let parent = stack.iter().rev().nth(1).map(String::as_str);
+    match (parent, tag) {
+        (Some("response"), Some("href")) => current.href.push_str(text),
+        (Some("response"), Some("status")) => current.status.push_str(text),
+        (Some("prop"), Some("getetag")) => if let Some(prop) = current.properties.last_mut() { prop.etag.push_str(text); },
+        (Some("propstat"), Some("status")) => if let Some(prop) = current.properties.last_mut() { prop.status.push_str(text); },
+        _ => {}
     }
-    if let Some(state) = current.as_mut() {
-        if tag == "resourcetype" {
-            state.in_resourcetype = false;
-        }
-        state.active_tag.clear();
-    }
+    Some(())
 }
 
-/// 剥离 XML 命名空间前缀并转小写。
+/// 剥离命名空间前缀。
 fn local_name(text: &str) -> String {
     text.rsplit(':').next().unwrap_or(text).to_ascii_lowercase()
 }
 
-/// 从 `HTTP/1.1 200 OK` 解析三位数字状态码。
+/// 解析 HTTP 状态行。
 fn parse_http_status(line: &str) -> Option<u16> {
     let mut parts = line.split_whitespace();
-    let proto = parts.next()?;
-    if !proto.starts_with("HTTP/") {
-        return None;
-    }
-    parts.next()?.parse::<u16>().ok()
+    if !parts.next()?.starts_with("HTTP/") { return None; }
+    parts.next()?.parse().ok()
 }
 
-/// 提取 URL 中的标准化路径前缀（带首尾斜杠）。
-fn normalize_base_path(url: &str) -> String {
-    let path = extract_url_path(url);
-    let trimmed = path.trim_end_matches('/');
-    format!("{trimmed}/")
+/// 拆分绝对 URL 的源站与路径。
+fn origin_path(url: &str) -> (Option<&str>, &str) {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let offset = rest.find('/').map_or(url.len(), |i| scheme.len() + 3 + i);
+        (Some(&url[..offset]), &url[offset..])
+    } else { (None, url) }
 }
 
-/// 提取 URL 或相对路径中的路径段。
-fn extract_url_path(url: &str) -> &str {
-    if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
-        rest.find('/').map_or("/", |idx| &rest[idx..])
-    } else {
-        url
-    }
+/// 计算同源 href 的相对解码路径。
+fn relative_href_path(href: &str, base_url: &str) -> Option<String> {
+    let (href_origin, href_path) = origin_path(href.trim());
+    let (base_origin, base_path) = origin_path(base_url);
+    if href_origin.is_some() && href_origin != base_origin { return None; }
+    let href = percent_decode(href_path)?;
+    let base = percent_decode(base_path.trim_end_matches('/'))?;
+    if href.trim_end_matches('/') == base { return Some(String::new()); }
+    href.strip_prefix(&format!("{base}/")).map(str::to_owned)
 }
 
-/// 计算 `href` 相对基路径的解码后路径（兼容百分号编码的 Unicode 目录名）。
-fn relative_href_path(href: &str, base_path: &str) -> Option<String> {
-    let decoded_href = percent_decode(extract_url_path(href.trim()))?;
-    let decoded_base = percent_decode(base_path).unwrap_or_else(|| base_path.to_owned());
-    decoded_href.strip_prefix(&decoded_base).map(str::to_owned)
-}
-
-/// 对 URL 路径执行 UTF-8 百分号解码。
+/// 解码 UTF-8 百分号路径。
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = hex_val(bytes[i + 1])?;
-            let lo = hex_val(bytes[i + 2])?;
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
             out.push((hi << 4) | lo);
             i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+        } else { out.push(bytes[i]); i += 1; }
     }
     String::from_utf8(out).ok()
 }
 
-/// 将单个 ASCII 十六进制字符转为数值。
+/// 转换十六进制字符。
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),

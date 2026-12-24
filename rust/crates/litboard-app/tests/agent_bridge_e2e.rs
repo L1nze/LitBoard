@@ -1,5 +1,8 @@
 //! `litboard-app` 非阻塞流式 Agent 桥接端到端测试：实时流、审批落库、无密钥引导、压缩与批量删会话。
 
+#[path = "agent_bridge_e2e/domain_receipts.rs"]
+mod domain_receipts;
+
 use litboard_agent::ApiDialect;
 use litboard_app::AppState;
 use litboard_ui::{AgentAction, UiAction};
@@ -140,6 +143,44 @@ fn approval_denial_blocks_mutation_and_stop_cancels_stream() {
     assert!(denied, "denial path must trigger");
     assert!(!state.view.agent.is_streaming);
     assert!(state.view.agent.messages.last().unwrap().content.contains("取消"));
+}
+
+/// 已消失的审批卡片不能批准当前另一笔写入。
+#[test]
+fn stale_approval_cannot_authorize_current_tool() {
+    let mut state = AppState::with_synthetic_count(4);
+    let target = state.view.visible_papers[0].id.as_str();
+    let frame = format!(r#"data: {{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"current","function":{{"name":"update_paper_tags","arguments":"{{\"paperId\":\"{target}\",\"addTags\":[\"stale-approved\"]}}"}}}}]}}}}]}}"#);
+    let stop = "data: [DONE]".to_owned();
+    let reply = r#"data: {"choices":[{"delta":{"content":"done"}}]}"#.into();
+    let (base, handle) = spawn_sse_server(vec![vec![frame, stop.clone()], vec![reply, stop]]);
+    state.configure_agent_provider(base, "synthetic-key", "gpt-4o-mini", Some(ApiDialect::Chat));
+    state.dispatch(UiAction::SendAgentPrompt("test approval".into()));
+    let approval = wait_for_approval(&mut state);
+    let stale = state.dispatch(UiAction::Agent(AgentAction::ApproveToolCall("obsolete".into())));
+    state.dispatch(UiAction::Agent(AgentAction::DenyToolCall(approval)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.view.agent.is_streaming && Instant::now() < deadline {
+        state.poll_agent_events();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!state.view.agent.is_streaming);
+    handle.join().unwrap();
+    assert!(!stale.toast.as_deref().unwrap_or("").contains("已批准"));
+    assert!(!state.view.visible_papers[0].tags.iter().any(|tag| tag == "stale-approved"));
+}
+
+/// 等候真实后台审批事件。
+fn wait_for_approval(state: &mut AppState) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        state.poll_agent_events();
+        if let Some(approval) = &state.view.agent.pending_approval {
+            return approval.id.clone();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("approval did not arrive");
 }
 
 #[test]

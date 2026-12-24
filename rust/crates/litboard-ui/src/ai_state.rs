@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 #[path = "ai_message_scroll.rs"]
 pub(crate) mod ai_message_scroll;
 pub use ai_message_scroll::AgentMessageScroll;
-
+#[path = "ai_message_actions.rs"]
+pub(crate) mod message_actions;
+pub use message_actions::{AgentMessageAction, AgentMessageActions, AgentMessageEdit, AgentMessageKey};
 /// AI 助手与高级笔记扩展交互动作（挂载于 `UiAction::Agent`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAction {
@@ -17,6 +19,10 @@ pub enum AgentAction {
     ApproveToolCall(String),
     /// 拒绝当前待审批的写入类工具调用。
     DenyToolCall(String),
+    /// 选择待保存总结的实际目录。
+    SaveDestination(String, AgentSaveDestination),
+    /// 继续当前会话中已就绪的计划步骤。
+    ResumeResearchPlan,
     /// 切换到指定下标的服务商与模型预设。
     SelectProviderPreset(usize),
     /// 应用快捷配置的自定义服务商端点、模型与 API Key。
@@ -43,6 +49,8 @@ pub enum AgentAction {
     ForkSession(String),
     /// 从当前会话指定消息下标分叉创建新会话。
     ForkSessionAt(usize),
+    /// 处理历史消息气泡操作。
+    Message(AgentMessageAction),
     /// 生成中向 Steering 队列追加补充要求（当前轮结束后自动接续发送）。
     EnqueueSteering(String),
     /// 移除指定下标的排队补充要求。
@@ -57,8 +65,13 @@ pub enum AgentAction {
     ToggleContextChip(String),
     /// 点击 Markdown 中 `litboard://` 深链跳转至目标文献阅读页。
     JumpToLitboardLink(String),
+    /// 跳转至旧摘录元数据指向的原文。
+    JumpToExcerpt(String),
     /// 同步跨文献主题笔记列表与过期摘录检测结果。
     SyncAdvancedNotes,
+    #[doc = "按笔记归属打开侧栏行内编辑。"] BeginInlineNoteEdit { #[doc = "所属文献。"] paper_id: Option<litboard_types::PaperId>, #[doc = "笔记 ID。"] note_id: String },
+    #[doc = "保存侧栏编辑后切换到预览。"] FinishInlineNoteEdit,
+    #[doc = "保存侧栏新增关联笔记。"] SaveNewPaperNote,
     /// 新建跨文献主题笔记（`paper_id = ""`）并持久化到 SQLite。
     CreateTopicNote {
         /// 主题笔记标题。
@@ -152,7 +165,10 @@ pub struct AgentToolCallView {
     #[doc = "工具名称。"] pub name: String,
     #[doc = "原始调用参数摘要。"] pub args: String,
     #[doc = "执行完成后的结果摘要。"] pub summary: String,
+    #[doc = "工具因中断而缺少确认回执。"] pub interrupted: bool,
     #[doc = "是否已完成执行。"] pub finished: bool,
+    /// 已登记的工具结果文件。
+    pub saved_files: Vec<AgentSavedAttachment>,
 }
 
 /// 待用户审批的敏感/写入工具调用卡片投影。
@@ -174,30 +190,12 @@ pub struct AgentMessageView {
     #[doc = "本条消息附带的工具调用卡片列表。"] pub tool_calls: Vec<AgentToolCallView>,
 }
 
-/// AI 助手多模态待发送或已归档附件胶囊投影。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentAttachmentChipView {
-    #[doc = "文件名。"] pub name: String,
-    #[doc = "类型徽标。"] pub kind: String,
-    #[doc = "可读大小。"] pub size_label: String,
-}
-
-/// 调研任务计划单步视图。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentPlanStepView {
-    #[doc = "步骤短标识。"] pub id: String,
-    #[doc = "步骤描述。"] pub content: String,
-    #[doc = "状态标签。"] pub status: String,
-    #[doc = "支撑完成的工具证据短别名列表。"] pub evidence_ids: Vec<String>,
-    #[doc = "可选简短备注。"] pub note: String,
-}
-
-/// 调研任务计划进度条视图。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AgentPlanView {
-    #[doc = "调研总目标。"] pub goal: String,
-    #[doc = "有序步骤清单。"] pub steps: Vec<AgentPlanStepView>,
-}
+#[path = "ai_attachment_state.rs"]
+mod attachment_state;
+pub use attachment_state::{AgentAttachmentChipView, AgentSavedAttachment};
+#[path = "ai_plan_view.rs"]
+mod plan_view;
+pub use plan_view::{AgentPlanStepView, AgentPlanView, AgentSaveDestination};
 
 /// AI 面板内嵌的最新引文图摘要卡。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,6 +212,7 @@ pub struct TopicNoteItemView {
     #[doc = "笔记 ID。"] pub id: String,
     #[doc = "笔记标题。"] pub title: String,
     #[doc = "Markdown 正文。"] pub content: String,
+    #[doc = "正文编辑后需保存原始 HTML。"] pub legacy_html: bool,
 }
 
 /// 单条过期摘录提示条投影（来源于 `excerpt_sync`）。
@@ -237,20 +236,31 @@ pub struct AdvancedNotesPanelState {
     #[doc = "正在编辑的笔记 ID。"] pub editing_note_id: Option<String>,
     #[doc = "行内编辑标题草稿。"] pub editing_title: String,
     #[doc = "行内编辑正文草稿。"] pub editing_content: String,
+    #[doc = "行内笔记的归属与原始版本。"] pub editing_base: Option<(Option<litboard_types::PaperId>, crate::WorkspaceNoteVersion)>,
+    #[doc = "上次提交失败后仍在库缓存中的版本。"] pub editing_attempted: Option<crate::WorkspaceNoteVersion>,
+    #[doc = "行内笔记保存错误。"] pub editing_problem: Option<String>,
     #[doc = "检测到的过期/已删除摘录提示列表。"] pub stale_items: Vec<StaleExcerptItemView>,
     #[doc = "是否已完成一次高级笔记状态同步。"] pub synced: bool,
     #[doc = "上次同步时选中的文献 ID。"] pub synced_paper_id: Option<String>,
+    #[doc = "上次同步时活动阅读标签的文献 ID。"] pub synced_reader_paper_id: Option<String>,
 }
 
 /// AI 助手右侧面板完整视图状态。
 #[derive(Debug, Clone, Default)]
 pub struct AgentPanelState {
+    /// 仅供当前会话下一轮显式开放 OpenAlex 语义查询。
+    pub semantic_next: bool,
     #[doc = "磁盘会话索引列表。"] pub sessions: Vec<AgentSessionSummaryView>,
     #[doc = "当前激活会话 ID。"] pub active_session_id: Option<String>,
     #[doc = "当前会话历史消息流。"] pub messages: Vec<AgentMessageView>,
+    #[doc = "当前气泡动作与编辑草稿。"] pub message_actions: AgentMessageActions,
+    #[doc = "是否显示空会话建议。"] pub show_suggestions: bool,
     #[doc = "待随下一条消息发送的多模态附件。"] pub pending_attachments: Vec<AgentAttachmentChipView>,
     #[doc = "当前会话已落盘附件数。"] pub saved_attachment_count: usize,
+    /// 当前会话可点击的已保存附件。
+    pub saved_attachments: Vec<AgentSavedAttachment>,
     #[doc = "输入框草稿。"] pub draft_input: String,
+    #[doc = "本帧助手正文编辑框是否聚焦。"] pub editor_focused: bool,
     #[doc = "权限模式显示标签。"] pub permission_mode: String,
     #[doc = "当前服务商标签。"] pub provider_label: String,
     #[doc = "当前模型标签。"] pub model_name: String,

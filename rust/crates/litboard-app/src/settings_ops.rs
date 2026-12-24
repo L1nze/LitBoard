@@ -4,15 +4,16 @@ pub use crate::settings_ops_extra::{
     export_bibtex_to_path_op, generate_mcp_config_json, open_folder_in_explorer,
     register_library_to_research_op, research_stats_op,
 };
-use litboard_integrations::{merge_zotero_into_workspace, read_zotero_sqlite};
 use litboard_library::WorkspaceService;
-use litboard_model::{FolderSnapshot, PaperSnapshot, WorkspaceSnapshot};
+use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
+#[path = "zotero_local_import.rs"]
+mod zotero_local_import;
+pub use zotero_local_import::{scan_zotero_preview_op, import_zotero_with_options_op, import_zotero_op};
+pub(crate) use zotero_local_import::import_zotero_report_op;
 use litboard_pdf_sys::extract_pdf_plain_text_pages;
 use litboard_reader_core::ReaderDocument;
 use litboard_reader_epub::EpubDocument;
 use litboard_search::{FulltextEntry, FulltextStore};
-use litboard_ui::settings_state::ZoteroPreviewView;
-use rusqlite::{Connection, OpenFlags};
 use std::{fs, path::{Component, Path, PathBuf}};
 
 /// 归一化路径并检测两目录是否相同或互相嵌套（Windows 忽略大小写）。
@@ -52,23 +53,40 @@ fn resolve_with_existing_ancestor(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// 拒绝不同来源根目录互相嵌套，避免重复复制数据库。
+fn validate_move_sources(cur_cfg: &Path, cur_lib: &Path) -> Result<(), String> {
+    let (cfg, lib) = (normalize_path_key(cur_cfg), normalize_path_key(cur_lib));
+    if cfg != lib && paths_are_nested(cur_cfg, cur_lib) {
+        return Err("原配置目录与文献库目录互相嵌套，无法安全搬移".into());
+    }
+    Ok(())
+}
+
 /// 校验并切换数据库与受管资产。
 pub fn validate_and_move_data_dirs(cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path,
     svc: Option<&mut WorkspaceService>) -> Result<String, String> {
+    validate_move(cur_cfg, cur_lib, next_cfg, next_lib)?;
     move_data_dirs_with(cur_cfg, cur_lib, next_cfg, next_lib, svc, || Ok(()))
 }
 
-/// 仅在目标验证成功后调用定位文件写入器。
-pub(crate) fn move_data_dirs_with(
-    cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path,
-    svc: Option<&mut WorkspaceService>, publish: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
+/// 在预占实例和创建目标目录前校验路径。
+pub(crate) fn validate_move(cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path) -> Result<(), String> {
+    if cur_cfg != next_cfg || cur_lib != next_lib { validate_move_sources(cur_cfg, cur_lib)?; }
     for (old, new) in [(cur_cfg, next_cfg), (cur_lib, next_lib)] {
-        if !new.is_absolute() { return Err("请选择配置目录和文献库的绝对路径".into()); }
+        if !new.is_absolute() { return Err("请选择数据目录的绝对路径".into()); }
+        litboard_db::validate_research_directory(new).map_err(|e| e.to_string())?;
         if old == new { continue; }
         if paths_are_nested(new, cur_cfg) || paths_are_nested(new, cur_lib) { return Err("目录不可与原目录互相嵌套".into()); }
         ensure_target_dir_empty_or_same(old, new)?;
     }
     if next_cfg != next_lib && next_cfg != cur_cfg && next_lib != cur_lib && paths_are_nested(next_cfg, next_lib) { return Err("目标目录不可互相嵌套".into()); }
+    Ok(())
+}
+
+/// 校验副本后发布已检查的目标路径。
+pub(crate) fn move_data_dirs_with(
+    cur_cfg: &Path, cur_lib: &Path, next_cfg: &Path, next_lib: &Path,
+    svc: Option<&mut WorkspaceService>, publish: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
     let mut opened;
     let service = if let Some(service) = svc { service } else {
         if !cur_lib.join("litboard.sqlite").try_exists().map_err(|e| e.to_string())? {
@@ -149,7 +167,7 @@ fn extract_pages_or_fallback(paper: &PaperSnapshot, path: &str) -> Vec<String> {
             return pages;
         }
         if lower.ends_with(".epub") && let Ok(doc) = EpubDocument::open(&bytes) {
-            let pages: Vec<String> = (0..doc.page_count().min(400)).filter_map(|i| doc.page_plain_text(i).ok()).collect();
+            let pages: Vec<String> = (0..doc.page_count().min(400)).filter_map(|i| doc.research_page_text(i).ok()).collect();
             if !pages.is_empty() { return pages; }
         }
     }
@@ -171,96 +189,4 @@ pub fn detect_zotero_dir() -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|d| d.join("zotero.sqlite").is_file())
-}
-
-/// 解析 Zotero SQLite 文件路径并校验存在性。
-fn resolve_zotero_sqlite(zotero_dir: &Path) -> Result<PathBuf, String> {
-    let sqlite = if zotero_dir.is_file() { zotero_dir.to_path_buf() } else { zotero_dir.join("zotero.sqlite") };
-    if !sqlite.is_file() { return Err(format!("未找到 zotero.sqlite：{}", sqlite.display())); }
-    Ok(sqlite)
-}
-
-/// 以只读方式读取 Zotero SQLite 中的集合（文件夹）名称列表。
-fn read_zotero_collection_names(sqlite: &Path) -> Vec<String> {
-    let Ok(conn) = Connection::open_with_flags(sqlite, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Vec::new() };
-    let Ok(mut stmt) = conn.prepare("SELECT collectionName FROM collections WHERE collectionName IS NOT NULL") else { return Vec::new() };
-    stmt.query_map([], |r| r.get::<_, String>(0))
-        .map(|rows| rows.flatten().filter(|s| !s.trim().is_empty()).collect())
-        .unwrap_or_default()
-}
-
-/// 判断 Zotero 条目是否已存在于本地工作区（按 `zotero_key`、DOI 或规范化标题去重）。
-fn is_zotero_item_duplicate(existing: &WorkspaceSnapshot, item: &litboard_integrations::ZoteroRawItem) -> bool {
-    let doi_l = item.doi.trim().to_ascii_lowercase();
-    let title_l = item.title.trim().to_ascii_lowercase();
-    existing.papers.iter().filter(|p| p.deleted_at.is_none()).any(|p| {
-        (!item.zotero_key.is_empty() && p.zotero_key == item.zotero_key)
-            || (!doi_l.is_empty() && p.doi.trim().eq_ignore_ascii_case(&doi_l))
-            || (!title_l.is_empty() && p.title.trim().eq_ignore_ascii_case(&title_l))
-    })
-}
-
-/// 两步向导第 1 步：只读扫描 `zotero.sqlite` 生成新增/重复/附件/文件夹与示例标题预览。
-pub fn scan_zotero_preview_op(zotero_dir: &Path, existing: &WorkspaceSnapshot) -> Result<ZoteroPreviewView, String> {
-    let sqlite = resolve_zotero_sqlite(zotero_dir)?;
-    let batch = read_zotero_sqlite(&sqlite).map_err(|e| e.to_string())?;
-    let collections = read_zotero_collection_names(&sqlite);
-    let dup_count = batch.items.iter().filter(|it| is_zotero_item_duplicate(existing, it)).count();
-    let att_count = batch.items.iter().map(|i| i.attachments.len()).sum();
-    let note_count = batch.items.iter().map(|i| i.notes.len()).sum();
-    let sample_titles = batch.items.iter().filter(|i| !i.title.trim().is_empty()).take(5).map(|i| i.title.clone()).collect();
-    Ok(ZoteroPreviewView {
-        new_count: batch.items.len().saturating_sub(dup_count), dup_count, att_count,
-        folder_count: collections.len(), note_count, sample_titles,
-        import_tags: true, import_folders: true, import_notes: true,
-    })
-}
-
-/// 两步向导第 2 步：按用户勾选的标签/文件夹/笔记选项执行 Zotero 增量导入。
-pub fn import_zotero_with_options_op(
-    zotero_dir: &Path, svc: Option<&mut WorkspaceService>, mem_ws: &mut WorkspaceSnapshot,
-    import_tags: bool, import_folders: bool, import_notes: bool, now: i64,
-) -> Result<String, String> {
-    let sqlite = resolve_zotero_sqlite(zotero_dir)?;
-    let mut batch = read_zotero_sqlite(&sqlite).map_err(|e| e.to_string())?;
-    let current = svc.as_deref().map_or_else(|| mem_ws.clone(), |s| s.workspace().clone());
-    batch.items.retain(|it| {
-        let same_key = current.papers.iter().any(|p| p.deleted_at.is_none() && p.source_library_id == batch.source_library_id && p.zotero_key == it.zotero_key);
-        same_key || !is_zotero_item_duplicate(&current, it)
-    });
-    for item in &mut batch.items {
-        if !import_tags { item.tags.clear(); }
-        if !import_notes { item.notes.clear(); }
-    }
-    let mut outcome = merge_zotero_into_workspace(&current, &batch, now);
-    let mut folders_added = 0usize;
-    if import_folders {
-        for name in read_zotero_collection_names(&sqlite) {
-            if !outcome.workspace.folders.iter().any(|f| f.deleted_at.is_none() && f.name.eq_ignore_ascii_case(&name)) {
-                folders_added += 1;
-                outcome.workspace.folders.push(FolderSnapshot {
-                    id: format!("f_zot_{now}_{folders_added}"), name, parent_id: String::new(),
-                    sort_index: outcome.workspace.folders.len() as i64, updated_at: now, deleted_at: None,
-                });
-            }
-        }
-    }
-    if let Some(library) = svc { library.replace_all(outcome.workspace).map_err(|e| e.to_string())?; } else { *mem_ws = outcome.workspace; }
-    Ok(format!("Zotero 导入完成：新增 {} 篇，补全 {} 篇，新建文件夹 {} 个", outcome.stats.papers_added, outcome.stats.papers_filled, folders_added))
-}
-
-/// 从本地库增量导入文献。
-pub fn import_zotero_op(
-    zotero_dir: &Path, svc: Option<&mut WorkspaceService>, mem_ws: &mut WorkspaceSnapshot, now: i64,
-) -> Result<String, String> {
-    let sqlite = resolve_zotero_sqlite(zotero_dir)?;
-    let batch = read_zotero_sqlite(&sqlite).map_err(|e| e.to_string())?;
-    if let Some(library) = svc {
-        let stats = library.import_zotero(&sqlite, &batch.source_library_id, now)?;
-        library.save_incremental().and_then(|r| r.into_result()).map_err(|e| e.to_string())?;
-        return Ok(format!("Zotero 导入完成：新增 {} 篇，补全 {} 篇", stats.added, stats.enriched));
-    }
-    let outcome = merge_zotero_into_workspace(mem_ws, &batch, now);
-    *mem_ws = outcome.workspace;
-    Ok(format!("Zotero 导入完成：新增 {} 篇，补全 {} 篇", outcome.stats.papers_added, outcome.stats.papers_filled))
 }

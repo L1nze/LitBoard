@@ -1,5 +1,6 @@
 //! AI 助手实时上下文胶囊条：展示当前文献、阅读页码与 PDF/EPUB 划选片段，支持逐个关闭或重新启用。
 
+use crate::ai_panel_composer::fit_label;
 use crate::ai_state::AgentAction;
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
@@ -30,7 +31,7 @@ pub(crate) fn collect_live_context_chips(state: &UiViewState) -> Vec<LiveContext
     let mut chips = Vec::with_capacity(3);
     let en = state.language == crate::UiLanguage::EnUs;
     let muted = &state.agent.muted_context_chips;
-    if let Some(short_title) = state.selected_paper().map(|paper| truncate_chars(&paper.title, 20)) {
+    if let Some(short_title) = state.focused_paper().map(|paper| truncate_chars(&paper.title, 20)) {
         chips.push(LiveContextChip {
             key: CHIP_PAPER, muted: muted.contains(CHIP_PAPER),
             label: if en { format!("Paper · {short_title}") } else { format!("文献：{short_title}") },
@@ -44,17 +45,22 @@ pub(crate) fn collect_live_context_chips(state: &UiViewState) -> Vec<LiveContext
             label: if en { format!("Page {page}") } else { format!("正在阅读：第 {page} 页") },
             muted_label: if en { format!("+ Page {page}") } else { format!("+ 第{page}页") },
         });
-        let excerpt = tab.excerpt_text.trim();
-        if !excerpt.is_empty() {
-            let snippet = truncate_chars(&excerpt.replace('\n', " "), 18);
-            chips.push(LiveContextChip {
-                key: CHIP_SELECTION, muted: muted.contains(CHIP_SELECTION),
-                label: if en { format!("Selection · {page} · {snippet}") } else { format!("已划选：第 {page} 页 · {snippet}") },
-                muted_label: if en { "+ Selection" } else { "+ 划选" }.into(),
-            });
-        }
+        chips.extend(selection_chip(tab, en, muted.contains(CHIP_SELECTION)));
     }
     chips
+}
+
+/// 显示选区所在页和截短的摘录。
+fn selection_chip(tab: &crate::ReaderTabView, en: bool, muted: bool) -> Option<LiveContextChip> {
+    let excerpt = tab.excerpt_text.trim();
+    if excerpt.is_empty() { return None; }
+    let page = tab.selection_page_index + 1;
+    let snippet = truncate_chars(&excerpt.replace('\n', " "), 18);
+    Some(LiveContextChip {
+        key: CHIP_SELECTION, muted,
+        label: if en { format!("Selection · {page} · {snippet}") } else { format!("已划选：第 {page} 页 · {snippet}") },
+        muted_label: if en { "+ Selection" } else { "+ 划选" }.into(),
+    })
 }
 
 /// 显示随消息发送的上下文。
@@ -77,28 +83,32 @@ pub(crate) fn render_context_chips(
             let active_n = chips.iter().filter(|c| !c.muted).count();
             ui.text(format_args!("{active_n}/{} {}", chips.len(), palette.t("已附带", "attached"))).text_sm().muted();
         });
+        let width = ui.available_width() - 42.0;
         ui.flow().w_fill().gap(4).children(|ui| {
             for chip in &chips {
-                render_single_chip(ui, chip, actions);
+                render_single_chip(ui, chip, width, palette, actions);
             }
         });
     });
 }
 
-/// 渲染单个上下文胶囊：启用态显示可关闭高亮胶囊，静音态显示紧凑恢复按钮。
-fn render_single_chip(ui: &mut Ui<'_>, chip: &LiveContextChip, actions: &mut Vec<UiAction>) {
+/// 保留上下文标签的移除与恢复操作。
+fn render_single_chip(ui: &mut Ui<'_>, chip: &LiveContextChip, width: f32, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     if chip.muted {
         if ui
             .button(&chip.muted_label)
             .ghost()
             .small()
-            .tooltip("点击重新附带该上下文发送给 AI")
+            .tooltip(palette.t("点击重新附带该上下文发送给 AI", "Attach this context to the next message"))
             .clicked()
         {
             actions.push(UiAction::Agent(AgentAction::ToggleContextChip(chip.key.into())));
         }
-    } else if ui.badge(&chip.label).primary().closable().closed() {
-        actions.push(UiAction::Agent(AgentAction::ToggleContextChip(chip.key.into())));
+    } else {
+        let label = fit_label(ui, &chip.label, width);
+        if ui.badge(label).primary().closable().tooltip(&chip.label).closed() {
+            actions.push(UiAction::Agent(AgentAction::ToggleContextChip(chip.key.into())));
+        }
     }
 }
 

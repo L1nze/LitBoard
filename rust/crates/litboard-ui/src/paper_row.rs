@@ -2,8 +2,9 @@
 
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::{EditPaperDraft, PaperAnnotationView, PaperAttachmentView, StatusFilter};
-use crate::theme::UiPalette;
-use cpui::IconName;
+#[path = "paper_attachment_rows.rs"]
+mod attachment_rows;
+pub(crate) use attachment_rows::{render_attachment_subrow, render_availability};
 use litboard_types::PaperId;
 use std::collections::BTreeSet;
 
@@ -18,6 +19,8 @@ pub struct PaperRowView {
     pub title: String,
     /// 作者摘要串。
     pub authors: String,
+    /// 分号分隔的作者编辑文本，保留姓名内的逗号。
+    pub author_input: String,
     /// 出版年份。
     pub year: Option<i64>,
     /// 期刊或会议名。
@@ -40,6 +43,10 @@ pub struct PaperRowView {
     pub isbn: String,
     /// 原文链接 URL。
     pub url: String,
+    /// 开放获取全文地址。
+    pub oa_url: String,
+    /// OpenAlex 文献 ID 或地址。
+    pub openalex_id: String,
     /// 期刊分区标签（如 `Q1` / `CCF-A`）。
     pub journal_rank: String,
     /// 阅读状态（`unread` / `reading`）。
@@ -66,6 +73,8 @@ pub struct PaperRowView {
     pub annotations: Vec<PaperAnnotationView>,
     /// 全文检索开启时本篇命中的 1 基页码列表（升序去重）。
     pub fulltext_hit_pages: Vec<usize>,
+    /// 上述页码所属的附件。
+    pub fulltext_attachment_id: Option<String>,
     /// 是否在回收站中。
     pub deleted: bool,
     /// 最近阅读时间戳。
@@ -77,48 +86,82 @@ pub struct PaperRowView {
 }
 
 impl UiViewState {
-    /// 返回当前选中的文献投影。
+    /// 返回库标签当前选中的文献。
     pub fn selected_paper(&self) -> Option<&PaperRowView> {
+        self.library_selected_paper()
+    }
+
+    /// 返回焦点阅读标签或库标签的文献。
+    pub fn focused_paper(&self) -> Option<&PaperRowView> {
+        if self.active_tab_id.is_some() || matches!(self.workspace.active(), Some(crate::WorkspaceTab::Note { .. })) {
+            return self.reader_paper.as_ref();
+        }
+        self.library_selected_paper()
+    }
+
+    /// 返回挂载库标签选中的文献。
+    pub fn library_selected_paper(&self) -> Option<&PaperRowView> {
         self.selected_row.and_then(|idx| self.visible_papers.get(idx))
     }
 
     /// 返回当前是否存在任意激活的筛选条件。
     pub fn has_active_filters(&self) -> bool {
+        self.selected_folder.is_some() || self.has_result_filters()
+    }
+
+    /// 判断范围内是否还有筛选条件。
+    pub(crate) fn has_result_filters(&self) -> bool {
         !self.search_query.trim().is_empty()
             || self.status_filter != StatusFilter::All
             || self.selected_tag.is_some()
             || self.selected_year.is_some()
-            || self.selected_folder.is_some()
             || self.fulltext_enabled
     }
 
-    /// 将当前选中文献完整 16 字段填入行内编辑草稿并进入编辑态。
+    /// 进入完整编辑，沿用详情笔记草稿。
     pub fn begin_inline_edit(&mut self) {
-        if let Some(p) = self.selected_paper().cloned() {
-            let entry_type = if p.entry_type.trim().is_empty() { "article".into() } else { p.entry_type };
-            self.edit_draft = EditPaperDraft {
-                paper_id: Some(p.id),
-                title: p.title,
-                authors: p.authors,
-                year: p.year.map(|y| y.to_string()).unwrap_or_default(),
-                entry_type,
-                venue: p.venue,
-                volume: p.volume,
-                issue: p.issue,
-                pages: p.pages,
-                language: p.language,
-                publisher: p.publisher,
-                issn: p.issn,
-                isbn: p.isbn,
-                doi: p.doi,
-                url: p.url,
-                citekey: p.citekey,
-                abstract_text: p.abstract_text,
-                tags: p.tags.join(", "),
-                notes: p.notes,
-                more_expanded: false,
+        if let Some(p) = self.focused_paper().cloned() {
+            let wb = &mut self.reader_workbench;
+            let (note_id, notes) = if wb.detail_notes_paper_id.as_ref() == Some(&p.id) {
+                (wb.detail_note_id.clone(), wb.detail_notes_draft.clone())
+            } else {
+                self.focused_primary_note.as_ref()
+                    .map(|note| (Some(note.id.clone()), note.content.clone())).unwrap_or_default()
             };
+            wb.edit_notes_base = Some((note_id, notes.clone()));
+            wb.edit_notes_failed = false;
+            self.edit_draft = EditPaperDraft::from_paper_row(&p);
+            self.edit_draft.notes = notes;
+            self.paper_edit_source = Some(self.edit_draft.clone());
+            self.paper_edit_base = Some(self.edit_draft.clone());
+            self.paper_edit_input_at = None;
             self.detail_editing = true;
+        }
+    }
+
+    /// 退出表单并放弃尚未提交的输入。
+    pub fn cancel_inline_edit(&mut self) {
+        self.detail_editing = false;
+        self.paper_edit_base = None;
+        self.paper_edit_source = None;
+        self.paper_edit_input_at = None;
+        self.reader_workbench.edit_notes_base = None;
+        self.reader_workbench.edit_notes_failed = false;
+    }
+}
+
+impl EditPaperDraft {
+    /// 从文献投影生成题录字段和默认编辑选项。
+    pub fn from_paper_row(paper: &PaperRowView) -> Self {
+        let kind = if paper.entry_type.trim().is_empty() { "article" } else { &paper.entry_type };
+        Self {
+            paper_id: Some(paper.id.clone()), title: paper.title.clone(), authors: paper.author_input.clone(),
+            year: paper.year.map(|year| year.to_string()).unwrap_or_default(), entry_type: kind.into(),
+            venue: paper.venue.clone(), volume: paper.volume.clone(), issue: paper.issue.clone(),
+            pages: paper.pages.clone(), language: paper.language.clone(), publisher: paper.publisher.clone(),
+            issn: paper.issn.clone(), isbn: paper.isbn.clone(), doi: paper.doi.clone(), url: paper.url.clone(),
+            citekey: paper.citekey.clone(), abstract_text: paper.abstract_text.clone(), tags: paper.tags.join(", "),
+            ..Self::default()
         }
     }
 }
@@ -187,10 +230,14 @@ impl TableDisplayModel {
 }
 
 /// 格式化全文命中页码胶囊文案（如 `全文 ×2（第 1,3 页）`）。
-pub(crate) fn format_fulltext_badge(pages: &[usize]) -> String {
+pub(crate) fn format_fulltext_badge(pages: &[usize], palette: &crate::UiPalette) -> String {
     let preview: Vec<String> = pages.iter().take(4).map(usize::to_string).collect();
     let suffix = if pages.len() > 4 { "…" } else { "" };
-    format!("全文 ×{}（第 {}{} 页）", pages.len(), preview.join(","), suffix)
+    if palette.language == crate::UiLanguage::EnUs {
+        format!("Text ×{} (pp. {}{})", pages.len(), preview.join(","), suffix)
+    } else {
+        format!("全文 ×{}（第 {}{} 页）", pages.len(), preview.join(","), suffix)
+    }
 }
 
 /// 将 Unix 毫秒时间戳格式化为简短 `YYYY-MM-DD` 日期串。
@@ -219,12 +266,9 @@ pub(crate) fn handle_table_selection(
     if display_sel != prev_disp && let Some(d_idx) = display_sel {
         match display.get(d_idx) {
             Some(TableDisplayRow::Paper(pi)) if state.selected_row != Some(pi) => {
-                state.selected_row = Some(pi);
-                state.detail_editing = false;
-                actions.push(UiAction::SelectPaper(state.selected_paper().map(|p| p.id.clone())));
+                actions.push(UiAction::SelectPaper(state.visible_papers.get(pi).map(|paper| paper.id.clone())));
             }
             Some(TableDisplayRow::Attachment { paper_idx, att_idx }) => {
-                state.selected_row = Some(paper_idx);
                 push_open_attachment(state, paper_idx, att_idx, actions);
             }
             _ => {}
@@ -246,43 +290,10 @@ fn push_open_attachment(state: &UiViewState, paper_idx: usize, att_idx: usize, a
     }
 }
 
-/// 渲染展开后的单条附件虚拟子行（跨列排布类型图标、完整文件名、本地/云端与主附件徽标）。
-pub(crate) fn render_attachment_subrow(
-    row: &mut cpui::TableRow<'_, '_>, paper_id: &PaperId, att: &PaperAttachmentView,
-    palette: &UiPalette, extra_cols: (bool, bool, bool, bool), actions: &mut Vec<UiAction>,
-) {
-    let (icon, kind_lbl) = match att.kind.as_str() {
-        "pdf" => (IconName::FileText, "PDF"), "epub" => (IconName::FileOpen, "EPUB"),
-        "snapshot" => (IconName::Globe, "快照"), _ => (IconName::Paperclip, "附件"),
-    };
-    let name = if att.file_name.trim().is_empty() { &att.path } else { &att.file_name };
-    row.cell(|ui| {
-        ui.row().w_fill().h(34).gap(2).items_center().children(|ui| {
-            ui.row().w(20).h(34).children(|_| {});
-            ui.row().w(16).h(34).center().children(|ui| { ui.text("↳").text_sm().muted(); });
-            ui.row().w(18).h(34).center().children(|ui| { ui.icon(icon).size(13).text_color(palette.accent_text); });
-        });
-    });
-    row.cell(|ui| {
-        let (_, hit) = ui.row().w_fill().h(34).items_center().children_with_response(|ui| {
-            ui.text(name).text_sm().w_fill().truncate();
-        });
-        if hit.clicked() { actions.push(UiAction::OpenAttachment { paper_id: paper_id.clone(), attachment_id: att.id.clone() }); }
-    });
-    row.cell(|ui| {
-        let (bg, fg, lbl) = if att.is_local { (palette.green_soft, palette.green_text, "本地") } else { (palette.amber_soft, palette.amber_text, "云端") };
-        ui.row().px(5).py(1).rounded(999).bg(bg).children(|ui| { ui.text(lbl).text_size(10).text_color(fg); });
-    });
-    row.cell(|ui| {
-        ui.row().gap(4).items_center().children(|ui| {
-            ui.row().px(5).py(1).rounded(4).bg(palette.surface_2).children(|ui| { ui.text(kind_lbl).text_size(10).muted(); });
-            if att.is_primary {
-                ui.row().px(5).py(1).rounded(999).bg(palette.accent_soft).children(|ui| { ui.text("主").text_size(10).text_color(palette.accent_text).font_semibold(); });
-            }
-        });
-    });
-    row.text("");
-    row.text("点击打开").muted();
-    for _ in 0..2 { row.text(""); }
-    for show in [extra_cols.0, extra_cols.1, extra_cols.2, extra_cols.3] { if show { row.text(""); } }
+/// 只为已开启的附加列格式化数据。
+pub(crate) fn render_extra_cells(row: &mut cpui::TableRow<'_, '_>, p: &PaperRowView, extra_cols: (bool, bool, bool, bool)) {
+    if extra_cols.0 { row.text(p.tags.join(", ")).muted().truncate(); }
+    if extra_cols.1 { row.text(format_ts_date(p.added_at)).muted().tabular_nums(true); }
+    if extra_cols.2 { row.text(format_ts_date(p.updated_at)).muted().tabular_nums(true); }
+    if extra_cols.3 { row.text(&p.doi).muted().truncate(); }
 }

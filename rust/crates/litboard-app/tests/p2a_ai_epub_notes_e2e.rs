@@ -3,21 +3,18 @@
 #![forbid(unsafe_code)]
 
 use cpui::{App as CpuiApp, Context, Offscreen, Ui};
-use litboard_app::epub_ops::{
-    EpubTtsController, TtsAdvanceOutcome, TtsBackend, build_epub_view_state, split_tts_sentences,
+use litboard_app::{
+    AppState, DispatchEffects, LitBoardApp,
+    epub_ops::{EpubTtsController, TtsAdvanceOutcome, TtsBackend, build_epub_view_state, split_tts_sentences},
+    excerpt_sync::{ExcerptMeta, build_excerpt_block, build_excerpt_locate_url},
 };
-use litboard_app::excerpt_sync::{ExcerptMeta, build_excerpt_block, build_excerpt_locate_url};
-use litboard_app::{AppState, DispatchEffects, LitBoardApp};
 use litboard_library::WorkspaceService;
 use litboard_model::{AnnotationSnapshot, normalize_paper};
 use litboard_protocol::AnnotationPositionSnapshot;
 use litboard_reader_epub::{EpubDocument, SampleEpubChapter, build_sample_epub};
-use litboard_ui::epub_reader::{
-    EpubAction, EpubReaderViewState, EpubTheme, chapter_progress_label, render_epub_view,
-};
 use litboard_ui::{
-    AgentAction, AgentMessageView, RightPanelTab, ThemePreset, UiAction, UiPalette,
-    install_translations, theme_for_preset,
+    AgentAction, AgentMessageView, RightPanelTab, ThemePreset, UiAction, UiPalette, install_translations, theme_for_preset,
+    epub_reader::{EpubAction, EpubReaderViewState, EpubTheme, chapter_progress_label, render_epub_view},
 };
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
@@ -78,21 +75,14 @@ fn spawn_mock_llm_server(reply: String) -> (String, Arc<Mutex<String>>) {
     (format!("http://127.0.0.1:{}/v1", addr.port()), captured)
 }
 
+/// 验证发送的选区上下文及阅读深链。
 #[test]
 fn ai_context_chips_preamble_and_litboard_deep_link_jump() {
     let mut state = AppState::with_synthetic_count(6);
     let pid = state.view.visible_papers[0].id.clone();
     state.dispatch(UiAction::OpenPaperReader(pid.clone()));
     let tab_id = state.view.active_tab_id.clone().expect("tab");
-    if let Some(t) = state.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-        t.page_index = 1;
-        t.excerpt_text = "Pure Rust CPU-rendered workspace achieves 1.2ms scroll.".into();
-    }
-    let preamble = state.build_agent_context_preamble();
-    assert!(preamble.contains(pid.as_str()) && preamble.contains("第 2/2 页") && preamble.contains("1.2ms scroll"));
-    state.dispatch(UiAction::Agent(AgentAction::ToggleContextChip("selection".into())));
-    assert!(!state.build_agent_context_preamble().contains("1.2ms scroll"));
-    state.dispatch(UiAction::Agent(AgentAction::ToggleContextChip("selection".into())));
+    verify_selection_context(&mut state, &pid, &tab_id);
     let (base_url, captured) = spawn_mock_llm_server(format!("详见 [第2页](litboard://paper/{}?page=2)", pid.as_str()));
     state.configure_agent_provider(base_url, "test-key", "gpt-4o-mini", None);
     state.dispatch(UiAction::SendAgentPrompt("总结划选段落".into()));
@@ -109,6 +99,19 @@ fn ai_context_chips_preamble_and_litboard_deep_link_jump() {
     let active = state.view.active_tab_id.clone().expect("reopened");
     let tab = state.view.reader_tabs.iter().find(|t| t.id == active).expect("tab");
     assert_eq!(tab.page_index, 1);
+}
+
+/// 验证阅读页与选区页分别显示。
+fn verify_selection_context(state: &mut AppState, pid: &litboard_types::PaperId, tab_id: &str) {
+    let tab = state.view.reader_tabs.iter_mut().find(|tab| tab.id == tab_id).expect("opened PDF");
+    (tab.page_index, tab.selection_page_index) = (1, 0);
+    tab.excerpt_text = "Pure Rust CPU-rendered workspace achieves 1.2ms scroll.".into();
+    let preamble = state.build_agent_context_preamble();
+    assert!(preamble.contains(pid.as_str()) && preamble.contains("第 2/2 页") && preamble.contains("1.2ms scroll"));
+    assert!(preamble.contains("已划选内容（第 1 页）"));
+    state.dispatch(UiAction::Agent(AgentAction::ToggleContextChip("selection".into())));
+    assert!(!state.build_agent_context_preamble().contains("1.2ms scroll"));
+    state.dispatch(UiAction::Agent(AgentAction::ToggleContextChip("selection".into())));
 }
 
 #[test]

@@ -1,9 +1,9 @@
-//! 调研库写入 SQL 与向量失配校验辅助，从 `db.rs` 拆出以保持单文件精简。
+//! 调研题录写入和字段来源维护。
 
 use crate::db_ops::now_ms;
 use crate::error::ResearchError;
 use crate::models::ResearchWork;
-use crate::normalize::{embedding_hash, normalize_doi, normalize_title_key};
+use crate::normalize::{normalize_doi, normalize_title_key};
 use rusqlite::{Connection, OptionalExtension, params};
 
 const UPSERT_WORK_SQL: &str = "
@@ -54,18 +54,11 @@ pub(crate) fn exec_upsert_row(
 ) -> Result<(), ResearchError> {
     let doi = normalize_doi(&row.doi);
     let title_norm = normalize_title_key(&row.title);
-    conn.execute(
-        UPSERT_WORK_SQL,
+    conn.prepare_cached(UPSERT_WORK_SQL)?.execute(
         params![
-            id,
-            doi,
-            row.title,
-            title_norm,
-            row.year,
-            row.pubdate,
-            row.work_type,
-            row.source_id,
-            row.source_name,
+            id, doi, row.title, title_norm,
+            row.year, row.pubdate, row.work_type,
+            row.source_id, row.source_name,
             row.abstract_text,
             row.snippet,
             row.page_url,
@@ -80,33 +73,23 @@ pub(crate) fn exec_upsert_row(
             now_ms(),
         ],
     )?;
-    Ok(())
+    save_journal(conn, id, row)
 }
 
-/// 检查 `vec.db` 中已有向量的 `content_hash` 是否与最新内容失配。
-pub(crate) fn is_vec_stale(
-    works: &Connection,
-    vec: &Connection,
-    id: &str,
-) -> Result<bool, ResearchError> {
-    let stored_hash: Option<String> = vec
-        .query_row("SELECT content_hash FROM vecs WHERE work_id = ?1", [id], |r| r.get(0))
-        .optional()?;
-    let Some(old_hash) = stored_hash else { return Ok(false) };
-    let row = works.query_row(
-        "SELECT title, abstract, concepts_json, keywords_json FROM works WHERE id = ?1",
-        [id],
-        |r| {
-            Ok(ResearchWork {
-                title: r.get(0)?,
-                abstract_text: r.get(1)?,
-                concepts: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
-                keywords: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
-                ..ResearchWork::default()
-            })
-        },
+/// 更新期刊信息，更换期刊或 ISSN 后不能沿用旧等级。
+fn save_journal(conn: &Connection, id: &str, row: &ResearchWork) -> Result<(), ResearchError> {
+    if row.source_name.is_empty() && row.issns.is_empty() && row.rank_badge.is_empty() { return Ok(()); }
+    conn.execute(
+        "INSERT INTO work_journals(work_id,venue,issns_json,rank_badge) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(work_id) DO UPDATE SET
+             venue=CASE WHEN ?2='' THEN venue ELSE ?2 END,
+             issns_json=CASE WHEN ?3<>'[]' THEN ?3 WHEN ?2<>'' AND venue<>?2 THEN '[]' ELSE issns_json END,
+             rank_badge=CASE WHEN ?4<>'' THEN ?4
+                 WHEN (?2<>'' AND venue<>?2) OR (?3<>'[]' AND issns_json<>?3) THEN ''
+                 ELSE rank_badge END",
+        params![id,row.source_name,serde_json::to_string(&row.issns)?,row.rank_badge],
     )?;
-    Ok(embedding_hash(&row) != old_hash)
+    Ok(())
 }
 
 /// 更新单字段溯源来源。

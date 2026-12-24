@@ -3,10 +3,18 @@
 #![forbid(unsafe_code)]
 
 mod dirty;
+mod paper_changes;
+mod paper_folder_atomic;
+mod paper_form_atomic;
+mod pdf_reading_status;
+pub use paper_changes::PaperChanges;
 #[path = "history.rs"]
 mod history;
+pub use history::{HistoryReplay, PdfPathMove};
 #[path = "relocate.rs"]
 mod relocate;
+#[path = "fresh_pdf_merge.rs"]
+mod fresh_pdf_merge;
 
 use dirty::{
     DirtyTracker, merge_receipt_signatures, normalize_upserted_paper,
@@ -16,7 +24,7 @@ use litboard_assets::{SnapshotManifest, create_snapshot, list_snapshots, restore
 use litboard_core::{UndoStack, WorkspaceSignatures};
 use litboard_db::{DbError, LibraryDb, SaveReceipt};
 use litboard_import::{
-    BatchImportStats, ZoteroImportStats, add_papers_deduped, import_bibtex, import_json,
+    BatchImportStats, ZoteroImportStats, add_papers_deduped, import_json,
     import_ris, import_zotero_sqlite, scan_folder,
 };
 use litboard_model::{
@@ -25,6 +33,7 @@ use litboard_model::{
 };
 use litboard_query::{QueryContext, matches_query, parse_query};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 文献库高层工作区服务。
@@ -36,6 +45,9 @@ pub struct WorkspaceService {
     base_signatures: WorkspaceSignatures,
     dirty: DirtyTracker,
     undo: UndoStack<history::Patch>,
+    history_group: Option<history::Patch>,
+    fresh_pdf_sources: HashSet<String>,
+    changes: PaperChanges,
 }
 
 impl WorkspaceService {
@@ -45,7 +57,9 @@ impl WorkspaceService {
         let (workspace, base_signatures) = db.load_state_with_signatures()?;
         Ok(Self {
             config_dir: config_dir.to_path_buf(), library_dir: library_dir.to_path_buf(),
-            db: Some(db), workspace, base_signatures, dirty: DirtyTracker::default(), undo: UndoStack::default(),
+            db: Some(db), workspace, base_signatures, dirty: DirtyTracker::default(),
+            undo: UndoStack::default(), history_group: None, fresh_pdf_sources: HashSet::new(),
+            changes: PaperChanges::Initial,
         })
     }
 
@@ -70,6 +84,12 @@ impl WorkspaceService {
 
     /// 返回跨连接数据版本。
     pub fn data_version(&self) -> Result<i64, DbError> { self.db_ref()?.data_version() }
+
+    /// 只验证当前库版本，保留历史记录和索引。
+    pub fn verify_sync_base(&self, version: i64) -> Result<(), DbError> {
+        if self.has_unsaved_changes() { return Err(DbError::Io("文献库有未保存的更改".into())); }
+        self.db_ref()?.verify_sync_base(&self.base_signatures, version)
+    }
 
     /// 判断是否有待重试的本地变更。
     pub fn has_unsaved_changes(&self) -> bool { !self.dirty.is_clean() }
@@ -99,8 +119,10 @@ impl WorkspaceService {
         let rcpt = db.save_delta(&delta, Some(&self.base_signatures))?.into_result()?;
         self.workspace.papers.retain(|p| p.id.as_str() != paper_id);
         self.workspace.notes.retain(|n| n.paper_id != paper_id);
+        self.changes.capture(&rcpt);
         litboard_db::forget(&mut self.base_signatures, &rcpt.removed);
         self.undo = UndoStack::default();
+        self.fresh_pdf_sources.clear();
         Ok(())
     }
 
@@ -108,26 +130,40 @@ impl WorkspaceService {
     pub fn save_incremental(&mut self) -> Result<SaveReceipt, DbError> {
         if self.dirty.is_clean() { return Ok(SaveReceipt::default()); }
         let db = self.db.as_mut().ok_or_else(|| DbError::Io("database handle closed".into()))?;
-        let rcpt = if self.dirty.full_dirty {
+        let full_dirty = self.dirty.full_dirty;
+        let rcpt = if full_dirty {
             renormalize_full(&mut self.workspace, &mut self.dirty);
             db.save_local(&self.workspace, &self.base_signatures)?
         } else {
             let delta = self.dirty.build_delta(&self.workspace);
             db.save_delta(&delta, Some(&self.base_signatures))?
         };
+        self.changes.capture(&rcpt);
         merge_receipt_signatures(&mut self.base_signatures, &rcpt);
         self.dirty.clear_committed(&rcpt);
+        if full_dirty { self.prune_fresh_pdf_sources(); }
         Ok(rcpt)
     }
 
     /// 整库替换并清空旧历史。
     pub fn replace_all(&mut self, next: WorkspaceSnapshot) -> Result<(), DbError> {
         let sigs = self.db_mut()?.replace_state(next.clone())?;
+        self.changes = PaperChanges::Initial;
         self.workspace = normalize_workspace(next);
         self.base_signatures = sigs;
         self.dirty.clear_all();
         self.undo = UndoStack::default();
+        self.fresh_pdf_sources.clear();
         Ok(())
+    }
+
+    /// 单独记录阅读时间，保留现有待保存编辑与撤销记录。
+    pub fn record_read_at(&mut self, paper_id: &str, at: i64) -> Result<bool, DbError> {
+        let saved = self.db_ref()?.record_read_at(paper_id, at)?;
+        if saved && let Some(paper) = self.workspace.papers.iter_mut().find(|p| p.id.as_str() == paper_id) {
+            paper.last_read_at = paper.last_read_at.max(Some(at));
+        }
+        Ok(saved)
     }
 
     /// 保存附件阅读位置。
@@ -142,8 +178,23 @@ impl WorkspaceService {
 
     /// 导入引文文本。
     pub fn import_bibtex_text(&mut self, text: &str) -> BatchImportStats {
-        self.dirty.mark_full();
-        import_bibtex(&mut self.workspace, text)
+        self.import_bibtex_into_folder(text, None)
+    }
+
+    /// 导入 BibTeX，新条目和匹配条目均加入有效的目标目录。
+    pub fn import_bibtex_into_folder(&mut self, text: &str, folder_id: Option<&str>) -> BatchImportStats {
+        let stats = litboard_import::import_bibtex_into_folder(&mut self.workspace, text, folder_id);
+        if stats.added > 0 || stats.merged > 0 { self.dirty.mark_full(); }
+        stats
+    }
+
+    /// 仅追加题录，不接受恢复备份。
+    pub fn append_references(&mut self, format: &str, text: &str, folder: Option<&str>)
+        -> Result<BatchImportStats, String>
+    {
+        let stats = litboard_import::import_references_into_folder(&mut self.workspace, format, text, folder)?;
+        if stats.added > 0 || stats.merged > 0 { self.dirty.mark_full(); }
+        Ok(stats)
     }
 
     /// 导入 RIS 文本。
@@ -155,7 +206,10 @@ impl WorkspaceService {
     /// 导入引文或整库备份。
     pub fn import_json_text(&mut self, text: &str) -> Result<BatchImportStats, String> {
         let stats = import_json(&mut self.workspace, text)?;
-        if stats.replaced_workspace { self.undo = UndoStack::default(); }
+        if stats.replaced_workspace {
+            self.undo = UndoStack::default();
+            self.fresh_pdf_sources.clear();
+        }
         self.dirty.mark_full();
         Ok(stats)
     }

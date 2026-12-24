@@ -1,6 +1,6 @@
 //! 渲染设置长页，验证滚动后的翻译配置和 Zotero 预览。
 use cpui::{Context, Offscreen};
-use litboard_ui::{SettingsTab, settings_state::ZoteroPreviewView};
+use litboard_ui::{SettingsTab, settings_state::{ZoteroPreviewView, ZoteroReportRow, ZoteroReportView}};
 use std::{fs, path::Path};
 
 /// 离屏滚动弹窗并写出 PNG。
@@ -36,9 +36,22 @@ pub(super) fn render_settings(out: &Path) {
         app.state.view.settings_open = true; app.state.view.settings.active_tab = SettingsTab::Storage;
         app.state.view.settings.zotero_dir = "C:\\Users\\Demo\\Zotero".into();
         app.state.view.settings.zotero_preview = Some(ZoteroPreviewView {
+            source_dir: app.state.view.settings.zotero_dir.clone(),
             new_count: 14, dup_count: 3, att_count: 11, folder_count: 4, note_count: 6,
+            missing_count: 2, issue_count: 1,
             sample_titles: vec!["Attention Is All You Need".into(), "Deep Residual Learning".into()],
             import_tags: true, import_folders: true, import_notes: true,
+        });
+    });
+    render_scrolled_dialog_png(&out.join("p2b-settings-zotero-report.png"), -500.0, |app| {
+        app.state.view.settings_open = true;
+        app.state.view.settings.active_tab = SettingsTab::Storage;
+        app.state.view.settings.zotero_report_open = true;
+        app.state.view.settings.zotero_report = Some(ZoteroReportView {
+            operation: "local-import".into(), status: "partial".into(),
+            counts: vec![("papersAdded".into(), 1), ("missing".into(), 1), ("unconverted".into(), 1)],
+            rows: vec![ZoteroReportRow { category: "missing".into(), entity: "attachment".into(), key: "ATTDEMO1".into(), parent_key: "PAPER001".into(), detail: "sample.pdf：源文件不存在或尚未下载".into() },
+                ZoteroReportRow { category: "unconverted".into(), entity: "paper".into(), key: "PAPER001".into(), parent_key: String::new(), detail: "date：无法识别有效年份".into() }],
         });
     });
 }

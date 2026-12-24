@@ -6,23 +6,22 @@ use crate::reader_services::{
 };
 use crate::settings_ops_extra::open_path_with_system;
 use crate::state::{AppState, DispatchEffects};
+use crate::tools_bridge::reader_render::surface;
 use crate::tools_bridge::LoadedReaderDoc;
-use litboard_model::{AnnotationSnapshot, NoteSnapshot, PaperSnapshot, normalize_workspace};
+use litboard_model::{AnnotationSnapshot, NoteSnapshot, PaperSnapshot};
 use litboard_types::PaperId;
-use rusqlite::{Connection, params};
-use std::fs;
-use std::io::{Cursor, Write};
+use crate::live_docx::write_docx;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+
+#[path = "reader_docx.rs"]
+mod docx;
+#[path = "reader_pdf_export.rs"]
+mod pdf_export;
+pub(crate) use pdf_export::PdfExport;
 
 /// 可注入的外部文件打开回调类型（供无头测试拦截系统拉起）。
 pub type ExternalOpenHook = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
-
-const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
-const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
-const DOC_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
 
 impl AppState {
     /// 注入外部打开文件钩子（供无头测试捕获路径而不弹出系统阅读器）。
@@ -31,26 +30,37 @@ impl AppState {
     /// 只恢复实际激活的附件。
     pub(crate) fn on_reader_opened(&mut self, pid: &PaperId) {
         let Some(tab_id) = self.view.active_tab_id.clone().filter(|id| self.view.reader_tabs.iter().any(|t| &t.paper_id == pid && &t.id == id)) else { return };
-        if self.pdf_jobs.contains_key(&tab_id) { return; }
+        if self.library.is_some() || self.pdf_jobs.contains_key(&tab_id) || self.view.reader_workbench.epub_views.contains_key(&tab_id) { return; }
         self.restore_readpos_and_touch_recent(&tab_id);
     }
 
     /// 按附件恢复页码、缩放或章节。
     pub(crate) fn restore_readpos_and_touch_recent(&mut self, tab_id: &str) {
         let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return };
-        let (paper_id, page_count) = (tab.paper_id.clone(), tab.page_count.max(1));
-        let saved = (tab.page_index == 0).then(|| self.tab_position(tab)).flatten();
+        let (paper_id, epub) = (tab.paper_id.clone(), tab.kind == "EPUB");
+        let saved = (tab.page_index == 0 && !tab.fit_width_applied).then(|| self.tab_position(tab)).flatten();
         self.touch_paper_last_read(&paper_id);
-        if let Some(saved) = saved {
-            let idx = saved.page.min(page_count.saturating_sub(1));
-            let zoom = saved.zoom.clamp(50, 300);
-            if let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
-                (t.page_index, t.page_jump_input, t.zoom_pct, t.fit_width_applied) = (idx, (idx + 1).to_string(), zoom, true);
-                t.pending_scroll_to_page = (idx > 0).then_some(idx);
+        if epub {
+            if let Some(saved) = saved {
+                self.restore_epub_prefs(tab_id, &saved);
+                let anchor = saved.text_anchor.as_ref().map(crate::epub_ops::navigation::text_anchor);
+                self.locate_epub_anchor(tab_id, saved.page, &saved.cfi, anchor.as_ref(), false);
             }
-            self.locate_epub(tab_id, idx, &saved.cfi);
+            return;
+        }
+        self.sync_pdf_find_options(tab_id);
+        if let Some(saved) = saved {
+            if let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
+                crate::reader_services::restore_pdf_position(tab, Some(&saved), tab.pending_scroll_to_page);
+            }
             self.refresh_reader_tab_visuals(tab_id);
-        } else { self.refresh_reader_thumbs(tab_id); }
+        } else {
+            self.refresh_reader_thumbs(tab_id);
+            if let Some(doc) = self.open_docs.get(tab_id)
+                && let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
+                surface::sync_pages(tab, doc, self.config_dir.as_deref());
+            }
+        }
     }
 
     /// 翻页或缩放后刷新并记录附件位置。
@@ -75,6 +85,7 @@ impl AppState {
             t.search_hit_rects = hits;
             t.page_ann_overlays = t.page_ann_overlays_map.get(&idx).cloned().unwrap_or_default();
             t.selection_rects.clear();
+            surface::sync_pages(t, doc, self.config_dir.as_deref());
         }
     }
 
@@ -121,7 +132,8 @@ impl AppState {
             if clear_first { t.page_bitmaps.clear(); t.page_bitmap_lru.clear(); t.zoom_dirty_at = None; }
             t.page_bitmap_zoom = zoom;
             for (p, b) in rendered { lru_put_page_bitmap(&mut t.page_bitmaps, &mut t.page_bitmap_lru, p, b, 8); }
-            if let Some(b) = t.page_bitmaps.get(&cur_idx).cloned().or_else(|| clear_first.then(|| t.page_bitmaps.values().next().cloned()).flatten()) { t.page_bitmap = Some(b); }
+            surface::sync_pages(t, doc, self.config_dir.as_deref());
+            if let Some(b) = t.page_bitmaps.get(&cur_idx).cloned() { t.page_bitmap = Some(b); }
             t.second_page_bitmap = spread.then(|| t.page_bitmaps.get(&(cur_idx + 1)).cloned()).flatten();
         }
     }
@@ -135,12 +147,19 @@ impl AppState {
 
     /// 每分钟最多保存一次最近阅读时间。
     pub(crate) fn touch_paper_last_read(&mut self, pid: &PaperId) {
-        let Some(mut paper) = self.find_paper_clone(pid) else { return };
+        let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid) else { return };
         let now = now_millis();
         if paper.last_read_at.is_some_and(|prev| now.saturating_sub(prev) < 60_000) { return; }
-        paper.last_read_at = Some(now);
-        self.upsert_paper_and_persist(paper);
-        persist_last_read_at_sqlite(self.library_dir.as_deref(), pid, now);
+        if let Some(svc) = &mut self.library {
+            match svc.record_read_at(pid.as_str(), now) {
+                Ok(true) => self.rebuild_projection(),
+                Ok(false) => {},
+                Err(err) => { self.report_library_error("记录阅读时间", err); }
+            }
+        } else if let Some(paper) = self.memory_ws.papers.iter_mut().find(|p| &p.id == pid) {
+            paper.last_read_at = Some(now);
+            self.rebuild_projection();
+        }
     }
 
     /// 使用系统默认外部程序打开当前标签页对应的本地 PDF/EPUB 文件。
@@ -165,53 +184,48 @@ impl AppState {
         }
     }
 
-    /// 将当前文献全部批注按页排序汇总生成或更新独立 Markdown 笔记（支持撤销）。
+    /// 按附件新建汇总，保留已有同名笔记。
     pub(crate) fn reader_all_annotations_to_note(&mut self, tab_id: &str, fx: &mut DispatchEffects) {
-        let Some(pid) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| t.paper_id.clone()) else { return };
-        let Some(paper) = self.find_paper_clone(&pid) else { return };
-        if paper.pdf_annotations.is_empty() { fx.toast = Some("当前文献暂无批注可汇总".into()); return; }
-        let (title, content, now) = (format!("批注汇总 · {}", paper.title), format_annotations_markdown(&paper), now_millis());
-        let existing = self.workspace_ref().notes.iter().find(|n| n.deleted_at.is_none() && n.paper_id == pid.as_str() && n.title == title).cloned();
-        let note = match existing {
-            Some(mut old) => { old.content = content; old.updated_at = now; old }
-            None => NoteSnapshot {
-                id: format!("note_annsum_{now}_{}", self.next_seq()), paper_id: pid.as_str().to_owned(),
-                source_library_id: None, zotero_key: None, title: title.clone(), content, format: "markdown".into(),
-                source_markdown: None, source_html: None, source_meta: None, assets: None, created_at: now, updated_at: now, deleted_at: None,
-            },
-        };
-        self.persist_note_undoable(note);
-        fx.toast = Some(format!("已汇总 {} 条批注至笔记「{title}」", paper.pdf_annotations.len()));
-    }
-
-    /// 以可撤销方式写入单条笔记至 SQLite 或内存工作区并刷新投影。
-    fn persist_note_undoable(&mut self, note: NoteSnapshot) {
-        if let Some(svc) = &mut self.library {
-            svc.upsert_note(note); let _ = svc.save_incremental(); self.sync_undo_flags(true, false);
-        } else {
-            self.push_memory_undo();
-            if let Some(slot) = self.memory_ws.notes.iter_mut().find(|n| n.id == note.id) { *slot = note; } else { self.memory_ws.notes.push(note); }
-            self.memory_ws = normalize_workspace(self.memory_ws.clone()); self.mark_memory_dirty();
+        let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return };
+        let Some(paper) = self.scoped_paper(tab) else { return };
+        let count = paper.pdf_annotations.len();
+        if count == 0 { fx.toast = Some("当前附件暂无批注可汇总".into()); return; }
+        let title = if paper.attachments.len() > 1 {
+            format!("批注汇总 · {} · {}", paper.title, tab.title)
+        } else { format!("批注汇总 · {}", paper.title) };
+        let content = format_annotations_markdown(&paper);
+        if self.append_reader_block(&paper.id, None, content, title.clone(), true, fx) {
+            fx.toast = Some(format!("已汇总 {count} 条批注至笔记「{title}」"));
         }
-        self.rebuild_projection();
     }
 
-    /// 将当前标签页文献的阅读笔记与全部批注导出为纯 Rust OOXML `.docx` 文档。
+    /// 按原保存框目标导出笔记或批注。
     pub(crate) fn reader_export_note_docx(&mut self, tab_id: &str, path: &str, fx: &mut DispatchEffects) {
-        let Some(pid) = self.view.reader_tabs.iter().find(|t| t.id == tab_id).map(|t| t.paper_id.clone()) else { return };
-        let ws = self.workspace_ref();
-        let Some(paper) = ws.papers.iter().find(|p| p.id == pid) else { return };
-        let notes: Vec<&NoteSnapshot> = ws.notes.iter().filter(|n| n.deleted_at.is_none() && n.paper_id == pid.as_str()).collect();
-        fx.toast = Some(match write_reading_note_docx(Path::new(path), paper, &notes) {
-            Ok(n) => format!("已导出阅读笔记与批注 Word（共 {n} 项）：{path}"),
+        let epub = self.view.reader_tabs.iter().find(|tab| tab.id == tab_id && tab.kind == "EPUB");
+        let result = if let Some(tab) = epub {
+            let pid = tab.paper_id.clone();
+            let note_id = self.view.reader_workbench.epub_views.get_mut(tab_id).and_then(|v| v.pending_note_export.take());
+            self.export_selected_epub_note(&pid, note_id.as_deref(), Path::new(path))
+        } else { self.export_pdf_word(tab_id, Path::new(path)) };
+        fx.toast = Some(match result {
+            Ok(()) => format!("已导出所选笔记或批注：{path}"),
+            Err(err) if Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) => {
+                format!("导出 Markdown 失败：{err}")
+            }
             Err(err) => format!("导出 Word 失败：{err}"),
         });
+    }
+
+    /// 仅导出打开保存框时选择的笔记。
+    fn export_selected_epub_note(&self, pid: &PaperId, note_id: Option<&str>, path: &Path) -> Result<(), String> {
+        let mut paper = self.find_paper_clone(pid).filter(|p| p.deleted_at.is_none()).ok_or("找不到笔记所属文献")?;
+        self.export_selected_note(&mut paper, note_id.ok_or("未选择笔记")?, None, path)
     }
 }
 
 /// 按页汇总可追踪的批注摘录。
 pub fn format_annotations_markdown(paper: &PaperSnapshot) -> String {
-    let mut anns: Vec<&AnnotationSnapshot> = paper.pdf_annotations.iter().collect();
+    let mut anns: Vec<&AnnotationSnapshot> = crate::reader_services::resolved_annotations(paper).collect();
     anns.sort_by_key(|a| (a.position.page_index.unwrap_or(0), a.created_at));
     let mut out = format!("# 批注汇总 · {}\n\n", paper.title);
     for ann in anns {
@@ -223,43 +237,21 @@ pub fn format_annotations_markdown(paper: &PaperSnapshot) -> String {
     out
 }
 
+/// 导出笔记的 Markdown 正文与内部回链。
+pub fn export_note_markdown(note: &NoteSnapshot, papers: &[&PaperSnapshot]) -> String {
+    crate::rich_note::markdown(note, papers).into_owned()
+}
+
 /// 构建单篇文献阅读笔记与批注汇总的纯 Rust OOXML `.docx` 字节流。
 pub fn build_reading_note_docx_bytes(paper: &PaperSnapshot, notes: &[&NoteSnapshot]) -> Result<Vec<u8>, String> {
-    let (doc_xml, mut cursor) = (build_note_document_xml(paper, notes), Cursor::new(Vec::new()));
-    let (mut zip, opts) = (ZipWriter::new(&mut cursor), SimpleFileOptions::default().compression_method(CompressionMethod::Deflated));
-    for (name, data) in [("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()), ("_rels/.rels", ROOT_RELS_XML.as_bytes()), ("word/_rels/document.xml.rels", DOC_RELS_XML.as_bytes()), ("word/document.xml", doc_xml.as_bytes())] {
-        zip.start_file(name, opts).map_err(|e| format!("创建 ZIP 项 {name} 失败：{e}"))?;
-        zip.write_all(data).map_err(|e| format!("写入 ZIP 项 {name} 失败：{e}"))?;
-    }
-    zip.finish().map_err(|e| format!("封装 .docx 失败：{e}"))?;
-    Ok(cursor.into_inner())
+    docx::build(paper, notes, &[paper], &litboard_citation::preset_csl_style("apa"), None)
 }
 
 /// 将单篇文献的阅读笔记与批注导出为 `.docx` 文件并返回导出项数。
 pub fn write_reading_note_docx(path: &Path, paper: &PaperSnapshot, notes: &[&NoteSnapshot]) -> Result<usize, String> {
     let bytes = build_reading_note_docx_bytes(paper, notes)?;
-    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
-    fs::write(path, bytes).map_err(|e| format!("写入 .docx 文件失败：{e}"))?;
-    Ok(notes.len() + paper.pdf_annotations.len())
-}
-
-/// 生成包含文献标题、引文头、阅读笔记段落与全部批注摘录的 `word/document.xml`。
-fn build_note_document_xml(paper: &PaperSnapshot, notes: &[&NoteSnapshot]) -> String {
-    let mut body = format!("{}{}{}", heading_paragraph(&paper.title, 32), plain_paragraph(&format_citation_header(paper)), heading_paragraph("阅读笔记", 26));
-    if !paper.notes.trim().is_empty() { for line in paper.notes.lines() { body.push_str(&plain_paragraph(line)); } }
-    for note in notes {
-        body.push_str(&heading_paragraph(&note.title, 24));
-        for line in note.content.lines() { body.push_str(&plain_paragraph(line)); }
-    }
-    body.push_str(&heading_paragraph("批注摘录", 26));
-    let mut anns: Vec<&AnnotationSnapshot> = paper.pdf_annotations.iter().collect();
-    anns.sort_by_key(|a| (a.position.page_index.unwrap_or(0), a.created_at));
-    for ann in anns {
-        let page = ann.position.page_index.map(|i| format!("P.{}", i + 1)).unwrap_or_else(|| "EPUB".into());
-        body.push_str(&plain_paragraph(&format!("「{}」 ({page} · {})", ann.text.trim(), ann.kind)));
-        if !ann.comment.trim().is_empty() { body.push_str(&plain_paragraph(&format!("批注：{}", ann.comment.trim()))); }
-    }
-    format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr/></w:body></w:document>"#)
+    write_docx(path, &bytes)?;
+    Ok(notes.len() + crate::reader_services::resolved_annotations(paper).count())
 }
 
 /// 组装作者、年份、期刊与 DOI 引文头文本。
@@ -269,25 +261,4 @@ fn format_citation_header(paper: &PaperSnapshot) -> String {
     if !paper.venue.trim().is_empty() { parts.push(paper.venue.trim().to_owned()); }
     if !paper.doi.trim().is_empty() { parts.push(format!("DOI: {}", paper.doi.trim())); }
     parts.join(" · ")
-}
-
-/// 生成加粗标题段落 XML。
-fn heading_paragraph(text: &str, sz: u16) -> String { format!(r#"<w:p><w:r><w:rPr><w:b/><w:sz w:val="{sz}"/></w:rPr><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, xml_escape(text)) }
-
-/// 生成普通正文段落 XML。
-fn plain_paragraph(text: &str) -> String { format!(r#"<w:p><w:r><w:t xml:space="preserve">{}</w:t></w:r></w:p>"#, xml_escape(text)) }
-
-/// 执行 OOXML 文本实体转义。
-fn xml_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
-}
-
-/// 直接将 `lastReadAt` 写入 `<library_dir>/litboard.sqlite` 的 `papers.data`（规避内容签名忽略）。
-fn persist_last_read_at_sqlite(library_dir: Option<&Path>, paper_id: &PaperId, at: i64) {
-    let Some(dir) = library_dir else { return };
-    let Ok(conn) = Connection::open(dir.join("litboard.sqlite")) else { return };
-    let Ok(raw) = conn.query_row("SELECT data FROM papers WHERE id = ?1", [paper_id.as_str()], |r| r.get::<_, String>(0)) else { return };
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
-    if let Some(obj) = val.as_object_mut() { obj.insert("lastReadAt".into(), serde_json::Value::from(at)); }
-    if let Ok(updated) = serde_json::to_string(&val) { let _ = conn.execute("UPDATE papers SET data = ?1 WHERE id = ?2", params![updated, paper_id.as_str()]); }
 }

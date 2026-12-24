@@ -121,7 +121,7 @@ fn normalize_paper_attachments_and_annotations(paper: &mut PaperSnapshot) {
 
 /// 规范化单条批注的附件归属、手写包围盒与来源库。
 fn normalize_single_annotation(ann: &mut AnnotationSnapshot, primary_id: Option<&str>, paper_src: &str) {
-    if ann.attachment_id.is_empty() && let Some(pid) = primary_id {
+    if !ann.has_unresolved_source() && ann.attachment_id.is_empty() && let Some(pid) = primary_id {
         ann.attachment_id = pid.to_owned();
     }
     if ann.source_library_id.is_none() && !paper_src.is_empty() {

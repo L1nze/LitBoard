@@ -25,13 +25,19 @@ pub struct DownloadedPdf {
 pub fn register_download_tools(reg: &mut ToolRegistry) {
     reg.register_write_command(
         "download_pdfs",
-        "按 OA PDF 链接安全下载 PDF 并归入对应文献（经由领域命令与审批执行）",
+        "按 workIds 下载到当前会话附件，或按明确 paperId 安全挂接主库（经领域命令与审批执行）",
+        "library:download-pdfs",
+        true,
+    );
+    reg.register_write_command(
+        "download_pdf",
+        "兼容 LitMCP：逗号分隔 work_ids 下载到当前会话，禁止自动写项目目录（需审批）",
         "library:download-pdfs",
         true,
     );
     reg.register_write_command(
         "add_pdfs_to_folder",
-        "将已下载或指定的文献/PDF 归类加入目标文件夹（经由领域命令与审批执行）",
+        "经独立审批将已登记会话 PDF 收入主库，或为既有文献新增文件夹归属",
         "library:add-pdfs-to-folder",
         true,
     );
@@ -52,18 +58,38 @@ pub fn fetch_oa_pdf(
     req.headers.insert("Accept".into(), "application/pdf,*/*".into());
     req.headers.insert("User-Agent".into(), "LitBoard-Rust/0.2".into());
     let resp = http.send(&req, cancel)?;
-    if resp.body.len() > MAX_PDF_BYTES {
-        return Err(AgentError::InvalidInput(format!("PDF 超过 80 MiB 上限（{} 字节）", resp.body.len())));
+    cancel.check()?;
+    if !(200..300).contains(&resp.status) {
+        return Err(AgentError::InvalidInput(format!("PDF 下载 HTTP {}", resp.status)));
     }
-    if !resp.body.starts_with(b"%PDF-") {
+    save_downloaded_pdf(dest_dir, title_hint, &resp.body, cancel)
+}
+
+/// 校验体积与 PDF 魔数。
+fn validate_pdf_response(bytes: &[u8]) -> Result<(), AgentError> {
+    if bytes.len() > MAX_PDF_BYTES {
+        return Err(AgentError::InvalidInput(format!("PDF 超过 80 MiB 上限（{} 字节）", bytes.len())));
+    }
+    if !bytes.starts_with(b"%PDF-") {
         return Err(AgentError::InvalidInput("目标链接返回的不是有效 PDF（可能是 HTML 登录/付费墙页）".into()));
     }
+    Ok(())
+}
+
+/// 写入已获取的 PDF，写入前后复核取消并清理取消后的临时文件。
+pub fn save_downloaded_pdf(dest_dir: &Path, title_hint: &str, bytes: &[u8], cancel: &CancelToken) -> Result<DownloadedPdf, AgentError> {
+    cancel.check()?;
+    validate_pdf_response(bytes)?;
     fs::create_dir_all(dest_dir)?;
     let stem = sanitize_file_stem(title_hint, 60);
     let file_name = pick_unique_pdf_name(dest_dir, &stem);
     let path = dest_dir.join(&file_name);
-    fs::write(&path, &resp.body)?;
-    Ok(DownloadedPdf { path, file_name, size: resp.body.len() })
+    fs::write(&path, bytes)?;
+    if let Err(err) = cancel.check() {
+        let _ = fs::remove_file(&path);
+        return Err(err.into());
+    }
+    Ok(DownloadedPdf { path, file_name, size: bytes.len() })
 }
 
 /// 生成不重名的 `.pdf` 文件名。

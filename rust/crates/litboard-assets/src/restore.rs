@@ -42,6 +42,12 @@ pub fn verify_snapshot(root: &Path, id: &str) -> Result<SnapshotManifest, String
 
 /// 先在暂存库更新路径，再发布已验证的副本。
 pub fn restore_snapshot(root: &Path, id: &str, library: &Path, config: &Path) -> Result<PathBuf, String> {
+    restore_snapshot_with(root, id, library, config, || Ok(()))
+}
+
+/// 在已验证副本发布前执行同步状态保护。
+pub fn restore_snapshot_with(root: &Path, id: &str, library: &Path, config: &Path,
+    before_install: impl FnOnce() -> Result<(), String>) -> Result<PathBuf, String> {
     fs::create_dir_all(library).map_err(error)?;
     let tmp = staging(library)?;
     let result = (|| {
@@ -54,6 +60,7 @@ pub fn restore_snapshot(root: &Path, id: &str, library: &Path, config: &Path) ->
         }
         fs::create_dir(&dest).map_err(error)?;
         let result = restore_manifest_assets(root, &manifest.assets, &dest, &tmp)
+            .and_then(|()| before_install())
             .and_then(|()| install_database(&tmp.join("litboard.sqlite"), library));
         if result.is_err() { let _ = fs::remove_dir_all(dest); }
         result

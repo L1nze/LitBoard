@@ -9,6 +9,7 @@ use crate::tools_bridge::LoadedReaderDoc;
 #[path = "reader_position.rs"]
 mod position;
 pub use position::{SavedReadPos, load_readpos, readpos_key, save_readpos};
+pub(crate) use position::pdf::{fit_pdf_width, restore_pdf_position};
 use cpui::Bitmap;
 use litboard_model::{AnnotationSnapshot, PaperSnapshot, WorkspaceSnapshot};
 use litboard_ocr::{OcrEngine, OcrError, OcrFulltextPayload};
@@ -35,10 +36,15 @@ pub(crate) fn reader_attachment(paper: &PaperSnapshot, tab_id: &str, path: Optio
         .map(|a| a.id.as_str().to_owned()).unwrap_or_else(|| format!("att_{}", paper.id.as_str()))
 }
 
-/// 空附件标识只归入主附件。
+/// 只选已确认归属或无歧义的主件批注。
 pub(crate) fn attachment_annotations<'a>(paper: &'a PaperSnapshot, att: &'a str) -> impl Iterator<Item = &'a AnnotationSnapshot> {
     let primary = primary_attachment(paper) == att || paper.attachments.is_empty();
-    paper.pdf_annotations.iter().filter(move |a| a.attachment_id == att || (primary && a.attachment_id.is_empty()))
+    resolved_annotations(paper).filter(move |a| a.attachment_id == att || (primary && a.attachment_id.is_empty()))
+}
+
+/// 跳过尚待确认附件归属的批注。
+pub(crate) fn resolved_annotations(paper: &PaperSnapshot) -> impl Iterator<Item = &AnnotationSnapshot> {
+    paper.pdf_annotations.iter().filter(|a| !a.has_unresolved_source())
 }
 
 /// 旧批注只能在主附件显示。
@@ -56,7 +62,7 @@ fn legacy_overlays_belong_to_primary() {
 pub fn detect_scanned_no_text(doc: &LoadedReaderDoc) -> bool {
     let LoadedReaderDoc::Pdf(pdf, _) = doc else { return false };
     let count = pdf.page_count();
-    count > 0 && (0..count.min(3)).all(|i| pdf.cached_page_text_geometry(i).map(|g| g.plain_text().trim().chars().count() < 12).unwrap_or(true))
+    count > 0 && (0..count.min(3)).all(|i| doc.page_text(i).trim().chars().count() <= 20)
 }
 
 /// 划词翻译请求载荷（支持免费接口与 API Key 接口）。
@@ -74,6 +80,8 @@ pub struct TranslateRequest {
 pub trait TranslateClient: Send + Sync {
     /// 标识是否为默认 `UreqTranslateClient`。
     fn is_default_ureq(&self) -> bool { false }
+    /// 指定交互界面是否应在后台调用该客户端。
+    fn runs_in_background(&self) -> bool { self.is_default_ureq() }
     /// 执行文本翻译并返回译文或中文错误说明。
     fn translate(&self, req: &TranslateRequest) -> Result<String, String>;
 }
@@ -174,23 +182,24 @@ pub(crate) fn to_reader_annotation(a: &AnnotationSnapshot) -> ReaderAnnotation {
     }
 }
 
-/// 投影指定文献的全部批注供阅读器工作台展示。
+/// 投影指定文献的可归属批注。
 pub(crate) fn project_annotations_for_paper(ws: &WorkspaceSnapshot, paper_id: &PaperId) -> Vec<PaperAnnotationView> {
     ws.papers.iter().find(|p| &p.id == paper_id).map(project_paper_annotations).unwrap_or_default()
 }
 
+use crate::tools_bridge::reader_render::surface::overlay;
+
 /// 按附件投影当前页批注。
 pub(crate) fn project_page_ann_overlays(paper: &PaperSnapshot, att: &str, page_index: usize) -> Vec<ReaderAnnotOverlay> {
-    attachment_annotations(paper, att).filter(|a| a.position.page_index == Some(page_index as i64) && !a.position.rects.is_empty())
-        .map(|a| ReaderAnnotOverlay { kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400), rects: a.position.rects.clone() }).collect()
+    attachment_annotations(paper, att).filter(|a| a.position.page_index == Some(page_index as i64)).filter_map(overlay).collect()
 }
 
 /// 按附件和页码分组投影批注。
 pub(crate) fn project_all_page_ann_overlays(paper: &PaperSnapshot, att: &str) -> std::collections::BTreeMap<usize, Vec<ReaderAnnotOverlay>> {
-    let mut map: std::collections::BTreeMap<usize, Vec<ReaderAnnotOverlay>> = std::collections::BTreeMap::new();
+    let mut map = std::collections::BTreeMap::<usize, Vec<ReaderAnnotOverlay>>::new();
     for a in attachment_annotations(paper, att) {
-        if let Some(p) = a.position.page_index.and_then(|i| usize::try_from(i).ok()) && !a.position.rects.is_empty() {
-            map.entry(p).or_default().push(ReaderAnnotOverlay { kind: a.kind.clone(), color_hex: u32::from_str_radix(a.color.trim().trim_start_matches('#'), 16).unwrap_or(0xffd400), rects: a.position.rects.clone() });
+        if let Some(p) = a.position.page_index.and_then(|i| usize::try_from(i).ok()) && let Some(mark) = overlay(a) {
+            map.entry(p).or_default().push(mark);
         }
     }
     map
@@ -212,9 +221,9 @@ pub(crate) fn project_attachment_annotations(p: &PaperSnapshot, att: &str) -> Ve
     attachment_annotations(p, att).map(annotation_view).collect()
 }
 
-/// 投影文献的全部批注。
+/// 投影文献中可归属的批注。
 pub(crate) fn project_paper_annotations(p: &PaperSnapshot) -> Vec<PaperAnnotationView> {
-    p.pdf_annotations.iter().map(annotation_view).collect()
+    resolved_annotations(p).map(annotation_view).collect()
 }
 
 /// 生成批注列表条目。

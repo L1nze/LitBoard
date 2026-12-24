@@ -84,6 +84,12 @@ pub struct EpubReaderViewState {
     #[doc = "全书搜索关键词。"] pub search_query: String,
     #[doc = "全书命中列表。"] pub search_matches: Vec<EpubSearchHitView>,
     #[doc = "当前定位命中下标（0 基）。"] pub match_index: usize,
+    #[doc = "当前定位命中对应的段落。"] pub search_match_para: Option<usize>,
+    #[doc = "待滚动至指定段落。"] pub pending_scroll_para: Option<usize>,
+    #[doc = "视口顶部实际可见段落。"] pub visible_para: usize,
+    #[doc = "与文本选区分离的阅读锚点。"] pub reading_cfi: String,
+    #[doc = "保存框开启时选中的笔记。"] pub pending_note_export: Option<String>,
+    #[doc = "CFI 定位对应的章节、段落标记。"] pub annotation_paragraphs: std::collections::BTreeMap<usize, Vec<usize>>,
     #[doc = "当前选中的段落索引。"] pub selected_para_idx: Option<usize>,
     #[doc = "当前选中的段落文本。"] pub selected_text: String,
     #[doc = "当前选区的 CFI 锚点。"] pub selected_cfi: String,
@@ -118,6 +124,13 @@ pub enum EpubAction {
     #[doc = "开始或暂停/继续朗读。"] TtsPlayPause,
     #[doc = "停止朗读。"] TtsStop,
     #[doc = "切换朗读语速（×10）。"] TtsSetRateX10(u8),
+    #[doc = "同步视口顶部可见段落。"] VisibleParagraph { #[doc = "章节序号。"] chapter: usize, #[doc = "段落序号。"] para: usize },
+    #[doc = "从批注跳转原文。"] FocusAnnotation(String),
+    #[doc = "追加所选批注至笔记。"] AnnotationsToNote(Vec<String>),
+    #[doc = "汇总本附件批注为笔记。"] SummarizeAnnotations,
+    #[doc = "追加当前选中文本至笔记。"] SelectionToNote,
+    #[doc = "新建并选中当前文献笔记。"] CreateNote(String),
+    #[doc = "打开选中笔记的 Word 保存框。"] RequestNoteExport(String),
     #[doc = "关闭 EPUB 标签页。"] CloseTab,
 }
 
@@ -129,35 +142,42 @@ pub fn chapter_progress_label(chapter_index: usize, chapter_count: usize) -> Str
     format!("第 {cur}/{total} 章 · {pct}%")
 }
 
-/// 渲染完整独立 EPUB 阅读视图并收集本帧交互动作。
+/// 渲染独立电子书阅读视图。
 pub fn render_epub_view(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette: &UiPalette) -> Vec<EpubAction> {
     let mut actions = Vec::new();
-    ui.column().fill().bg(palette.page_bg).children(|ui| {
-        render_epub_topbar(ui, state, palette, &mut actions);
-        render_epub_search_bar(ui, state, palette, &mut actions);
-        if state.tts_playing || state.tts_sentence_total > 0 {
-            render_epub_tts_bar(ui, state, palette, &mut actions);
-        }
-        ui.row().fill().children(|ui| {
-            if state.prefs.toc_open { render_epub_toc(ui, state, palette, &mut actions); }
-            render_epub_body(ui, state, palette, &mut actions);
+    let typing = render_epub_body(ui, state, palette, &mut actions, true);
+    layout::shortcuts(ui, state, typing, &mut actions);
+    actions
+}
+
+/// 渲染正文并返回输入焦点。
+fn render_epub_body(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette: &UiPalette, actions: &mut Vec<EpubAction>, focused: bool) -> bool {
+    let mut typing = false;
+    ui.column().fill().overflow_hidden().bg(palette.page_bg).children(|ui| {
+        render_epub_topbar(ui, state, palette, actions);
+        typing |= render_epub_search_bar(ui, state, palette, actions, focused);
+        if state.tts_playing || state.tts_sentence_total > 0 { render_epub_tts_bar(ui, state, palette, actions); }
+        if state.popover_open { typing |= popover::render(ui, state, palette, actions); }
+        ui.row().fill().overflow_hidden().children(|ui| {
+            if state.prefs.toc_open { render_epub_toc(ui, state, palette, actions); }
+            rich::render_body(ui, state, palette, actions);
         });
     });
-    actions
+    typing
 }
 
 /// 渲染章节导航和排版工具。
 fn render_epub_topbar(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette: &UiPalette, actions: &mut Vec<EpubAction>) {
     let border = ui.theme().border;
     let progress = rich::progress(state.chapter_index, state.chapter_count, palette);
-    ui.row().w_fill().px(10).py(7).gap(6).items_center().bg(palette.surface_2).border(1, border).children(|ui| {
+    ui.row().w_fill().px(10).py(7).gap(6).flex_wrap().items_center().bg(palette.surface_2).border(1, border).children(|ui| {
         if ui.button(palette.t("目录", "Contents")).ghost().small().clicked() { actions.push(EpubAction::ToggleToc); }
         ui.text(&state.title).font_semibold().truncate();
         ui.badge(&progress).primary();
         ui.spacer();
-        if ui.button("A-").outline().small().disabled(state.prefs.font_size <= 12).clicked() { actions.push(EpubAction::SetFontSize(state.prefs.font_size.saturating_sub(2))); }
+        if ui.button("A-").outline().small().tooltip(palette.t("缩小字号", "Decrease font size")).disabled(state.prefs.font_size <= 12).clicked() { actions.push(EpubAction::SetFontSize(state.prefs.font_size.saturating_sub(2))); }
         ui.text(format_args!("{}px", state.prefs.font_size)).text_sm().muted();
-        if ui.button("A+").outline().small().disabled(state.prefs.font_size >= 24).clicked() { actions.push(EpubAction::SetFontSize(state.prefs.font_size + 2)); }
+        if ui.button("A+").outline().small().tooltip(palette.t("放大字号", "Increase font size")).disabled(state.prefs.font_size >= 24).clicked() { actions.push(EpubAction::SetFontSize(state.prefs.font_size + 2)); }
         for theme in [EpubTheme::Original, EpubTheme::Sepia, EpubTheme::Night] {
             let label = palette.t(theme.label(), match theme { EpubTheme::Original => "Original", EpubTheme::Sepia => "Sepia", EpubTheme::Night => "Night" });
             let btn = if state.prefs.theme == theme { ui.button(label).primary().small() } else { ui.button(label).ghost().small() };
@@ -165,19 +185,26 @@ fn render_epub_topbar(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette:
         }
         let tts_lbl = if state.tts_playing { palette.t("停止朗读", "Stop reading") } else { palette.t("朗读", "Read aloud") };
         if ui.button(tts_lbl).outline().small().clicked() { actions.push(if state.tts_playing { EpubAction::TtsStop } else { EpubAction::TtsPlayPause }); }
-        if ui.button(palette.t("上章", "Previous")).icon(IconName::ChevronLeft).icon_only().outline().small().tooltip(palette.t("上一章", "Previous chapter")).disabled(state.chapter_index == 0).clicked() { actions.push(EpubAction::PrevChapter); }
-        if ui.button(palette.t("下章", "Next")).icon(IconName::ChevronRight).icon_only().outline().small().tooltip(palette.t("下一章", "Next chapter")).disabled(state.chapter_index + 1 >= state.chapter_count.max(1)).clicked() { actions.push(EpubAction::NextChapter); }
+        if ui.button(palette.t("上章", "Previous chapter")).icon(IconName::ChevronLeft).icon_only().outline().small().tooltip(palette.t("上一章", "Previous chapter")).disabled(state.chapter_index == 0).clicked() { actions.push(EpubAction::PrevChapter); }
+        if ui.button(palette.t("下章", "Next chapter")).icon(IconName::ChevronRight).icon_only().outline().small().tooltip(palette.t("下一章", "Next chapter")).disabled(state.chapter_index + 1 >= state.chapter_count.max(1)).clicked() { actions.push(EpubAction::NextChapter); }
+        let close = palette.t("关闭电子书", "Close book");
+        if ui.button(close).icon(IconName::Close).icon_only().ghost().small().tooltip(close).clicked() { actions.push(EpubAction::CloseTab); }
     });
 }
 
 /// 渲染全书检索。
-fn render_epub_search_bar(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette: &UiPalette, actions: &mut Vec<EpubAction>) {
+fn render_epub_search_bar(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette: &UiPalette, actions: &mut Vec<EpubAction>, focused_pane: bool) -> bool {
     let border = ui.theme().border;
+    let focus_search = focused_pane && ui.shortcut_pressed(cpui::Shortcut::command('f'));
+    let mut focused = false;
     let total = state.search_matches.len();
     let count_lbl = if total == 0 { "0/0".into() } else { format!("{}/{total}", (state.match_index + 1).min(total)) };
-    ui.row().w_fill().px(10).py(5).gap(6).items_center().bg(palette.page_bg).border(1, border).children(|ui| {
+    ui.row().w_fill().flex_wrap().px(10).py(5).gap(6).items_center().bg(palette.page_bg).border(1, border).children(|ui| {
         let resp = ui.text_input(&mut state.search_query).icon(IconName::Search).placeholder(palette.t("全书检索关键词…", "Find in book…")).w(220).small().response();
-        if resp.submitted() || ui.button(palette.t("搜索", "Search")).outline().small().clicked() {
+        if focus_search { ui.focus(&resp); }
+        focused = focus_search || resp.focused() || resp.lost_focus();
+        let search = ui.button(palette.t("搜索", "Search")).outline().small().clicked();
+        if resp.submitted() || search {
             actions.push(EpubAction::Search(state.search_query.clone()));
         }
         ui.text(&count_lbl).text_sm().muted().tabular_nums(true);
@@ -190,6 +217,7 @@ fn render_epub_search_bar(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, pale
             ui.text(format_args!("{} {} · {short}{tail}", palette.t("章节", "Chapter"), hit.chapter_index + 1)).text_sm().muted().truncate();
         }
     });
+    focused
 }
 
 /// 渲染朗读状态与语速。
@@ -232,68 +260,10 @@ fn render_epub_toc(ui: &mut Ui<'_>, state: &EpubReaderViewState, palette: &UiPal
     });
 }
 
-/// 渲染 EPUB 章节正文流与内联 CFI 划选批注浮条。
-fn render_epub_body(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette: &UiPalette, actions: &mut Vec<EpubAction>) {
-    let (paper_bg, fg, muted, card_bg) = state.prefs.theme.colors();
-    let font_px = i32::from(state.prefs.font_size);
-    ui.scroll().fill().p(20).gap(12).bg(paper_bg).children(|ui| {
-        ui.text(&state.chapter_title).text_size(font_px + 4).font_bold().text_color(fg);
-        if state.popover_open { render_cfi_popover(ui, state, palette, card_bg, actions); }
-        for (idx, para) in state.chapter_paragraphs.iter().enumerate() {
-            let selected = state.selected_para_idx == Some(idx);
-            let annotated = state.annotations.iter().any(|a| !a.text.is_empty() && para.contains(&a.text));
-            let bg = if selected { palette.accent_soft } else if annotated { palette.amber_soft } else { paper_bg };
-            let (_, resp) = ui.column().w_fill().p(8).rounded(6).bg(bg).hover(|s| s.bg(card_bg)).children_with_response(|ui| {
-                if let Some(block) = state.blocks.get(idx) { rich::render(ui, block, font_px, fg, palette); }
-                else { ui.text(para).text_size(font_px).text_color(fg); }
-                if selected { rich::sentences(ui, idx, para, palette, actions); }
-                if annotated { ui.text(palette.t("已含批注", "Annotated")).text_sm().text_color(muted); }
-            });
-            if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-            if resp.clicked() && !selected && !para.is_empty() { actions.push(EpubAction::SelectParagraph { para_idx: idx, text: para.clone() }); }
-        }
-    });
-}
+#[path = "epub_popover.rs"]
+mod popover;
 
-/// 显示选区批注控件。
-fn render_cfi_popover(ui: &mut Ui<'_>, state: &mut EpubReaderViewState, palette: &UiPalette, card_bg: Color, actions: &mut Vec<EpubAction>) {
-    let border = ui.theme().accent;
-    ui.column().w_fill().p(10).gap(6).rounded(8).bg(card_bg).border(1, border).children(|ui| {
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
-            ui.icon(IconName::Highlight).size(13).text_color(palette.accent_text);
-            ui.text(palette.t("CFI 选区批注", "Annotate selection")).text_sm().font_semibold().text_color(palette.accent_text);
-            ui.text(&state.selected_cfi).text_sm().mono().muted().truncate();
-            ui.spacer();
-            if ui.button(palette.t("关闭", "Close")).icon(IconName::Close).icon_only().ghost().small().tooltip(palette.t("关闭批注浮条", "Close annotation")).clicked() { actions.push(EpubAction::DismissPopover); }
-        });
-        ui.text(&state.selected_text).text_sm().truncate();
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
-            for ((hex, name), en) in EPUB_HIGHLIGHT_COLORS.into_iter().zip(["Yellow","Green","Blue","Pink","Purple"]) {
-                let name = palette.t(name, en);
-                let active = state.popover_color_hex == hex;
-                let btn = if active { ui.button(name).primary().small() } else { ui.button(name).outline().small() };
-                if btn.clicked() { state.popover_color_hex = hex; }
-            }
-            ui.text_input(&mut state.popover_comment).placeholder(palette.t("可选批注评论…", "Optional comment…")).w_fill().small();
-        });
-        render_popover_save_buttons(ui, state, palette, actions);
-    });
-}
-
-/// 保存选区批注。
-fn render_popover_save_buttons(ui: &mut Ui<'_>, state: &EpubReaderViewState, palette: &UiPalette, actions: &mut Vec<EpubAction>) {
-    ui.row().w_fill().gap(6).children(|ui| {
-        for (kind, label) in [("highlight", palette.t("高亮", "Highlight")), ("underline", palette.t("下划线", "Underline")), ("note", palette.t("笔记", "Note"))] {
-            let btn = if kind == "highlight" { ui.button(label).primary().small() } else { ui.button(label).outline().small() };
-            if btn.clicked() {
-                actions.push(EpubAction::SaveAnnotation {
-                    kind: kind.into(), color_hex: state.popover_color_hex, text: state.selected_text.clone(),
-                    comment: state.popover_comment.clone(), cfi: state.selected_cfi.clone(),
-                });
-            }
-        }
-    });
-}
-
+#[path = "epub_layout.rs"]
+pub(crate) mod layout;
 #[path = "epub_rich.rs"]
 mod rich;

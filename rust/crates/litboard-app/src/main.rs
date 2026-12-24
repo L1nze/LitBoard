@@ -1,18 +1,17 @@
-//! LitBoard 原生桌面入口（支持 `--mcp`、`--demo`、`--smoke`、`--screenshot`、`--config-dir`、`--library-dir`）。
+//! LitBoard 原生桌面、内置 MCP 与隔离启动入口。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 mod startup;
-
-use litboard_app::data_bootstrap::{default_user_data_dir, resolve_startup_data_paths};
+mod startup_paths;
 use litboard_app::{LitBoardApp, export_visual_screenshots, run_headless_smoke};
-use litboard_platform::{AcquireOutcome, WindowConfig, acquire_or_forward, parse_litboard_url};
+use litboard_app::runner::DesktopInstance;
+use litboard_platform::WindowConfig;
 use litboard_ui::install_translations;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, mpsc};
 
 /// 计算单实例锁文件所在的隔离运行目录。
 fn runtime_lock_dir() -> PathBuf {
@@ -23,64 +22,56 @@ fn runtime_lock_dir() -> PathBuf {
         .join("LitBoardRust")
 }
 
-/// 运行桌面主窗口并接入单实例锁、唤醒器与深链参数。
+/// 启动主窗口并接收次实例参数。
 fn run_desktop(args: &[String]) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel();
-    let waker_slot: litboard_app::runner::SharedWaker = Arc::new(Mutex::new(None));
-    let wake_ref = Arc::clone(&waker_slot);
-    let outcome = acquire_or_forward(&runtime_lock_dir(), args, move |msg| {
-        let _ = tx.send(msg);
-        if let Ok(guard) = wake_ref.lock() && let Some(waker) = guard.as_ref() {
-            waker.wake();
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    let _guard = match outcome {
-        AcquireOutcome::Primary(guard) => guard,
-        AcquireOutcome::ForwardedToPrimary => return Ok(()),
-    };
+    let paths = startup_paths::desktop(args)?;
+    let trash = startup_paths::value(args, "--import-legacy-trash")?;
+    let lock_dir = runtime_lock_dir().join(startup_paths::domain(paths.as_ref())?);
+    let Some(instance) = DesktopInstance::start(lock_dir, args)? else { return Ok(()) };
     install_translations();
+    let options = startup_window_options(paths.as_ref());
     let args = args.to_owned();
-    let app = startup::Startup::start(move || {
-        let mut app = open_desktop_app(&args)?.with_second_instance_bridge(rx, waker_slot);
-        if !args.iter().any(|a| a == "--demo") { app.state.schedule_startup_update_check(3); }
-        for target in args.iter().filter_map(|a| parse_litboard_url(a)) {
-            app.state.apply_deep_link(&target);
-        }
+    let app = startup::Startup::start_with_confirmation(move |requests| {
+        let app = if let Some(paths) = paths {
+            startup::Startup::confirm(&paths, requests)?;
+            LitBoardApp::open_confirmed_library(&paths)?
+        } else { LitBoardApp::open_demo()? };
+        let mut app = app.with_desktop_instance(instance);
+        initialize_desktop(&args, trash.as_deref(), &mut app);
         Ok(app)
     })?;
-    let options = LitBoardApp::window_options(&WindowConfig::default());
     cpui::run(options, app).map_err(|e| format!("{e:?}"))
 }
 
-/// 按命令行参数打开演示工作区、指定目录或默认 Electron 数据目录。
-fn open_desktop_app(args: &[String]) -> Result<LitBoardApp, String> {
-    if args.iter().any(|a| a == "--demo") {
-        return Ok(LitBoardApp::with_synthetic_count(36));
-    }
-    let cfg_arg = parse_flag_value(args, "--config-dir");
-    let lib_arg = parse_flag_value(args, "--library-dir");
-    match (cfg_arg, lib_arg) {
-        (Some(cfg), Some(lib)) => LitBoardApp::open_library(Path::new(&cfg), Path::new(&lib)),
-        (None, Some(lib)) => LitBoardApp::open_library(Path::new(&lib), Path::new(&lib)),
-        (Some(cfg), None) => LitBoardApp::open_library(Path::new(&cfg), Path::new(&cfg)),
-        (None, None) => {
-            let default_dir = default_user_data_dir();
-            let paths = resolve_startup_data_paths(&default_dir);
-            let _ = std::fs::create_dir_all(&paths.config_dir);
-            let _ = std::fs::create_dir_all(&paths.library_dir);
-            LitBoardApp::open_library_with_bootstrap(
-                &paths.config_dir,
-                &paths.library_dir,
-                Some(&paths.bootstrap_dir),
-            )
-        }
-    }
+/// 使用现有偏好绘制原生加载窗口。
+fn startup_window_options(paths: Option<&litboard_app::data_bootstrap::StartupDataPaths>) -> cpui::Options {
+    let config = WindowConfig::default();
+    let Some(paths) = paths else { return LitBoardApp::window_options(&config) };
+    let settings = litboard_app::app_settings::load_settings(&paths.config_dir, &paths.library_dir);
+    LitBoardApp::window_options_for_theme(&config, &settings.theme_preset)
 }
 
-/// 读取命令行 `--flag <value>` 对应参数值。
-fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+/// 初始化桌面集成及用户明确选取的导入。
+fn initialize_desktop(args: &[String], trash: Option<&str>, app: &mut LitBoardApp) {
+    apply_selected_legacy_trash(trash, app);
+    if !args.iter().any(|a| a == "--demo") {
+        app.state.enable_pdf_import_enrichment();
+        app.state.schedule_startup_update_check(8);
+    }
+    app.apply_startup_links(args);
+}
+
+/// 处理用户明确选取的旧版标记导出。
+fn apply_selected_legacy_trash(path: Option<&str>, app: &mut LitBoardApp) {
+    if let Some(path) = path {
+        let result = app.state.import_legacy_trash_export(Path::new(path));
+        let notice = match result {
+            Ok(count) => format!("已导入 {count} 个旧版回收站标记"),
+            Err(error) => format!("旧版回收站标记未导入。{error}"),
+        };
+        let previous = app.state.view.status_banner.take().unwrap_or_default();
+        app.state.view.status_banner = Some(format!("{notice}\n{previous}"));
+    }
 }
 
 /// 判断命令行是否请求运行内置只读 MCP stdio 服务。
@@ -91,13 +82,7 @@ fn is_mcp_mode(args: &[String]) -> bool {
 
 /// 运行内置只读 MCP stdio 服务（不锁桌面单实例、不初始化 GUI 或 PDFium）。
 fn run_mcp_server(args: &[String]) -> Result<(), String> {
-    let db_path = parse_flag_value(args, "--db")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            resolve_startup_data_paths(&default_user_data_dir())
-                .library_dir
-                .join("litboard.sqlite")
-        });
+    let db_path = startup_paths::mcp(args)?;
     let store = litboard_mcp::SqliteLibraryStore::open(&db_path)
         .map_err(|e| format!("无法打开文献库（{}）：{e}", db_path.display()))?;
     let server = litboard_mcp::McpServer::new(store);
@@ -116,7 +101,11 @@ fn main() -> ExitCode {
             Err(err) => { eprintln!("litboard-app --mcp error: {err}"); ExitCode::FAILURE }
         };
     }
-    if let Some(dir) = parse_flag_value(&args, "--screenshot") {
+    let screenshot = match startup_paths::value(&args, "--screenshot") {
+        Ok(value) => value,
+        Err(err) => { eprintln!("{err}"); return ExitCode::FAILURE; }
+    };
+    if let Some(dir) = screenshot {
         return match export_visual_screenshots(Path::new(&dir)) {
             Ok(paths) => { paths.iter().for_each(|p| println!("{}", p.display())); ExitCode::SUCCESS }
             Err(err) => { eprintln!("screenshot failed: {err}"); ExitCode::FAILURE }
@@ -131,5 +120,32 @@ fn main() -> ExitCode {
     match run_desktop(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => { eprintln!("litboard-app error: {err}"); ExitCode::FAILURE }
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    use litboard_app::data_bootstrap::StartupDataPaths;
+    use litboard_ui::{ThemePreset, theme_for_preset};
+
+    /// 加载窗口只读偏好并采用保存的固定主题。
+    #[test]
+    fn startup_window_reads_theme_without_opening_library() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("settings.json");
+        let bytes = br#"{"themePreset":"light-everforest","appearance":"dark"}"#;
+        std::fs::write(&settings, bytes).unwrap();
+        let paths = StartupDataPaths {
+            bootstrap_dir: PathBuf::new(),
+            config_dir: root.path().to_owned(),
+            library_dir: root.path().join("unopened"),
+            legacy_backup_dir: None,
+        };
+        let options = startup_window_options(Some(&paths));
+        assert_eq!(options.appearance, cpui::Appearance::Light);
+        assert_eq!(options.themes.0.background, theme_for_preset(ThemePreset::DEFAULT_LIGHT).background);
+        assert_eq!(std::fs::read(settings).unwrap(), bytes);
+        assert!(!paths.library_dir.exists());
     }
 }

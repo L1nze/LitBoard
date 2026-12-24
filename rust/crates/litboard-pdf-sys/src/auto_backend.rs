@@ -1,29 +1,17 @@
 //! 自适应 PDF 后端：优先启用真实 `PdfiumBackend`，无 `pdfium.dll` 时优雅降级并显式告知缺失原因。
 
-use crate::pdfium_backend::{PdfiumBackend, init_pdfium};
-use crate::pdfium_extract::{extract_plain_pages, map_pdfium_err};
+use crate::pdfium_backend::PdfiumBackend;
+use crate::PdfTextSource;
 use crate::types::{
     BackendInfo, PdfMetadata, RawOutlineItem, RawPageInfo, RawPdfAnnotation, RawPixmap,
     RawTextLine, WriteAnnotationsOptions, WriteAnnotationsResult,
 };
 use crate::{BuiltinPdfBackend, PdfBackend, PdfSysError};
 
-/// 单次加载 PDF 字节流并提取全部页纯文本（避免逐页重复打开与字框开销）。
+/// 复用文档按页抽取正文，保留页码与空白页。
 pub fn extract_pdf_plain_text_pages(bytes: &[u8], max_pages: usize) -> Result<Vec<String>, PdfSysError> {
-    if let Ok((pdfium, _)) = init_pdfium() {
-        let doc = pdfium.load_pdf_from_byte_slice(bytes, None).map_err(map_pdfium_err)?;
-        return Ok(extract_plain_pages(&doc, max_pages));
-    }
-    let fb = BuiltinPdfBackend::new();
-    let id = fb.open_document(bytes)?;
-    let count = fb.page_count(id)?.min(max_pages);
-    let mut pages = Vec::with_capacity(count);
-    for idx in 0..count {
-        let lines = fb.page_text_lines(id, idx)?;
-        pages.push(lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n"));
-    }
-    let _ = fb.close_document(id);
-    Ok(pages)
+    let doc=PdfTextSource::open(bytes)?;
+    Ok((0..doc.page_count().min(max_pages)).map(|i|doc.read(i,false).map(|v|v.0).unwrap_or_default()).collect())
 }
 
 /// 默认自动路由后端（有 `pdfium.dll` 用真 PDFium，缺失时优雅降级不静默画黑块）。
@@ -92,6 +80,11 @@ impl PdfBackend for AutoPdfBackend {
 
     fn page_info(&self, doc_id: u64, page_index: usize) -> Result<RawPageInfo, PdfSysError> {
         if let Some(p) = &self.pdfium { p.page_info(doc_id, page_index) } else { self.fallback.page_info(doc_id, page_index) }
+    }
+
+    /// 与页面位图使用同一后端。
+    fn page_links(&self, id: u64, page: usize) -> Result<crate::PageLinks, PdfSysError> {
+        if let Some(p) = &self.pdfium { p.page_links(id, page) } else { self.fallback.page_links(id, page) }
     }
 
     fn page_text_lines(&self, doc_id: u64, page_index: usize) -> Result<Vec<RawTextLine>, PdfSysError> {

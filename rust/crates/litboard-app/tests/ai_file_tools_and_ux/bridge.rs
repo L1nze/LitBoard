@@ -139,7 +139,7 @@ fn server(path: &Path) -> (String, thread::JoinHandle<()>) {
 }
 
 /// 等待回环连接并限制等待时间。
-fn accept(listener: &TcpListener) -> TcpStream {
+pub(super) fn accept(listener: &TcpListener) -> TcpStream {
     let end = Instant::now() + Duration::from_secs(8);
     loop {
         match listener.accept() {
@@ -157,7 +157,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
 }
 
 /// 读取 JSON 请求头和正文。
-fn request(stream: &mut TcpStream) -> Value {
+pub(super) fn request(stream: &mut TcpStream) -> Value {
     let mut reader = BufReader::new(stream);
     let mut length = 0;
     loop {
@@ -174,7 +174,7 @@ fn request(stream: &mut TcpStream) -> Value {
 }
 
 /// 发送一段 SSE 增量并关闭连接。
-fn reply(mut stream: TcpStream, delta: Value) {
+pub(super) fn reply(mut stream: TcpStream, delta: Value) {
     let event = json!({"choices":[{"delta":delta}]});
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\ndata: [DONE]\n\n").unwrap();
 }

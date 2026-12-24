@@ -14,8 +14,10 @@ pub(crate) fn render_update_banner(ui: &mut Ui<'_>, state: &mut UiViewState, pal
     let Some(ver) = view.update_available_version.clone() else { return };
     if view.update_banner_dismissed { return; }
     let cur = if state.app_version.is_empty() { "v2.0.0" } else { state.app_version.as_str() };
-    let msg = if view.install_ready {
-        format!("{} {ver} {}", t(state.language, "新版本", "Version"), t(state.language, "更新包已校验就绪，点击立即安装", "is verified and ready to install"))
+    let msg = if view.install_ready && view.portable_update {
+        format!("{ver} {}", t(state.language, "便携版已校验，关闭应用后可替换原文件", "Portable update verified. Close the app before replacing it."))
+    } else if view.install_ready {
+        format!("{ver} {}", t(state.language, "更新包已校验，安装前会保存并退出", "Verified. The app will save and exit for installation."))
     } else if view.download_busy {
         view.download_status.clone()
     } else {
@@ -32,10 +34,15 @@ pub(crate) fn render_update_banner(ui: &mut Ui<'_>, state: &mut UiViewState, pal
     });
 }
 
+/// 根据发行形态显示就绪操作。
+fn update_action(lang: crate::UiLanguage, portable: bool) -> &'static str {
+    if portable { t(lang, "定位新文件", "Show File") } else { t(lang, "验证并安装", "Verify & Install") }
+}
+
 /// 渲染顶部更新横幅右侧操作按钮（安装/下载、更新说明、跳过、稍后）。
 fn render_banner_actions(ui: &mut Ui<'_>, lang: crate::UiLanguage, ver: &str, view: &mut crate::integration_state::IntegrationViewState, actions: &mut Vec<UiAction>) {
     if view.install_ready {
-        if ui.button(t(lang, "验证并安装", "Verify & Install")).icon(IconName::Download).primary().small().clicked() {
+        if ui.button(update_action(lang, view.portable_update)).icon(IconName::Download).primary().small().disabled(view.download_busy || view.update_checking).clicked() {
             actions.push(UiAction::Integration(IntegrationAction::InstallUpdate));
         }
     } else if ui.button(t(lang, "立即下载更新", "Download Update")).icon(IconName::Download).primary().small().disabled(view.download_busy).clicked() {
@@ -102,22 +109,18 @@ fn render_update_dialog_actions(ui: &mut Ui<'_>, lang: crate::UiLanguage, view: 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         if view.update_release_url.is_some() {
             if view.install_ready {
-                if ui.button(t(lang, "验证并安装", "Verify & Install")).icon(IconName::Download).primary().clicked() {
+                if ui.button(update_action(lang, view.portable_update)).icon(IconName::Download).primary().disabled(view.download_busy || view.update_checking).clicked() {
                     actions.push(UiAction::Integration(IntegrationAction::InstallUpdate));
                 }
             } else if ui.button(t(lang, "下载并校验", "Download & Verify")).icon(IconName::Download).primary().disabled(view.download_busy).clicked() {
                 actions.push(UiAction::Integration(IntegrationAction::DownloadUpdate));
             }
-            if ui.button(t(lang, "GitHub 发布页", "GitHub Release")).outline().clicked() {
-                actions.push(UiAction::Integration(IntegrationAction::OpenUpdateReleaseUrl));
-            }
-        } else {
-            if ui.button(t(lang, "重新检查", "Retry")).icon(IconName::Refresh).primary().disabled(view.update_checking).clicked() {
-                actions.push(UiAction::CheckUpdates);
-            }
-            if ui.button(t(lang, "GitHub 发布页", "GitHub Releases")).outline().clicked() {
-                actions.push(UiAction::Integration(IntegrationAction::OpenUpdateReleaseUrl));
-            }
+        } else if ui.button(t(lang, "重新检查", "Retry")).icon(IconName::Refresh).primary().disabled(view.update_checking).clicked() {
+            actions.push(UiAction::CheckUpdates);
+        }
+        let page = if view.update_release_url.is_some() { "GitHub Release" } else { "GitHub Releases" };
+        if ui.button(t(lang, "GitHub 发布页", page)).outline().clicked() {
+            actions.push(UiAction::Integration(IntegrationAction::OpenUpdateReleaseUrl));
         }
         ui.spacer();
         if let Some(ver) = view.update_available_version.clone()

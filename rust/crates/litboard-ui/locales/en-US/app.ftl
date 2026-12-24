@@ -42,9 +42,6 @@ theme-dark = Dark
 
 dialog-delete-title = Delete this paper?
 dialog-delete-body = "{ $title }" will be moved to Trash.
-dialog-close-title = Unsaved Changes
-dialog-close-body = There are unsaved changes in the workspace. Discard and quit?
-dialog-close-confirm = Discard & Quit
 
 ai-model-picker = Providers and models
 ai-manage-models = Manage providers and models

@@ -46,7 +46,7 @@ AI 调研库与主库分开，收藏文献须确认；模型凭据自行配置�
 
 从 [GitHub Releases](https://github.com/L1nze/LitBoard/releases) 下载 Windows x64 安装版或便携版，校验方法见[下载说明](docs/release.md)。打包版无需另装 Node.js。
 
-1. 导入 PDF、BibTeX、RIS、CSL-JSON 或文件夹；Zotero 用户从「设置 → 集成与服务 → Zotero 本机资料库」启动向导。
+1. 导入 PDF、BibTeX、RIS、CSL-JSON 或文件夹。Zotero 用户可从「设置 → 数据管理 → Zotero 文献库」启动向导。
 2. 按需配置 AI 端点、模型和凭据。
 3. 跨设备使用时配置坚果云 WebDAV。
 
@@ -56,7 +56,7 @@ AI 调研库与主库分开，收藏文献须确认；模型凭据自行配置�
 
 ## 数据与更新
 
-默认数据目录为 `%APPDATA%\LitBoard`，可另选位置；快照支持恢复。更新在后台下载并校验 SHA-256，点击「立即更新」启动安装；便携版定位新文件供替换。当前构建未签名。
+安装版和便携版默认都将文献、调研库和设置存放在 `%APPDATA%\LitBoard`。旧版分开存放的用户可在「设置 → 数据管理」中[合并旧目录](docs/feature-tour.md#数据目录)。更新在后台下载并校验 SHA-256。安装版在安装程序启动成功后退出。便携版请保留发布文件名，点「定位新文件」后关闭应用再替换。当前构建未签名。
 
 ## 从源码运行
 

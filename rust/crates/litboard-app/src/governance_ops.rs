@@ -1,15 +1,20 @@
 //! 文献库治理动作分发、多选批量操作、通知中心与批量 SQLite 落盘辅助实现。
 
 use crate::actions_library::now_millis;
-use crate::governance_merge::{apply_bulk_draft_to_paper, parse_csv_tokens};
-use crate::governance_scan::scan_author_groups;
+#[path = "governance_bulk_fields.rs"]
+mod bulk_fields;
+#[path = "governance_bulk_papers.rs"]
+mod bulk_papers;
+pub(crate) use bulk_fields::apply_fields;
+#[path = "governance_dispatch.rs"]
+mod dispatch;
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::export_papers_text;
 use litboard_model::{
     NoteSnapshot, PaperSnapshot, TagColorRecordSnapshot, normalize_paper, normalize_workspace,
 };
 use litboard_types::PaperId;
-use litboard_ui::{BulkEditDraft, ExportFormat, GovAction, IssueItemView};
+use litboard_ui::{BulkEditDraft, ExportFormat, IssueItemView};
 
 const MAX_ISSUES: usize = 20;
 
@@ -26,55 +31,10 @@ impl AppState {
         self.view.gov.issues.truncate(MAX_ISSUES);
     }
 
-    /// 分发全部文献库治理与批量操作动作。
-    pub(crate) fn dispatch_governance(&mut self, action: GovAction, fx: &mut DispatchEffects) {
-        match action {
-            GovAction::ToggleCheckPaper(id) => self.toggle_check_paper(id),
-            GovAction::SelectAllVisible => {
-                self.view.gov.checked_ids = self.view.visible_papers.iter().map(|p| p.id.clone()).collect();
-            }
-            GovAction::ClearChecked => self.view.gov.checked_ids.clear(),
-            GovAction::BulkAddTag(tag) => self.handle_bulk_add_tag(&tag, fx),
-            GovAction::BulkAddToFolder(fid) => self.handle_bulk_add_folder(&fid, fx),
-            GovAction::ApplyBulkEdit(draft) => self.handle_apply_bulk_edit(draft, fx),
-            GovAction::BulkExport(fmt) => self.handle_bulk_export(fmt, fx),
-            GovAction::BulkSoftDelete => self.handle_bulk_soft_delete(fx),
-            GovAction::BulkRestore => self.handle_bulk_restore(fx),
-            GovAction::BulkPurge => self.handle_bulk_purge(fx),
-            GovAction::OpenDedupe => self.handle_open_dedupe(),
-            GovAction::MergeDedupeGroup { keep_id, dup_ids } => {
-                self.handle_merge_dedupe_group(&keep_id, &dup_ids, fx);
-            }
-            GovAction::MergeAllDedupe => self.handle_merge_all_dedupe(fx),
-            GovAction::OpenAuthorMerge => {
-                self.view.gov.author_groups = scan_author_groups(self.workspace_ref());
-                self.view.gov.author_merge_open = true;
-            }
-            GovAction::MergeAuthors { variants, canonical } => {
-                self.handle_merge_authors(&variants, &canonical, fx);
-            }
-            GovAction::OpenTagManager => self.view.gov.tag_manager_open = true,
-            GovAction::RenameTag { from, to } => self.handle_rename_tag(&from, &to, fx),
-            GovAction::MergeTags { sources, target } => self.handle_merge_tags(&sources, &target, fx),
-            GovAction::SetTagColor { tag, color_hex } => self.handle_set_tag_color(&tag, color_hex, fx),
-            GovAction::DeleteTag(tag) => self.handle_delete_tag(&tag, fx),
-            GovAction::LinkRelatedPaper { source_id, target_id } => {
-                self.handle_link_related(&source_id, &target_id, true, fx);
-            }
-            GovAction::UnlinkRelatedPaper { source_id, target_id } => {
-                self.handle_link_related(&source_id, &target_id, false, fx);
-            }
-            GovAction::CopyIssue(msg) => self.copy_text_effect("issues:copy", msg, fx),
-            GovAction::ClearIssues => { self.view.gov.issues.clear(); fx.toast = Some("已清空通知中心".into()); }
-            GovAction::SaveCurrentSearch { name, query } => self.handle_save_current_search(&name, &query, fx),
-            GovAction::DeleteSavedSearch(id) => self.handle_delete_saved_search(&id, fx),
-            GovAction::BulkRenamePdfs { template } => self.handle_bulk_rename_pdfs(&template, fx),
-            GovAction::ClearAllData => self.handle_clear_all_data(fx),
-        }
-    }
-
     /// 切换单篇文献的批量勾选状态。
     fn toggle_check_paper(&mut self, id: PaperId) {
+        self.view.folder_has_focus = false;
+        self.view.paper_selection_anchor = Some(id.clone());
         if !self.view.gov.checked_ids.remove(&id) {
             self.view.gov.checked_ids.insert(id);
         }
@@ -99,48 +59,24 @@ impl AppState {
                 modified += 1;
             }
         }
-        self.flush_and_rebuild();
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some(format!("已为 {modified} 篇文献添加标签「{clean}」"));
     }
 
-    /// 批量将已选文献移入指定文件夹并持久化。
+    /// 批量归档兼容动作使用当前勾选范围。
     fn handle_bulk_add_folder(&mut self, folder_id: &str, fx: &mut DispatchEffects) {
-        let ids: Vec<PaperId> = self.view.gov.checked_ids.iter().cloned().collect();
-        let now = now_millis();
-        let mut modified = 0usize;
-        for pid in ids {
-            let Some(mut p) = self.find_paper_clone(&pid) else { continue };
-            if !p.folder_ids.iter().any(|f| f == folder_id) {
-                p.folder_ids.push(folder_id.to_owned());
-                p.updated_at = now;
-                self.upsert_paper_quiet(p);
-                modified += 1;
-            }
-        }
-        self.flush_and_rebuild();
-        fx.toast = Some(format!("已将 {modified} 篇文献加入目标文件夹"));
+        let ids: Vec<_> = self.view.gov.checked_ids.iter().cloned().collect();
+        self.apply_folder_batch(&ids, folder_id, true, fx);
     }
 
-    /// 批量编辑已选文献的状态、年份、期刊、评分与增删标签并持久化。
+    /// 将旧批量编辑入口接入统一字段变更。
     fn handle_apply_bulk_edit(&mut self, draft: BulkEditDraft, fx: &mut DispatchEffects) {
-        let ids: Vec<PaperId> = self.view.gov.checked_ids.iter().cloned().collect();
+        let ids: Vec<_> = self.view.gov.checked_ids.iter().cloned().collect();
         if ids.is_empty() {
             self.push_issue("warn", "批量编辑未执行：尚未勾选文献");
             return;
         }
-        let add_tags = parse_csv_tokens(&draft.add_tags);
-        let remove_tags = parse_csv_tokens(&draft.remove_tags);
-        let parsed_year = draft.year.trim().parse::<i64>().ok();
-        let now = now_millis();
-        let mut count = 0usize;
-        for pid in ids {
-            let Some(mut p) = self.find_paper_clone(&pid) else { continue };
-            apply_bulk_draft_to_paper(&mut p, &draft, parsed_year, &add_tags, &remove_tags, now);
-            self.upsert_paper_quiet(p);
-            count += 1;
-        }
-        self.flush_and_rebuild();
-        fx.toast = Some(format!("批量编辑完成：已更新 {count} 篇文献"));
+        self.apply_field_edits(&ids, &bulk_fields::legacy_fields(draft), fx);
     }
 
     /// 批量导出已勾选文献为 BibTeX / RIS / CSV 等格式并复制到剪贴板。
@@ -160,62 +96,58 @@ impl AppState {
         self.copy_text_effect("library:bulk-export", text, fx);
     }
 
-    /// 批量软删除已勾选文献至回收站并持久化。
-    fn handle_bulk_soft_delete(&mut self, fx: &mut DispatchEffects) {
-        let ids: Vec<PaperId> = self.view.gov.checked_ids.iter().cloned().collect();
-        let now = now_millis();
-        let mut count = 0usize;
-        for pid in ids {
-            if self.soft_delete_quiet(&pid, now) {
-                count += 1;
-            }
+    /// 将当前单篇或勾选范围交给删除确认。
+    fn request_paper_delete(&mut self, paper_id: Option<PaperId>, permanent: bool) {
+        let ids = paper_id.map_or_else(|| self.view.gov.checked_ids.iter().cloned().collect(), |id| vec![id]);
+        self.request_delete_targets(&ids, permanent);
+    }
+
+    /// 确认前只冻结有效目标。
+    fn request_delete_targets(&mut self, ids: &[PaperId], permanent: bool) {
+        let targets: Vec<_> = self.batch_papers(ids, permanent).map(|p| p.id.clone()).collect();
+        if !targets.is_empty() { self.view.gov.paper_delete = Some((permanent, targets)); }
+    }
+
+    /// 按确认时冻结的目标删除文献。
+    fn confirm_delete_targets(&mut self, ids: &[PaperId], permanent: bool, fx: &mut DispatchEffects) {
+        if permanent {
+            self.purge_targets(ids, fx);
+        } else {
+            self.with_history_group("library_delete", |app| app.soft_delete_targets(ids, fx));
         }
-        self.view.gov.checked_ids.clear();
-        self.flush_and_rebuild();
+    }
+
+    /// 沿用当前勾选集合执行兼容删除动作。
+    fn handle_bulk_soft_delete(&mut self, fx: &mut DispatchEffects) {
+        let ids: Vec<_> = self.view.gov.checked_ids.iter().cloned().collect();
+        self.soft_delete_targets(&ids, fx);
+    }
+
+    /// 一次提交全部有效的软删除目标。
+    fn soft_delete_targets(&mut self, ids: &[PaperId], fx: &mut DispatchEffects) {
+        let ids: Vec<_> = self.batch_papers(ids, false).map(|p| p.id.clone()).collect();
+        let now = now_millis();
+        let count = ids.iter().filter(|pid| self.soft_delete_quiet(pid, now)).count();
+        if !self.commit_governance(fx) { return; }
+        self.view.gov.checked_ids.retain(|id| !ids.contains(id));
         fx.toast = Some(format!("已批量移入回收站：{count} 篇"));
     }
 
-    /// 回收站内批量恢复已勾选文献并持久化。
+    /// 沿用当前勾选集合执行兼容恢复动作。
     fn handle_bulk_restore(&mut self, fx: &mut DispatchEffects) {
-        let ids: Vec<PaperId> = self.view.gov.checked_ids.iter().cloned().collect();
-        let now = now_millis();
-        let mut count = 0usize;
-        for pid in ids {
-            let Some(mut p) = self.find_paper_clone(&pid) else { continue };
-            if p.deleted_at.is_some() {
-                p.deleted_at = None;
-                p.updated_at = now;
-                self.upsert_paper_quiet(p);
-                count += 1;
-            }
-        }
-        self.view.gov.checked_ids.clear();
-        self.flush_and_rebuild();
-        fx.toast = Some(format!("已批量恢复 {count} 篇文献"));
+        let ids: Vec<_> = self.view.gov.checked_ids.iter().cloned().collect();
+        self.restore_batch(&ids, fx);
     }
 
-    /// 回收站内批量彻底永久删除已勾选文献。
+    /// 沿用当前勾选集合执行兼容清除动作。
     fn handle_bulk_purge(&mut self, fx: &mut DispatchEffects) {
-        let ids: Vec<PaperId> = self.view.gov.checked_ids.iter().cloned().collect();
-        let mut count = 0usize;
-        for pid in ids {
-            if let Some(svc) = &mut self.library {
-                if svc.permanent_delete_paper(pid.as_str()).is_ok() {
-                    count += 1;
-                }
-            } else {
-                let before = self.memory_ws.papers.len();
-                self.memory_ws.papers.retain(|p| p.id != pid);
-                self.memory_ws.notes.retain(|n| n.paper_id != pid.as_str());
-                if self.memory_ws.papers.len() < before {
-                    count += 1;
-                }
-                self.mark_memory_dirty();
-            }
-        }
-        self.view.gov.checked_ids.clear();
-        self.rebuild_projection();
-        fx.toast = Some(format!("已批量彻底删除 {count} 篇文献"));
+        let ids: Vec<_> = self.view.gov.checked_ids.iter().cloned().collect();
+        self.purge_targets(&ids, fx);
+    }
+
+    /// 永久删除沿用冻结范围及墓碑事务。
+    fn purge_targets(&mut self, ids: &[PaperId], fx: &mut DispatchEffects) {
+        self.purge_trash_targets(ids, fx);
     }
 
     /// 克隆指定 ID 的文献快照。
@@ -282,6 +214,16 @@ impl AppState {
             self.memory_ws = normalize_workspace(self.memory_ws.clone());
             self.mark_memory_dirty();
         }
+    }
+
+    /// 提交治理操作，冲突时保留待保存状态并阻止成功提示。
+    pub(crate) fn commit_governance(&mut self, fx: &mut DispatchEffects) -> bool {
+        if self.library.is_none() {
+            self.memory_ws = normalize_workspace(self.memory_ws.clone());
+        }
+        if !self.persist_action(fx) { return false; }
+        self.rebuild_projection();
+        true
     }
 
     /// 统一刷盘至 SQLite 并重建 UI 投影。

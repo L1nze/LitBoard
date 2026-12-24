@@ -1,4 +1,4 @@
-//! 调研库 `research.db` 与独立向量库 `vec.db` 的 SQLite Schema 初始化与版本迁移。
+//! 调研库 SQLite 表结构初始化与版本迁移。
 
 use crate::error::ResearchError;
 use rusqlite::Connection;
@@ -71,19 +71,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS works_fts USING fts5(
 );
 ";
 
-const VEC_SCHEMA_SQL: &str = "
-CREATE TABLE IF NOT EXISTS vecs(
-    work_id TEXT PRIMARY KEY,
-    model TEXT DEFAULT '',
-    dim INTEGER DEFAULT 0,
-    recipe INTEGER DEFAULT 0,
-    content_hash TEXT DEFAULT '',
-    vec BLOB,
-    updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_vecs_model_recipe ON vecs(model, recipe);
-";
-
 /// 为 SQLite 连接应用 WAL 与忙等待策略。
 pub fn apply_pragmas(conn: &Connection) -> Result<(), ResearchError> {
     conn.execute_batch(
@@ -97,17 +84,13 @@ pub fn apply_pragmas(conn: &Connection) -> Result<(), ResearchError> {
 /// 初始化或升级 `research.db` 主表与五列 FTS5 索引。
 pub fn init_works_schema(conn: &Connection) -> Result<(), ResearchError> {
     apply_pragmas(conn)?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS work_journals(
+        work_id TEXT PRIMARY KEY, venue TEXT NOT NULL, issns_json TEXT NOT NULL, rank_badge TEXT NOT NULL
+    )")?;
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version < RESEARCH_DB_VERSION {
         conn.execute_batch(WORKS_SCHEMA_SQL)?;
         conn.execute_batch(&format!("PRAGMA user_version = {RESEARCH_DB_VERSION};"))?;
     }
-    Ok(())
-}
-
-/// 初始化独立向量缓存库 `vec.db`。
-pub fn init_vec_schema(conn: &Connection) -> Result<(), ResearchError> {
-    apply_pragmas(conn)?;
-    conn.execute_batch(VEC_SCHEMA_SQL)?;
     Ok(())
 }

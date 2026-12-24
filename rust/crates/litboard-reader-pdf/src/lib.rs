@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub use litboard_pdf_sys::PdfTextSource;
 #[path = "writeback.rs"]
 mod writeback;
 mod annotations;

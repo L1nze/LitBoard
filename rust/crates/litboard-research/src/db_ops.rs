@@ -1,52 +1,20 @@
 //! 调研库内部 SQLite 辅助：行映射、身份解析、FTS 带全文重建与查询子句组装。
 
 use crate::error::ResearchError;
-use crate::models::{AuthorEntry, EvidenceProviders, ExtId, ResearchWork, WorkQuery};
+use crate::models::{ExtId, ResearchWork, WorkQuery};
 use crate::normalize::{
-    ext_ids_for_work, generate_local_id, normalize_doi, normalize_ext_value, normalize_title_key,
-    openalex_work_id,
+    ext_ids_for_work, generate_local_id, normalize_doi, normalize_ext_value, openalex_work_id,
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// 读取当前毫秒时间戳。
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// 将查询行映射为 `ResearchWork`。
-pub(crate) fn row_to_work(row: &Row<'_>) -> rusqlite::Result<ResearchWork> {
-    let authors_raw: String = row.get("authors_json")?;
-    let refs_raw: String = row.get("refs_json")?;
-    let concepts_raw: String = row.get("concepts_json")?;
-    let keywords_raw: String = row.get("keywords_json")?;
-    let abstract_provider: Option<String> = row.get("abstract_provider").ok().flatten();
-    let snippet_provider: Option<String> = row.get("snippet_provider").ok().flatten();
-    let fulltext_chars: i64 = row.get("fulltext_chars").unwrap_or(0);
-    Ok(ResearchWork {
-        id: row.get("id")?,
-        doi: row.get("doi")?,
-        title: row.get("title")?,
-        year: row.get("year")?,
-        pubdate: row.get("pubdate")?,
-        work_type: row.get("type")?,
-        source_id: row.get("source_id")?,
-        source_name: row.get("source_name")?,
-        abstract_text: row.get("abstract")?,
-        snippet: row.get("snippet")?,
-        page_url: row.get("page_url")?,
-        lang: row.get("lang")?,
-        cited_by: row.get("cited_by")?,
-        is_oa: row.get::<_, i64>("is_oa")? != 0,
-        oa_url: row.get("oa_url")?,
-        authors: serde_json::from_str::<Vec<AuthorEntry>>(&authors_raw).unwrap_or_default(),
-        refs: serde_json::from_str::<Vec<String>>(&refs_raw).unwrap_or_default(),
-        concepts: serde_json::from_str::<Vec<String>>(&concepts_raw).unwrap_or_default(),
-        keywords: serde_json::from_str::<Vec<String>>(&keywords_raw).unwrap_or_default(),
-        extra_ids: Vec::new(),
-        evidence_providers: EvidenceProviders { abstract_provider, snippet_provider },
-        fulltext_chars: fulltext_chars.max(0) as usize,
-    })
-}
+#[path = "work_row.rs"]
+mod work_row;
+pub(crate) use work_row::row_to_work;
 
 /// 沿 `merge_log` 解析存活文献 ID（最多 8 跳）。
 pub(crate) fn resolve_redirect(conn: &Connection, id: &str) -> Result<String, ResearchError> {
@@ -63,7 +31,7 @@ pub(crate) fn resolve_redirect(conn: &Connection, id: &str) -> Result<String, Re
     Ok(current)
 }
 
-/// 按 DOI -> 代理键 -> 外部别名 -> 唯一规范化标题顺序解析调研行归属 ID。
+/// 按 DOI、已存标识和可核验外部编号解析调研归属。
 pub(crate) fn resolve_work_id(
     conn: &Connection,
     work: &ResearchWork,
@@ -79,31 +47,36 @@ pub(crate) fn resolve_work_id(
     if !req_id.is_empty() {
         let target = resolve_redirect(conn, &req_id)?;
         if work_exists(conn, &target)? {
+            if !compatible_doi(conn, &target, &doi)? {
+                return Err(ResearchError::InvalidInput("调研文献编号与 DOI 冲突".into()));
+            }
             return Ok(target);
         }
     }
-    for ext in exts {
-        if ext.kind == "doi" {
-            continue;
-        }
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT work_id FROM ext_ids WHERE kind = ?1 AND value = ?2",
-                params![ext.kind, ext.value],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(found) = owner {
-            let resolved = resolve_redirect(conn, &found)?;
-            if compatible_doi(conn, &resolved, &doi)? {
-                return Ok(resolved);
-            }
-        }
-    }
-    if let Some(title_owner) = find_unique_by_title(conn, &work.title, &doi)? {
-        return Ok(title_owner);
-    }
+    if let Some(owner) = find_ext_owner(conn, exts, &doi)? { return Ok(owner); }
     Ok(if !req_id.is_empty() { req_id } else { generate_local_id() })
+}
+
+/// 落地地址只供访问，原生编号可用于可靠归并。
+fn find_ext_owner(conn: &Connection, exts: &[ExtId], doi: &str) -> Result<Option<String>, ResearchError> {
+    for ext in exts {
+        if !is_native_identity(&ext.kind) { continue; }
+        let owner: Option<String> = conn.query_row(
+            "SELECT work_id FROM ext_ids WHERE kind = ?1 AND value = ?2",
+            params![ext.kind, ext.value], |r| r.get(0),
+        ).optional()?;
+        if let Some(owner) = owner {
+            let id = resolve_redirect(conn, &owner)?;
+            if compatible_doi(conn, &id, doi)? { return Ok(Some(id)); }
+        }
+    }
+    Ok(None)
+}
+
+/// 只允许来源定义的题录编号参与去重。
+pub(crate) fn is_native_identity(kind: &str) -> bool {
+    matches!(kind, "openalex" | "s2" | "arxiv" | "pmid" | "pmcid" | "ppr" | "europepmc"
+        | "cnki" | "wanfang" | "cqvip" | "pubscholar" | "scopus" | "litboard" | "work_id")
 }
 
 /// 规范化请求中自带的 ID（支持 OpenAlex 链接转 `W...`）。
@@ -138,38 +111,20 @@ fn compatible_doi(conn: &Connection, id: &str, doi: &str) -> Result<bool, Resear
     Ok(stored.as_deref().is_none_or(|d| d.is_empty() || d == doi))
 }
 
-/// 按规范化标题匹配唯一且 DOI 兼容的既有条目。
-fn find_unique_by_title(
-    conn: &Connection,
-    title: &str,
-    doi: &str,
-) -> Result<Option<String>, ResearchError> {
-    let norm = normalize_title_key(title);
-    if norm.chars().count() < 8 {
-        return Ok(None);
-    }
-    let mut stmt = conn.prepare("SELECT id, doi FROM works WHERE title_norm = ?1 LIMIT 4")?;
-    let rows = stmt
-        .query_map([norm], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let matches: Vec<String> = rows
-        .into_iter()
-        .filter(|(_, d)| doi.is_empty() || d.is_empty() || d == doi)
-        .map(|(id, _)| id)
-        .collect();
-    Ok(if matches.len() == 1 { matches.into_iter().next() } else { None })
-}
-
 /// 重建单条文献的 `works_fts` 行，必须联表带出 `works_fulltext.content`。
 pub(crate) fn rebuild_fts_with_fulltext(conn: &Connection, work_id: &str) -> Result<(), ResearchError> {
     conn.execute("DELETE FROM works_fts WHERE work_id = ?1", [work_id])?;
-    conn.execute(
+    insert_fts(conn, work_id)
+}
+
+/// 新行直接写 FTS，避免按无索引列扫描全库。
+pub(crate) fn insert_fts(conn: &Connection, work_id: &str) -> Result<(), ResearchError> {
+    conn.prepare_cached(
         "INSERT INTO works_fts(work_id, title, abstract, snippet, fulltext)
          SELECT w.id, w.title, w.abstract, w.snippet, COALESCE(f.content, '')
          FROM works w LEFT JOIN works_fulltext f ON f.work_id = w.id
          WHERE w.id = ?1",
-        [work_id],
-    )?;
+    )?.execute([work_id])?;
     Ok(())
 }
 

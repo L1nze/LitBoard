@@ -1,0 +1,27 @@
+{
+  "workspace": {
+    "folders": [
+      {"id":"f1","name":"Same"}, {"id":"f2","name":"Same"},
+      {"id":"child","name":"Child","parentId":"f1"}
+    ],
+    "papers": [{
+      "id":"p1", "title":"Café “深度学习” 模型 ¹²", "folderIds":["child"],
+      "doi":"10.3969/j.issn.1002-087X.2026.08.015", "lastReadAt":1705280400000,
+      "tags":["Review"],"attachments":[
+        {"id":"a1","kind":"pdf","fileName":"main.pdf","path":"/main.pdf"},
+        {"id":"a2","kind":"supp","path":"/supp.zip"}
+      ]
+    }],
+    "notes":[
+      {"id":"n1","paperId":"p1","content":"first body","title":"First","format":"markdown","createdAt":1,"updatedAt":1},
+      {"id":"n2","paperId":"p1","content":"second-note keyword","title":"Second","format":"markdown","createdAt":1,"updatedAt":1}
+    ]
+  },
+  "matching": [
+    "cafe", "“深度学习”", "12", "ｃａｆｅ", "/second-note/", "notes>=2", "attachments=2", "pdfs=1",
+    "folderid:f1", "attachment(kind:pdf name:\"main.pdf\")", "has:supp", "lastread:2024-01-15", "lastread>=2024-01-01",
+    "doi:\"DOI: 10.3969/j.issn.1002-087X.2026.08.015\"", "doi:https://doi.org/10.3969/j.issn.1002-087X.2026.08.015", "tag:review"
+  ],
+  "nonmatching": ["tag:view", "folderid:f2", "notes>=3", "attachment(kind:epub)", "lastread>2024-01-15"],
+  "invalid": ["year>abc", "year=", "lastread:2024-02-30", "/[invalid/", "attachments>=-1", "ann(page:abc)"]
+}

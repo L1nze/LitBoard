@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "common/pdf_gesture.rs"]
+mod pdf_gesture;
+
 use cpui::{Context, Offscreen};
 use litboard_app::app_settings::AiProviderConfig;
 use litboard_app::cred_vault::{cred_ai_provider_key, cred_translator_key};
@@ -105,22 +108,6 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// 在离屏 CPUI 画布中执行一次真实鼠标按下、拖拽与松手手势。
-fn simulate_mouse_drag(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp, p0: (f32, f32), p1: (f32, f32)) {
-    ctx.input.pointer = Some(p0);
-    ctx.input.pressed = true;
-    ctx.input.down = true;
-    ctx.frame(target, app);
-    ctx.input.pressed = false;
-    ctx.input.pointer = Some(p1);
-    ctx.frame(target, app);
-    ctx.input.down = false;
-    ctx.input.released = true;
-    ctx.frame(target, app);
-    ctx.input.released = false;
-    ctx.frame(target, app);
-}
-
 /// 截图输出目录（位于 `rust/target/screenshots-pdfium`，不污染 git 仓库）。
 fn screenshot_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/screenshots-pdfium")
@@ -152,6 +139,7 @@ fn build_verified_bilingual_pdf(pdf_path: &Path) {
     std::fs::write(pdf_path, &bytes).expect("write pdf");
 }
 
+/// 验证 PDFium 文本拖选和批注叠层。
 #[test]
 fn pdfium_real_render_mouse_drag_selection_and_annotation_overlay() {
     let dir = temp_dir("drag");
@@ -163,8 +151,7 @@ fn pdfium_real_render_mouse_drag_selection_and_annotation_overlay() {
     app.state.dispatch(UiAction::OpenPaperReader(pid));
     let tab_id = app.state.view.active_tab_id.clone().expect("tab");
     let (mut target, mut ctx) = (Offscreen::new(1280.0, 820.0, 1.0).expect("off"), Context::new(litboard_light_theme()));
-    ctx.frame(&mut target, &mut app); ctx.frame(&mut target, &mut app);
-    simulate_mouse_drag(&mut ctx, &mut target, &mut app, (350.0, 145.0), (830.0, 215.0));
+    pdf_gesture::drag_pdf_text(&mut ctx, &mut target, &mut app, &pdf_path, "Neural Attention");
     let excerpt = app.state.view.reader_tabs[0].excerpt_text.clone();
     assert!(excerpt.contains("Neural Attention"), "mouse drag hit: {excerpt:?}");
     assert!(!app.state.view.reader_tabs[0].selection_rects.is_empty());

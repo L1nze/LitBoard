@@ -1,5 +1,6 @@
 //! 云端整理（以本机为准）计划、manifest 与结果数据结构定义。
 
+use crate::SyncError;
 use crate::envelope::SyncEnvelope;
 use crate::webdav::RemoteLibraryState;
 use litboard_protocol::WorkspaceSnapshot;
@@ -48,6 +49,10 @@ pub struct CloudMirrorPlan {
     pub plan_id: String,
     /// 本机工作区内容签名（执行前复核防脏写）。
     pub local_signature: String,
+    /// 远端账号及库地址。
+    pub remote_key: String,
+    /// 附件目录地址。
+    pub attachments_url: String,
     /// 远端库基线状态。
     pub baseline: RemoteLibraryState,
     /// 本机待同步工作区。
@@ -80,8 +85,14 @@ pub struct MirrorApplyResult {
     pub complete: bool,
     /// 已移入归档的对象数量。
     pub moved: usize,
-    /// 仍待补齐的附件数量（非归档模式允许存在）。
+    /// 仍待补齐的附件数量，成功写库时为零。
     pub pending_attachments: usize,
+    /// 已核实的本机登记及缓存路径。
+    pub local_workspace: WorkspaceSnapshot,
+    /// 实际写入并回读的云端基线。
+    pub cloud_workspace: WorkspaceSnapshot,
+    /// 写库后归档中断的具体原因。
+    pub archive_error: Option<SyncError>,
     /// 归档目录路径。
     pub archive_path: String,
     /// 本次写入后的最新远端 ETag。

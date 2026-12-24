@@ -14,9 +14,13 @@ mod manifest_time;
 mod archive;
 #[path = "restore.rs"]
 mod restore;
+#[path = "recovery_discovery.rs"]
+mod recovery_discovery;
+
+pub use recovery_discovery::{database_backups, is_database_backup, recovery_snapshots};
 
 pub use crate::backup_io::sha256_file;
-pub use restore::{install_database, restore_snapshot, verify_snapshot};
+pub use restore::{install_database, restore_snapshot, restore_snapshot_with, verify_snapshot};
 
 const DB_GZ_NAME: &str = "library.sqlite.gz";
 

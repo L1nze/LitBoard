@@ -4,7 +4,16 @@
 #![forbid(unsafe_code)]
 
 use crate::state::{UiAction, UiViewState};
+use crate::WorkspaceAction;
 use cpui::{Key, Shortcut, Ui};
+
+/// 给标签快捷键独占翻页键事件。
+pub(crate) fn reserve_tab_navigation(ui: &mut Ui<'_>, state: &UiViewState) {
+    if text_input_active(state) || crate::shortcuts_handler::dialog_open(ui, state) { return; }
+    for key in [Key::PageUp, Key::PageDown] {
+        if ui.shortcut_pressed(Shortcut::command(key)) { ui.take_key(key); }
+    }
+}
 
 /// 在顶层工作区每帧执行一次 Windows 标准全局快捷键检测。
 pub fn handle_windows_global_shortcuts(
@@ -12,6 +21,10 @@ pub fn handle_windows_global_shortcuts(
     state: &mut UiViewState,
     actions: &mut Vec<UiAction>,
 ) {
+    if ui.shortcut_pressed(Shortcut::command('q')) {
+        actions.push(UiAction::Workspace(WorkspaceAction::QuitApplication));
+        return;
+    }
     if handle_tab_and_window_shortcuts(ui, state, actions) {
         return;
     }
@@ -27,95 +40,118 @@ fn handle_tab_and_window_shortcuts(
     state: &mut UiViewState,
     actions: &mut Vec<UiAction>,
 ) -> bool {
-    if ui.key_pressed(Key::F11) {
-        state.reader_workbench.window_fullscreen = !state.reader_workbench.window_fullscreen;
-        ui.set_fullscreen(state.reader_workbench.window_fullscreen);
-        return true;
+    if ui.key_pressed(Key::F11) { return toggle_fullscreen(ui, state); }
+    if text_input_active(state) || ui.is_dialog_open(crate::workspace_view::LIST_DIALOG) {
+        return false;
     }
     if ui.shortcut_pressed(Shortcut::command('w')) || ui.shortcut_pressed(Shortcut::command(Key::F4)) {
+        if !state.settings_open && !state.detail_drawer_open && crate::shortcuts_handler::dialog_open(ui, state) {
+            return false;
+        }
         return close_active_tab_or_drawer(state, actions);
     }
-    if ui.shortcut_pressed(Shortcut::command(Key::Tab).shift())
-        || ui.shortcut_pressed(Shortcut::command(Key::PageUp))
-    {
-        cycle_workspace_tab(state, -1, actions);
+    if crate::shortcuts_handler::dialog_open(ui, state) {
+        return false;
+    }
+    if let Some(action) = workspace_command(ui) {
+        actions.push(UiAction::Workspace(action));
         return true;
     }
-    if ui.shortcut_pressed(Shortcut::command(Key::Tab))
-        || ui.shortcut_pressed(Shortcut::command(Key::PageDown))
-    {
-        cycle_workspace_tab(state, 1, actions);
+    if ui.shortcut_pressed(Shortcut::command(';')) {
+        ui.open_dialog(crate::workspace_view::LIST_DIALOG);
         return true;
     }
     jump_tab_by_digit(ui, state, actions)
 }
 
-/// 关闭当前激活的阅读标签/引文图标签，若位于文献库则关闭快速详情抽屉或设置。
+/// 切换该窗口的全屏状态。
+fn toggle_fullscreen(ui: &mut Ui<'_>, state: &mut UiViewState) -> bool {
+    state.reader_workbench.window_fullscreen = !state.reader_workbench.window_fullscreen;
+    ui.set_fullscreen(state.reader_workbench.window_fullscreen);
+    true
+}
+
+/// 识别工作区的创建、恢复与顺序切换。
+fn workspace_command(ui: &Ui<'_>) -> Option<WorkspaceAction> {
+    if ui.shortcut_pressed(Shortcut::command('t').shift()) {
+        return Some(WorkspaceAction::ReopenClosed);
+    }
+    if ui.shortcut_pressed(Shortcut::command('t')) {
+        return Some(WorkspaceAction::NewLibrary);
+    }
+    if ui.shortcut_pressed(Shortcut::command('n')) {
+        return Some(WorkspaceAction::NewWindow);
+    }
+    if ui.shortcut_pressed(Shortcut::command(Key::Tab).shift())
+        || ui.shortcut_pressed(Shortcut::command(Key::PageUp))
+    {
+        return Some(WorkspaceAction::Cycle(-1));
+    }
+    if ui.shortcut_pressed(Shortcut::command(Key::Tab))
+        || ui.shortcut_pressed(Shortcut::command(Key::PageDown))
+    {
+        return Some(WorkspaceAction::Cycle(1));
+    }
+    None
+}
+
+/// 保护检索、阅读、笔记与助手的输入。
+fn text_input_active(state: &UiViewState) -> bool {
+    state.search_focused && matches!(state.workspace.active(), Some(crate::WorkspaceTab::Library(_)))
+        || state.reader_workbench.inline_text_focused
+        || state.agent.editor_focused
+        || state.detail_editing
+        || state.new_folder_open
+}
+
+/// 关闭设置、标签或详情抽屉。
 fn close_active_tab_or_drawer(state: &mut UiViewState, actions: &mut Vec<UiAction>) -> bool {
+    if state.settings_open {
+        actions.push(UiAction::CloseSettings);
+        return true;
+    }
     if state.graph_view.open {
         state.graph_view.open = false;
         return true;
     }
-    if let Some(tab_id) = state.active_tab_id.clone() {
-        actions.push(UiAction::CloseReaderTab(tab_id));
-        return true;
-    }
-    if state.settings_open {
-        state.settings_open = false;
+    if state.integrations.discovery.open {
+        state.integrations.discovery.open = false;
         return true;
     }
     if state.detail_drawer_open {
         state.detail_drawer_open = false;
         return true;
     }
-    false
+    if state.workspace.active().is_none() { return false; }
+    actions.push(UiAction::Workspace(WorkspaceAction::CloseFocused));
+    true
 }
 
-/// 按方向（`+1` / `-1`）在「文献库 + 已打开阅读标签」间循环切换。
-fn cycle_workspace_tab(state: &mut UiViewState, delta: isize, actions: &mut Vec<UiAction>) {
-    let total = 1 + state.reader_tabs.len();
-    if total <= 1 {
-        return;
-    }
-    let cur = match state.active_tab_id.as_deref() {
-        None => 0usize,
-        Some(id) => state.reader_tabs.iter().position(|t| t.id == id).map_or(0, |i| i + 1),
-    };
-    let next = ((cur as isize + delta).rem_euclid(total as isize)) as usize;
-    state.graph_view.open = false;
-    let target = if next == 0 { None } else { Some(state.reader_tabs[next - 1].id.clone()) };
-    actions.push(UiAction::SelectTab(target));
-}
-
-/// 响应 `Ctrl+1..9` 精准直达标签（`1` 为文献库，`2..8` 为对应阅读标签，`9` 为末个标签）。
+/// 按序号选择焦点窗格的标签。
 fn jump_tab_by_digit(ui: &Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) -> bool {
     for (idx, digit) in ['1', '2', '3', '4', '5', '6', '7', '8', '9'].into_iter().enumerate() {
         if !ui.shortcut_pressed(Shortcut::command(digit)) {
             continue;
         }
-        state.graph_view.open = false;
-        if idx == 0 {
-            actions.push(UiAction::SelectTab(None));
-        } else if idx == 8 {
-            if let Some(last) = state.reader_tabs.last() {
-                actions.push(UiAction::SelectTab(Some(last.id.clone())));
-            }
-        } else if let Some(tab) = state.reader_tabs.get(idx - 1) {
-            actions.push(UiAction::SelectTab(Some(tab.id.clone())));
+        let tabs = state.workspace.focused_tabs();
+        let target = if idx == 8 { tabs.last() } else { tabs.get(idx) };
+        if let Some(tab) = target {
+            actions.push(UiAction::Workspace(WorkspaceAction::Select(tab.clone())));
         }
         return true;
     }
     false
 }
 
-/// 处理设置、侧栏折叠与刷新快捷键（`Ctrl+,`、`Ctrl+B`、`Ctrl+\`、`F5`、`Ctrl+R`）。
+/// 处理设置、侧栏及刷新快捷键。
 fn handle_workspace_panel_shortcuts(
     ui: &Ui<'_>,
     state: &mut UiViewState,
     actions: &mut Vec<UiAction>,
 ) -> bool {
     if ui.shortcut_pressed(Shortcut::command(',')) {
-        state.settings_open = !state.settings_open;
+        if state.settings_open { actions.push(UiAction::CloseSettings); }
+        else { state.settings_open = true; }
         return true;
     }
     if ui.shortcut_pressed(Shortcut::command('b')) && !ui.input().shift {
@@ -139,7 +175,7 @@ fn handle_edit_and_library_cmd_shortcuts(
     state: &mut UiViewState,
     actions: &mut Vec<UiAction>,
 ) {
-    let typing = state.search_focused || state.reader_workbench.inline_text_focused || state.detail_editing || state.new_folder_open;
+    let typing = text_input_active(state);
     if !typing {
         if ui.shortcut_pressed(Shortcut::command('z').shift()) || ui.shortcut_pressed(Shortcut::command('y')) {
             if state.can_redo { actions.push(UiAction::Redo); }
@@ -153,8 +189,9 @@ fn handle_edit_and_library_cmd_shortcuts(
     if state.active_tab_id.is_none() && !state.graph_view.open && !state.settings_open {
         if ui.shortcut_pressed(Shortcut::command('f')) {
             state.reader_workbench.focus_search_requested = true;
-        } else if ui.shortcut_pressed(Shortcut::command('n')) {
-            state.add_dialog_open = true;
+            if state.workspace.active().is_none() {
+                actions.push(UiAction::Workspace(WorkspaceAction::NewLibrary));
+            }
         } else if ui.shortcut_pressed(Shortcut::command('o')) {
             actions.push(UiAction::RequestImportDialog);
         } else if ui.key_pressed(Key::Escape) && state.detail_drawer_open {

@@ -1,5 +1,9 @@
 //! 本机保留登记（pins）：维持「本机保留、云端不覆盖」分叉并在任意一侧变更时自动解除。
 
+#[path = "pins_arrays.rs"]
+mod arrays;
+pub(crate) use arrays::{inherit_verified_paper_assets, refresh_paper_asset_pins};
+
 use crate::envelope::{rebuild_tag_colors, strip_local_note_fields, strip_local_paper_fields};
 use crate::plan::{EntityCollection, EntityPlan};
 use litboard_protocol::{
@@ -30,7 +34,7 @@ pub fn pin_key(collection: EntityCollection, id: &str) -> String {
     format!("{}:{id}", collection.as_str())
 }
 
-/// 去除时间噪声字段并序列化为稳定 JSON 值，用于实体内容相等性比较。
+/// 比较实体时忽略时间、附件投影及集合顺序。
 pub(crate) fn comparable_content(value: &Value) -> Value {
     let mut cloned = value.clone();
     if let Some(obj) = cloned.as_object_mut() {
@@ -42,6 +46,12 @@ pub(crate) fn comparable_content(value: &Value) -> Value {
         obj.remove("pdfFingerprint");
         obj.remove("pdfCloudName");
         obj.remove("pdfSyncSignature");
+        for field in ["tags", "folderIds", "relatedIds", "researchIds"] {
+            if let Some(items) = obj.get_mut(field).and_then(Value::as_array_mut) {
+                items.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                items.dedup();
+            }
+        }
     }
     cloned
 }
@@ -149,6 +159,25 @@ pub fn merge_pin_maps(base_pins: &PinMap, new_pins: &PinMap) -> PinMap {
     merged
 }
 
+/// 判断暂存实体的两侧内容是否仍一致。
+pub fn pin_matches_entry(pin: &SyncPin, entry: &EntityPlan) -> bool {
+    same_optional_content(pin.local.as_ref(), entry.cloud_local.as_ref())
+        && same_optional_content(pin.remote.as_ref(), entry.cloud_remote.as_ref())
+}
+
+/// 在暂存实体中应用单字段或对象决议。
+pub fn set_deferred_field(target: &mut Value, field: &str, value: Option<Value>) {
+    if let Some((name, _)) = field.split_once('#').filter(|(name, _)| matches!(*name, "attachments" | "pdfAnnotations"))
+        && value.is_some() && !target.get(name).is_some_and(Value::is_array)
+        && let Some(obj) = target.as_object_mut() {
+        obj.insert(name.to_owned(), Value::Array(Vec::new()));
+    }
+    if crate::plan_merge::apply_item_choice(target, field, value.clone()) { return; }
+    if let Some(obj) = target.as_object_mut() {
+        if let Some(v) = value { obj.insert(field.to_owned(), v); } else { obj.remove(field); }
+    }
+}
+
 /// 评估既有登记是否继续有效：仅当双侧快照仍与登记一致时保留。
 pub fn evaluate_sync_pins(pins: &PinMap, entities: &[EntityPlan]) -> PinMap {
     let mut active = PinMap::new();
@@ -159,9 +188,7 @@ pub fn evaluate_sync_pins(pins: &PinMap, entities: &[EntityPlan]) -> PinMap {
         let Some(entry) = entities.iter().find(|e| pin_key(e.collection, &e.id) == *key) else {
             continue;
         };
-        let local_ok = same_optional_content(pin.local.as_ref(), entry.cloud_local.as_ref());
-        let remote_ok = same_optional_content(pin.remote.as_ref(), entry.cloud_remote.as_ref());
-        if local_ok && remote_ok {
+        if pin_matches_entry(pin, entry) {
             active.insert(key.clone(), pin.clone());
         }
     }

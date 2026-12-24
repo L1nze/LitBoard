@@ -35,6 +35,18 @@ pub(crate) fn update(ui: &mut Ui<'_>, area: &Response, panel: &mut AgentPanelSta
     );
     let reset = scroll.content.as_ref().is_none_or(|previous| previous.0 != content.0);
     let changed = scroll.content.as_ref() != Some(&content);
+    if content.1 == 0 && !content.2 {
+        if changed { ui.set_scroll_offset(area, 0); }
+        scroll.metrics = ui.scroll_metrics(area).unwrap_or_default();
+        scroll.auto_scroll_bottom = true;
+    } else {
+        follow_messages(ui, area, scroll, reset, changed);
+    }
+    scroll.content = Some(content);
+}
+
+/// 保留真实会话的自动吸底与手动滚动。
+fn follow_messages(ui: &mut Ui<'_>, area: &Response, scroll: &mut AgentMessageScroll, reset: bool, changed: bool) {
     let following = scroll.auto_scroll_bottom;
     if let Some(metrics) = ui.scroll_metrics(area) {
         scroll.metrics = metrics;
@@ -46,5 +58,4 @@ pub(crate) fn update(ui: &mut Ui<'_>, area: &Response, panel: &mut AgentPanelSta
         scroll.auto_scroll_bottom = true;
         ui.scroll_to_end(area);
     }
-    scroll.content = Some(content);
 }

@@ -7,6 +7,7 @@ use crate::permissions::{ApprovalLedger, PermissionMode};
 use crate::plan::ResearchPlan;
 use crate::protocol::ApiDialect;
 use crate::runner::{ProviderConfig, estimate_fallback_usage};
+use crate::runtime::DomainReceipt;
 use crate::sse::{FinishOutcome, StreamAccumulator, StreamEvent};
 use crate::tools::ToolExecutionContext;
 use litboard_net::CancelToken;
@@ -48,6 +49,10 @@ pub enum AgentRunEvent {
         command: CommandEnvelope,
         /// 摘要说明。
         summary: String,
+        /// 本次是否经过用户明确批准。
+        approved: bool,
+        /// 主线程提交后填写的实际结果。
+        receipt: DomainReceipt,
     },
     /// 敏感/写入工具等待用户审批。
     ApprovalRequired {
@@ -59,6 +64,8 @@ pub enum AgentRunEvent {
         diff: Vec<String>,
         /// 供用户确认的摘要信息。
         summary: String,
+        /// 本次工具调用的解析参数，供宿主解析真实审批目标。
+        args: serde_json::Value,
     },
     /// Token 消耗统计更新。
     UsageUpdate {
@@ -137,7 +144,7 @@ pub fn dialect_display_name(dialect: ApiDialect) -> &'static str {
     }
 }
 
-/// 收敛单步结果：若取消、截断或无工具调用则返回最终产出，否则进入工具执行循环。
+/// 收尾单步或进入工具回执循环。
 pub(crate) fn finish_or_continue_step(
     step: StepResult,
     working: &mut Vec<ChatMessage>,
@@ -146,7 +153,7 @@ pub(crate) fn finish_or_continue_step(
     on_event: &mut dyn FnMut(AgentRunEvent),
 ) -> Option<AgentTurnOutcome> {
     accumulate_usage(total_usage, &step.usage, on_event);
-    if !step.message.content.is_empty() || !step.message.tool_calls.is_empty() {
+    if !step.message.content.is_empty() || step.message.reasoning.is_some() || !step.message.tool_calls.is_empty() {
         working.push(step.message.clone());
         generated.push(step.message.clone());
     }
@@ -154,7 +161,9 @@ pub(crate) fn finish_or_continue_step(
         on_event(AgentRunEvent::Cancelled);
         return Some(aborted_outcome(generated.clone(), total_usage.clone()));
     }
-    if step.partial {
+    if step.partial && !step.message.tool_calls.iter().any(|call| {
+        crate::convert::parse_tool_arguments(&call.function.arguments).is_err()
+    }) {
         let reason = step.error_text.unwrap_or_else(|| "流式输出被截断".into());
         on_event(AgentRunEvent::Failed(reason.clone()));
         return Some(AgentTurnOutcome { generated_messages: generated.clone(), usage: total_usage.clone(), aborted: false, partial: true, error_text: Some(reason) });
@@ -223,21 +232,26 @@ pub(crate) fn finalize_step(acc: &StreamAccumulator, req: &ChatRequest, aborted:
     }
 }
 
-/// 组装系统提示与裁剪后的上下文窗口消息。
-pub(crate) fn build_initial_messages(system_prompt: &str, history: &[ChatMessage], cap: usize) -> Vec<ChatMessage> {
+/// 汇集模型历史，剥离工具的临时图片。
+pub(crate) fn build_initial_messages(system_prompt: &str, history: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut out = Vec::new();
     if !system_prompt.trim().is_empty() {
         out.push(ChatMessage { role: "system".into(), content: system_prompt.trim().into(), ..ChatMessage::default() });
     }
-    let start = history.len().saturating_sub(cap);
-    out.extend(history[start..].iter().filter(|m| m.role != "error").cloned());
+    out.extend(history.iter().filter(|m| m.role != "error").map(|m| {
+        if m.role == "tool" { m.transcript_copy() } else { m.clone() }
+    }));
     out
 }
 
-/// 构造统一内部模型请求 DTO。
+/// 构造请求并按模型能力公开视觉工具。
 pub(crate) fn build_chat_request(cfg: &AgentRuntimeConfig, msgs: &[ChatMessage], tools: &[ToolDefinition]) -> ChatRequest {
+    let vision = crate::protocol::supports_vision(&cfg.model);
+    let tools = tools.iter().filter(|tool| vision || !matches!(tool.name.as_str(), "render_pdf_pages" | "render_session_pdf_pages"))
+        .cloned().collect();
+    let messages = msgs.iter().map(|msg| if vision { msg.clone() } else { msg.transcript_copy() }).collect();
     ChatRequest {
-        model: cfg.model.clone(), messages: msgs.to_vec(), tools: tools.to_vec(),
+        model: cfg.model.clone(), messages, tools,
         max_tokens: Some(cfg.budget.max_output_tokens), reasoning_effort: cfg.reasoning_effort.clone(),
         stream: true, replay_reasoning: false,
     }

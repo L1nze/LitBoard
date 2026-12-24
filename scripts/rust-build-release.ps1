@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-从 Cargo 读取版本，验证 Rust 主程序，生成 Windows 安装包及 SHA256SUMS.txt。
+从 Cargo 读取版本，验证 Rust 主程序，生成安装包、便携版及 SHA256SUMS.txt。
 #>
 param(
   [switch]$SkipBuild,
@@ -31,6 +31,7 @@ function Get-AppVersion([string]$path) {
 
 $version = Get-AppVersion (Join-Path $root "rust\crates\litboard-app\Cargo.toml")
 $setupOut = Join-Path $distDir "LitBoard-Setup-$version-x64.exe"
+$portableOut = Join-Path $distDir "LitBoard-Portable-$version-x64.exe"
 $sumsOut = Join-Path $distDir "SHA256SUMS.txt"
 
 # 查找系统或缓存里的 NSIS 编译器。
@@ -81,10 +82,28 @@ function Invoke-ReleaseSmoke([string]$srcExe) {
   }
 }
 
-# 生成无 BOM 的 LF 清单并回读校验摘要及文件名。
-function Write-ReleaseSums([string]$installer, [string]$path, [string]$version) {
-  $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-  $name = [IO.Path]::GetFileName($installer)
+# 限定发布目录及每个产物，拒绝重解析点和多链接文件。
+function Assert-ReleasePath([string]$path) {
+  $dir = [IO.Path]::GetFullPath($distDir)
+  $file = [IO.Path]::GetFullPath($path)
+  if ([IO.Path]::GetDirectoryName($file) -cne $dir) { throw "发布路径越界：$path" }
+  foreach ($item in @($dir, $file)) {
+    if (-not (Test-Path -LiteralPath $item)) { continue }
+    $info = Get-Item -LiteralPath $item -Force
+    if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $info.LinkType) {
+      throw "发布路径包含链接：$item"
+    }
+    if ($item -eq $file -and $info.PSIsContainer) { throw "产物路径为目录：$item" }
+  }
+}
+
+# 为两个产物生成无 BOM 的 LF 清单并逐项复核。
+function Write-ReleaseSums([string[]]$packages, [string]$path, [string]$version) {
+  $lines = foreach ($package in $packages) {
+    Assert-ReleasePath $package
+    $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $([IO.Path]::GetFileName($package))"
+  }
   $utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture)
   $text = @(
     "# LitBoard $version — SHA-256 校验和"
@@ -93,17 +112,22 @@ function Write-ReleaseSums([string]$installer, [string]$path, [string]$version) 
     "# 核对方式（PowerShell）: Get-FileHash <文件> -Algorithm SHA256"
     "# 核对方式（Linux/macOS）: sha256sum -c SHA256SUMS.txt"
     ""
-    "$hash  $name"
+    $lines
     ""
   ) -join "`n"
   $utf8 = [Text.UTF8Encoding]::new($false)
+  Assert-ReleasePath $path
   [IO.File]::WriteAllText($path, $text, $utf8)
   $saved = $utf8.GetString([IO.File]::ReadAllBytes($path))
-  if ($saved -cne $text -or $saved -cnotmatch '(?m)^([0-9a-f]{64})  (\S+)\n\z' -or
-      $Matches[1] -cne $hash -or $Matches[2] -cne $name) {
-    throw "校验文件回读失败：$path"
+  if ($saved -cne $text) { throw "校验文件回读失败：$path" }
+  foreach ($package in $packages) {
+    Assert-ReleasePath $package
+    $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (($saved -split "`n") -cnotcontains "$hash  $([IO.Path]::GetFileName($package))") {
+      throw "产物校验失败：$package"
+    }
   }
-  return $hash
+  return $lines
 }
 
 if (-not $SkipBuild) {
@@ -124,15 +148,19 @@ if ($productVersion -notin @($version, "$version.0")) {
 $smokeJson = "skipped"
 if (-not $SkipSmoke) { $smokeJson = Invoke-ReleaseSmoke $exePath }
 
+foreach ($package in @($setupOut, $portableOut, $sumsOut)) { Assert-ReleasePath $package }
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+Assert-ReleasePath $setupOut
 $makensis = Find-MakeNsis
 Write-Output ("Using makensis: {0}" -f $makensis)
 & $makensis "/INPUTCHARSET" "UTF8" "/WX" "/DAPP_VERSION=$version" "/DOUT_FILE=$setupOut" $nsiPath
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not (Test-Path $setupOut)) { throw "未生成安装包：$setupOut" }
 
-$setupInfo = Get-Item $setupOut
-$hash = Write-ReleaseSums $setupOut $sumsOut $version
+Assert-ReleasePath $portableOut
+[IO.File]::Copy($exePath, $portableOut, $true)
+$setupInfo = Get-Item -LiteralPath $setupOut
+$hash = Write-ReleaseSums @($setupOut, $portableOut) $sumsOut $version
 $pruneScript = Join-Path $PSScriptRoot "rust-prune-target.ps1"
 & $pruneScript -FailIfOverLimit
 Write-Output "=== LitBoard Rust Windows Installer Ready ==="
@@ -140,6 +168,7 @@ Write-Output "Version   : $version"
 Write-Output ("Installer : {0}" -f $setupInfo.FullName)
 Write-Output ("Size      : {0:F2} MB ({1:N0} bytes)" -f ($setupInfo.Length / 1MB), $setupInfo.Length)
 Write-Output "Checksums : $sumsOut"
+Write-Output "Portable  : $portableOut"
 Write-Output "SHA-256   : $hash"
 Write-Output ("Payload   : LitBoard.exe {0:F2} MB (PE_SUBSYSTEM={1})" -f ($exeInfo.Length / 1MB), $subsystem)
 Write-Output "Smoke     : $smokeJson"

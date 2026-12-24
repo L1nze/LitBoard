@@ -19,3 +19,16 @@ fn malformed_math() {
     let MathNode::Matrix { rows, .. } = parse_latex(&sparse) else { panic!("matrix") };
     assert!(rows.len() <= 64 && rows.iter().all(|r| r.len() <= 32));
 }
+
+/// 多行环境应构造两行二维数学节点。
+#[test]
+fn display_environments() {
+    for env in ["align","aligned","cases","matrix","pmatrix","bmatrix","vmatrix"] {
+        let source = format!("\\begin{{{env}}}\na&b\\\\\nc&d\n\\end{{{env}}}");
+        let (body,n) = crate::math_symbols::extract_math_block(&source.lines().collect::<Vec<_>>(),0).unwrap();
+        assert_eq!(n,4);
+        let MathNode::Matrix { rows, .. } = parse_latex(&body) else { panic!("matrix") };
+        assert_eq!(rows.len(),2);
+        assert!(rows.iter().all(|row| row.len() == 2));
+    }
+}

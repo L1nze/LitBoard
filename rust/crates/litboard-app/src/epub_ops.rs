@@ -4,15 +4,18 @@ use crate::actions_library::now_millis;
 use crate::reader_services::project_attachment_annotations;
 #[path = "epub_tts.rs"]
 mod epub_tts;
+#[path = "epub_action_dispatch.rs"]
+mod action_dispatch;
 pub use epub_tts::WindowsSapiTtsBackend;
 use crate::state::{AppState, DispatchEffects};
 use litboard_model::{AnnotationSnapshot, PaperSnapshot, normalize_paper};
 use litboard_protocol::{AnnotationPositionSnapshot, TextAnchorSnapshot};
 use litboard_reader_core::ReaderDocument;
-use litboard_reader_epub::{EpubDocument, build_chapter_cfi, search_chapters};
+use litboard_reader_epub::{EpubDocument, build_chapter_cfi};
+pub use selection::{epub_search_book, epub_step_match};
 use litboard_types::PaperId;
 use litboard_ui::epub_reader::{
-    EpubAction, EpubReaderViewState, EpubSearchHitView, EpubTocItemView, EpubViewPrefs,
+    EpubReaderViewState, EpubTocItemView, EpubViewPrefs,
 };
 use std::sync::Arc;
 /// 可注入测试替身的纯 Rust 朗读后端接口。
@@ -50,6 +53,8 @@ impl EpubTtsController {
     pub const fn is_playing(&self) -> bool { self.playing }
     /// 返回当前是否处于暂停态。
     pub const fn is_paused(&self) -> bool { self.paused }
+    /// 返回朗读所属阅读标签。
+    pub(crate) fn owner(&self) -> Option<&str> { self.owner.as_deref() }
 
     /// 从指定章节正文切句并立即开始朗读首句。
     pub fn start_chapter(&mut self, chapter_index: usize, chapter_count: usize, text: &str) -> Result<(), String> {
@@ -76,6 +81,11 @@ impl EpubTtsController {
         (self.playing, self.paused, self.index) = (false, false, 0);
         self.owner = None;
         self.sentences.clear(); let _ = self.backend.stop();
+    }
+
+    /// 只停止指定标签所属的朗读。
+    pub(crate) fn stop_if_owner(&mut self, tab_id: &str) {
+        if self.owner.as_deref() == Some(tab_id) { self.stop(); }
     }
 
     /// 当前句完成时自动推进一次。
@@ -108,6 +118,11 @@ impl EpubTtsController {
 
     /// 将当前朗读状态同步至 `EpubReaderViewState` 供 UI 朗读控制条渲染。
     pub fn sync_to_view(&self, view: &mut EpubReaderViewState) {
+        if self.owner.as_ref().is_some_and(|id| id != &view.tab_id) {
+            (view.tts_playing, view.tts_paused, view.tts_sentence_index, view.tts_sentence_total) = (false, false, 0, 0);
+            view.tts_current_sentence.clear();
+            return;
+        }
         view.prefs.set_tts_rate_x10(self.rate_x10);
         (view.tts_playing, view.tts_paused) = (self.playing, self.paused);
         (view.tts_sentence_index, view.tts_sentence_total) = (self.index, self.sentences.len());
@@ -144,9 +159,12 @@ pub fn build_epub_view_state(doc: &EpubDocument, paper: &PaperSnapshot, tab_id: 
         tab_id: tab_id.to_owned(), paper_id: paper.id.clone(), title: if doc.title().is_empty() { paper.title.clone() } else { doc.title().to_owned() },
         chapter_index: 0, chapter_count: doc.chapters().len().max(1), chapter_title: String::new(), chapter_paragraphs: Vec::new(), blocks: Vec::new(),
         toc_items: extract_toc_items(doc), prefs: EpubViewPrefs::default(), search_query: String::new(), search_matches: Vec::new(), match_index: 0,
+        search_match_para: None, pending_scroll_para: Some(0), annotation_paragraphs: Default::default(),
+        visible_para: 0, reading_cfi: String::new(), pending_note_export: None,
         selected_para_idx: None, selected_text: String::new(), selected_cfi: String::new(), popover_open: false, popover_color_hex: 0xffd400, popover_comment: String::new(),
         annotations: project_attachment_annotations(paper, &epub_attachment(paper, tab_id)), tts_playing: false, tts_paused: false, tts_sentence_index: 0, tts_sentence_total: 0, tts_current_sentence: String::new(),
     };
+    selection::refresh_annotation_paragraphs(doc, paper, &epub_attachment(paper, tab_id), &mut view);
     epub_load_chapter(doc, &mut view, 0);
     view
 }
@@ -164,16 +182,17 @@ pub fn epub_load_chapter(doc: &EpubDocument, view: &mut EpubReaderViewState, cha
     view.chapter_index = clamped;
     view.selected_text.clear();
     view.selected_cfi = doc.chapters().get(clamped).map(|ch| build_chapter_cfi(ch.spine_index, &ch.id, 0, 0)).unwrap_or_default();
+    view.reading_cfi.clone_from(&view.selected_cfi);
+    view.visible_para = 0;
     view.chapter_title = view.toc_items.iter().find(|t| t.chapter_index == clamped)
         .map(|t| t.title.clone()).unwrap_or_else(|| format!("第 {} 章", clamped + 1));
-    let plain = doc.chapters().get(clamped).map(|c| c.plain_text.as_str()).unwrap_or("");
     view.blocks = doc.chapters().get(clamped).map(|ch| ch.blocks.clone()).unwrap_or_default();
-    view.chapter_paragraphs = if view.blocks.is_empty() { split_chapter_paragraphs(plain) }
-        else { view.blocks.iter().map(|b| b.text().split_whitespace().collect::<Vec<_>>().join(" ")).collect() };
+    view.chapter_paragraphs = doc.chapters().get(clamped).map(selection::chapter_paragraphs).unwrap_or_default();
     (view.selected_para_idx, view.popover_open) = (None, false);
+    (view.search_match_para, view.pending_scroll_para) = (None, Some(0));
 }
 /// 将章节纯文本拆分为可读段落列表（优先按换行，单行长文按句组切段）。
-fn split_chapter_paragraphs(plain: &str) -> Vec<String> {
+pub(super) fn split_chapter_paragraphs(plain: &str) -> Vec<String> {
     let by_line: Vec<String> = plain.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
     if by_line.len() > 1 { return by_line; }
     let trimmed = plain.trim();
@@ -201,24 +220,6 @@ pub fn epub_select_range(doc: &EpubDocument, view: &mut EpubReaderViewState, idx
     view.popover_comment.clear();
 }
 
-/// 执行 EPUB 全书检索并自动跳转至首处命中所在章节。
-pub fn epub_search_book(doc: &EpubDocument, view: &mut EpubReaderViewState, query: &str) {
-    view.search_query = query.to_owned();
-    view.search_matches = search_chapters(&doc.chapter_plain_texts(), query, false, 64).into_iter().map(|m| {
-        let ch_id = doc.chapters().get(m.spine_index).map(|c| c.id.as_str()).unwrap_or("ch");
-        EpubSearchHitView { chapter_index: m.spine_index, char_offset: m.offset, excerpt: m.excerpt, cfi: build_chapter_cfi(m.spine_index, ch_id, m.offset, m.offset + m.exact.chars().count()) }
-    }).collect();
-    view.match_index = 0;
-    if let Some(first) = view.search_matches.first() { epub_load_chapter(doc, view, first.chapter_index); }
-}
-
-/// 在全书检索命中之间前后循环跳转（自动跨章切换）。
-pub fn epub_step_match(doc: &EpubDocument, view: &mut EpubReaderViewState, delta: isize) {
-    if view.search_matches.is_empty() { return; }
-    view.match_index = ((view.match_index as isize + delta).rem_euclid(view.search_matches.len() as isize)) as usize;
-    epub_load_chapter(doc, view, view.search_matches[view.match_index].chapter_index);
-}
-
 impl AppState {
     /// 保存当前电子书附件的锚点批注。
     #[allow(clippy::too_many_arguments)]
@@ -244,41 +245,25 @@ impl AppState {
             tags: Vec::new(), image_path: None, cloud_name: None, cloud_hash: None, cloud_size: None, source_status: None, created_at: now, updated_at: now,
         });
         paper.updated_at = now; normalize_paper(&mut paper);
-        self.upsert_paper_quiet(paper); self.flush_and_rebuild();
+        if !self.persist_paper_action(paper, fx) { return None; }
         fx.toast = Some("已保存 EPUB 批注并落盘 SQLite".into());
         Some(ann_id)
     }
 
-    /// 分发章节、选区和朗读动作。
-    pub fn dispatch_epub_action(&mut self, doc: &EpubDocument, view: &mut EpubReaderViewState, tts: &mut EpubTtsController, action: EpubAction, fx: &mut DispatchEffects) {
-        match action {
-            EpubAction::PrevChapter => epub_load_chapter(doc, view, view.chapter_index.saturating_sub(1)),
-            EpubAction::NextChapter => epub_load_chapter(doc, view, view.chapter_index + 1),
-            EpubAction::JumpChapter(idx) => epub_load_chapter(doc, view, idx),
-            EpubAction::SetFontSize(px) => view.prefs.set_font_size(px),
-            EpubAction::ToggleToc => view.prefs.toc_open = !view.prefs.toc_open,
-            EpubAction::SetTheme(theme) => view.prefs.theme = theme,
-            EpubAction::Search(q) => epub_search_book(doc, view, &q),
-            EpubAction::PrevMatch => epub_step_match(doc, view, -1),
-            EpubAction::NextMatch => epub_step_match(doc, view, 1),
-            EpubAction::SelectRange(i, lo, hi) => epub_select_range(doc, view, i, lo, hi),
-            EpubAction::SelectParagraph { para_idx, .. } => epub_select_paragraph(doc, view, para_idx),
-            EpubAction::SaveAnnotation { kind, color_hex, text, comment, cfi } => {
-                if self.save_epub_for_tab(&view.tab_id, &view.paper_id, &kind, color_hex, &text, &comment, &cfi, Some(doc), view.chapter_index, fx).is_some() {
-                    view.popover_open = false;
-                    if let Some(p) = self.workspace_ref().papers.iter().find(|p| p.id == view.paper_id) {
-                        view.annotations = project_attachment_annotations(p, &epub_attachment(p, &view.tab_id));
-                    }
-                }
-            }
-            EpubAction::DismissPopover => view.popover_open = false,
-            EpubAction::TtsPlayPause => self.handle_tts_play_pause(doc, view, tts, fx),
-            EpubAction::TtsStop => { tts.stop(); tts.sync_to_view(view); }
-            EpubAction::TtsSetRateX10(r) => { tts.set_rate_x10(r); tts.sync_to_view(view); }
-            EpubAction::CloseTab => { if tts.owner.as_ref() == Some(&view.tab_id) { tts.stop(); } self.close_reader_tab(&view.tab_id); }
+    /// 同步保存后的批注与正文标记。
+    fn refresh_saved_epub_mark(&self, doc: &EpubDocument, view: &mut EpubReaderViewState) {
+        view.popover_open = false;
+        if let Some(p) = self.workspace_ref().papers.iter().find(|p| p.id == view.paper_id) {
+            let att = epub_attachment(p, &view.tab_id);
+            view.annotations = project_attachment_annotations(p, &att);
+            selection::refresh_annotation_paragraphs(doc, p, &att, view);
         }
     }
 }
 
 #[path = "epub_selection.rs"]
-mod selection;
+pub(crate) mod selection;
+#[path = "epub_navigation.rs"]
+pub(crate) mod navigation;
+#[path = "epub_workbench.rs"]
+mod workbench;

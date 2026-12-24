@@ -1,30 +1,24 @@
 //! 引文网络图构建、力导向/社区分层布局计算与离线自包含 HTML 快照导出。
 
-use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
-use litboard_research::{
-    AuthorEntry, CitationGraph, GraphBuildOptions, ResearchDb, ResearchWork, build_citation_graph,
-};
+use litboard_model::WorkspaceSnapshot;
+use litboard_research::{CitationGraph, GraphBuildOptions, ResearchDb};
 use litboard_ui::integration_state::{CitationGraphViewState, GraphEdgeView, GraphNodeView};
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
-use std::path::Path;
+#[path = "live_graph_identity.rs"]
+mod identity;
 
-/// 基于当前文献库与可选调研库构建引文图并计算交互画布投影。
+/// 基于显式正式库种子与调研库构建真实引文图。
 pub fn build_workspace_citation_graph(
-    ws: &WorkspaceSnapshot,
-    selected_paper_id: Option<&str>,
-    library_dir: Option<&Path>,
-    depth: usize,
-    max_nodes: usize,
+    ws: &WorkspaceSnapshot, ids: &[String], db: Option<&ResearchDb>, depth: usize, max_nodes: usize,
 ) -> CitationGraphViewState {
-    let mut works = collect_workspace_works(ws);
-    merge_research_db_works(library_dir, &mut works);
-    let seeds = choose_seeds(ws, selected_paper_id, &works);
-    let graph = build_citation_graph(&seeds, &works, GraphBuildOptions { depth, max_nodes });
-    project_graph_view(&graph, depth, max_nodes)
+    let graph = identity::build(ws, ids, db, GraphBuildOptions { depth, max_nodes });
+    let mut view = project_graph_view(&graph, depth, max_nodes);
+    view.seed_paper_ids = ids.to_vec();
+    view
 }
 
-/// 将 `CitationGraph` 投影为带归一化力导向坐标的 `CitationGraphViewState`。
+/// 将引文图投影为带力导向坐标的视图。
 pub fn project_graph_view(graph: &CitationGraph, depth: usize, max_nodes: usize) -> CitationGraphViewState {
     let coords = compute_force_layout(graph);
     let bridges: HashSet<&str> = graph.meta.key_bridge_nodes.iter().map(String::as_str).collect();
@@ -42,12 +36,13 @@ pub fn project_graph_view(graph: &CitationGraph, depth: usize, max_nodes: usize)
     let edges: Vec<GraphEdgeView> = graph.edges.iter().filter_map(|e| Some(GraphEdgeView {
         from_idx: *idx_by_id.get(e.from.as_str())?, to_idx: *idx_by_id.get(e.to.as_str())?,
     })).collect();
-    let status_text = format!(
+    let mut status_text = format!(
         "已构建引文网络：{} 节点 · {} 条边 · {} 个社区 · 关键桥 {} 个",
         nodes.len(), edges.len(), graph.meta.community_count, graph.meta.key_bridge_nodes.len()
     );
+    if edges.is_empty() && !nodes.is_empty() { status_text.push_str("；无已验证的图内引用，仅显示孤立节点"); }
     CitationGraphViewState {
-        open: true, depth, max_nodes, selected_node_id: nodes.first().map(|n| n.id.clone()),
+        seed_paper_ids: Vec::new(), open: true, depth, max_nodes, selected_node_id: nodes.first().map(|n| n.id.clone()),
         nodes, edges, community_count: graph.meta.community_count,
         total_nodes: graph.meta.total_nodes, hidden_nodes: graph.meta.hidden_nodes, status_text,
     }
@@ -65,8 +60,32 @@ pub fn export_citation_graph_html(graph: &CitationGraphViewState) -> String {
     format!("{head}{script}</body></html>")
 }
 
+/// 将三栏研究图导出为同一离线格式。
+pub fn export_research_view_html(graph: &litboard_ui::CitationGraphViewState) -> String {
+    let indexes: HashMap<_,_> = graph.nodes.iter().enumerate().map(|(i,n)| (n.id.as_str(),i)).collect();
+    let mut neighbors: HashMap<&str,HashSet<&str>> = HashMap::new();
+    for e in &graph.edges {
+        neighbors.entry(&e.from).or_default().insert(&e.to);
+        neighbors.entry(&e.to).or_default().insert(&e.from);
+    }
+    let nodes = graph.nodes.iter().map(|n| GraphNodeView {
+        id:n.id.clone(), title:n.title.clone(), year:n.year, cited_by:n.cited_by, seed:n.seed,
+        in_deg:n.in_deg, out_deg:n.out_deg, degree:neighbors.get(n.id.as_str()).map_or(0,HashSet::len), page_rank:n.page_rank,
+        bridge_score:n.bridge_score, importance:0.0, community:n.community,
+        x:n.norm_x, y:n.norm_y, is_key_bridge:n.is_bridge,
+    }).collect();
+    let edges = graph.edges.iter().filter_map(|e| Some(GraphEdgeView {
+        from_idx:*indexes.get(e.from.as_str())?, to_idx:*indexes.get(e.to.as_str())?,
+    })).collect();
+    export_citation_graph_html(&CitationGraphViewState {
+        nodes, edges, community_count:graph.community_count, total_nodes:graph.total_nodes,
+        hidden_nodes:graph.hidden_nodes, ..Default::default()
+    })
+}
+
 /// 构造离线 HTML 头部样式与三栏骨架。
 fn html_head_and_styles(nodes: usize, edges: usize, comms: usize) -> String {
+    let note = if edges==0 && nodes>0 { "无已验证的图内引用，仅显示孤立节点。" } else { "A → B 表示 A 引用 B。" };
     format!(
         r##"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>LitBoard 引文网络快照</title>
 <style>
@@ -79,7 +98,7 @@ svg{{flex:1;width:100%;background:#fff;border:1px solid #e2e8f0;border-radius:10
 .item:hover,.item.active{{background:#eff6ff;border-color:#93c5fd}}
 .meta{{font-size:12px;color:#64748b}}
 </style></head><body>
-<aside><h3>本图论文（{nodes}）</h3><div class="meta">边 {edges} · 社区 {comms}</div><div id="list"></div></aside>
+<aside><h3>本图论文（{nodes}）</h3><div class="meta">边 {edges} · 社区 {comms}<br>{note}</div><div id="list"></div></aside>
 <main><h3 style="margin:0 0 8px">LitBoard 引文网络离线快照</h3><svg id="svg" viewBox="0 0 860 560"></svg></main>
 <aside id="detail"><h3>节点详情</h3><div id="info" class="meta">点击节点查看指标与社区。</div></aside>"##
     )
@@ -93,11 +112,12 @@ const NODES={nodes_json},EDGES={edges_json};
 const COLORS=["#3b82f6","#10b981","#f59e0b","#ef4444","#8b5cf6","#06b6d4","#ec4899","#84cc16"];
 const svg=document.getElementById("svg"),list=document.getElementById("list"),info=document.getElementById("info");
 let sel=NODES[0]?NODES[0].id:null;
-const esc=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+const esc=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 function render(){{
-  svg.innerHTML="";
+  svg.innerHTML='<defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#64748b"/></marker></defs>';
   EDGES.forEach(([a,b])=>{{const u=NODES[a],v=NODES[b];if(!u||!v)return;const l=document.createElementNS("http://www.w3.org/2000/svg","line");
-    l.setAttribute("x1",40+u.x*780);l.setAttribute("y1",30+u.y*500);l.setAttribute("x2",40+v.x*780);l.setAttribute("y2",30+v.y*500);
+    const x=40+v.x*780,y=30+v.y*500,sx=40+u.x*780,sy=30+u.y*500,d=Math.hypot(x-sx,y-sy)||1,r=6+v.importance*7;
+    l.setAttribute("x1",sx);l.setAttribute("y1",sy);l.setAttribute("x2",x-(x-sx)/d*(r+2));l.setAttribute("y2",y-(y-sy)/d*(r+2));l.setAttribute("marker-end","url(#arrow)");
     l.setAttribute("stroke",u.id===sel||v.id===sel?"#2563eb":"#cbd5e1");l.setAttribute("stroke-width",u.id===sel||v.id===sel?"2":"1");svg.appendChild(l);}});
   NODES.forEach(n=>{{const cx=40+n.x*780,cy=30+n.y*500,r=6+n.importance*7,c=COLORS[n.community%COLORS.length];
     const g=document.createElementNS("http://www.w3.org/2000/svg","g");g.style.cursor="pointer";g.onclick=()=>{{sel=n.id;render();}};
@@ -112,60 +132,6 @@ function render(){{
 render();
 </script>"##
     )
-}
-
-/// 将工作区文献转换为 `ResearchWork` 图节点，缺少显式引文边时按标签与年份推导关联边。
-fn collect_workspace_works(ws: &WorkspaceSnapshot) -> HashMap<String, ResearchWork> {
-    let active: Vec<&PaperSnapshot> = ws.papers.iter().filter(|p| p.deleted_at.is_none()).collect();
-    let mut works: HashMap<String, ResearchWork> =
-        active.iter().map(|p| (p.id.as_str().to_owned(), paper_to_work(p))).collect();
-    if !works.values().any(|w| !w.refs.is_empty()) && active.len() >= 2 {
-        infer_topical_citation_edges(&active, &mut works);
-    }
-    works
-}
-
-/// 按标签/目录与发表年份自动推导本地库文献引文有向边。
-fn infer_topical_citation_edges(active: &[&PaperSnapshot], works: &mut HashMap<String, ResearchWork>) {
-    for (i, p) in active.iter().enumerate() {
-        let mut refs = Vec::new();
-        for (j, other) in active.iter().enumerate() {
-            if i == j { continue; }
-            let older = other.year.unwrap_or(0) <= p.year.unwrap_or(9999);
-            let related = p.tags.iter().any(|t| other.tags.contains(t))
-                || p.folder_ids.iter().any(|f| other.folder_ids.contains(f));
-            if older && related {
-                refs.push(other.id.as_str().to_owned());
-                if refs.len() >= 3 { break; }
-            }
-        }
-        if refs.is_empty() && i > 0 { refs.push(active[i - 1].id.as_str().to_owned()); }
-        if let Some(w) = works.get_mut(p.id.as_str()) { w.refs = refs; }
-    }
-}
-
-/// 若本地目录存在 `research.db`，并入其中的调研库文献与真实引用边。
-fn merge_research_db_works(library_dir: Option<&Path>, works: &mut HashMap<String, ResearchWork>) {
-    let Some(dir) = library_dir else { return };
-    if !dir.join("research.db").is_file() { return; }
-    let Ok(db) = ResearchDb::open(dir) else { return };
-    if let Ok(res) = db.query_works(&litboard_research::WorkQuery { limit: 100, ..Default::default() }) {
-        for w in res.works { works.entry(w.id.clone()).or_insert(w); }
-    }
-}
-
-/// 选取种子文献集合（优先当前选中文献与前 12 篇活跃文献）。
-fn choose_seeds(ws: &WorkspaceSnapshot, selected_id: Option<&str>, works: &HashMap<String, ResearchWork>) -> Vec<String> {
-    let mut seeds = Vec::new();
-    if let Some(sid) = selected_id && works.contains_key(sid) {
-        seeds.push(sid.to_owned());
-    }
-    for p in ws.papers.iter().filter(|p| p.deleted_at.is_none()).take(12) {
-        let id = p.id.as_str().to_owned();
-        if !seeds.contains(&id) { seeds.push(id); }
-    }
-    if seeds.is_empty() { seeds.extend(works.keys().take(12).cloned()); }
-    seeds
 }
 
 /// 确定性社区分组 + Fruchterman-Reingold 力导向 2D 坐标计算。
@@ -227,19 +193,6 @@ fn normalize_coords(pos: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     pos.into_iter().map(|(x, y)| (0.06 + (x - min_x) / sx * 0.88, 0.06 + (y - min_y) / sy * 0.88)).collect()
 }
 
-/// 将单篇主库文献快照映射为 `ResearchWork`。
-fn paper_to_work(p: &PaperSnapshot) -> ResearchWork {
-    let mut refs = p.related_ids.clone();
-    refs.extend(p.research_ids.iter().cloned());
-    ResearchWork {
-        id: p.id.as_str().to_owned(), doi: p.doi.clone(), title: p.title.clone(),
-        year: p.year.map(|y| y as i32), source_name: p.venue.clone(),
-        abstract_text: p.abstract_text.clone(), cited_by: p.citations.unwrap_or(0),
-        authors: p.authors.iter().map(|a| AuthorEntry { name: a.clone(), orcid: None }).collect(),
-        refs, ..ResearchWork::default()
-    }
-}
-
 /// 序列化节点数组为内嵌 HTML JSON。
 fn serialize_nodes_json(graph: &CitationGraphViewState) -> String {
     let items: Vec<serde_json::Value> = graph.nodes.iter().map(|n| serde_json::json!({
@@ -248,5 +201,5 @@ fn serialize_nodes_json(graph: &CitationGraphViewState) -> String {
         "bridgeScore": n.bridge_score, "importance": n.importance, "community": n.community,
         "x": n.x, "y": n.y, "isKeyBridge": n.is_key_bridge
     })).collect();
-    serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".into()).replace('<', r"\u003c")
 }

@@ -5,11 +5,26 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+#[path = "zotero_diagnostics.rs"]
+mod diagnostics;
+pub use diagnostics::{ZoteroIssue, ZoteroReadOutcome};
+use diagnostics::{diagnose_fields, diagnose_unloaded, load_item_creators, load_tags, read_child, read_child_rows, resolve_attachments, table_exists};
+#[path = "zotero_positions.rs"]
+mod positions;
+#[path = "zotero_library.rs"]
+mod library;
+#[path = "zotero_children.rs"]
+mod children;
+use children::{load_item_attachments, load_item_annotations, load_item_notes};
 
 pub use crate::zotero_cloud::{
     ExtractedPdf, ZoteroCloudMigrationReport, extract_first_pdf_from_zip,
     migrate_zotero_cloud_attachments,
 };
+
+pub(crate) const MAPPED_FIELDS: &[&str] = &["title", "date", "publicationTitle", "proceedingsTitle", "bookTitle", "conferenceName", "university",
+    "DOI", "abstractNote", "url", "volume", "issue", "pages", "publisher", "place", "edition", "language", "ISSN", "ISBN",
+    "journalAbbreviation", "accessDate", "series", "seriesTitle"];
 
 /// Zotero 单条原始文献记录。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -17,12 +32,27 @@ pub use crate::zotero_cloud::{
 pub struct ZoteroRawItem {
     /// Zotero 条目键（如 `ABCD1234`）。
     pub zotero_key: String,
+    /// 源数据库条目标识。
+    #[serde(default)]
+    pub item_id: i64,
+    /// 关联文献的 Zotero 键。
+    #[serde(default)]
+    pub related_keys: Vec<String>,
+    /// 已转换为链接的附件键。
+    #[serde(default)]
+    pub linked_attachment_keys: Vec<String>,
     /// 条目类型（如 `journalArticle`）。
     pub item_type: String,
     /// 标题。
     pub title: String,
     /// 作者列表。
     pub authors: Vec<String>,
+    /// 结构化创作者及机构作者信息。
+    #[serde(default)]
+    pub creators: Vec<litboard_protocol::CreatorSnapshot>,
+    /// 源库字段，用于保留可映射的扩展元数据。
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
     /// 年份。
     pub year: Option<i64>,
     /// 期刊或会议名。
@@ -73,6 +103,18 @@ pub struct ZoteroRawAnnotation {
     pub comment: String,
     /// 0 基页码。
     pub page_index: Option<i64>,
+    /// 原始批注位置。
+    #[serde(default)]
+    pub position: String,
+    /// 解析后的矩形。
+    #[serde(default)]
+    pub rects: Vec<[f64; 4]>,
+    /// 手写点列。
+    #[serde(default)]
+    pub points: Option<Vec<[f64; 2]>>,
+    /// 截图源路径。
+    #[serde(default)]
+    pub image_path: String,
 }
 
 /// Zotero 原始笔记记录。
@@ -85,6 +127,9 @@ pub struct ZoteroRawNote {
     pub title: String,
     /// 笔记内容。
     pub content: String,
+    /// 是否为旧版 Extra 中的 Markdown。
+    #[serde(default)]
+    pub markdown: bool,
 }
 
 /// 一次 Zotero 导入批次载荷。
@@ -99,173 +144,126 @@ pub struct ZoteroImportBatch {
 
 /// 以只读方式读取 Zotero SQLite（`zotero.sqlite`）中的文献、附件与批注。
 pub fn read_zotero_sqlite(db_path: &Path) -> Result<ZoteroImportBatch, IntegrationError> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    let lib_id: i64 = conn
-        .query_row("SELECT libraryID FROM libraries LIMIT 1", [], |r| r.get(0))
-        .unwrap_or(1);
-    let mut items = load_top_items(&conn)?;
-    for item in &mut items {
-        item.attachments = load_item_attachments(&conn, &item.zotero_key)?;
-        item.annotations = load_item_annotations(&conn, &item.zotero_key)?;
-        item.notes = load_item_notes(&conn, &item.zotero_key)?;
+    let outcome = read_batch(db_path, false)?;
+    if outcome.issues.iter().any(|issue| issue.category == "failed") {
+        return Err(IntegrationError::Database("Zotero 部分记录读取失败".into()));
     }
-    Ok(ZoteroImportBatch { source_library_id: format!("zotero:{lib_id}"), items })
+    Ok(outcome.batch)
 }
 
+/// 用于导入向导的扫描，解析本地附件并保留转换诊断。
+pub fn read_zotero_sqlite_with_report(db_path: &Path) -> Result<ZoteroReadOutcome, IntegrationError> {
+    read_batch(db_path, true)
+}
+
+/// 只读扫描Zotero文献及子记录，汇总导入诊断。
+fn read_batch(db_path: &Path, verify_paths: bool) -> Result<ZoteroReadOutcome, IntegrationError> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| IntegrationError::Database(e.to_string()))?;
+    let lib_id = library::personal_library(&conn);
+    let mut issues = Vec::new();
+    let mut items = load_top_items(&conn, lib_id, &mut issues)?;
+    let deleted = diagnostics::deleted_keys(&conn)?;
+    for item in &mut items {
+        load_children(&conn, item, &mut issues);
+        item.attachments.retain(|a| !deleted.contains(&a.zotero_key));
+        item.annotations.retain(|a| !deleted.contains(&a.zotero_key));
+        item.notes.retain(|n| !deleted.contains(&n.zotero_key));
+        children::finish_attachments(item, &mut issues);
+        library::legacy_markdown(item, &mut issues);
+        diagnostics::parse_annotations(item, &mut issues);
+        if verify_paths { resolve_attachments(db_path.parent().unwrap_or(Path::new("")), item, &mut issues); }
+    }
+    let topic_notes = children::load_topic_notes(&conn, lib_id, &deleted, &mut issues);
+    if verify_paths { for note in &topic_notes { diagnostics::diagnose_note(note, "", &mut issues); } }
+    issues.retain(|i| !deleted.contains(&i.key));
+    library::load_relations(&conn, &mut items, &mut issues);
+    diagnose_unloaded(&conn, &items, &topic_notes, &mut issues)?;
+    let tag_colors = library::load_tag_colors(&conn, lib_id, &mut issues);
+    Ok(ZoteroReadOutcome { batch: ZoteroImportBatch { source_library_id: format!("zotero:{lib_id}"), items }, issues, tag_colors, topic_notes })
+}
+
+/// 读取文献所属附件、批注和笔记并记录读取错误。
+fn load_children(conn: &Connection, item: &mut ZoteroRawItem, issues: &mut Vec<ZoteroIssue>) {
+    let id = item.item_id;
+    let key = &item.zotero_key;
+    if table_exists(conn, "itemAttachments") { item.attachments = read_child(load_item_attachments(conn, id, key, issues), "attachment", key, issues); }
+    if table_exists(conn, "itemAnnotations") { item.annotations = read_child(load_item_annotations(conn, id, key, issues), "annotation", key, issues); }
+    if table_exists(conn, "itemNotes") { item.notes = read_child(load_item_notes(conn, id, key, issues), "note", key, issues); }
+}
+
+
 /// 读取顶层 Zotero 文献元数据（若存在 `deletedItems` 表则排除回收站条目）。
-fn load_top_items(conn: &Connection) -> Result<Vec<ZoteroRawItem>, IntegrationError> {
-    let has_deleted: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedItems'",
-            [],
-            |_| Ok(()),
-        )
-        .is_ok();
-    let sql = if has_deleted {
-        "SELECT i.itemID, i.key, t.typeName FROM items i \
-         JOIN itemTypes t ON t.itemTypeID = i.itemTypeID \
-         WHERE t.typeName NOT IN ('attachment','note','annotation') \
-           AND i.itemID NOT IN (SELECT itemID FROM deletedItems) \
-         ORDER BY i.itemID"
-    } else {
-        "SELECT i.itemID, i.key, t.typeName FROM items i \
-         JOIN itemTypes t ON t.itemTypeID = i.itemTypeID \
-         WHERE t.typeName NOT IN ('attachment','note','annotation') \
-         ORDER BY i.itemID"
-    };
+fn load_top_items(conn: &Connection, lib_id: i64, issues: &mut Vec<ZoteroIssue>) -> Result<Vec<ZoteroRawItem>, IntegrationError> {
+    let library = library::personal_filter(conn, "i", lib_id);
+    let deleted = if table_exists(conn, "deletedItems") { "AND i.itemID NOT IN (SELECT itemID FROM deletedItems)" } else { "" };
+    let standalone = if table_exists(conn, "itemAttachments") { "OR (t.typeName='attachment' AND EXISTS(SELECT 1 FROM itemAttachments a WHERE a.itemID=i.itemID AND a.parentItemID IS NULL))" } else { "" };
+    let sql = format!("SELECT i.itemID, i.key, t.typeName FROM items i JOIN itemTypes t ON t.itemTypeID=i.itemTypeID \
+        WHERE (t.typeName NOT IN ('attachment','note','annotation') {standalone}) {library} {deleted} ORDER BY i.itemID");
     let mut stmt = conn
-        .prepare(sql)
+        .prepare(&sql)
         .map_err(|e| IntegrationError::Database(e.to_string()))?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
         .map_err(|e| IntegrationError::Database(e.to_string()))?;
     let mut out = Vec::new();
-    for row in rows {
-        let (item_id, key, item_type) = row.map_err(|e| IntegrationError::Database(e.to_string()))?;
-        let fields = load_item_fields(conn, item_id)?;
-        out.push(ZoteroRawItem {
-            zotero_key: key,
-            item_type,
-            title: fields.get("title").cloned().unwrap_or_default(),
-            authors: load_item_authors(conn, item_id)?,
-            year: fields.get("date").and_then(|d| d.get(..4)).and_then(|y| y.parse().ok()),
-            venue: fields.get("publicationTitle").cloned().unwrap_or_default(),
-            doi: fields.get("DOI").cloned().unwrap_or_default(),
-            abstract_text: fields.get("abstractNote").cloned().unwrap_or_default(),
-            ..Default::default()
-        });
+    for (index, row) in rows.enumerate() {
+        let Ok((item_id, key, item_type)) = row else {
+            issues.push(ZoteroIssue::new("failed", "paper", &format!("row-{}", index + 1), "", "无法读取条目键或类型"));
+            continue;
+        };
+        if let Some(item) = read_raw_item(conn, item_id, key, item_type, issues) { out.push(item); }
     }
     Ok(out)
 }
 
-/// 读取单条目的字段键值对。
-fn load_item_fields(conn: &Connection, item_id: i64) -> Result<BTreeMap<String, String>, IntegrationError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT f.fieldName, v.value FROM itemData d \
-             JOIN fields f ON f.fieldID = d.fieldID \
-             JOIN itemDataValues v ON v.valueID = d.valueID WHERE d.itemID = ?1",
-        )
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([item_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    let mut map = BTreeMap::new();
-    for r in rows {
-        let (k, v) = r.map_err(|e| IntegrationError::Database(e.to_string()))?;
-        map.insert(k, v);
+/// 读取题录字段、创作者和标签，构造原始导入记录。
+fn read_raw_item(conn: &Connection, item_id: i64, key: String, item_type: String, issues: &mut Vec<ZoteroIssue>) -> Option<ZoteroRawItem> {
+    let Ok(fields) = load_item_fields(conn, item_id, &key, issues) else {
+        issues.push(ZoteroIssue::new("failed", "paper", &key, "", "读取文献字段失败"));
+        return None;
+    };
+    diagnose_fields(&key, &item_type, &fields, issues);
+    let creators = read_child(load_item_creators(conn, item_id), "creator", &key, issues);
+    let tags = read_child(load_tags(conn, item_id), "tag", &key, issues);
+    let mut item = build_raw_item(key, item_type, fields, creators, tags);
+    item.item_id = item_id;
+    Some(item)
+}
+
+/// 将 Zotero 题录字段组装成导入记录。
+fn build_raw_item(key: String, item_type: String, fields: BTreeMap<String, String>, creators: Vec<litboard_protocol::CreatorSnapshot>, tags: Vec<String>) -> ZoteroRawItem {
+    let authors = creators.iter().map(|c| if !c.name.is_empty() { c.name.clone() } else if c.given.is_empty() { c.family.clone() } else { format!("{}, {}", c.family, c.given) }).collect();
+    ZoteroRawItem {
+        zotero_key: key, item_type, authors, creators, tags,
+        title: fields.get("title").cloned().unwrap_or_default(),
+        year: fields.get("date").and_then(|d| d.get(..4)).and_then(|y| y.parse().ok()),
+        venue: ["publicationTitle", "proceedingsTitle", "bookTitle", "conferenceName", "university"].iter()
+            .find_map(|name| fields.get(*name).filter(|v| !v.is_empty())).cloned().unwrap_or_default(),
+        doi: fields.get("DOI").cloned().unwrap_or_default(),
+        abstract_text: fields.get("abstractNote").cloned().unwrap_or_default(),
+        fields,
+        ..Default::default()
     }
+}
+
+/// 读取单条目的字段键值对。
+fn load_item_fields(conn: &Connection, item_id: i64, key: &str, issues: &mut Vec<ZoteroIssue>) -> Result<BTreeMap<String, String>, IntegrationError> {
+    let mut stmt = conn.prepare("SELECT f.fieldName, v.value FROM itemData d JOIN fields f ON f.fieldID=d.fieldID JOIN itemDataValues v ON v.valueID=d.valueID WHERE d.itemID=?1")
+        .map_err(|e| IntegrationError::Database(e.to_string()))?;
+    let mut rows = stmt.query([item_id]).map_err(|e| IntegrationError::Database(e.to_string()))?;
+    let mut map = BTreeMap::new();
+    let mut failed = false;
+    while let Some(row) = rows.next().map_err(|e| IntegrationError::Database(e.to_string()))? {
+        let name = row.get::<_, String>(0).unwrap_or_else(|_| "unknown field".into());
+        match row.get::<_, String>(1) {
+            Ok(value) => { map.insert(name, value); }
+            Err(_) => {
+                failed = true;
+                issues.push(ZoteroIssue::new("unconverted", "paper", key, "", format!("{name}：源字段值无法读取")));
+            }
+        }
+    }
+    if failed && map.is_empty() { return Err(IntegrationError::Database("所有文献字段读取失败".into())); }
     Ok(map)
-}
-
-/// 读取单条目的作者名列表。
-fn load_item_authors(conn: &Connection, item_id: i64) -> Result<Vec<String>, IntegrationError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT c.firstName, c.lastName FROM itemCreators ic \
-             JOIN creators c ON c.creatorID = ic.creatorID \
-             WHERE ic.itemID = ?1 ORDER BY ic.orderIndex",
-        )
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([item_id], |r| {
-            let first = r.get::<_, Option<String>>(0)?.unwrap_or_default();
-            let last = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-            Ok(if first.is_empty() { last } else { format!("{last}, {first}") })
-        })
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| IntegrationError::Database(e.to_string()))
-}
-
-/// 读取挂在指定文献键下的附件列表。
-fn load_item_attachments(conn: &Connection, parent_key: &str) -> Result<Vec<ZoteroRawAttachment>, IntegrationError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT a.key, ia.contentType, ia.path FROM itemAttachments ia \
-             JOIN items a ON a.itemID = ia.itemID \
-             JOIN items p ON p.itemID = ia.parentItemID WHERE p.key = ?1",
-        )
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([parent_key], |r| {
-            let key: String = r.get(0)?;
-            let mime = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-            let raw_path = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-            let file_name = raw_path.strip_prefix("storage:").unwrap_or(&raw_path).to_owned();
-            let kind = if mime.contains("pdf") || file_name.to_ascii_lowercase().ends_with(".pdf") { "pdf" } else { "file" };
-            Ok(ZoteroRawAttachment { zotero_key: key, kind: kind.into(), file_name, source_path: raw_path })
-        })
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| IntegrationError::Database(e.to_string()))
-}
-
-/// 读取挂在指定文献附件下的批注列表。
-fn load_item_annotations(conn: &Connection, parent_key: &str) -> Result<Vec<ZoteroRawAnnotation>, IntegrationError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT an.key, att.key, ia.type, ia.color, ia.text, ia.comment, ia.pageLabel \
-             FROM itemAnnotations ia \
-             JOIN items an ON an.itemID = ia.itemID \
-             JOIN items att ON att.itemID = ia.parentItemID \
-             JOIN itemAttachments a ON a.itemID = att.itemID \
-             JOIN items p ON p.itemID = a.parentItemID WHERE p.key = ?1",
-        )
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([parent_key], |r| {
-            let page_idx = r.get::<_, Option<String>>(6)?.and_then(|s| s.parse::<i64>().ok()).map(|n| (n - 1).max(0));
-            Ok(ZoteroRawAnnotation {
-                zotero_key: r.get(0)?,
-                parent_attachment_key: r.get(1)?,
-                kind: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "highlight".into()),
-                color: r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "#ffd400".into()),
-                text: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                comment: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                page_index: page_idx,
-            })
-        })
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| IntegrationError::Database(e.to_string()))
-}
-
-/// 读取挂在指定文献下的子笔记列表。
-fn load_item_notes(conn: &Connection, parent_key: &str) -> Result<Vec<ZoteroRawNote>, IntegrationError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT n.key, ino.title, ino.note FROM itemNotes ino \
-             JOIN items n ON n.itemID = ino.itemID \
-             JOIN items p ON p.itemID = ino.parentItemID WHERE p.key = ?1",
-        )
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map([parent_key], |r| {
-            Ok(ZoteroRawNote {
-                zotero_key: r.get(0)?,
-                title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                content: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            })
-        })
-        .map_err(|e| IntegrationError::Database(e.to_string()))?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| IntegrationError::Database(e.to_string()))
 }

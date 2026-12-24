@@ -5,6 +5,7 @@ use super::{AgentAction, AgentSessionSummaryView, CursorIcon, IconName, Ui, UiAc
 /// 按标题筛选，列表可滚动查看较早的会话。
 pub(super) fn render(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
+    let height = (ui.window_size().1 - 500.0).clamp(92.0, 210.0);
     ui.column().w_fill().p(8).gap(6).bg(palette.page_bg).border(1, border).children(|ui| {
         render_filter(ui, state);
         let q = state.agent.history_filter.trim().to_lowercase();
@@ -13,7 +14,7 @@ pub(super) fn render(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalet
         if filtered.is_empty() {
             ui.text(t(state.language, "没有匹配的历史会话", "No matching chats")).text_sm().muted();
         }
-        ui.scroll().w_fill().max_h(210).gap(2).children(|ui| {
+        ui.scroll().w_fill().max_h(height).gap(2).children(|ui| {
             for sess in &filtered {
                 ui.key(&sess.id, |ui| render_row(ui, state, sess, palette, actions));
             }
@@ -154,8 +155,9 @@ fn render_bulk(ui: &mut Ui<'_>, state: &mut UiViewState, filtered: &[AgentSessio
 /// 渲染单条历史会话的行内重命名输入框与确认/取消按钮。
 fn render_history_rename_row(ui: &mut Ui<'_>, state: &mut UiViewState, sid: &str, actions: &mut Vec<UiAction>) {
     ui.row().w_fill().gap(4).items_center().children(|ui| {
-        let resp = ui.text_input(&mut state.agent.rename_draft).placeholder("输入新会话标题…").w_fill().small().response();
-        let commit = resp.submitted() || ui.button(t(state.language, "保存", "Save")).icon(IconName::Check).icon_only().primary().small().tooltip("确认重命名").clicked();
+        let hint = t(state.language, "输入新会话标题…", "Enter a new chat title…");
+        let resp = ui.text_input(&mut state.agent.rename_draft).placeholder(hint).w_fill().small().response();
+        let commit = resp.submitted() || ui.button(t(state.language, "保存", "Save")).icon(IconName::Check).icon_only().primary().small().tooltip(t(state.language, "确认重命名", "Confirm rename")).clicked();
         if commit {
             let next = state.agent.rename_draft.trim().to_owned();
             if !next.is_empty() {

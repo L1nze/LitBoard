@@ -8,9 +8,14 @@ mod ai_panel_composer;
 pub mod ai_state;
 mod center;
 mod center_views;
+mod citation_style_picker;
+mod file_drop;
 mod detail_edit_full;
 mod dialogs;
+pub use dialogs::JsonRestorePrompt;
 mod dialogs_extra;
+mod export_target;
+pub use export_target::ExportTarget;
 pub mod epub_reader;
 mod governance_actions;
 mod governance_bars;
@@ -28,9 +33,12 @@ pub mod integration_state;
 mod left_rail;
 pub mod research_view;
 mod markdown;
+mod markdown_links;
+pub use markdown_links::markdown_link;
 mod markdown_math;
 mod math_parser;
 mod math_symbols;
+pub use math_symbols::{is_table_line, is_table_sep, split_table_cells};
 mod palette;
 mod paper_row;
 mod reader;
@@ -60,11 +68,22 @@ pub mod theme;
 mod theme_specs;
 mod topbar;
 pub mod windows_shortcuts;
+mod workspace_layout;
+mod workspace_view;
+mod workspace_note;
+pub use workspace_note::{WorkspaceNoteView, WorkspaceNoteVersion};
+mod library_tabs;
+mod workspace_tabs;
+mod workspace_actions;
+pub use library_tabs::{ClosedWorkspaceTab, LibraryLocation, LibraryScroll, LibraryTabSnapshot, LibraryTabState, LibraryTabs};
+pub use workspace_actions::WorkspaceAction;
+pub use workspace_tabs::{TabDrop, WorkspaceLayoutSnapshot, WorkspaceTab, WorkspaceTabs};
 
 use cpui::{IconName, Ui};
 pub use governance_types::{
-    AuthorGroupView, AuthorVariantItem, BulkEditDraft, DedupeGroupView, DedupePaperItem, GovAction,
-    GovernanceState, IssueItemView, QueryCondRow, QueryField, QueryJoin, RelatedPaperView,
+    AuthorGroupView, AuthorVariantItem, BulkEditDraft, BulkField, DedupeGroupView, DedupePaperItem, GovAction,
+    GovernanceState, IssueItemView, PaperBatchChange, PaperBatchReview, PaperFieldEdits, PdfRenameSource,
+    QueryCondRow, QueryField, QueryJoin, RelatedPaperView,
     SavedSearchItemView, build_query_expression,
 };
 pub use graph_layout::compute_graph_layout;
@@ -79,12 +98,13 @@ pub use reader_sidebar::{
     render_reader_left_sidebar,
 };
 pub use reader_types::ReaderAction;
+pub use right_panel::DETAIL_SECTION_KEYS;
 pub use settings_actions::{
     SettingsAction, SyncConflictItemView, SyncDialogMode, SyncDialogsState,
 };
 pub use settings_state::{AiProviderView, SettingsTab, SettingsViewState};
 pub use state::{PaperRowView, ReaderWorkbenchState, UiAction, UiViewState};
-pub use state_actions::FolderDropMode;
+pub use state_actions::{FolderDropMode, SelectionAction};
 pub use state_types::{
     AddPaperDraft, AgentAction, AgentApprovalView, AgentAttachmentChipView, AgentGraphSummaryView,
     AgentMessageView, AgentPanelState, AgentPlanStepView, AgentPlanView, AgentProviderPresetView,
@@ -101,7 +121,9 @@ pub use theme::{
 #[derive(Debug, Clone)]
 pub(crate) struct DragPaper {
     /// 文献标识。
-    pub(crate) paper_id: litboard_types::PaperId,
+    pub(crate) paper_ids: Vec<litboard_types::PaperId>,
+    /// 拖动开始时的单选来源目录。
+    pub(crate) source_folder: Option<String>,
     /// 文献标题（供悬浮跟随预览展示）。
     pub(crate) title: String,
 }
@@ -109,63 +131,34 @@ pub(crate) struct DragPaper {
 #[derive(Debug, Clone)]
 pub(crate) struct DragFolder {
     /// 文件夹标识。
-    pub(crate) folder_id: String,
-    /// 文件夹名称。
-    pub(crate) name: String,
+    pub(crate) folder_ids: Vec<String>,
 }
 /// 渲染当前工作区。
 pub fn render_workspace(ui: &mut Ui<'_>, state: &mut UiViewState) -> Vec<UiAction> {
     let mut actions = Vec::new();
-    let cpui_dark = ui.theme().is_dark();
-    if state.theme_preset.is_dark() != cpui_dark {
-        state.theme_preset = if cpui_dark { ThemePreset::ObsidianDark } else { ThemePreset::LinearLight };
+    if state.settings.theme_id == "auto" {
+        state.theme_preset = if ui.theme().is_dark() { ThemePreset::ObsidianDark } else { ThemePreset::DEFAULT_LIGHT };
     }
     let palette = UiPalette { language: state.language, ..UiPalette::for_preset(state.theme_preset) };
-    windows_shortcuts::handle_windows_global_shortcuts(ui, state, &mut actions);
-    ui.column().fill().bg(palette.shell_bg).children(|ui| {
-        topbar::render_winc_titlebar(ui, state, &palette, &mut actions);
-        dialogs_extra::render_update_banner(ui, state, &palette, &mut actions);
-        render_status_banner(ui, state, &palette);
-        ui.row().fill().pb(8).children(|ui| {
-            left_rail::render_left_action_rail(ui, state, &palette, &mut actions);
-            if state.graph_view.open {
-                graph_view::render_citation_graph_view(ui, state, &palette, &mut actions);
-            } else if state.integrations.discovery.open {
-                research_view::render(ui, state, &mut actions);
-            } else if state.active_tab_id.is_some() {
-                reader::render_reader_view(ui, state, &palette, &mut actions);
-            } else {
-                render_library_workspace(ui, state, &palette, &mut actions);
-            }
-            right_panel::render_right_icon_rail(ui, state, &palette, &mut actions);
-        });
-    });
+    windows_shortcuts::reserve_tab_navigation(ui, state);
+    render_workspace_body(ui, state, &palette, &mut actions);
     render_drag_preview(ui, &palette);
+    workspace_view::render_drag_ghost(ui, &mut actions);
     dialogs::render_detail_drawer(ui, state, &palette, &mut actions);
     dialogs::render_dialogs(ui, state, &palette, &mut actions);
+    workspace_view::render_tab_list(ui, state, &palette, &mut actions);
+    windows_shortcuts::handle_windows_global_shortcuts(ui, state, &mut actions);
     actions
 }
-/// 拖拽文献或文件夹时在指针旁绘制半透明跟随胶囊预览。
+/// 在指针旁保留文献拖动预览。
 fn render_drag_preview(ui: &mut Ui<'_>, palette: &UiPalette) {
     if let Some(drag) = ui.drag_payload::<DragPaper>().cloned() {
         ui.drag_preview(|ui| {
             ui.row().gap(6).items_center().children(|ui| {
                 ui.icon(IconName::FileText).size(14).text_color(palette.accent_text);
                 ui.column().gap(1).children(|ui| {
-                    ui.text(&drag.title).text_sm().font_semibold().truncate();
-                    ui.text("松开以归入目标文件夹或回收站").text_sm().muted();
-                });
-            });
-        });
-        return;
-    }
-    if let Some(drag) = ui.drag_payload::<DragFolder>().cloned() {
-        ui.drag_preview(|ui| {
-            ui.row().gap(6).items_center().children(|ui| {
-                ui.icon(IconName::Folder).size(14).text_color(palette.accent_text);
-                ui.column().gap(1).children(|ui| {
-                    ui.text(&drag.name).text_sm().font_semibold().truncate();
-                    ui.text("拖动至行上/中/下调整排序或嵌套").text_sm().muted();
+                    ui.text(if drag.paper_ids.len() > 1 { format!("{} {}", drag.paper_ids.len(), palette.t("篇文献", "papers")) } else { drag.title.clone() }).text_sm().font_semibold().truncate();
+                    ui.text(palette.t("拖到标签栏、文件夹或回收站", "Drop on the tab strip, a folder, or Trash")).text_sm().muted();
                 });
             });
         });
@@ -192,61 +185,17 @@ fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPa
         });
 }
 
-/// 渲染文献库主三栏（左侧可调导航栏 + 中间矩阵 + 右侧可调多面板，最右图标轨由外层统一渲染）。
-fn render_library_workspace(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    shortcuts_handler::handle_global_library_shortcuts(ui, state, actions);
-    ui.row().fill().children(|ui| {
-        if state.left_sidebar_collapsed {
-            render_center_and_right(ui, state, palette, actions);
-        } else {
-            let mut left_w = state.left_sidebar_width;
-            ui.resizable(&mut left_w)
-                .min(184)
-                .max(320)
-                .first(|ui| sidebar::render_left_sidebar_body(ui, state, palette, actions))
-                .second(|ui| render_center_and_right(ui, state, palette, actions));
-            state.left_sidebar_width = left_w;
-        }
-    });
-}
-
-/// 渲染中间工作区与右侧可拖拽多面板组合。
-fn render_center_and_right(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    if state.right_sidebar_collapsed {
-        render_center_column(ui, state, palette, actions);
-        return;
-    }
-    let mut right_w = state.right_sidebar_width;
-    ui.resizable(&mut right_w)
-        .size_second()
-        .min(280)
-        .max(460)
-        .first(|ui| render_center_column(ui, state, palette, actions))
-        .second(|ui| right_panel::render_right_panel_body(ui, state, palette, actions));
-    state.right_sidebar_width = right_w;
-}
-
-/// 渲染中间统计面板、筛选栏与文献矩阵悬浮磨砂卡片列（透明缝隙透出底层大气渐变）。
-fn render_center_column(
-    ui: &mut Ui<'_>,
-    state: &mut UiViewState,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.column().fill().px(8).gap(8).children(|ui| {
-        stats::render_stats_row(ui, state, palette, actions);
-        center::render_filter_bar(ui, state, palette, actions);
-        center::render_table_card(ui, state, palette, actions);
+/// 在两条常驻图标轨之间渲染正文。
+fn render_workspace_body(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    ui.column().fill().bg(palette.shell_bg).children(|ui| {
+        topbar::render_winc_titlebar(ui, state, palette, actions);
+        dialogs_extra::render_update_banner(ui, state, palette, actions);
+        render_status_banner(ui, state, palette);
+        ui.row().fill().pb(8).children(|ui| {
+            left_rail::render_left_action_rail(ui, state, palette, actions);
+            workspace_layout::render_body(ui, state, palette, actions);
+            right_panel::render_right_icon_rail(ui, state, palette, actions);
+        });
     });
 }
 

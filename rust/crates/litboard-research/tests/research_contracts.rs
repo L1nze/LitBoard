@@ -1,10 +1,10 @@
-//! litboard-research 契约测试：双库 FTS/全文保留、向量空间隔离、收藏索引失效、多源合并、网页抓取与引文图。
+//! litboard-research 契约测试：FTS/全文保留、收藏索引失效、多源合并、网页抓取与引文图。
 
 use litboard_net::HostWhitelist;
 use litboard_research::{
-    DiscoverySource, EMBED_RECIPE, FavoriteIndexCache, FavoritePaperRef, GraphBuildOptions,
-    ResearchDb, ResearchWork, VecEntry, VectorReadiness, WorkQuery, WorkTextPatch,
-    build_citation_graph, embedding_hash, merge_discovery_results, normalize_chinese_work,
+    DiscoverySource, FavoriteIndexCache, FavoritePaperRef, GraphBuildOptions,
+    ResearchDb, ResearchWork, WorkQuery, WorkTextPatch,
+    build_citation_graph, merge_discovery_results, normalize_chinese_work,
     normalize_crossref_work, normalize_openalex_work, parse_web_fetch_response,
 };
 use serde_json::json;
@@ -78,31 +78,6 @@ fn query_works_reports_lower_bound_without_full_count() {
     assert_eq!(last.works.len(), 1);
     assert_eq!(last.total, 3);
     assert!(!last.total_is_lower_bound);
-}
-
-#[test]
-fn vec_store_invalidates_on_text_change_and_isolates_models() {
-    let mut db = ResearchDb::open_in_memory().expect("open mem db");
-    let w1 = sample_work("W10", "Lithium Ion Battery", "Electrochemical impedance", 2024, 30);
-    let w2 = sample_work("W20", "Quantum Computing", "Qubit error correction", 2021, 120);
-    db.upsert_works(&[w1.clone(), w2.clone()]).expect("upsert");
-
-    let pending = db.pending_embeddings("embed-v1", EMBED_RECIPE, 10).expect("pending");
-    assert_eq!(pending.len(), 2);
-    db.vec_put(&[
-        VecEntry { work_id: "W10".to_string(), model: "embed-v1".to_string(), recipe: EMBED_RECIPE, content_hash: embedding_hash(&w1), vector: vec![1.0, 0.0] },
-        VecEntry { work_id: "W20".to_string(), model: "embed-v1".to_string(), recipe: EMBED_RECIPE, content_hash: embedding_hash(&w2), vector: vec![0.0, 1.0] },
-    ]).expect("vec put");
-
-    assert_eq!(db.vector_readiness(true, "embed-v1", EMBED_RECIPE).unwrap(), VectorReadiness::Ready);
-    assert_eq!(db.vector_readiness(true, "embed-v2", EMBED_RECIPE).unwrap(), VectorReadiness::StaleModel);
-
-    let hits = db.cosine_search(&[0.9, 0.1], "embed-v1", EMBED_RECIPE, Some(2023), None, 5).expect("cosine");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].work_id, "W10");
-
-    db.update_work_text("W10", &WorkTextPatch { title: None, abstract_text: Some("Modified abstract".to_string()) }, "manual").expect("update");
-    assert_eq!(db.vec_coverage("embed-v1", EMBED_RECIPE).unwrap().matched, 1, "改摘要必使旧向量失效");
 }
 
 #[test]

@@ -2,14 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "pdf_attachment_import.rs"]
+mod attachment_import;
+#[path = "snapshot_preview.rs"]
+pub(crate) mod snapshot_preview;
+
 use crate::actions_library::now_millis;
 use crate::actions_tools::reader_tab_key;
-use crate::pdf_direct_import::{
-    apply_auto_rename_if_enabled, build_attachment_snap, copy_into_managed_item_dir,
-    index_attachment_pages, insert_attachment_ordered, sha256_hex,
-};
 use crate::state::{AppState, DispatchEffects};
-use litboard_model::{AttachmentSnapshot, PaperSnapshot, attachment_kind_for_file, normalize_paper};
+use litboard_model::{AttachmentSnapshot, normalize_paper};
 use litboard_types::PaperId;
 use litboard_ui::UiAction;
 use std::fs;
@@ -32,7 +33,7 @@ impl OsAttachmentLauncher for NativeOsLauncher {
     fn reveal_in_folder(&self, path: &Path) -> Result<(), String> { reveal_in_folder(path) }
 }
 
-/// 剥离 Windows `\\?\` 扩展路径前缀，避免 `explorer.exe` / `cmd.exe` 解析失败。
+/// 去除系统启动器不识别的扩展路径前缀。
 #[cfg(windows)]
 fn clean_win_path(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -40,13 +41,15 @@ fn clean_win_path(path: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
-/// 使用系统默认程序打开本地文件或入口页面（Windows 启用 `CREATE_NO_WINDOW` 防黑框闪屏）。
+/// 用默认查看器打开精确的本机文件。
 pub fn open_path_with_os(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let clean = clean_win_path(path);
-        Command::new("cmd.exe").args(["/C", "start", ""]).arg(&clean)
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath $env:LITBOARD_OPEN_ATTACHMENT_FILE"])
+            .env("LITBOARD_OPEN_ATTACHMENT_FILE", clean)
             .creation_flags(0x0800_0000).spawn().map(|_| ()).map_err(|e| format!("无法用外部程序打开：{e}"))
     }
     #[cfg(target_os = "macos")]
@@ -115,13 +118,17 @@ impl AppState {
 
     /// 按精确附件 ID 打开内置阅读标签、网页快照或系统外部默认程序。
     pub(crate) fn handle_open_attachment(&mut self, pid: &PaperId, att_id: &str, fx: &mut DispatchEffects) {
-        let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
+        let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid && p.deleted_at.is_none()).cloned() else { return };
         let Some(att) = paper.attachments.iter().find(|a| a.id.as_str() == att_id).cloned() else {
             fx.toast = Some("未找到指定附件".into());
             return;
         };
         let (path, tab_id, title) = (Path::new(&att.path), reader_tab_key(pid, att_id), attachment_display_title(&att, &paper.title));
-        if self.library.is_none() && !path.exists() {
+        if att.kind == "snapshot" || snapshot_preview::is_web_page(path) {
+            fx.toast = Some(self.preview_snapshot(path, &title).unwrap_or_else(|err| err));
+            return;
+        }
+        if self.is_reader_sample_attachment(&paper, &att) {
             self.activate_or_open_synthetic_tab(&paper, &tab_id, &title, fx);
             return;
         }
@@ -130,7 +137,7 @@ impl AppState {
             return;
         }
         if path.is_dir() {
-            self.open_snapshot_dir(path, &title, fx);
+            fx.toast = Some(self.preview_snapshot(path, &title).unwrap_or_else(|err| err));
             return;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -173,56 +180,6 @@ impl AppState {
         }
     }
 
-    /// 将多选本地文件复制到条目受管目录并追加为文献附件（跳过 `.lnk` 与重复 PDF）。
-    pub(crate) fn handle_attach_files(&mut self, pid: &PaperId, paths: &[String], fx: &mut DispatchEffects) {
-        let Some(mut paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
-        let (mut added, mut notice) = (Vec::new(), None);
-        for raw in paths {
-            match self.stage_single_attachment(&mut paper, Path::new(raw)) {
-                Ok(att) => added.push(att),
-                Err(msg) => notice = Some(msg),
-            }
-        }
-        if added.is_empty() {
-            if let Some(msg) = notice { fx.toast = Some(msg); }
-            return;
-        }
-        let now = now_millis();
-        paper.updated_at = now;
-        normalize_paper(&mut paper);
-        let to_index: Vec<AttachmentSnapshot> = added.iter()
-            .filter_map(|a| paper.attachments.iter().find(|cur| cur.id == a.id).cloned()).collect();
-        self.upsert_paper_and_persist(paper);
-        self.ensure_fulltext_loaded();
-        for att in &to_index {
-            index_attachment_pages(self.fulltext.as_ref(), pid.as_str(), att, None, now);
-        }
-        let suffix = notice.map(|n| format!("（{n}）")).unwrap_or_default();
-        fx.toast = Some(format!("已添加 {} 个附件{suffix}", added.len()));
-    }
-
-    /// 校验单个源文件、去重、复制到受管目录并挂入文献附件列表。
-    fn stage_single_attachment(&mut self, paper: &mut PaperSnapshot, src: &Path) -> Result<AttachmentSnapshot, String> {
-        let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("attachment");
-        if name.to_ascii_lowercase().ends_with(".lnk") {
-            return Err("快捷方式（.lnk）无法作为附件，已跳过".into());
-        }
-        let bytes = fs::read(src).map_err(|e| format!("读取源文件失败：{e}"))?;
-        let hash = sha256_hex(&bytes);
-        let kind = attachment_kind_for_file(name).to_owned();
-        if kind == "pdf" && has_duplicate_pdf_hash(paper, &hash) {
-            return Err("文件已在当前条目附件中".into());
-        }
-        let stored = copy_into_managed_item_dir(&self.settings_rt.config_dir, paper.id.as_str(), src, &bytes, &hash)?;
-        let now = now_millis();
-        let att = build_attachment_snap(format!("att_{now}_{}", self.next_seq()), kind, name.to_owned(), stored, &hash, now);
-        insert_attachment_ordered(paper, att.clone());
-        if self.settings.auto_rename_on_import {
-            apply_auto_rename_if_enabled(paper, att.id.as_str(), &self.settings.pdf_rename_template);
-        }
-        Ok(att)
-    }
-
     /// 将指定 PDF 附件前置为文献主 PDF 并持久化。
     pub(crate) fn handle_set_primary_attachment(&mut self, pid: &PaperId, att_id: &str, fx: &mut DispatchEffects) {
         let Some(mut paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
@@ -231,8 +188,9 @@ impl AppState {
         paper.attachments.insert(0, chosen);
         paper.updated_at = now_millis();
         normalize_paper(&mut paper);
-        self.upsert_paper_and_persist(paper);
-        fx.toast = Some("已设为主 PDF".into());
+        if self.persist_paper_action(paper, fx) {
+            fx.toast = Some("已设为主 PDF".into());
+        }
     }
 
     /// 从文献解除附件关联（不删除磁盘文件，支持撤销并失效其全文索引）。
@@ -246,9 +204,15 @@ impl AppState {
         }
         paper.updated_at = now_millis();
         normalize_paper(&mut paper);
+        if !self.persist_paper_action(paper, fx) { return; }
         self.close_reader_tab(&reader_tab_key(pid, att_id));
-        if let Some(ft) = &self.fulltext { let _ = ft.with_store(|s| s.invalidate(pid.as_str(), Some(att_id))); }
-        self.upsert_paper_and_persist(paper);
+        self.ensure_fulltext_loaded();
+        if let Some(ft) = &self.fulltext
+            && let Err(err) = ft.with_store(|s| s.invalidate(pid.as_str(), Some(att_id))) {
+            fx.toast = Some(format!("已移除附件：{}（全文索引清理失败：{err}）", attachment_display_title(&removed, "附件")));
+            return;
+        }
+        self.rebuild_projection();
         fx.toast = Some(format!("已移除附件：{}", attachment_display_title(&removed, "附件")));
     }
 
@@ -265,8 +229,11 @@ impl AppState {
 
     /// 解析并调用外部浏览器打开网页快照目录。
     fn open_snapshot_dir(&self, dir: &Path, title: &str, fx: &mut DispatchEffects) {
-        match resolve_snapshot_entry(dir) {
-            Ok(entry) => self.launch_external_path(&entry, title, fx),
+        let entry = litboard_agent::file_tools::session_links::checked_link_directory(dir)
+            .map_err(|err| err.to_string()).and_then(|path| resolve_snapshot_entry(&path))
+            .and_then(|path| litboard_agent::file_tools::session_links::checked_link_file(&path).map_err(|err| err.to_string()));
+        match entry {
+            Ok(path) => self.launch_external_path(&path, title, fx),
             Err(err) => fx.toast = Some(err),
         }
     }
@@ -304,13 +271,4 @@ fn missing_attachment_toast(att: &AttachmentSnapshot) -> String {
 fn attachment_display_title(att: &AttachmentSnapshot, fallback: &str) -> String {
     if !att.file_name.trim().is_empty() { return att.file_name.trim().to_owned(); }
     Path::new(&att.path).file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()).unwrap_or(fallback).to_owned()
-}
-
-/// 检查同文献中是否已有相同 SHA-256 且文件存在的 PDF 附件。
-fn has_duplicate_pdf_hash(paper: &PaperSnapshot, hash: &str) -> bool {
-    paper.attachments.iter().any(|a| {
-        if a.kind != "pdf" || a.path.is_empty() || !Path::new(&a.path).is_file() { return false; }
-        a.fingerprint.eq_ignore_ascii_case(hash)
-            || (a.fingerprint.is_empty() && fs::read(&a.path).is_ok_and(|b| sha256_hex(&b).eq_ignore_ascii_case(hash)))
-    })
 }

@@ -26,14 +26,18 @@ pub enum RunSyncOutcome {
 
 /// 后台网络与同步线程回传主线程的完成消息。
 pub enum BgJobResult {
-    #[doc = "多源检索结束。"] Discovery(Result<litboard_research::DiscoveryReport, String>, Option<i32>, Option<i32>, bool),
+    /// 自动 BibTeX 同步完成。
+    BibSynced(u64, Result<String, String>),
+    /// 批量导出主 PDF 结束。
+    PdfExported(String),
+    #[doc = "多源检索结束。"] Discovery(Result<Box<litboard_research::discovery_live::Screened>, String>, Option<i32>, Option<i32>, bool),
     #[doc = "WebDAV 登录测试完成。"] WebDavTest(Result<String, String>),
     #[doc = "只读查看云端完成。"] RemoteInspect(Result<String, String>),
     #[doc = "立即同步完成。"] RunSyncDone { #[doc = "是否静默自动同步。"] silent: bool, #[doc = "执行结果。"] result: Result<RunSyncOutcome, String> },
     #[doc = "远端同步/恢复对照计划已生成。"] SyncPlanReady { #[doc = "对照弹窗模式。"] mode: SyncDialogMode, #[doc = "计划结果。"] result: Result<Box<SyncPlan>, String> },
     #[doc = "云端整理计划已生成。"] MirrorPlanReady(Result<Box<CloudMirrorPlan>, String>),
     #[doc = "对照决议应用完成。"] ApplySyncDone(Result<Box<FullSyncCommitResult>, String>),
-    #[doc = "云端整理执行完成。"] ApplyMirrorDone(Result<MirrorApplyResult, String>),
+    #[doc = "云端整理执行完成。"] ApplyMirrorDone(Result<Box<MirrorApplyResult>, String>),
     #[doc = "划词翻译真实探测完成。"] TranslatorTest(Result<String, String>),
     #[doc = "期刊分区真实探测完成。"] JournalRankTest(Result<String, String>),
     #[doc = "科研检索服务真实探测完成。"] ResearchSourcesTest(Result<String, String>),
@@ -43,10 +47,10 @@ pub enum BgJobResult {
     #[doc = "后台全文索引进度。"] FulltextProgress(crate::fulltext_bg::FulltextProgress),
     #[doc = "后台全文索引完成或取消。"] FulltextDone(crate::fulltext_bg::FulltextBuildSummary),
     #[doc = "更新包校验及暂存结果。"] UpdateDownloaded(Result<crate::live_update::Receipt, String>),
-    #[doc = "安装包复核与启动结果。"] InstallerFinished(String),
+    #[doc = "后台复核完成，持有文件直到主线程启动或定位。"] InstallerFinished(Result<std::fs::File, String>),
     #[doc = "阅读器后台划词翻译完成。"] ReaderTranslateDone {
         #[doc = "目标阅读标签 ID。"] tab_id: String,
-        #[doc = "仅接受当前选区和语种的结果。"] selection: (String, String),
+        #[doc = "冻结请求身份、来源及语言。"] request: litboard_ui::reader_types::ReaderTranslationRequest,
         #[doc = "翻译服务商显示名。"] provider_label: String,
         #[doc = "译文及状态或错误信息。"] result: Result<(String, String), String>,
     },
@@ -56,8 +60,19 @@ pub enum BgJobResult {
 pub struct BgRuntime {
     pub(crate) sync_revision: Option<Revision>,
     pub(crate) sync_cancel: Option<CancelToken>,
+    pub(crate) sync_stale: Option<CancelToken>,
     pub(crate) plan_revision: Option<Revision>,
+    pub(crate) sync_target: Option<String>,
+    pub(crate) webdav_read_busy: bool,
+    pub(crate) sync_resume: Option<(String, u64, bool, bool)>,
+    pub(crate) sync_edit: Option<(String, Instant, bool, bool)>,
+    pub(crate) sync_observed_commit: Option<u64>,
+    pub(crate) sync_start_commit: Option<u64>,
+    pub(crate) sync_manual: bool,
+    pub(crate) sync_retry: bool,
+    pub(crate) sync_deferred_update: Option<crate::settings_webdav::deferred::DeferredMap>,
     pub(crate) fulltext_busy: bool,
+    pub(crate) discovery_cancel: Option<CancelToken>,
     pub(crate) fulltext_cancel: Option<CancelToken>,
     tx: Sender<BgJobResult>,
     rx: Receiver<BgJobResult>,
@@ -78,8 +93,11 @@ impl BgRuntime {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            sync_revision: None, sync_cancel: None, plan_revision: None,
-            fulltext_busy: false, fulltext_cancel: None,
+            sync_revision: None, sync_cancel: None, sync_stale: None, plan_revision: None,
+            sync_target: None, sync_resume: None, webdav_read_busy: false,
+            sync_edit: None, sync_observed_commit: Some(0), sync_start_commit: None,
+            sync_manual: false, sync_retry: false, sync_deferred_update: None,
+            fulltext_busy: false, fulltext_cancel: None, discovery_cancel: None,
             tx, rx, waker: None, active_cancel: None, in_flight: 0,
             last_auto_sync: Instant::now(), auto_sync_interval: AUTO_SYNC_INTERVAL,
         }
@@ -149,11 +167,13 @@ impl AppState {
         self.settings_rt.bg.waker = Some(slot);
     }
 
-    /// 轮询已完成的后台同步与探测结果并更新 UI 投影（主线程 0 阻塞）。
+    /// 应用后台结果并同步在途阅读器译文。
     pub fn poll_background_jobs(&mut self) -> DispatchEffects {
         let mut fx = DispatchEffects::default();
         while let Some(msg) = self.settings_rt.bg.try_recv() {
             self.apply_bg_result(msg, &mut fx);
+            if fx.should_quit { break; }
+            self.invalidate_reader_translations();
         }
         fx
     }
@@ -176,13 +196,19 @@ impl AppState {
 
     /// 将单条后台任务结果应用到视图状态与工作区。
     fn apply_bg_result(&mut self, msg: BgJobResult, fx: &mut DispatchEffects) {
+        if matches!(msg, BgJobResult::WebDavTest(_) | BgJobResult::RemoteInspect(_)) {
+            self.settings_rt.bg.webdav_read_busy = false;
+        }
         if !self.accept_sync_result(&msg, fx) { return; }
         match msg {
+            BgJobResult::BibSynced(generation, result) => self.finish_auto_bib(generation, result, fx),
+            BgJobResult::PdfExported(message) => fx.toast = Some(message),
             BgJobResult::RunSyncDone { silent, result } => self.on_run_sync_done(silent, result, fx),
             BgJobResult::SyncPlanReady { mode, result } => match result {
                 Ok(plan) => {
                     populate_plan_dialog(&plan, mode, &mut self.view.sync_dialogs);
                     self.settings_rt.active_sync_plan = Some(*plan);
+                    self.hydrate_sync_conflict_meta();
                 }
                 Err(e) => { self.view.settings.remote_status = format!("生成对照计划失败：{e}"); }
             },
@@ -205,12 +231,14 @@ impl AppState {
         match res {
             Ok(RunSyncOutcome::Applied(applied)) => self.commit_applied_sync(*applied, fx),
             Ok(RunSyncOutcome::NeedsResolution(plan)) => {
-                if !silent { populate_plan_dialog(&plan, SyncDialogMode::Merge, &mut self.view.sync_dialogs); }
+                populate_plan_dialog(&plan, SyncDialogMode::Merge, &mut self.view.sync_dialogs);
                 self.settings_rt.active_sync_plan = Some(*plan);
+                self.hydrate_sync_conflict_meta();
                 self.view.settings.remote_status = "检测到同步冲突，请逐项确认".into();
                 self.view.sync_status = "云同步待确认冲突".into();
             }
             Err(e) => {
+                if self.show_sync_pause(&e, silent, false, fx) { return; }
                 let msg = format!("同步失败：{e}");
                 self.view.settings.remote_status = msg.clone();
                 self.view.sync_status = "云同步失败（点击通知查看）".into();
@@ -220,7 +248,7 @@ impl AppState {
         }
     }
 
-    /// 处理同步对照提交完成事件（无感后台写入结束后主动回报结果与异常）。
+    /// 显示后台同步决议的提交结果。
     fn on_apply_sync_done(&mut self, res: Result<FullSyncCommitResult, String>, fx: &mut DispatchEffects) {
         self.view.settings.sync_running = false;
         match res {
@@ -231,6 +259,7 @@ impl AppState {
                 self.commit_applied_sync(commit, fx);
             }
             Err(e) => {
+                if self.show_sync_pause(&e, false, true, fx) { return; }
                 let msg = format!("后台云同步失败：{e}");
                 self.view.sync_dialogs.plan_status = msg.clone();
                 self.view.settings.remote_status = msg.clone();
@@ -241,32 +270,31 @@ impl AppState {
         }
     }
 
-    /// 处理云端整理执行完成事件。
-    fn on_apply_mirror_done(&mut self, res: Result<MirrorApplyResult, String>, fx: &mut DispatchEffects) {
+    /// 处理整理回执并区分部分完成。
+    fn on_apply_mirror_done(&mut self, res: Result<Box<MirrorApplyResult>, String>, fx: &mut DispatchEffects) {
         self.view.settings.sync_running = false;
-        let res = res.and_then(|r| {
-            litboard_sync::save_sync_base(&self.settings_rt.config_dir, self.workspace_ref())
-                .map_err(|e| format!("基线写入失败：{e}"))?;
-            self.settings_rt.sync_base = Some(self.workspace_ref().clone());
-            Ok(r)
-        });
-        match res {
+        self.settings_rt.active_mirror_plan = None;
+        self.view.sync_dialogs.remote_plan_open = false;
+        let res = res.and_then(|mut r| { self.persist_mirror(&mut r)?; Ok(r) });
+        self.settings_rt.bg.plan_revision = None;
+        let (msg, issue) = match res {
+            Ok(r) if r.complete => {
+                self.view.sync_dialogs.mirror_missing.clear();
+                let msg = if r.moved == 0 { "云端整理完成：归档多余附件 0 项".into() }
+                    else { format!("云端整理完成：归档多余附件 {} 项（目录：{}）", r.moved, r.archive_path) };
+                (msg, false)
+            }
             Ok(r) => {
-                self.view.sync_dialogs.remote_plan_open = false;
-                self.settings_rt.active_mirror_plan = None;
-                let msg = format!("云端整理完成：归档多余附件 {} 项（目录：{}）", r.moved, r.archive_path);
-                self.view.settings.remote_status = msg.clone();
-                self.view.sync_status = msg.clone();
-                fx.toast = Some(msg);
+                self.view.sync_dialogs.mirror_missing.clear();
+                let detail = r.archive_error.as_ref().map(ToString::to_string).unwrap_or_default();
+                (format!("云端库已核实，归档未完成（已归档 {} 项；{}）：{}，请重新预览", r.moved, r.archive_path, detail), true)
             }
-            Err(e) => {
-                let msg = format!("云端整理失败：{e}");
-                self.view.sync_dialogs.plan_status = msg.clone();
-                self.view.settings.remote_status = msg.clone();
-                self.view.sync_status = "云端整理失败".into();
-                self.push_issue("error", msg.clone());
-                fx.toast = Some(msg);
-            }
-        }
+            Err(e) => (format!("云端整理失败：{e}，请重新预览"), true),
+        };
+        self.view.sync_dialogs.plan_status = msg.clone();
+        self.view.settings.remote_status = msg.clone();
+        self.view.sync_status = msg.clone();
+        if issue { self.push_issue("error", msg.clone()); }
+        fx.toast = Some(msg);
     }
 }

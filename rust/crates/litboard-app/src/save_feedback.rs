@@ -2,9 +2,35 @@
 
 use crate::state::{AppState, DispatchEffects};
 use litboard_library::WorkspaceService;
-use litboard_model::PaperSnapshot;
+use litboard_model::{PaperSnapshot, normalize_workspace};
 
 impl AppState {
+    /// 保存文献并向调用者报告提交状态。
+    pub(crate) fn upsert_paper_and_persist(&mut self, paper: PaperSnapshot) -> bool {
+        self.persist_paper(paper).is_ok()
+    }
+
+    /// 保存文献并返回实际提交错误，失败时保留工作区草稿。
+    pub(crate) fn persist_paper(&mut self, paper: PaperSnapshot) -> Result<(), String> {
+        if let Some(svc) = &mut self.library {
+            svc.upsert_paper(paper);
+            let result = self.retry_library_save();
+            self.rebuild_projection();
+            return result;
+        } else {
+            self.push_memory_undo();
+            if let Some(slot) = self.memory_ws.papers.iter_mut().find(|p| p.id == paper.id) {
+                *slot = paper;
+            } else {
+                self.memory_ws.papers.push(paper);
+            }
+            self.memory_ws = normalize_workspace(self.memory_ws.clone());
+            self.mark_memory_dirty();
+        }
+        self.rebuild_projection();
+        Ok(())
+    }
+
     /// 返回真实库中尚未保存的本地更改。
     pub fn has_unsaved_library_changes(&self) -> bool {
         self.library.as_ref().is_some_and(WorkspaceService::has_unsaved_changes)
@@ -56,8 +82,10 @@ impl AppState {
 
     /// 文献提交失败时保留草稿和错误提示。
     pub(crate) fn persist_paper_action(&mut self, paper: PaperSnapshot, fx: &mut DispatchEffects) -> bool {
-        if self.upsert_paper_and_persist(paper) { return true; }
-        fx.toast = self.view.status_banner.clone();
-        false
+        if let Err(err) = self.persist_paper(paper) {
+            fx.toast = Some(err);
+            return false;
+        }
+        true
     }
 }

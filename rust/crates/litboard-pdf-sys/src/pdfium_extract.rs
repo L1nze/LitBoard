@@ -60,7 +60,8 @@ fn convert_bookmark(bm: &PdfBookmark<'_>) -> RawOutlineItem {
 
 /// 从 PDFium `FpdfPageText` 逐字提取精确边界框并聚合为视觉行（保持逐字 8-float quad 不变量）。
 pub(crate) fn extract_page_text_lines(page: &PdfPage<'_>) -> Result<Vec<RawTextLine>, PdfSysError> {
-    let page_h = f64::from(page.height().value).max(1.0);
+    let ([left, bottom, _, top], _) = crate::page_links::page_geometry(page);
+    let page_h = (top - bottom).max(1.0);
     let text = page.text().map_err(map_pdfium_err)?;
     let mut lines: Vec<RawTextLine> = Vec::new();
     let mut cur_y: Option<f64> = None;
@@ -76,18 +77,24 @@ pub(crate) fn extract_page_text_lines(page: &PdfPage<'_>) -> Result<Vec<RawTextL
             continue;
         }
         let rect = ch.loose_bounds().or_else(|_| ch.tight_bounds()).unwrap_or(PdfRect::ZERO);
-        let x0 = f64::from(rect.left().value);
-        let x1 = f64::from(rect.right().value).max(x0 + 0.5);
-        let y0 = (page_h - f64::from(rect.top().value)).clamp(0.0, page_h);
-        let y1 = (page_h - f64::from(rect.bottom().value)).clamp(y0 + 0.5, page_h + 1.0);
         let size = f64::from(ch.unscaled_font_size().value).max(6.0);
-        append_char_to_lines(&mut lines, &mut cur_y, c, [x0, y0, x1, y1], size, ch.font_name());
+        let bbox = char_bbox(rect, left, top, page_h);
+        append_char_to_lines(&mut lines, &mut cur_y, c, bbox, size, ch.font_name());
     }
     for line in &mut lines {
         trim_line_trailing_ws(line);
     }
     lines.retain(|l| !l.text.trim().is_empty());
     Ok(lines)
+}
+
+/// 将字符框转换为裁剪区左上坐标。
+fn char_bbox(rect: PdfRect, left: f64, top: f64, page_h: f64) -> [f64; 4] {
+    let x0 = f64::from(rect.left().value) - left;
+    let x1 = (f64::from(rect.right().value) - left).max(x0 + 0.5);
+    let y0 = (top - f64::from(rect.top().value)).clamp(0.0, page_h);
+    let y1 = (top - f64::from(rect.bottom().value)).clamp(y0 + 0.5, page_h + 1.0);
+    [x0, y0, x1, y1]
 }
 
 /// 裁剪单行尾部空白字符并同步收缩 quads/sizes，确保跨行连字符检索准确命中。
@@ -123,13 +130,6 @@ fn append_char_to_lines(
     line.quads.extend_from_slice(&[x0 as f32, y0 as f32, x1 as f32, y0 as f32, x1 as f32, y1 as f32, x0 as f32, y1 as f32]);
     line.sizes.push(size as f32);
     line.bbox = [line.bbox[0].min(x0), line.bbox[1].min(y0), line.bbox[2].max(x1), line.bbox[3].max(y1)];
-}
-
-/// 单次打开 PDF 后顺序提取各页纯文本（供全文索引后台快速建库使用）。
-pub(crate) fn extract_plain_pages(doc: &PdfDocument<'_>, max_pages: usize) -> Vec<String> {
-    doc.pages().iter().take(max_pages)
-        .map(|page| page.text().ok().map(|t| t.all()).unwrap_or_default())
-        .collect()
 }
 
 /// 从 PDFium 读取文档原生高亮/下划线/文本批注列表。

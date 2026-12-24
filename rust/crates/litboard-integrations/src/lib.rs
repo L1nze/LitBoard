@@ -33,7 +33,8 @@ pub use word_refresh::{
 pub use zotero::{
     ExtractedPdf, ZoteroCloudMigrationReport, ZoteroImportBatch, ZoteroRawAnnotation,
     ZoteroRawAttachment, ZoteroRawItem, ZoteroRawNote, extract_first_pdf_from_zip,
-    migrate_zotero_cloud_attachments, read_zotero_sqlite,
+    migrate_zotero_cloud_attachments, read_zotero_sqlite, read_zotero_sqlite_with_report,
+    ZoteroIssue, ZoteroReadOutcome,
 };
 pub use zotero_merge::{
     ZoteroItemFailure, ZoteroMergeOutcome, ZoteroMergeStats, merge_zotero_into_workspace,

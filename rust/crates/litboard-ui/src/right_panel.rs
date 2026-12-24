@@ -3,14 +3,35 @@
 use crate::research_view::t;
 use crate::governance_bars::render_related_papers_block;
 use crate::right_detail_meta::{
-    render_inline_abstract_and_notes, render_inline_tags_block, render_selectable_paper_header,
+    render_inline_abstract_and_notes, render_inline_tags_block, render_paper_metadata, render_paper_title,
 };
 use crate::right_detail_parts::{render_attachments_block, render_inline_edit_form};
+#[path = "right_detail_folders.rs"]
+mod detail_folders;
+#[path = "right_detail_links.rs"]
+mod detail_links;
+#[path = "right_detail_layout.rs"]
+mod detail_layout;
+pub use detail_layout::DETAIL_SECTION_KEYS;
+pub(crate) use detail_layout::DetailSection;
 use crate::right_panels_extra::{render_ai_panel, render_annotations_notes_panel};
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::RightPanelTab;
-use crate::theme::{UiPalette, rank_chip_colors};
+use crate::theme::UiPalette;
+use crate::workspace_layout::RAIL_WIDTH;
 use cpui::{Color, IconName, Ui};
+
+/// 打开独立笔记或在新窗口打开。
+pub(crate) fn note_open_actions(ui: &mut Ui<'_>, palette: &UiPalette, paper: Option<&litboard_types::PaperId>, note: &str, actions: &mut Vec<UiAction>) {
+    let open = palette.t("打开笔记", "Open note");
+    if ui.button(open).icon(IconName::FileOpen).icon_only().ghost().small().tooltip(open).clicked() {
+        actions.push(UiAction::Workspace(crate::WorkspaceAction::OpenNote { paper_id: paper.cloned(), note_id: note.to_owned() }));
+    }
+    let window = palette.t("在新窗口打开笔记", "Open note in new window");
+    if ui.button(window).icon(IconName::WindowRestore).icon_only().ghost().small().tooltip(window).clicked() {
+        actions.push(UiAction::Workspace(crate::WorkspaceAction::OpenNoteInNewWindow { paper_id: paper.cloned(), note_id: note.to_owned() }));
+    }
+}
 
 /// 渲染右侧常驻多面板主体（填充 `ui.resizable` 第二栏）。
 pub(crate) fn render_right_panel_body(
@@ -29,43 +50,46 @@ pub(crate) fn render_right_panel_body(
             RightPanelTab::Detail => render_detail_panel(ui, state, palette, actions),
             RightPanelTab::AiAssistant => render_ai_panel(ui, state, palette, actions),
             RightPanelTab::AnnotationsNotes => {
-                render_annotations_notes_panel(ui, state, palette, actions);
+                if !crate::reader::render_focused_panel(ui, state, palette, actions) {
+                    render_annotations_notes_panel(ui, state, palette, actions);
+                }
             }
         });
 }
 
-/// 渲染右侧工具栏。
-pub(crate) fn render_right_icon_rail(ui: &mut Ui<'_>,state: &UiViewState,palette: &UiPalette,actions: &mut Vec<UiAction>,) {
+/// 渲染右侧面板入口和收起按钮。
+pub(crate) fn render_right_icon_rail(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let border = ui.theme().border;
-    ui.column().w(42).h_fill().py(4).gap(4).items_center().children(|ui| {
+    ui.column().w(RAIL_WIDTH).h_fill().py(4).gap(4).items_center().children(|ui| {
         render_right_drawer_toggle(ui, state, palette, actions);
         ui.row().w(20).h(1).my(2).bg(border);
-        let notes_tip = if state.active_tab_id.is_some() {
-            "阅读工作台（批注 / 摘录 / 划词翻译）"
-        } else {
-            t(state.language, "批注与笔记", "Notes")
-        };
-        let tabs = [
-            (RightPanelTab::Detail, IconName::Info, t(state.language, "文献详情", "Details")),
-            (RightPanelTab::AiAssistant, IconName::Sparkle, t(state.language, "AI 助手", "AI assistant")),
-            (RightPanelTab::AnnotationsNotes, IconName::PenTool, notes_tip),
-        ];
-        for (tab, icon, label) in tabs {
+        let notes = if state.active_tab_id.is_some() {
+            palette.t("阅读工作台（批注 / 摘录 / 划词翻译）", "Reading workbench")
+        } else { palette.t("批注与笔记", "Notes") };
+        for (tab, icon, label) in [
+            (RightPanelTab::Detail, IconName::Info, palette.t("文献详情", "Details")),
+            (RightPanelTab::AiAssistant, IconName::Sparkle, palette.t("AI 助手", "AI assistant")),
+            (RightPanelTab::AnnotationsNotes, IconName::PenTool, notes),
+        ] {
             let active = !state.right_sidebar_collapsed && state.right_panel == tab;
-            let bg = if active { palette.glass_panel } else { Color::hex(0).alpha(0.0) };
-            let rim = if active { palette.glass_rim } else { Color::hex(0).alpha(0.0) };
-            let clicked = ui
-                .row().size(30, 30).center().rounded(8).bg(bg).border(1, rim)
-                .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
-                .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked());
-            if clicked {
+            if rail_tab(ui, palette, icon, label, active) {
                 actions.push(UiAction::SetRightPanel(tab));
             }
         }
     });
 }
 
-/// 渲染最右图标轨顶部的右抽屉样式收起/展开按钮（与左侧轨顶部收起按钮对称呼应）。
+/// 显示一个可点击的侧轨面板入口。
+fn rail_tab(ui: &mut Ui<'_>, palette: &UiPalette, icon: IconName, label: &str, active: bool) -> bool {
+    let transparent = Color::hex(0).alpha(0.0);
+    let bg = if active { palette.glass_panel } else { transparent };
+    let rim = if active { palette.glass_rim } else { transparent };
+    ui.row().size(30, 30).center().rounded(8).bg(bg).border(1, rim)
+        .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
+        .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked())
+}
+
+/// 渲染右侧栏收起和展开按钮。
 fn render_right_drawer_toggle(
     ui: &mut Ui<'_>,
     state: &UiViewState,
@@ -73,9 +97,9 @@ fn render_right_drawer_toggle(
     actions: &mut Vec<UiAction>,
 ) {
     let (icon, tip) = if state.right_sidebar_collapsed {
-        (IconName::PanelRightCollapsed, "展开右侧栏")
+        (IconName::PanelRightCollapsed, palette.t("展开右侧栏", "Show right sidebar"))
     } else {
-        (IconName::PanelRight, "收起右侧栏")
+        (IconName::PanelRight, palette.t("收起右侧栏", "Hide right sidebar"))
     };
     let clicked = ui
         .row().size(30, 30).center().rounded(7)
@@ -94,15 +118,18 @@ pub(crate) fn render_detail_panel(
     actions: &mut Vec<UiAction>,
 ) {
     state.reader_workbench.inline_text_focused = false;
-    let Some(paper) = state.selected_paper().cloned() else {
+    let Some(paper) = state.focused_paper().cloned() else {
         ui.column().fill().center().p(20).gap(6).children(|ui| {
             ui.icon(IconName::Info).size(24).text_color(palette.accent_text);
             ui.text(t(state.language, "选择一篇文献", "Select a paper")).font_semibold();
-            ui.text(t(state.language, "详细信息、附件、文件夹归属与阅读笔记将显示在这里。", "Details, files, folders and notes will appear here.")).text_sm().muted();
         });
         return;
     };
     render_detail_header(ui, state, &paper, palette, actions);
+    if !state.detail_editing {
+        ui.column().w_fill().px(12).pt(4).pb(9).children(|ui| render_paper_title(ui, &paper, palette, actions));
+    }
+    ui.separator();
     ui.scroll().fill().p(12).gap(10).children(|ui| {
         if state.detail_editing {
             render_inline_edit_form(ui, state, actions);
@@ -122,14 +149,14 @@ fn render_detail_header(
 ) {
     ui.row()
         .w_fill()
-        .px(10)
-        .py(8)
+        .px(12)
+        .py(6)
         .gap(4)
         .items_center()
         .children(|ui| {
             let next_status = if paper.status == "reading" { "unread" } else { "reading" };
             let status_lbl = if paper.status == "reading" { t(state.language, "◐ 在读", "◐ Reading") } else { t(state.language, "○ 未读", "○ Unread") };
-            if ui.button(status_lbl).outline().small().tooltip("点击切换阅读状态").clicked() {
+            if ui.button(status_lbl).outline().small().tooltip(t(state.language, "点击切换阅读状态", "Toggle reading status")).clicked() {
                 actions.push(UiAction::SetPaperStatus(paper.id.clone(), next_status.into()));
             }
             ui.spacer();
@@ -137,7 +164,7 @@ fn render_detail_header(
         });
 }
 
-/// 渲染文献详情视图（可选中/复制元数据、星级评分、附件、原地标签、文件夹、摘要与原地 Markdown 笔记）。
+/// 渲染文献详情字段、附件、归类与笔记。
 fn render_detail_readonly(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -145,103 +172,92 @@ fn render_detail_readonly(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    render_selectable_paper_header(ui, paper, palette, actions);
-    render_rank_and_rating_row(ui, paper, state.theme_preset.is_dark(), actions);
-    render_attachments_block(ui, paper, palette, actions);
-    render_inline_tags_block(ui, state, paper, actions);
-    render_folders_assign_block(ui, state, paper, palette, actions);
+    let section = DetailSection::Info;
+    let open = section.is_open(state);
+    section.group(ui, |ui| {
+        section.heading(ui, palette.t("文献信息", "Information"), open, actions, |_, _| {});
+        if open {
+            render_paper_metadata(ui, paper, palette, actions);
+            detail_links::render_publication_tools(ui, state, paper, palette, actions);
+            render_assessment(ui, paper, palette, actions);
+        }
+    });
+    render_attachments_block(ui, state, paper, palette, actions);
+    render_inline_tags_block(ui, state, paper, palette, actions);
+    detail_folders::render(ui, state, paper, palette, actions);
     render_related_papers_block(ui, state, paper, palette, actions);
     render_inline_abstract_and_notes(ui, state, paper, palette, actions);
 }
 
-/// 渲染分区语义徽标与可点击 5 星评分条。
-fn render_rank_and_rating_row(
-    ui: &mut Ui<'_>,
-    paper: &PaperRowView,
-    is_dark: bool,
-    actions: &mut Vec<UiAction>,
-) {
-    ui.row().w_fill().gap(6).items_center().children(|ui| {
-        let tokens: Vec<&str> = paper.journal_rank.split(" | ").map(str::trim).filter(|s| !s.is_empty()).collect();
-        if !tokens.is_empty() {
-            ui.flow().gap(4).children(|ui| {
-                for chip in tokens {
-                    let (bg, border, fg) = rank_chip_colors(chip, is_dark);
-                    ui.row().px(6).py(2).rounded(6).bg(bg).border(1, border).children(|ui| {
-                        ui.text(chip).text_size(11).text_color(fg).font_semibold();
+/// 分开显示期刊分区与个人评分。
+fn render_assessment(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    if !paper.journal_rank.trim().is_empty() {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(palette.t("期刊分区", "Journal rank")).text_sm().text_color(palette.text_secondary);
+            ui.flow().w_fill().gap(4).children(|ui| {
+                for chip in paper.journal_rank.split(" | ").map(str::trim).filter(|s| !s.is_empty()) {
+                    ui.row().px(6).py(2).rounded(4).bg(palette.surface_2).children(|ui| {
+                        ui.text(chip).text_size(11).text_color(palette.text_secondary).font_semibold();
                     });
                 }
             });
-        }
-        ui.spacer();
-        ui.row().gap(0).items_center().children(|ui| {
-            for star in 1..=5u8 {
-                let glyph = if star <= paper.rating { "★" } else { "☆" };
-                if ui.button(glyph).ghost().small().tooltip(format!("设为 {star} 星")).clicked() {
-                    let next = if paper.rating == star { 0 } else { star };
-                    actions.push(UiAction::SetPaperRating(paper.id.clone(), next));
-                }
-            }
         });
+    }
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
+        ui.text(palette.t("评分", "Rating")).text_sm().text_color(palette.text_secondary);
+        ui.spacer();
+        render_rating(ui, paper, palette, actions);
     });
 }
 
-/// 渲染文献所在文件夹归属开关胶囊。
-fn render_folders_assign_block(
-    ui: &mut Ui<'_>,
-    state: &UiViewState,
-    paper: &PaperRowView,
-    palette: &UiPalette,
-    actions: &mut Vec<UiAction>,
-) {
-    if state.folders.is_empty() { return; }
-    let border = ui.theme().border;
-    ui.text(t(state.language, "所在文件夹", "Folders")).text_sm().font_semibold().muted();
-    ui.flow().w_fill().gap(5).children(|ui| {
-        for folder in &state.folders {
-            let inside = paper.folder_ids.contains(&folder.id);
-            let (bg, bd, fg, label) = if inside {
-                (palette.accent_soft, palette.accent_text.alpha(0.32), palette.accent_text, format!("{}  ×", folder.name))
-            } else {
-                (palette.surface_2, border, palette.text_secondary, format!("+ {}", folder.name))
-            };
-            let (_, resp) = ui
-                .row().px(8).py(3).rounded(999).bg(bg).border(1, bd)
-                .hover(|s| s.bg(palette.accent_soft))
-                .active(|s| s.opacity(0.82))
-                .children_with_response(|ui| { ui.text(label).text_size(11.5).text_color(fg); });
-            if resp.hovered() { ui.set_cursor(cpui::CursorIcon::Pointer); }
-            if resp.clicked() { actions.push(UiAction::TogglePaperFolder(paper.id.clone(), folder.id.clone())); }
+/// 显示五级可点击评分。
+fn render_rating(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    ui.row().items_center().children(|ui| {
+        for star in 1..=5u8 {
+            let glyph = if star <= paper.rating { "★" } else { "☆" };
+            if ui.button(glyph).ghost().small().tooltip(format!("{}{star}{}", palette.t("设为 ", "Rate "), palette.t(" 星", " ★"))).clicked() {
+                let next = if paper.rating == star { 0 } else { star };
+                actions.push(UiAction::SetPaperRating(paper.id.clone(), next));
+            }
         }
     });
 }
 
-/// 渲染详情操作。
+/// 在窄侧栏优先保留详情操作图标。
 fn detail_actions(ui: &mut Ui<'_>, state: &mut UiViewState, paper: &PaperRowView, actions: &mut Vec<UiAction>) {
     if state.detail_editing {
-        if ui.button(t(state.language, "保存", "Save")).icon(IconName::Save).primary().small().clicked() {
-            actions.push(UiAction::SavePaperEdits(state.edit_draft.clone()));
-            state.detail_editing = false;
+        render_edit_actions(ui, state, actions);
+        return;
+    }
+    let compact = ui.available_width() < 268.0 + f32::from(state.settings.font_scale_pct.saturating_sub(100));
+    let edit_label = t(state.language, "编辑", "Edit");
+    let cite_label = t(state.language, "引用", "Cite");
+    let edit = ui.button(edit_label).icon(IconName::Edit).ghost().small();
+    if (if compact { edit.icon_only() } else { edit }).tooltip(edit_label).clicked() {
+        state.begin_inline_edit();
+    }
+    let cite = ui.button(cite_label).icon(IconName::Quote).ghost().small();
+    if (if compact { cite.icon_only() } else { cite }).tooltip(cite_label).clicked() {
+        state.cite_dialog_open = true;
+    }
+    if ui.button(t(state.language, "阅读", "Read")).icon(IconName::FileOpen).icon_only().ghost().small().tooltip(t(state.language, "打开阅读标签", "Open in reader")).clicked() {
+        actions.push(UiAction::OpenPaperReader(paper.id.clone()));
+    }
+    if paper.deleted {
+        if ui.button(t(state.language, "恢复", "Restore")).icon(IconName::Undo).icon_only().ghost().small().tooltip(t(state.language, "恢复文献", "Restore paper")).clicked() {
+            actions.push(UiAction::RestorePaper(paper.id.clone()));
         }
-        if ui.button(t(state.language, "取消", "Cancel")).ghost().small().clicked() {
-            state.detail_editing = false;
-        }
-    } else {
-        if ui.button(t(state.language, "编辑", "Edit")).icon(IconName::Edit).ghost().small().clicked() {
-            state.begin_inline_edit();
-        }
-        if ui.button(t(state.language, "引用", "Cite")).icon(IconName::Quote).ghost().small().clicked() {
-            state.cite_dialog_open = true;
-        }
-        if ui.button(t(state.language, "阅读", "Read")).icon(IconName::FileOpen).icon_only().ghost().small().tooltip("打开阅读标签").clicked() {
-            actions.push(UiAction::OpenPaperReader(paper.id.clone()));
-        }
-        if paper.deleted {
-            if ui.button(t(state.language, "恢复", "Restore")).icon(IconName::Undo).icon_only().ghost().small().tooltip("恢复文献").clicked() {
-                actions.push(UiAction::RestorePaper(paper.id.clone()));
-            }
-        } else if ui.button(t(state.language, "删除", "Delete")).icon(IconName::Trash).icon_only().ghost().small().tooltip("移入回收站").clicked() {
-            ui.open_dialog("confirm-delete");
-        }
+    } else if ui.button(t(state.language, "删除", "Delete")).icon(IconName::Trash).icon_only().ghost().small().tooltip(t(state.language, "移入回收站", "Move to Trash")).clicked() {
+        ui.open_dialog("confirm-delete");
+    }
+}
+
+/// 提供详情编辑的保存和取消操作。
+fn render_edit_actions(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
+    if ui.button(t(state.language, "保存", "Save")).icon(IconName::Save).primary().small().clicked() {
+        actions.push(UiAction::SavePaperEdits(state.edit_draft.clone()));
+    }
+    if ui.button(t(state.language, "取消", "Cancel")).ghost().small().clicked() {
+        state.cancel_inline_edit();
     }
 }

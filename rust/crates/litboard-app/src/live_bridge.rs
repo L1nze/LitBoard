@@ -1,18 +1,19 @@
 //! 浏览器扩展真实 Loopback 服务管理器：127.0.0.1 启停、高熵令牌持久化与 UI 状态投影。
 
+#[path = "live_bridge_config.rs"]
+mod config;
+
 pub(crate) use crate::live_bridge_backend::apply_pdf_to_paper;
 use crate::live_bridge_backend::{BridgeSnapshotCache, ChannelBridgeBackend};
 use crate::runner::SharedWaker;
 use litboard_bridge::{BridgeConfig, BridgeServer, DEFAULT_BRIDGE_PORT};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_ui::BridgeViewState;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::hash_map::RandomState;
-use std::fs;
+use std::collections::{HashSet, hash_map::RandomState};
 use std::hash::{BuildHasher, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,28 +22,27 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub enum BridgeEvent {
     /// 扩展一键入库的新文献快照。
     SavePaper(Box<PaperSnapshot>),
+    /// 为已提交的扩展收藏补题录、下载附带文档。
+    Supplement {
+        /// 目标文献。
+        paper_id: String,
+        /// 扩展提交的链接和检索字段。
+        request: Box<litboard_bridge::BridgeSaveRequest>,
+    },
     /// 重复收藏时为已有文献追加文件夹。
     AssignFolder(litboard_types::PaperId, String),
     /// 扩展上传并落盘的 PDF 附件挂接通知。
     AttachPdf {
         #[doc = "目标文献 ID。"] paper_id: String,
         #[doc = "原始文件名。"] file_name: String,
+        #[doc = "文件内容指纹。"] fingerprint: String,
         #[doc = "本机已保存 PDF 路径。"] path: String,
     },
 }
 
-/// 持久化到 `bridge_config.json` 的扩展桥配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BridgePersistedConfig {
-    enabled: bool,
-    port: u16,
-    token: String,
-}
-
 /// 浏览器扩展回环服务管理器（启停、令牌持久化、端口暴露与事件拉取）。
 pub struct LiveBridgeManager {
-    config_path: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
     pdf_dir: PathBuf,
     enabled: bool,
     port: u16,
@@ -57,55 +57,58 @@ pub struct LiveBridgeManager {
 }
 
 impl LiveBridgeManager {
-    /// 初始化桥接管理器并从配置目录加载或生成随机高熵令牌。
+    /// 加载配对和启用意愿，读取失败时停止接收。
     pub fn new(config_dir: Option<&Path>, library_dir: Option<&Path>, waker: SharedWaker) -> Self {
-        let config_path = config_dir.map(|d| d.join("bridge_config.json"));
-        let persisted = config_path.as_deref().and_then(load_persisted_config);
-        let (enabled, port, token) = match persisted {
-            Some(c) if !c.token.is_empty() => (c.enabled, c.port, c.token),
-            _ => (false, DEFAULT_BRIDGE_PORT, generate_high_entropy_token()),
+        let (enabled, port, token, last_error) = match config::load(config_dir, library_dir) {
+            Ok((enabled, port, token)) => (enabled, port, token, None),
+            Err(error) => (false, DEFAULT_BRIDGE_PORT, String::new(), Some(error)),
         };
         let pdf_dir = library_dir
             .map(|d| d.join("bridge_pdfs"))
             .unwrap_or_else(|| std::env::temp_dir().join("litboard-bridge-pdfs"));
         let (tx, rx) = mpsc::channel();
         let mut mgr = Self {
-            config_path, pdf_dir, enabled, port, token, received_count: 0, last_error: None,
+            config_dir: config_dir.map(Path::to_path_buf), pdf_dir,
+            enabled, port, token, received_count: 0, last_error,
             cache: Arc::new(RwLock::new(BridgeSnapshotCache::default())),
             tx, rx, waker, server: None,
         };
-        mgr.persist_config();
-        if mgr.enabled {
-            let _ = mgr.start_on_port(mgr.port);
-        }
+        if mgr.enabled { let _ = mgr.start_on_port(mgr.port); }
         mgr
     }
 
-    /// 绑定并启动 `127.0.0.1:<port>` 浏览器扩展服务（`port == 0` 自动分配可用端口）。
+    /// 保留启用意愿并在端口冲突时顺延尝试。
     pub fn start_on_port(&mut self, port: u16) -> Result<u16, String> {
+        if self.token.is_empty() { return Err("扩展配对令牌不可用，请重置令牌".into()); }
         self.stop();
-        let backend = Arc::new(ChannelBridgeBackend {
+        self.enabled = true;
+        self.port = port;
+        self.last_error = None;
+        let result = self.persist_config().and_then(|()| self.start_listener(port));
+        self.last_error = result.as_ref().err().cloned();
+        result
+    }
+
+    /// 绑定回环服务并持久化实际端口。
+    fn start_listener(&mut self, port: u16) -> Result<u16, String> {
+        let backend: Arc<dyn litboard_bridge::BridgeBackend> = Arc::new(ChannelBridgeBackend {
             cache: Arc::clone(&self.cache), tx: self.tx.clone(),
-            waker: Arc::clone(&self.waker), pdf_dir: self.pdf_dir.clone(), seq: AtomicU64::new(0),
+            waker: Arc::clone(&self.waker), pdf_dir: self.pdf_dir.clone(), seq: Default::default(),
         });
-        match BridgeServer::start(BridgeConfig::new(port, self.token.clone()), backend) {
-            Ok(srv) => {
-                let actual = srv.local_addr().port();
-                self.port = actual;
-                self.enabled = true;
-                self.last_error = None;
-                self.server = Some(srv);
-                self.persist_config();
-                Ok(actual)
-            }
-            Err(e) => {
-                let msg = format!("启动 127.0.0.1:{port} 失败：{e}");
-                self.last_error = Some(msg.clone());
-                self.enabled = false;
-                self.persist_config();
-                Err(msg)
+        let candidates = port..=if port == 0 { 0 } else { port.saturating_add(7) };
+        for candidate in candidates {
+            match BridgeServer::start(BridgeConfig::new(candidate, self.token.clone()), backend.clone()) {
+                Ok(server) => {
+                    self.port = server.local_addr().port();
+                    self.persist_config()?;
+                    self.server = Some(server);
+                    return Ok(self.port);
+                }
+                Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+                Err(error) => return Err(format!("启动 127.0.0.1:{candidate} 失败：{error}")),
             }
         }
+        Err(format!("127.0.0.1:{port} 起的候选桥接端口均被占用"))
     }
 
     /// 停止运行中的回环接收服务。
@@ -115,7 +118,7 @@ impl LiveBridgeManager {
         }
     }
 
-    /// 切换启用开关：启用时启动监听，停用时关闭并持久化状态。
+    /// 切换启用意愿并持久化。
     pub fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
         if enabled {
             let target = if self.port == 0 { DEFAULT_BRIDGE_PORT } else { self.port };
@@ -123,16 +126,29 @@ impl LiveBridgeManager {
         } else {
             self.stop();
             self.enabled = false;
-            self.last_error = None;
-            self.persist_config();
-            Ok(())
+            let result = self.persist_config();
+            self.last_error = result.as_ref().err().cloned();
+            result
         }
     }
 
-    /// 重新生成随机高熵令牌；若服务运行中则热重启以立即生效。
+    /// 保持配对状态并切换附件目录。
+    pub(crate) fn rebind(&mut self, config: &Path, library: &Path) -> Result<(), String> {
+        let running = self.server.is_some();
+        self.stop();
+        self.config_dir = Some(config.to_path_buf());
+        self.pdf_dir = library.join("bridge_pdfs");
+        let result = if running { self.start_on_port(self.port).map(|_| ()) } else { self.persist_config() };
+        self.last_error = result.as_ref().err().cloned();
+        result
+    }
+
+    /// 保存新令牌后重启运行中的桥接服务。
     pub fn regenerate_token(&mut self) -> Result<(), String> {
-        self.token = generate_high_entropy_token();
-        self.persist_config();
+        let token = generate_high_entropy_token();
+        if let Some(dir) = &self.config_dir { config::save(dir, self.enabled, self.port, &token)?; }
+        self.token = token;
+        self.last_error = None;
         if self.server.is_some() { self.start_on_port(self.port).map(|_| ()) } else { Ok(()) }
     }
 
@@ -142,12 +158,20 @@ impl LiveBridgeManager {
     /// 返回当前实际监听端口（未启动时返回配置端口）。
     pub fn port(&self) -> u16 { self.server.as_ref().map_or(self.port, |s| s.local_addr().port()) }
 
-    /// 同步最新工作区快照到桥接只读缓存。
+    /// 刷新缓存并保留尚未提交的收藏。
     pub fn sync_workspace(&self, ws: &WorkspaceSnapshot, current_folder: Option<&str>) {
         if let Ok(mut guard) = self.cache.write() {
-            guard.papers = ws.papers.clone();
-            guard.folders = ws.folders.clone();
-            guard.current_folder_id = current_folder.unwrap_or("").to_owned();
+            let BridgeSnapshotCache { papers, pending, folders, current_folder_id } = &mut *guard;
+            if pending.is_empty() {
+                papers.clone_from(&ws.papers);
+            } else {
+                let saved: HashSet<_> = ws.papers.iter().map(|paper| &paper.id).collect();
+                pending.retain(|id| !saved.contains(id));
+                papers.retain(|paper| pending.contains(&paper.id));
+                papers.extend_from_slice(&ws.papers);
+            }
+            folders.clone_from(&ws.folders);
+            *current_folder_id = current_folder.unwrap_or("").to_owned();
         }
     }
 
@@ -182,16 +206,9 @@ impl LiveBridgeManager {
         }
     }
 
-    /// 将当前启停开关、端口与令牌持久化到配置文件。
-    fn persist_config(&self) {
-        let Some(path) = &self.config_path else { return };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let cfg = BridgePersistedConfig { enabled: self.enabled, port: self.port, token: self.token.clone() };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
-            let _ = fs::write(path, bytes);
-        }
+    /// 保存桥接配置和受保护的配对令牌。
+    fn persist_config(&self) -> Result<(), String> {
+        self.config_dir.as_deref().map_or(Ok(()), |dir| config::save(dir, self.enabled, self.port, &self.token))
     }
 }
 
@@ -211,13 +228,7 @@ pub fn generate_high_entropy_token() -> String {
     hasher.finalize().iter().take(24).map(|b| format!("{b:02x}")).collect()
 }
 
-/// 将完整令牌脱敏为 `前6位••••后4位`。
+/// 扩展令牌沿用统一的凭据预览。
 pub fn mask_token(token: &str) -> String {
-    if token.len() <= 10 { return "••••".into(); }
-    format!("{}••••{}", &token[..6], &token[token.len() - 4..])
-}
-
-/// 从磁盘读取持久化扩展桥配置。
-fn load_persisted_config(path: &Path) -> Option<BridgePersistedConfig> {
-    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    crate::settings_dispatch::secrets::mask(token)
 }

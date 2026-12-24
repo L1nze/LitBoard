@@ -3,11 +3,20 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+mod entity;
+mod lexer;
 pub mod matcher;
+mod object_match;
 mod parser;
+mod query_fields;
+mod rank;
+mod text;
 
 pub use ast::{CmpOp, QUERY_AST_VERSION, QueryAst, QueryError, QueryExpr, SubCond, parse_query};
+pub use entity::{QueryEntity, matches_entity_query, matches_topic_note};
 pub use matcher::{QueryContext, matches_query};
+pub use rank::{plain_score, plain_terms};
+pub use text::QueryRegex;
 
 #[cfg(test)]
 mod tests {

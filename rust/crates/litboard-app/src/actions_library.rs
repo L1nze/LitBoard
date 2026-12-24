@@ -2,16 +2,25 @@
 
 #[path = "paper_edits.rs"]
 mod paper_edits;
-use paper_edits::{apply_edit_draft_fields, split_list};
+#[path = "paper_folder_ops.rs"]
+mod paper_folder_ops;
+#[path = "library_history_actions.rs"]
+mod library_history_actions;
+#[path = "json_restore.rs"]
+pub(crate) mod json_restore;
+#[path = "import_files.rs"]
+mod import_files;
+#[path = "add_paper_metadata.rs"]
+mod add_metadata;
+use add_metadata::fill_add_metadata;
+use paper_edits::split_author_input;
 use crate::state::{AppState, DispatchEffects};
 use crate::synthetic::build_synthetic_workspace;
-use litboard_import::{import_bibtex, import_json, import_ris};
 use litboard_model::{
     FolderSnapshot, NoteSnapshot, PaperSnapshot, normalize_paper, normalize_workspace,
 };
 use litboard_types::PaperId;
-use litboard_ui::{AddPaperDraft, EditPaperDraft};
-use std::path::Path;
+use litboard_ui::AddPaperDraft;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 获取当前 Unix 毫秒时间戳。
@@ -21,7 +30,7 @@ pub(crate) fn now_millis() -> i64 {
 
 impl AppState {
     /// 新增文献并在保存成功后清除草稿。
-    pub(crate) fn handle_add_paper(&mut self, draft: AddPaperDraft, fx: &mut DispatchEffects) {
+    pub(crate) fn handle_add_paper(&mut self, draft: AddPaperDraft, abstract_text: &str, fx: &mut DispatchEffects) {
         let raw_title = if !draft.title.trim().is_empty() { draft.title.trim() } else { draft.quick_input.trim() };
         if raw_title.is_empty() {
             fx.toast = Some("请输入标题或 DOI 后再添加".into());
@@ -31,49 +40,41 @@ impl AppState {
         let id = PaperId::new(format!("p_add_{now}_{}", self.next_seq())).expect("paper id");
         let mut p: PaperSnapshot = serde_json::from_str(&format!(r#"{{"id":"{}"}}"#, id.as_str())).expect("paper");
         p.title = raw_title.to_owned();
-        p.authors = split_list(&draft.authors);
+        p.authors = split_author_input(&draft.authors);
         p.year = draft.year.trim().parse::<i64>().ok();
         p.venue = draft.venue.trim().to_owned();
-        p.doi = if !draft.doi.trim().is_empty() { draft.doi.trim().to_owned() } else if draft.quick_input.contains("10.") { draft.quick_input.trim().to_owned() } else { String::new() };
+        p.doi = if !draft.doi.trim().is_empty() { draft.doi.trim().to_owned() } else { crate::live_enrich_http::detect_doi(&draft.quick_input).unwrap_or_default() };
+        fill_add_metadata(&mut p, &draft, abstract_text);
+        p.folder_ids = self.view.selected_folder.iter().cloned().collect();
         p.added_at = now;
         p.updated_at = now;
         normalize_paper(&mut p);
+        self.persist_manual_entry(p, fx);
+    }
+
+    /// 手动新建与旧版一致按已知文献身份补缺。
+    fn persist_manual_entry(&mut self, mut p: PaperSnapshot, fx: &mut DispatchEffects) {
+        let index = litboard_core::DedupeIndex::build(&self.workspace_ref().papers);
+        let merged = if let Some(pos) = index.find_match(&p) {
+            let mut existing = self.workspace_ref().papers[pos].clone();
+            if existing.citations.is_none() && p.citations.is_some() {
+                existing.citation_source.clone_from(&p.citation_source);
+            }
+            litboard_core::merge_import_into_base(&mut existing, &p);
+            existing.updated_at = now_millis();
+            p = existing;
+            true
+        } else { false };
         if !self.persist_paper_action(p, fx) { return; }
         self.view.add_draft = AddPaperDraft::default();
-        fx.toast = Some("已添加新文献".into());
+        self.view.integrations.enrich.add_abstract.clear();
+        fx.toast = Some(if merged { "与已有文献重复，已合并元数据" } else { "已添加新文献" }.into());
     }
 
-    /// 校验并保存右侧文献编辑内容。
-    pub(crate) fn handle_save_edits(&mut self, draft: EditPaperDraft, fx: &mut DispatchEffects) {
-        let Some(pid) = draft.paper_id.clone() else { return };
-        if draft.title.trim().is_empty() {
-            self.view.detail_editing = true;
-            fx.toast = Some("标题不能为空".into());
-            return;
-        }
-        let Some(mut paper) = self.workspace_ref().papers.iter().find(|p| p.id == pid).cloned() else { return };
-        let new_key = draft.citekey.trim();
-        if !new_key.is_empty() && !new_key.eq_ignore_ascii_case(&paper.key) && self.has_citekey_conflict(&pid, new_key) {
-            self.view.detail_editing = true;
-            fx.toast = Some(format!("citekey 已被其他文献使用：{new_key}"));
-            return;
-        }
-        apply_edit_draft_fields(&mut paper, &draft, new_key, now_millis());
-        self.view.reader_workbench.detail_notes_paper_id = None;
-        if !self.persist_paper_action(paper, fx) { self.view.detail_editing = true; return; }
-        fx.toast = Some("文献信息已保存".into());
-    }
-
-    /// 检查给定 citekey 是否与库内其他活跃文献冲突（忽略大小写）。
-    fn has_citekey_conflict(&self, self_id: &PaperId, citekey: &str) -> bool {
-        self.workspace_ref().papers.iter().any(|other| {
-            other.deleted_at.is_none() && &other.id != self_id && other.key.eq_ignore_ascii_case(citekey)
-        })
-    }
-
-    /// 更新阅读状态。
+    /// 手工设置阅读状态并重置该篇计时。
     pub(crate) fn handle_set_status(&mut self, pid: &PaperId, status: String, fx: &mut DispatchEffects) {
         let Some(mut p) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
+        self.pdf_reading.clear_paper(pid);
         p.status = status;
         p.updated_at = now_millis();
         normalize_paper(&mut p);
@@ -111,13 +112,11 @@ impl AppState {
 
     /// 新建并保存文件夹。
     pub(crate) fn handle_create_folder(&mut self, name: String, parent_id: String, fx: &mut DispatchEffects) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() { return; }
-        let now = now_millis();
-        let folder = FolderSnapshot {
-            id: format!("f_{now}_{}", self.next_seq()), name: trimmed.to_owned(), parent_id,
-            sort_index: self.workspace_ref().folders.len() as i64, updated_at: now, deleted_at: None,
+        let folder = match self.build_folder(&name, &parent_id) {
+            Ok(folder) => folder,
+            Err(error) => { fx.toast = Some(error.into()); return; }
         };
+        let name = folder.name.clone();
         if let Some(svc) = &mut self.library {
             svc.upsert_folder(folder);
             if !self.persist_action(fx) { return; }
@@ -126,7 +125,24 @@ impl AppState {
             self.memory_ws = normalize_workspace(self.memory_ws.clone()); self.mark_memory_dirty();
         }
         self.rebuild_projection();
-        fx.toast = Some(format!("已创建文件夹「{trimmed}」"));
+        fx.toast = Some(format!("已创建文件夹「{name}」"));
+    }
+
+    /// 验证名称和父级并构建新目录。
+    fn build_folder(&mut self, name: &str, parent_id: &str) -> Result<FolderSnapshot, &'static str> {
+        let trimmed: String = name.trim().chars().take(80).collect();
+        let folders = &self.workspace_ref().folders;
+        if trimmed.is_empty() || crate::folder_ops::folder_name_exists(folders, parent_id, &trimmed, None) {
+            return Err("文件夹名称为空或该位置已存在同名文件夹");
+        }
+        if !parent_id.is_empty() && !folders.iter().any(|f| f.id == parent_id && f.deleted_at.is_none()) {
+            return Err("父文件夹已不存在");
+        }
+        let now = now_millis();
+        Ok(FolderSnapshot {
+            id: format!("f_{now}_{}", self.next_seq()), name: trimmed, parent_id: parent_id.into(),
+            sort_index: self.workspace_ref().folders.len() as i64, updated_at: now, deleted_at: None,
+        })
     }
 
     /// 新建关联独立笔记并真实持久化。
@@ -153,8 +169,12 @@ impl AppState {
         fx.toast = Some("已保存关联笔记".into());
     }
 
-    /// 软删除文献入回收站。
+    /// 仅将活跃文献移入回收站。
     pub(crate) fn handle_soft_delete(&mut self, id: &PaperId, fx: &mut DispatchEffects) {
+        if !self.workspace_ref().papers.iter().any(|p| &p.id == id && p.deleted_at.is_none()) {
+            fx.toast = Some("文献不存在或已经删除".into());
+            return;
+        }
         self.record_command("library:delete-paper", id.as_str());
         let now = now_millis();
         if let Some(svc) = &mut self.library {
@@ -172,99 +192,39 @@ impl AppState {
         fx.toast = Some(format!("已移入回收站：{}", id.as_str()));
     }
 
-    /// 从回收站恢复文献。
+    /// 仅恢复仍在保留期内的文献。
     pub(crate) fn handle_restore_paper(&mut self, id: &PaperId, fx: &mut DispatchEffects) {
-        let Some(mut p) = self.workspace_ref().papers.iter().find(|p| &p.id == id).cloned() else { return };
+        let now = now_millis();
+        let Some(mut p) = self.find_paper_clone(id).filter(|p| crate::folder_ops::trash::in_trash(p, now)) else { return };
         p.deleted_at = None;
-        p.updated_at = now_millis();
+        p.updated_at = now;
         if !self.persist_paper_action(p, fx) { return; }
         fx.toast = Some("已从回收站恢复文献".into());
     }
 
-    /// 彻底永久删除回收站文献。
+    /// 永久删除使用保留记录的墓碑事务。
     pub(crate) fn handle_purge_paper(&mut self, id: &PaperId, fx: &mut DispatchEffects) {
-        if let Some(svc) = &mut self.library {
-            if let Err(err) = svc.permanent_delete_paper(id.as_str()) {
-                fx.toast = Some(self.report_library_error("永久删除", err));
-                return;
-            }
-            self.sync_undo_flags(false, false);
-        } else {
-            self.memory_ws.papers.retain(|p| &p.id != id);
-            self.memory_ws.notes.retain(|n| n.paper_id != id.as_str());
-            self.mark_memory_dirty();
-        }
-        self.rebuild_projection();
-        fx.toast = Some("已彻底删除文献".into());
-    }
-
-    /// 解析并导入粘贴的 BibTeX 文本。
-    pub(crate) fn handle_paste_bibtex(&mut self, text: &str, fx: &mut DispatchEffects) {
-        if text.trim().is_empty() {
-            return;
-        }
-        let added = if let Some(svc) = &mut self.library {
-            let stats = svc.import_bibtex_text(text);
-            if !self.persist_action(fx) { return; }
-            stats.added
-        } else {
-            self.push_memory_undo();
-            let stats = import_bibtex(&mut self.memory_ws, text);
-            self.mark_memory_dirty();
-            stats.added
-        };
-        self.rebuild_projection();
-        fx.toast = Some(format!("BibTeX 导入完成：新增 {added} 篇"));
-    }
-
-    /// 导入本地文件并返回实际保存结果。
-    pub fn import_local_files(&mut self, paths: &[std::path::PathBuf]) -> String {
-        let mut total_added = 0usize;
-        for path in paths {
-            total_added += self.import_single_file(path);
-        }
-        let result = self.retry_library_save();
-        self.rebuild_projection();
-        self.refresh_attachment_local_flags();
-        if let Err(err) = result { return err; }
-        format!("已处理 {} 个文件，新增 {} 篇文献", paths.len(), total_added)
-    }
-
-    /// 导入单个本地元数据或 PDF/EPUB 文档文件。
-    fn import_single_file(&mut self, path: &Path) -> usize {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if matches!(ext.as_str(), "pdf" | "epub") {
-            return self.import_direct_document_file(path, &ext);
-        }
-        let Ok(text) = std::fs::read_to_string(path) else { return 0 };
-        if let Some(svc) = &mut self.library {
-            match ext.as_str() {
-                "bib" | "bibtex" => svc.import_bibtex_text(&text).added,
-                "ris" => svc.import_ris_text(&text).added,
-                "json" => svc.import_json_text(&text).map(|s| s.added).unwrap_or(0),
-                _ => 0,
-            }
-        } else {
-            match ext.as_str() {
-                "bib" | "bibtex" => import_bibtex(&mut self.memory_ws, &text).added,
-                "ris" => import_ris(&mut self.memory_ws, &text).added,
-                "json" => import_json(&mut self.memory_ws, &text).map(|s| s.added).unwrap_or(0),
-                _ => 0,
-            }
-        }
+        self.purge_trash_targets(std::slice::from_ref(id), fx);
     }
 
     /// 离线一键补全当前库中缺失的引用键与默认字段。
     pub(crate) fn handle_quick_enrich(&mut self, fx: &mut DispatchEffects) {
-        let updated_count = self.enrich_missing_fields_offline();
+        let mut updated_count = 0;
+        self.with_history_group("quick_enrich", |app| updated_count = app.enrich_missing_fields_offline());
         if self.has_unsaved_library_changes() { fx.toast = self.view.status_banner.clone(); return; }
         self.rebuild_projection();
         fx.toast = Some(format!("元数据规范化补全完成（更新 {updated_count} 篇）"));
     }
 
-    /// 载入 36 篇演示示例文献（空库引导或菜单触发）。
+    /// 载入示例文献，已有库中仅追加或补缺。
     pub(crate) fn handle_load_demo(&mut self, fx: &mut DispatchEffects) {
         let demo = build_synthetic_workspace(36);
+        let ws = self.workspace_ref();
+        if !ws.papers.is_empty() || !ws.notes.is_empty() || !ws.folders.is_empty()
+            || !ws.saved_searches.is_empty() || !ws.tag_color_records.is_empty() || !ws.tag_colors.is_empty() {
+            self.append_demo(demo.papers, fx);
+            return;
+        }
         if !self.persist_action(fx) { return; }
         if let Some(svc) = &mut self.library {
             if let Err(e) = svc.replace_all(demo) { fx.toast = Some(self.report_library_error("载入示例", e)); return; }
@@ -274,18 +234,19 @@ impl AppState {
         fx.toast = Some("已载入 36 篇学术示例文献".into());
     }
 
-    /// 执行撤销或重做并刷新投影。
-    pub(crate) fn handle_undo_redo(&mut self, is_undo: bool, fx: &mut DispatchEffects) {
-        let ok = if let Some(svc) = &mut self.library {
-            let changed = if is_undo { svc.undo() } else { svc.redo() };
-            if changed && !self.persist_action(fx) { return; }
-            changed
-        } else {
-            self.apply_memory_undo_redo(is_undo)
-        };
-        if ok {
-            self.rebuild_projection();
-            fx.toast = Some(if is_undo { "已撤销上一步操作" } else { "已重做操作" }.into());
-        }
+    /// 在已使用的文献库中保留原目录、笔记和文献，按导入身份追加示例。
+    fn append_demo(&mut self, mut papers: Vec<PaperSnapshot>, fx: &mut DispatchEffects) {
+        for p in &mut papers { p.folder_ids.clear(); }
+        let mut next = self.workspace_ref().clone();
+        let stats = litboard_import::add_papers_deduped(&mut next, papers);
+        let before: std::collections::HashMap<_, _> = self.workspace_ref().papers.iter()
+            .map(|p| (p.id.clone(), p)).collect();
+        let changed: Vec<_> = next.papers.into_iter()
+            .filter(|p| before.get(&p.id).copied() != Some(p)).collect();
+        self.with_history_group("append_demo", |app| {
+            for p in changed { app.upsert_paper_quiet(p); }
+            if !app.commit_governance(fx) { return; }
+            fx.toast = Some(format!("已载入 {} 篇示例，匹配 {} 篇", stats.added, stats.merged));
+        });
     }
 }

@@ -2,12 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod attachment_merge;
 pub mod dedupe;
 pub mod signature;
 pub mod undo;
 
 pub use dedupe::{
-    DedupeIndex, completeness_score, merge_into_base, normalize_title_key, paper_pdf_fingerprints,
+    DedupeIndex, completeness_score, dedupe_import_attachments, merge_import_into_base,
+    merge_into_base, normalize_title_key, paper_pdf_fingerprints,
 };
 pub use signature::{
     SaveVerdict, WorkspaceSignatures, decide_entity_save, entity_sha1_hash, entity_signature,
@@ -31,8 +33,9 @@ mod tests {
         assert_eq!(decide_entity_save(Some("b"), Some("ext"), "local"), SaveVerdict::Conflict);
     }
 
+    /// 验证规范化DOI匹配及摘要、标签合并。
     #[test]
-    fn dedupe_index_matches_fingerprint_doi_and_title() {
+    fn dedupe_index_matches_doi() {
         let mut existing: PaperSnapshot = serde_json::from_str(
             r#"{"id":"p1","title":"Local First Rust Design","doi":"10.1000/x","tags":["A"]}"#,
         ).expect("p1");

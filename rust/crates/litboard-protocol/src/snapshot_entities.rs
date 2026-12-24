@@ -1,5 +1,8 @@
 //! 附件、批注、独立笔记、目录、智能检索与标签颜色快照 DTO。
 
+#[path = "snapshot_annotation_source.rs"]
+mod annotation_source;
+
 use litboard_types::AttachmentId;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -112,8 +115,15 @@ pub struct AnnotationSnapshot {
     )]
     pub cloud_size: Option<Option<i64>>,
     /// 来源解析状态。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(flatten, with = "annotation_source")]
     pub source_status: Option<String>,
+}
+
+impl AnnotationSnapshot {
+    /// 判断批注的附件归属是否未确认。
+    pub fn has_unresolved_source(&self) -> bool {
+        self.source_status.as_deref() == Some("unresolved")
+    }
 }
 
 /// 批注位置与几何快照。

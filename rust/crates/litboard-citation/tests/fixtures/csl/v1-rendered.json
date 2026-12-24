@@ -1,0 +1,134 @@
+[
+  {
+    "styleId": "china-national-standard-gb-t-7714-2015-numeric",
+    "locale": "zh-CN",
+    "first": "<sup>[1]</sup>",
+    "located": "<sup>[1]</sup>",
+    "refText": [
+      "[1] Chen S. Source[J]. Archive, 2024."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">[1]</div><div class=\"csl-right-inline\">Chen S. Source[J]. Archive, 2024.</div>\n  </div>\n"
+    ]
+  },
+  {
+    "styleId": "china-national-standard-gb-t-7714-2015-author-date",
+    "locale": "zh-CN",
+    "first": "(Chen, 2024)",
+    "located": "(Chen, 2024)",
+    "refText": [
+      "Chen S, 2024. Source[J]. Archive."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">Chen S, 2024. Source[J]. Archive.</div>\n"
+    ]
+  },
+  {
+    "styleId": "apa",
+    "locale": "en-US",
+    "first": "(Chen, 2024)",
+    "located": "(Chen, 2024, p. 12)",
+    "refText": [
+      "Chen, S. (2024). Source. Archive."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">Chen, S. (2024). Source. <i>Archive</i>.</div>\n"
+    ]
+  },
+  {
+    "styleId": "elsevier-with-titles",
+    "locale": "en-US",
+    "first": "[1]",
+    "located": "[1]",
+    "refText": [
+      "[1] S. Chen, Source, Archive (2024)."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">[1]</div><div class=\"csl-right-inline\">S. Chen, Source, Archive (2024).</div>\n  </div>\n"
+    ]
+  },
+  {
+    "styleId": "elsevier-vancouver",
+    "locale": "en-US",
+    "first": "[1]",
+    "located": "[1]",
+    "refText": [
+      "[1] Chen S. Source. Archive 2024."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">[1]</div><div class=\"csl-right-inline\">Chen S. Source. Archive 2024.</div>\n  </div>\n"
+    ]
+  },
+  {
+    "styleId": "modern-language-association",
+    "locale": "en-US",
+    "first": "(Chen)",
+    "located": "(Chen 12)",
+    "refText": [
+      "Chen, San. “Source.” Archive, 2024."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">Chen, San. “Source.” <i>Archive</i>, 2024.</div>\n"
+    ]
+  },
+  {
+    "styleId": "nature",
+    "locale": "en-US",
+    "first": "<sup>1</sup>",
+    "located": "<sup>1</sup>",
+    "refText": [
+      "1.  Chen, S. Source. Archive (2024)."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">1. </div><div class=\"csl-right-inline\">Chen, S. Source. <i>Archive</i> (2024).</div>\n  </div>\n"
+    ]
+  },
+  {
+    "styleId": "ieee",
+    "locale": "en-US",
+    "first": "[1]",
+    "located": "[1, p. 12]",
+    "refText": [
+      "[1] S. Chen, “Source,” Archive, 2024."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">[1]</div><div class=\"csl-right-inline\">S. Chen, “Source,” <i>Archive</i>, 2024.</div>\n  </div>\n"
+    ]
+  },
+  {
+    "styleId": "vancouver",
+    "locale": "en-US",
+    "first": "[1]",
+    "located": "[1]",
+    "refText": [
+      "[1] Chen S. Source. Archive 2024."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">\n    <div class=\"csl-left-margin\">[1]</div><div class=\"csl-right-inline\">Chen S. Source. Archive 2024.</div>\n  </div>\n"
+    ]
+  },
+  {
+    "styleId": "chicago-author-date",
+    "locale": "en-US",
+    "first": "(Chen 2024)",
+    "located": "(Chen 2024, 12)",
+    "refText": [
+      "Chen, San. 2024. “Source.” Archive."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">Chen, San. 2024. “Source.” <i>Archive</i>.</div>\n"
+    ]
+  },
+  {
+    "styleId": "chicago-notes-bibliography",
+    "locale": "en-US",
+    "first": "San Chen, “Source,” <i>Archive</i>, 2024.",
+    "located": "Chen, “Source,” 12.",
+    "refText": [
+      "Chen, San. “Source.” Archive, 2024."
+    ],
+    "bib": [
+      "  <div class=\"csl-entry\">Chen, San. “Source.” <i>Archive</i>, 2024.</div>\n"
+    ]
+  }
+]

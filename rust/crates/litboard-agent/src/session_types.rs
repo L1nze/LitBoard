@@ -1,6 +1,9 @@
 //! 会话文档数据模型、Windows 安全目录/文件名消毒、UTC 时间格式化与 Markdown 导出渲染。
 
 use crate::convert::ChatMessage;
+#[path = "session_turns.rs"]
+mod session_turns;
+pub use session_turns::{user_turn_for_message, user_turn_indices};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +40,12 @@ pub struct SessionAttachment {
     /// 登记时间（ISO-8601 UTC）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub added_at: String,
+    /// 由下载工具绑定的调研文献身份；普通上传与旧登记默认为空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub research_work_id: String,
+    /// 由宿主计算的下载 PDF 指纹，用于收入主库时重新核验。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
 }
 
 /// 分叉来源记录。
@@ -88,9 +97,21 @@ pub struct SessionDocument {
     /// 对话消息历史。
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
+    /// 当前分支压缩时提交的归档引用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_archives: Vec<crate::plan::PlanArchive>,
+    /// 按轮次记录用户提供的已登记附件。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub turn_attachments: std::collections::BTreeMap<String, Vec<String>>,
+    /// 编辑或重新生成时保留被替换的历史。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_history: Vec<Vec<ChatMessage>>,
     /// 主进程独占管理的会话附件登记表。
     #[serde(default)]
     pub attachments: Vec<SessionAttachment>,
+    /// 主进程写入的输出登记，兼容旧会话。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_outputs: Vec<crate::file_tools::session_links::SessionFileOutput>,
 }
 
 /// 默认会话文档版本号。

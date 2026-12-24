@@ -1,55 +1,57 @@
-//! `ResearchDb` 调研库主存储：双库管理（`research.db` + `vec.db`）、FTS 精准维护与查询。
+//! 调研文献、全文与来源信息的 SQLite 持久化及查询。
 
 use crate::db_ops::{
     build_query_sql, lookup_ext_id, now_ms, rebuild_fts_with_fulltext, resolve_redirect,
     resolve_work_id, row_to_work, save_aliases_and_provenance,
 };
-use crate::db_write::{exec_upsert_row, is_vec_stale, read_text_triple, upsert_provenance};
+use crate::db_write::{exec_upsert_row, read_text_triple, upsert_provenance};
 use crate::error::ResearchError;
 use crate::models::{
-    FulltextWindow, PendingEmbedding, QueryResult, ResearchStats, ResearchWork, UpsertOutcome,
-    VecCoverage, VecEntry, VecHit, VectorReadiness, WorkQuery, WorkTextPatch,
+    FulltextWindow, QueryResult, ResearchStats, ResearchWork, UpsertOutcome,
+    WorkQuery, WorkTextPatch,
 };
 use crate::normalize::{ext_ids_for_work, normalize_title_key};
-use crate::schema::{init_vec_schema, init_works_schema};
-use crate::vec_store;
+use crate::schema::init_works_schema;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// 双库句柄：持有耐久的 `research.db` 与独立可再生的 `vec.db`。
+#[path = "library_registration.rs"]
+mod registration;
+pub use registration::Registration;
+
+/// 保存调研文献、全文和引文关系的单库句柄。
 pub struct ResearchDb {
     works: Connection,
-    vec: Connection,
 }
 
 impl ResearchDb {
-    /// 在指定目录打开或初始化 `research.db` 与 `vec.db`。
+    /// 为同库期刊缓存借用连接。
+    pub(crate) fn connection(&self) -> &Connection { &self.works }
+
+    /// 打开或初始化调研库。
     pub fn open(dir: &Path) -> Result<Self, ResearchError> {
         std::fs::create_dir_all(dir)?;
-        let works = Connection::open(dir.join("research.db"))?;
-        let vec = Connection::open(dir.join("vec.db"))?;
-        init_works_schema(&works)?;
-        init_vec_schema(&vec)?;
-        Ok(Self { works, vec })
+        Self::from_connection(Connection::open(dir.join("research.db"))?)
     }
 
-    /// 打开内存隔离双库实例（专供无盘单测）。
+    /// 为隔离测试或演示创建内存库。
     pub fn open_in_memory() -> Result<Self, ResearchError> {
-        let works = Connection::open_in_memory()?;
-        let vec = Connection::open_in_memory()?;
-        init_works_schema(&works)?;
-        init_vec_schema(&vec)?;
-        Ok(Self { works, vec })
+        Self::from_connection(Connection::open_in_memory()?)
     }
 
-    /// 批量去重写入文献；内容未变不重建 `works_fts`，变更时带 `fulltext` 重建并失效旧向量。
+    /// 磁盘库和内存库共享同一份表结构。
+    fn from_connection(works: Connection) -> Result<Self, ResearchError> {
+        init_works_schema(&works)?;
+        Ok(Self { works })
+    }
+
+    /// 批量去重写入，内容变化时更新全文索引。
     pub fn upsert_works(&mut self, rows: &[ResearchWork]) -> Result<UpsertOutcome, ResearchError> {
         let mut outcome = UpsertOutcome::default();
         if rows.is_empty() {
             return Ok(outcome);
         }
-        let mut stale_vecs = Vec::new();
         let tx = self.works.transaction()?;
         for row in rows {
             if row.id.trim().is_empty() && row.title.trim().is_empty() {
@@ -59,31 +61,14 @@ impl ResearchDb {
             if !row.id.trim().is_empty() && row.id.trim() != target_id {
                 outcome.redirects.insert(row.id.trim().to_string(), target_id.clone());
             }
-            let prev_text = read_text_triple(&tx, &target_id)?;
-            exec_upsert_row(&tx, &target_id, row)?;
-            let next_text = read_text_triple(&tx, &target_id)?;
-            let abstract_changed = prev_text.as_ref().map(|t| t.1.as_str()) != next_text.as_ref().map(|t| t.1.as_str());
-            let snippet_changed = prev_text.as_ref().map(|t| t.2.as_str()) != next_text.as_ref().map(|t| t.2.as_str());
-            save_aliases_and_provenance(&tx, &target_id, row, now_ms(), abstract_changed, snippet_changed)?;
-            if prev_text != next_text {
-                rebuild_fts_with_fulltext(&tx, &target_id)?;
-                outcome.fts_rebuilt_ids.push(target_id.clone());
-            }
-            if is_vec_stale(&tx, &self.vec, &target_id)? {
-                stale_vecs.push(target_id);
-            }
+            update_catalog(&tx, &target_id, row, &mut outcome)?;
             outcome.count += 1;
         }
-        let backup = vec_store::drop_stale_vectors(&self.vec, &stale_vecs)?;
-        if let Err(err) = tx.commit() {
-            let _ = vec_store::restore_vec_rows(&self.vec, &backup);
-            return Err(err.into());
-        }
-        outcome.invalidated_vec_ids = backup.into_iter().map(|r| r.work_id).collect();
+        tx.commit()?;
         Ok(outcome)
     }
 
-    /// 回填或修改标题/摘要：内容未变短路返回 false；变更时带 `fulltext` 重建 FTS 并删除旧向量。
+    /// 回填标题或摘要，保留原有正文。
     pub fn update_work_text(
         &mut self,
         work_id: &str,
@@ -110,15 +95,11 @@ impl ResearchDb {
             upsert_provenance(&tx, &id, "abstract", source, now)?;
         }
         rebuild_fts_with_fulltext(&tx, &id)?;
-        let backup = vec_store::drop_stale_vectors(&self.vec, &[id])?;
-        if let Err(err) = tx.commit() {
-            let _ = vec_store::restore_vec_rows(&self.vec, &backup);
-            return Err(err.into());
-        }
+        tx.commit()?;
         Ok(true)
     }
 
-    /// 写入全文侧表并连同元信息重建五列 `works_fts`（全文不影响向量）。
+    /// 保存正文并刷新全文检索。
     pub fn upsert_fulltext(&mut self, work_id: &str, content: &str) -> Result<usize, ResearchError> {
         if work_id.is_empty() || content.trim().is_empty() {
             return Ok(0);
@@ -169,13 +150,18 @@ impl ResearchDb {
         values.push((query.offset as i64).into());
         let offset_idx = values.len();
         let sql = format!(
-            "SELECT works.*, NULL AS abstract_provider, NULL AS snippet_provider,
+            "SELECT works.*,
+                (SELECT issns_json FROM work_journals WHERE work_id=works.id) AS issns_json,
+                (SELECT rank_badge FROM work_journals WHERE work_id=works.id) AS rank_badge,
+                (SELECT source FROM field_provenance WHERE work_id = works.id AND field='abstract') AS abstract_provider,
+                (SELECT source FROM field_provenance WHERE work_id = works.id AND field='snippet') AS snippet_provider,
                 COALESCE((SELECT chars FROM works_fulltext f WHERE f.work_id = works.id), 0) AS fulltext_chars
              FROM {from}{where_sql}
              ORDER BY works.cited_by DESC, works.id ASC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
         let mut stmt = self.works.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), row_to_work)?.collect::<Result<Vec<_>, _>>()?;
+        let mut rows = stmt.query_map(params_from_iter(values), row_to_work)?.collect::<Result<Vec<_>, _>>()?;
+        for work in &mut rows { work.extra_ids = self.work_identifiers(&work.id)?; }
         Ok(QueryResult { total: query.offset + rows.len(), total_is_lower_bound: rows.len() >= limit, works: rows })
     }
 
@@ -185,20 +171,44 @@ impl ResearchDb {
         for raw in ids.iter().take(500) {
             let id = resolve_redirect(&self.works, raw)?;
             let work = self.works.query_row(
-                "SELECT works.*, a.source AS abstract_provider, s.source AS snippet_provider,
+                "SELECT works.*, j.issns_json AS issns_json, j.rank_badge AS rank_badge,
+                    a.source AS abstract_provider, s.source AS snippet_provider,
                     COALESCE((SELECT chars FROM works_fulltext f WHERE f.work_id = works.id), 0) AS fulltext_chars
                  FROM works
+                 LEFT JOIN work_journals j ON j.work_id=works.id
                  LEFT JOIN field_provenance a ON a.work_id = works.id AND a.field = 'abstract'
                  LEFT JOIN field_provenance s ON s.work_id = works.id AND s.field = 'snippet'
                  WHERE works.id = ?1",
                 [&id],
                 row_to_work,
             ).optional()?;
-            if let Some(item) = work {
+            if let Some(mut item) = work {
+                item.extra_ids = self.work_identifiers(&id)?;
                 out.push(item);
             }
         }
         Ok(out)
+    }
+
+    /// 回读原生编号，保留多来源追溯信息。
+    fn work_identifiers(&self, id: &str) -> Result<Vec<crate::ExtId>, ResearchError> {
+        let mut stmt = self.connection().prepare_cached(
+            "SELECT kind, value FROM ext_ids WHERE work_id=?1 AND kind NOT IN ('url','doi') ORDER BY kind, value",
+        )?;
+        let ids = stmt.query_map([id], |r| Ok(crate::ExtId { kind: r.get(0)?, value: r.get(1)? }))?;
+        Ok(ids.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 精确标题必须唯一，歧义项由用户指定标识。
+    pub fn exact_title(&self, title: &str) -> Result<Option<ResearchWork>, ResearchError> {
+        let key = normalize_title_key(title);
+        if key.is_empty() { return Err(ResearchError::InvalidInput("无有效标题".into())); }
+        let mut stmt = self.works.prepare("SELECT id FROM works WHERE title_norm=?1 LIMIT 2")?;
+        let ids: Vec<String> = stmt.query_map([key], |r| r.get(0))?.collect::<Result<_,_>>()?;
+        if ids.len() > 1 {
+            return Err(ResearchError::InvalidInput("标题对应多篇文献，请指定 DOI 或 OpenAlex ID".into()));
+        }
+        Ok(self.get_works(&ids)?.pop())
     }
 
     /// 按外部标识查找存活文献 ID。
@@ -221,7 +231,13 @@ impl ResearchDb {
         Ok(map)
     }
 
-    /// 统计调研库与向量库概览数据。
+    /// 不启动迁移或写入事务，适用于后台统计。
+    pub fn stats_at(dir:&Path)->Result<ResearchStats,ResearchError> {
+        let works=Connection::open_with_flags(dir.join("research.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self{works}.stats()
+    }
+
+    /// 统计调研库概览数据。
     pub fn stats(&self) -> Result<ResearchStats, ResearchError> {
         let (total, with_abs, sources, min_year, max_year, searches): (i64, i64, i64, Option<i32>, Option<i32>, i64) =
             self.works.query_row(
@@ -231,7 +247,6 @@ impl ResearchDb {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
-        let vectors: i64 = self.vec.query_row("SELECT COUNT(*) FROM vecs", [], |r| r.get(0))?;
         Ok(ResearchStats {
             total: total as usize,
             with_abstract: with_abs as usize,
@@ -239,50 +254,26 @@ impl ResearchDb {
             min_year,
             max_year,
             searches: searches as usize,
-            vectors: vectors as usize,
         })
     }
+}
 
-    /// 批量写入向量到独立 `vec.db`。
-    pub fn vec_put(&mut self, batch: &[VecEntry]) -> Result<usize, ResearchError> {
-        vec_store::vec_put(&mut self.vec, batch)
+/// 维护题录来源和全文检索投影。
+fn update_catalog(tx: &rusqlite::Transaction<'_>, target_id: &str, row: &ResearchWork,
+    outcome: &mut UpsertOutcome) -> Result<(), ResearchError> {
+    let prev_text = read_text_triple(tx, target_id)?;
+    exec_upsert_row(tx, target_id, row)?;
+    let next_text = read_text_triple(tx, target_id)?;
+    let abstract_changed = prev_text.as_ref().map(|t| t.1.as_str()) != next_text.as_ref().map(|t| t.1.as_str());
+    let snippet_changed = prev_text.as_ref().map(|t| t.2.as_str()) != next_text.as_ref().map(|t| t.2.as_str());
+    save_aliases_and_provenance(tx, target_id, row, now_ms(), abstract_changed, snippet_changed)?;
+    if prev_text != next_text {
+        if prev_text.is_none() {
+            crate::db_ops::insert_fts(tx, target_id)?;
+        } else {
+            rebuild_fts_with_fulltext(tx, target_id)?;
+        }
+        outcome.fts_rebuilt_ids.push(target_id.to_owned());
     }
-
-    /// 删除指定文献的向量行。
-    pub fn vec_delete(&mut self, work_ids: &[String]) -> Result<(), ResearchError> {
-        vec_store::vec_delete(&mut self.vec, work_ids)
-    }
-
-    /// 清空全部向量缓存。
-    pub fn vec_clear(&mut self) -> Result<(), ResearchError> {
-        vec_store::vec_clear(&self.vec)
-    }
-
-    /// 统计当前模型+配方下的向量覆盖度。
-    pub fn vec_coverage(&self, model: &str, recipe: i32) -> Result<VecCoverage, ResearchError> {
-        vec_store::vec_coverage(&self.vec, model, recipe)
-    }
-
-    /// 判定当前向量空间是否可用于语义检索。
-    pub fn vector_readiness(&self, configured: bool, model: &str, recipe: i32) -> Result<VectorReadiness, ResearchError> {
-        Ok(vec_store::vector_readiness(configured, self.vec_coverage(model, recipe)?))
-    }
-
-    /// 获取待嵌入文献队列（跳过已有同模型+配方向量及空文本条目）。
-    pub fn pending_embeddings(&self, model: &str, recipe: i32, limit: usize) -> Result<Vec<PendingEmbedding>, ResearchError> {
-        vec_store::pending_embeddings(&self.works, &self.vec, model, recipe, limit)
-    }
-
-    /// 在 `vec.db` 执行余弦相似度检索，按 `(model, recipe)` 隔离向量空间并支持年份过滤。
-    pub fn cosine_search(
-        &self,
-        query_vec: &[f32],
-        model: &str,
-        recipe: i32,
-        year_from: Option<i32>,
-        year_to: Option<i32>,
-        limit: usize,
-    ) -> Result<Vec<VecHit>, ResearchError> {
-        vec_store::cosine_search(&self.works, &self.vec, query_vec, model, recipe, year_from, year_to, limit)
-    }
+    Ok(())
 }

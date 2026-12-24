@@ -10,7 +10,9 @@ license.workspace = true
 litboard-net = { path = "../litboard-net" }
 litboard-protocol = { path = "../litboard-protocol" }
 litboard-types = { path = "../litboard-types" }
-rusqlite.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+rusqlite = { workspace = true, features = ["hooks", "functions", "limits"] }
 serde.workspace = true
 serde_json.workspace = true
 

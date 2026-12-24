@@ -3,7 +3,7 @@
 use crate::research_view::t;
 use crate::ai_state::AgentAction;
 use crate::state::{UiAction, UiViewState};
-use cpui::{IconName, Key, Shortcut, Ui};
+use cpui::{Font, IconName, Key, Shortcut, Style, Ui};
 
 /// 渲染输入并处理发送、排队和停止。
 pub(super) fn render(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
@@ -29,18 +29,21 @@ pub(super) fn render(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec
 /// 渲染文本区并识别带修饰键的发送。
 fn render_input(ui: &mut Ui<'_>, state: &mut UiViewState) -> bool {
     let lang = state.language;
-    let placeholder = match (state.agent.is_streaming, state.settings.allow_steering) {
-        (true, false) => t(lang, "排队已关闭，可先起草下一条消息", "Queue disabled · Draft your next message"),
-        (true, true) => t(lang, "输入补充要求 · Enter 排队", "Enter to queue · Shift+Enter for a new line"),
-        _ => t(lang, "向 AI 提问 · Shift+Enter 换行", "Enter to send · Shift+Enter for a new line"),
+    let compact = ui.available_width() < 340.0 + f32::from(state.settings.font_scale_pct.saturating_sub(100));
+    let (short, full) = match (state.agent.is_streaming, state.settings.allow_steering) {
+        (true, false) => (t(lang, "起草下一条消息", "Draft your next message"), t(lang, "排队已关闭，可先起草下一条消息", "Queue disabled · Draft your next message")),
+        (true, true) => (t(lang, "补充要求 · Enter 排队", "Enter to queue"), t(lang, "输入补充要求 · Enter 排队", "Enter to queue · Shift+Enter for a new line")),
+        _ => (t(lang, "向 AI 提问 · Enter 发送", "Ask AI · Enter to send"), t(lang, "向 AI 提问 · Shift+Enter 换行", "Enter to send · Shift+Enter for a new line")),
     };
     let enter = ui.input().preedit.is_empty()
         && !ui.input().shift && (ui.key_pressed(Key::Enter)
             || ui.input().shortcuts.contains(&Shortcut::new(Key::Enter))
             || ui.input().shortcuts.contains(&Shortcut::command(Key::Enter)));
-    let input = ui.textarea(&mut state.agent.draft_input).multiline(4).max_rows(6)
-        .placeholder(placeholder).w_fill().unframed();
+    let rows = if ui.window_size().1 <= 720.0 { (3, 4) } else { (4, 6) };
+    let input = ui.textarea(&mut state.agent.draft_input).multiline(rows.0).max_rows(rows.1)
+        .placeholder(if compact { short } else { full }).w_fill().unframed().tooltip(full);
     let response = if enter { input.read_only().response() } else { input.response() };
+    state.agent.editor_focused |= response.focused();
     if enter && response.focused() {
         ui.take_key(Key::Enter);
         return true;
@@ -53,28 +56,42 @@ fn render_tools(ui: &mut Ui<'_>, state: &mut UiViewState, actions: &mut Vec<UiAc
     if ui.button(t(state.language, "附件", "Attachments")).icon(IconName::Paperclip).icon_only().ghost().small().tooltip(t(state.language, "上传图片/TXT/MD/PDF", "Attach an image, TXT, MD or PDF")).clicked() {
         actions.push(UiAction::RequestAgentAttachmentDialog);
     }
+    render_semantic_access(ui, state);
     let model = state.agent.model_name.trim();
     let model = if model.is_empty() { t(state.language, "模型", "Model") } else { model };
-    let name = short_model(ui, model);
+    let name = short_model(ui, model, state);
     if ui.button(name).icon_end(IconName::ChevronDown).ghost().small().tooltip(model).clicked() {
         state.agent.provider_picker_open = !state.agent.provider_picker_open;
     }
 }
 
-/// 为附件、下拉箭头和发送操作预留空间。
-fn short_model(ui: &mut Ui<'_>, model: &str) -> String {
-    let name = model.rsplit('/').find(|s| !s.is_empty()).unwrap_or(model);
-    let width = (ui.available_width() - 144.0).max(60.0);
-    let font = cpui::Font::ui(ui.theme().font_size_sm);
-    let fonts = ui.font_system();
-    if fonts.measure(font, name) <= width { return name.to_owned(); }
-    let end = fonts.index_at(font, name, cpui::TextDirection::Ltr, width - fonts.measure(font, "…"));
-    format!("{}…", &name[..end])
+/// 仅授权下一轮，不跨会话延续。
+fn render_semantic_access(ui: &mut Ui<'_>, state: &mut UiViewState) {
+    let enabled = &mut state.agent.semantic_next;
+    let label = t(state.language, "语义", "Semantic");
+    let button = if *enabled { ui.button(label).primary() } else { ui.button(label).ghost() };
+    let tip = t(state.language, "仅下一轮允许将检索词或段落发送到 OpenAlex 做语义检索",
+        "Allow the next turn to send a search phrase or passage to OpenAlex for semantic search");
+    if button.small().disabled(state.agent.is_streaming).tooltip(tip).clicked() { *enabled = !*enabled; }
 }
 
-/// 在输入框下方显示可直接切换的设置及用量。
+/// 为语义开关和发送操作保留宽度。
+fn short_model(ui: &mut Ui<'_>, model: &str, state: &UiViewState) -> String {
+    let name = model.rsplit('/').find(|s| !s.is_empty()).unwrap_or(model);
+    let theme = ui.theme();
+    let semantic = t(state.language, "语义", "Semantic");
+    let label_width = ui.font_system().measure(Font::ui(theme.font_size_sm), semantic);
+    let icon_buttons = if state.agent.is_streaming { 3.0 } else { 2.0 };
+    let reserved = icon_buttons * theme.control_height_sm + label_width + 76.0;
+    let width = (ui.available_width() - reserved).max(10.0);
+    super::fit_label(ui, name, width)
+}
+
+/// 保持权限、推理和压缩操作可达。
 pub(super) fn render_options(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
-    ui.row().w_fill().gap(3).items_center().children(|ui| {
+    let compact = ui.available_width() < 256.0 + f32::from(state.settings.font_scale_pct.saturating_sub(100));
+    let row = if compact { Style::row().flex_wrap() } else { Style::row() };
+    ui.container(row.w_fill().gap(3).items_center()).children(|ui| {
         render_permission(ui, state, actions);
         let effort = state.agent.reasoning_effort;
         let label = if state.language == crate::UiLanguage::EnUs {
@@ -85,7 +102,14 @@ pub(super) fn render_options(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut
         if ui.button(text).ghost().small().clicked() {
             actions.push(UiAction::Agent(AgentAction::CycleReasoningEffort));
         }
-        ui.spacer();
+        if !compact { ui.spacer(); }
+        render_context_usage(ui, state, actions);
+    });
+}
+
+/// 显示压缩入口和令牌用量。
+fn render_context_usage(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<UiAction>) {
+    ui.row().gap(3).items_center().children(|ui| {
         if ui.button(t(state.language, "压缩", "Compact")).icon(IconName::Layers).icon_only().ghost().small().tooltip(t(state.language, "压缩上下文（原文保留在历史存档）", "Compact context and keep history")).clicked() {
             actions.push(UiAction::Agent(AgentAction::CompactContext));
         }

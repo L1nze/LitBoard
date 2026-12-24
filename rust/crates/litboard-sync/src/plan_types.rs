@@ -100,7 +100,7 @@ pub struct SyncConflict {
     pub collection: EntityCollection,
     /// 实体主键。
     pub entity_id: String,
-    /// 冲突字段名（实体级删除冲突时为 `None`）。
+    /// 冲突字段名（列表项用 `field#id`，实体删除为 `None`）。
     pub field: Option<String>,
     /// 删除方标记（`"local"` 或 `"remote"`）。
     pub deleted_by: Option<String>,
@@ -177,6 +177,9 @@ pub struct SyncPlanInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPlan {
+    /// 首次上传或集合异常清空时展示的确认说明。
+    #[serde(default)]
+    pub review_warning: Option<String>,
     /// 同步协议版本。
     pub version: u16,
     /// 同步模式。
@@ -185,6 +188,9 @@ pub struct SyncPlan {
     pub now: i64,
     /// 远端库 ETag。
     pub remote_etag: Option<String>,
+    /// 生成计划时的远端工作区摘要。
+    #[serde(default)]
+    pub remote_hash: String,
     /// 所有实体计划项。
     pub entities: Vec<EntityPlan>,
     /// 汇总的待决议冲突列表。

@@ -2,9 +2,11 @@
 
 #![forbid(unsafe_code)]
 
+mod auto_saved;
 mod fold;
 mod file_pattern;
 mod fts_anchor;
+mod fts_write;
 mod matcher;
 mod metadata;
 mod query;
@@ -12,6 +14,7 @@ mod query_sql;
 mod range;
 mod storage;
 
+pub use auto_saved::{AutoIndexGuard, AutoIndexOutcome, SavedAttachmentIdentity};
 pub use matcher::{FulltextMatcher, MatchMode, fold_text, has_cjk_char, has_cjk_pages};
 pub use file_pattern::FilePattern;
 pub use metadata::{MetadataCandidate, MetadataSearchHit, search_metadata};
@@ -30,7 +33,7 @@ pub use storage::{
 
 use litboard_ocr::{OcrError, OcrFulltextPayload, OcrIndexWriteback};
 use rusqlite::Connection;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 /// 全文索引存储与查询错误。
@@ -65,6 +68,7 @@ pub struct FulltextEntryMeta {
 pub struct FulltextStore {
     conn: Connection,
     read_only: bool,
+    connection_identity: Arc<()>,
 }
 
 impl FulltextStore {
@@ -82,15 +86,12 @@ impl FulltextStore {
     pub fn open_in_memory() -> Result<Self, SearchError> {
         let conn = Connection::open_in_memory()?;
         init_fulltext_schema(&conn)?;
-        Ok(Self {
-            conn,
-            read_only: false,
-        })
+        Ok(Self::from_connection(conn, false))
     }
 
     /// 包装已有 SQLite 连接并指定只读/读写模式。
     pub fn from_connection(conn: Connection, read_only: bool) -> Self {
-        Self { conn, read_only }
+        Self { conn, read_only, connection_identity: Arc::new(()) }
     }
 
     /// 返回底层只读连接引用。

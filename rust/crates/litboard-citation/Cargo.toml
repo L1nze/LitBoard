@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+hayagriva = { version = "=0.10.1", default-features = false, features = ["csl-json"] }
 litboard-model = { path = "../litboard-model" }
 litboard-types = { path = "../litboard-types" }
 quick-xml.workspace = true

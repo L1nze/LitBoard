@@ -1,5 +1,8 @@
 //! 无头 CPUI 键鼠烟测、CPUI 弹窗 ID 漂移回归与首屏 / 50k 文献虚拟表性能基准。
 
+#[path = "smoke_workspace.rs"]
+mod workspace;
+
 use crate::runner::LitBoardApp;
 use cpui::{App, Context, Key, Offscreen, Sort, Window};
 use litboard_platform::parse_litboard_url;
@@ -44,6 +47,7 @@ pub fn run_headless_smoke() -> Result<SmokeReport, String> {
     verify_keyboard_drawer_and_drift_fix(&mut ctx, &mut target, &mut app)?;
     verify_filter_sort_and_panels(&mut ctx, &mut target, &mut app)?;
     verify_dark_theme_pixels(&light_pixels)?;
+    workspace::verify_workspace_tabs()?;
     verify_deep_link_and_close_guard(&mut ctx, &mut target, &mut app)?;
     let (large_50k_first_frame_ms, large_50k_scroll_frame_ms) = benchmark_50k_table()?;
     Ok(SmokeReport {
@@ -149,9 +153,11 @@ fn verify_filter_sort_and_panels(
 fn click_at(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp, x: f32, y: f32) {
     ctx.input.pointer = Some((x, y));
     ctx.input.pressed = true;
+    ctx.input.down = true;
     ctx.frame(target, app);
     ctx.input.pointer = Some((x, y));
     ctx.input.released = true;
+    ctx.input.down = false;
     ctx.frame(target, app);
 }
 
@@ -185,7 +191,7 @@ fn verify_deep_link_and_close_guard(
     ctx.frame(target, app);
     let target_id = app.state.view.selected_paper().ok_or("no selected paper")?.id.clone();
     app.state.dispatch(UiAction::ConfirmDeletePaper(target_id));
-    if app.close_requested(Window::named("main")) {
+    if app.close_requested(Window::MAIN) {
         return Err("dirty workspace should block immediate close".into());
     }
     ctx.frame(target, app);

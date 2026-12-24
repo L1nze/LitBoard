@@ -6,14 +6,13 @@ use cpui::i18n::Translations;
 use cpui::{Appearance, Color, MotionEffect, Theme};
 
 /// 视觉主题预设（内置 6 套高口碑现代主题作为主推循环，同时完整兼容经典主题）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemePreset {
-    /// Linear Frost（极简浅白，默认浅色）。
-    #[default]
+    /// Linear Frost（极简浅白）。
     LinearLight,
     /// Cursor Obsidian（曜石极简暗，默认深色）。
     ObsidianDark,
-    /// Everforest Mist（林雾护眼浅色）。
+    /// Everforest Mist（林雾森林，默认浅色）。
     EverforestLight,
     /// Rosé Pine Dawn（晨曦玫瑰浅色）。
     RosePineDawn,
@@ -45,7 +44,23 @@ pub enum ThemePreset {
     OneDark,
 }
 
+impl Default for ThemePreset {
+    /// 默认使用林雾森林。
+    fn default() -> Self { Self::DEFAULT_LIGHT }
+}
+
 impl ThemePreset {
+    /// 新安装与系统浅色共用的默认预设。
+    pub const DEFAULT_LIGHT: Self = Self::EverforestLight;
+
+    /// 偏好页中所有可选主题的显示顺序。
+    pub(crate) const PREFERENCES: [Self; 17] = [
+        Self::LinearLight, Self::ObsidianDark, Self::EverforestLight, Self::TokyoNight,
+        Self::RosePineDawn, Self::RosePineMoon, Self::AcademicSlate, Self::WarmEditorial,
+        Self::GithubLight, Self::Nord, Self::CatppuccinMocha, Self::Dracula, Self::OneDark,
+        Self::CatppuccinLatte, Self::OneLight, Self::SolarizedLight, Self::GruvboxLight,
+    ];
+
     /// 兼容 Electron 发布版的 10 套独立亮/暗主题列表。
     pub const ELECTRON_ALL: [ThemePreset; 10] = [
         Self::GithubLight, Self::CatppuccinLatte, Self::SolarizedLight, Self::OneLight,
@@ -67,7 +82,8 @@ impl ThemePreset {
             Self::EverforestLight => "light-everforest",
             Self::RosePineDawn => "light-rosepine",
             Self::RosePineMoon => "dark-rosepine",
-            Self::AcademicSlate | Self::GithubLight => "light-github",
+            Self::AcademicSlate => "academic-slate",
+            Self::GithubLight => "light-github",
             Self::CatppuccinLatte => "light-catppuccin",
             Self::SolarizedLight => "light-solarized",
             Self::OneLight => "light-onelight",
@@ -83,25 +99,31 @@ impl ThemePreset {
 
     /// 返回预设中文展示名。
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::LinearLight => "极简浅白",
-            Self::ObsidianDark => "曜石极简暗",
-            Self::EverforestLight => "林雾护眼",
-            Self::RosePineDawn => "晨曦玫瑰",
-            Self::RosePineMoon => "月影玫瑰",
-            Self::AcademicSlate => "学术经典",
-            Self::GithubLight => "GitHub Light",
-            Self::CatppuccinLatte => "Catppuccin Latte",
-            Self::SolarizedLight => "Solarized Light",
-            Self::OneLight => "One Light",
-            Self::GruvboxLight => "Gruvbox Light",
-            Self::WarmEditorial => "暖纸书房",
-            Self::CatppuccinMocha => "Catppuccin Mocha",
-            Self::Dracula => "Dracula",
-            Self::TokyoNight => "东京夜色",
-            Self::Nord => "极光 Nord",
-            Self::OneDark => "One Dark",
-        }
+        self.display_name(UiLanguage::ZhCn)
+    }
+
+    /// 返回顶栏和偏好共用的主题名称。
+    pub const fn display_name(self, language: UiLanguage) -> &'static str {
+        let (zh, en) = match self {
+            Self::LinearLight => ("极简浅白", "Linear Frost"),
+            Self::ObsidianDark => ("曜石极简暗", "Cursor Obsidian"),
+            Self::EverforestLight => ("林雾森林", "Everforest Mist"),
+            Self::RosePineDawn => ("晨曦玫瑰", "Rosé Pine Dawn"),
+            Self::RosePineMoon => ("月影玫瑰", "Rosé Pine Moon"),
+            Self::AcademicSlate => ("学术经典", "Academic Slate"),
+            Self::GithubLight => ("GitHub Light", "GitHub Light"),
+            Self::CatppuccinLatte => ("Catppuccin Latte", "Catppuccin Latte"),
+            Self::SolarizedLight => ("Solarized Light", "Solarized Light"),
+            Self::OneLight => ("One Light", "One Light"),
+            Self::GruvboxLight => ("Gruvbox Light", "Gruvbox Light"),
+            Self::WarmEditorial => ("暖纸书房", "Warm Editorial"),
+            Self::CatppuccinMocha => ("Catppuccin Mocha", "Catppuccin Mocha"),
+            Self::Dracula => ("Dracula", "Dracula"),
+            Self::TokyoNight => ("东京夜色", "Tokyo Night"),
+            Self::Nord => ("极光 Nord", "Nord"),
+            Self::OneDark => ("One Dark", "One Dark"),
+        };
+        match language { UiLanguage::ZhCn => zh, UiLanguage::EnUs => en }
     }
 
     /// 返回预设简短风格副标题。
@@ -232,9 +254,9 @@ pub fn theme_for_preset(preset: ThemePreset) -> Theme {
     }
 }
 
-/// 构建默认浅色主题（Linear Frost 极简浅白）。
+/// 构建默认浅色主题（林雾森林）。
 pub fn litboard_light_theme() -> Theme {
-    theme_for_preset(ThemePreset::LinearLight)
+    theme_for_preset(ThemePreset::DEFAULT_LIGHT)
 }
 
 /// 构建默认深色主题（Cursor Obsidian 曜石极简暗）。

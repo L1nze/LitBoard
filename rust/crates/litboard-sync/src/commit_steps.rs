@@ -1,0 +1,130 @@
+//! 云同步提交的远端核验、对象同步与无变化快速路径。
+
+use super::{AssetLedgerStore, FullSyncCommitParams};
+#[path = "commit_scope.rs"]
+mod scope;
+use scope::{active_scope, pending_parents};
+use crate::SyncError;
+use crate::assets_sync::{AssetSyncContext, AssetSyncReport, sync_workspace_assets, verify_pinned_assets};
+use crate::backup::backup_cloud_library;
+use crate::envelope::{SyncEnvelope, create_sync_envelope, workspace_content_hash};
+use crate::pacer::PacedTransport;
+use crate::pins::{apply_pins_to_workspace, inherit_verified_paper_assets, refresh_paper_asset_pins};
+use crate::plan_apply::AppliedSyncPlan;
+use crate::portable_config::{PortableConfigPayload, sync_portable_config};
+use crate::sanitize::{collect_registered_cloud_names, sanitize_cloud_assets};
+use crate::webdav::{RemoteLibraryState, WebDavOptions, WebDavTransport, conditional_put,
+    ensure_remote_folder_chain, read_remote_library, scoped_asset_versions, verify_remote_library_write};
+use litboard_protocol::WorkspaceSnapshot;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 保留已存在目录，先检查计划版本再执行可能写入云端的步骤。
+pub(super) fn run_commit_steps<T: WebDavTransport>(
+    paced: &mut PacedTransport<T>, p: &FullSyncCommitParams<'_>, applied: &mut AppliedSyncPlan,
+    expected_etag: Option<&str>, ledger: &mut AssetLedgerStore,
+) -> Result<(AssetSyncReport, Option<PortableConfigPayload>, bool), SyncError> {
+    let baseline = read_remote_library(paced, p.opts)?;
+    if applied.remote_hash.is_empty() || applied.remote_hash != baseline.remote_hash
+        || expected_etag.is_some_and(|etag| baseline.etag.as_deref() != Some(etag)) {
+        return Err(SyncError::RemoteChanged("云端库已变化，请重新生成同步计划".into()));
+    }
+    let mut created = BTreeSet::new();
+    if !baseline.exists {
+        ensure_remote_folder_chain(paced, p.base_url, p.relative_folder, &p.opts.headers, &mut created)?;
+    }
+    let mut versions = verified_remote_versions(paced, p.opts, applied)?;
+    let remote_workspace = baseline.envelope.to_workspace();
+    let mut ctx = AssetSyncContext {
+        opts: p.opts, config_dir: p.config_dir, known_remote: &mut versions,
+        remote_workspace: Some(&remote_workspace), ledger, created_dirs: &mut created, now_ms: p.now_ms,
+    };
+    let assets = sync_verified_assets(paced, applied, &mut ctx)?;
+    let backed = write_verified_envelope(paced, p, applied, &assets.verified_names, &baseline)?;
+    let portable = match p.portable_local {
+        Some(local) if !p.password.is_empty() => sync_portable_config(paced, p.opts, p.password, local, &mut created)?,
+        _ => None,
+    };
+    Ok((assets, portable, backed))
+}
+
+/// 发现未核实附件时保留旧库与本机登记。
+fn sync_verified_assets<T: WebDavTransport>(transport: &mut T, applied: &mut AppliedSyncPlan,
+    ctx: &mut AssetSyncContext<'_>) -> Result<AssetSyncReport, SyncError> {
+    let mut assets = sync_workspace_assets(transport, &mut applied.local_workspace, ctx)?;
+    if let Some(failure) = assets.failures.first() {
+        return Err(SyncError::Transport(format!("附件核验失败（{} 项）：{}", assets.failures.len(), failure.message)));
+    }
+    inherit_verified_paper_assets(&mut applied.pins, &applied.local_workspace, &assets.verified_names);
+    let pinned = apply_pins_to_workspace(&applied.local_workspace, &applied.pins);
+    verify_pinned_assets(transport, &pinned, &applied.pins, ctx, &mut assets)?;
+    if !collect_registered_cloud_names(&pinned).is_subset(&assets.verified_names) {
+        return Err(SyncError::Transport("仍有未经内容核验的附件登记，已停止同步".into()));
+    }
+    Ok(assets)
+}
+
+/// 获取有效登记和待补目标的本轮版本。
+fn verified_remote_versions<T: WebDavTransport>(transport: &mut T, opts: &WebDavOptions,
+    applied: &AppliedSyncPlan) -> Result<BTreeMap<String, String>, SyncError> {
+    let mut candidates = collect_registered_cloud_names(&applied.local_workspace);
+    candidates.extend(collect_registered_cloud_names(&applied.cloud_workspace));
+    scoped_asset_versions(transport, opts, &candidates, &pending_parents(&applied.local_workspace))
+}
+
+/// 仅内容实际变化时备份和写入，稳态仍执行无缓存核读。
+fn write_verified_envelope<T: WebDavTransport>(
+    paced: &mut PacedTransport<T>, p: &FullSyncCommitParams<'_>, applied: &mut AppliedSyncPlan,
+    verified_names: &BTreeSet<String>, baseline: &RemoteLibraryState,
+) -> Result<bool, SyncError> {
+    let pinned = apply_pins_to_workspace(&applied.local_workspace, &applied.pins);
+    let sanitized = sanitize_cloud_assets(&pinned, verified_names, Some(&BTreeSet::new()), Some(&active_scope(&pinned)));
+    let env = create_sync_envelope(&sanitized.workspace);
+    let unchanged = baseline.exists && same_envelope(&env, &baseline.envelope);
+    let backed = if unchanged {
+        assert_current_remote(paced, p.opts, baseline)?;
+        false
+    } else {
+        commit_changed_envelope(paced, p, &sanitized.workspace, &env, baseline)?
+    };
+    refresh_paper_asset_pins(&mut applied.pins, &applied.local_workspace, &sanitized.workspace);
+    applied.cloud_workspace = sanitized.workspace;
+    applied.envelope = env;
+    Ok(backed)
+}
+
+/// 比较同步版本、工作区内容及阅读时间是否一致。
+fn same_envelope(left: &SyncEnvelope, right: &SyncEnvelope) -> bool {
+    left.sync_version == right.sync_version
+        && workspace_content_hash(&left.to_workspace()) == workspace_content_hash(&right.to_workspace())
+        && last_reads(&left.papers) == last_reads(&right.papers)
+}
+
+/// 按文献标识收集最后阅读时间用于同步核对。
+fn last_reads(papers: &[litboard_protocol::PaperSnapshot]) -> BTreeMap<&str, Option<i64>> {
+    papers.iter().map(|p| (p.id.as_str(), p.last_read_at)).collect()
+}
+
+/// 无缓存回读云端库并核验版本及内容仍与基线一致。
+fn assert_current_remote<T: WebDavTransport>(transport: &mut T, opts: &WebDavOptions, baseline: &RemoteLibraryState) -> Result<(), SyncError> {
+    let mut fresh_opts = opts.clone();
+    fresh_opts.headers.insert("Cache-Control".into(), "no-cache".into());
+    let current = read_remote_library(transport, &fresh_opts)?;
+    if current.exists != baseline.exists || current.etag != baseline.etag || !same_envelope(&current.envelope, &baseline.envelope) {
+        return Err(SyncError::RemoteChanged("同步期间云端库已变化，请重新同步".into()));
+    }
+    Ok(())
+}
+
+/// 提交改变的信封前备份现有库，并执行条件写及回读校验。
+fn commit_changed_envelope<T: WebDavTransport>(paced: &mut PacedTransport<T>, p: &FullSyncCommitParams<'_>,
+    workspace: &WorkspaceSnapshot, env: &SyncEnvelope, baseline: &RemoteLibraryState) -> Result<bool, SyncError> {
+    if baseline.exists {
+        let stamp = format!("{:016}", p.now_ms);
+        backup_cloud_library(paced, p.opts, baseline, &p.config_dir.join("sync-history"), &stamp)?;
+        if baseline.etag.is_none() { assert_current_remote(paced, p.opts, baseline)?; }
+    }
+    let payload = serde_json::to_vec(env).map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
+    conditional_put(paced, &p.opts.file_url, payload, &p.opts.headers, baseline.etag.as_deref(), !baseline.exists)?;
+    verify_remote_library_write(paced, p.opts, workspace)?;
+    Ok(baseline.exists)
+}

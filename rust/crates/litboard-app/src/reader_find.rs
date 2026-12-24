@@ -34,26 +34,64 @@ fn find_options(find: &ReaderFindState) -> SearchOptions {
 impl AppState {
     /// 更新本标签全部命中及当前页高亮。
     pub(crate) fn reader_search_in_page(&mut self, tab_id: &str, query: &str) {
-        let Some(doc) = self.open_docs.get(tab_id) else { return };
-        let Some(t) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) else { return };
-        let find = &mut self.view.reader_workbench.find_state;
+        let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return };
+        let active = self.view.active_tab_id.as_deref() == Some(tab_id);
+        let mut find = if active { self.view.reader_workbench.find_state.clone() } else { tab.find.clone() };
         find.query = query.to_owned();
-        t.search_query = find.query.clone();
-        (t.search_hits, t.search_pages) = doc.find_hits(query, find);
-        find.total_hits = t.search_pages.len();
-        find.active_hit_idx = t.search_pages.iter().position(|&p| p == t.page_index).unwrap_or_default();
-        t.find = find.clone();
-        t.search_hit_rects = doc.find_rects(t.page_index, find);
-        if let Some(&page) = t.search_pages.get(find.active_hit_idx) && page != t.page_index {
+        if active && tab.kind == "PDF" { self.remember_pdf_find_options(find.case_sensitive, find.whole_word); }
+        self.update_reader_find(tab_id, find);
+        if let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id)
+            && let Some(&page) = tab.search_pages.get(tab.find.active_hit_idx) && page != tab.page_index
+        {
             self.reader_jump_page(tab_id, page + 1);
         }
+    }
+
+    /// 只改查找结果，保持当前视口。
+    fn update_reader_find(&mut self, id: &str, mut find: ReaderFindState) {
+        let Some(doc) = self.open_docs.get(id) else { return };
+        let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == id) else { return };
+        tab.search_query.clone_from(&find.query);
+        (tab.search_hits, tab.search_pages) = doc.find_hits(&find.query, &find);
+        find.total_hits = tab.search_pages.len();
+        find.active_hit_idx = tab.search_pages.iter().position(|&p| p == tab.page_index).unwrap_or_default();
+        tab.search_hit_rects = doc.find_rects(tab.page_index, &find);
+        tab.find = find;
+        if self.view.active_tab_id.as_deref() == Some(id) { self.view.reader_workbench.find_state = tab.find.clone(); }
+    }
+
+    /// 加载全局查找开关，不恢复查询历史。
+    pub(crate) fn sync_pdf_find_options(&mut self, id: &str) {
+        let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == id && t.kind == "PDF") else { return };
+        let (case_sensitive, whole_word) = (self.settings.pdf_find_case_sensitive, self.settings.pdf_find_whole_word);
+        if (tab.find.case_sensitive, tab.find.whole_word) != (case_sensitive, whole_word) {
+            self.update_reader_find(id, ReaderFindState { case_sensitive, whole_word, ..tab.find.clone() });
+        } else if self.view.active_tab_id.as_deref() == Some(id) {
+            self.view.reader_workbench.find_state = tab.find.clone();
+        }
+    }
+
+    /// 按实际变化单独保存两个查找开关。
+    fn remember_pdf_find_options(&mut self, case: bool, word: bool) {
+        if (self.settings.pdf_find_case_sensitive, self.settings.pdf_find_whole_word) == (case, word) { return; }
+        let mut updated = self.settings.clone();
+        (updated.pdf_find_case_sensitive, updated.pdf_find_whole_word) = (case, word);
+        if self.library.is_some()
+            && let Err(err) = crate::app_settings::save_settings_atomic(&self.settings_rt.config_dir, &updated)
+        {
+            self.report_library_error("保存 PDF 查找选项", err);
+            return;
+        }
+        self.settings = updated;
     }
 
     /// 循环移动游标并滚动到命中页。
     pub(crate) fn step_reader_find(&mut self, tab_id: &str, forward: bool) {
         let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) else { return };
         if forward { tab.find.step_next(); } else { tab.find.step_prev(); }
-        self.view.reader_workbench.find_state = tab.find.clone();
+        if self.view.active_tab_id.as_deref() == Some(tab_id) {
+            self.view.reader_workbench.find_state = tab.find.clone();
+        }
         if let Some(&page) = tab.search_pages.get(tab.find.active_hit_idx) {
             self.reader_jump_page(tab_id, page + 1);
         }

@@ -1,64 +1,8 @@
-//! 查询字符串词法分析与递归下降语法解析器（对齐 `js/query.js`）。
+//! 布尔语法与跨层级对象组解析。
 
-use crate::ast::{CmpOp, QUERY_AST_VERSION, QueryAst, QueryError, QueryExpr, SubCond};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
-    LParen,
-    RParen,
-    And,
-    Or,
-    Not,
-    Word(String),
-}
-
-/// 将原始检索串切分为词法单元。
-fn tokenize(input: &str) -> Result<Vec<Token>, QueryError> {
-    let chars: Vec<char> = input.chars().collect();
-    let (mut i, mut out) = (0, Vec::new());
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch.is_whitespace() { i += 1; continue; }
-        if ch == '(' { out.push(Token::LParen); i += 1; continue; }
-        if ch == ')' { out.push(Token::RParen); i += 1; continue; }
-        if ch == '!' || (ch == '-' && i + 1 < chars.len() && !chars[i + 1].is_whitespace()) {
-            out.push(Token::Not);
-            i += 1;
-            continue;
-        }
-        let word = read_word(&chars, &mut i)?;
-        match word.as_str() {
-            "AND" => out.push(Token::And),
-            "OR" => out.push(Token::Or),
-            "NOT" => out.push(Token::Not),
-            _ => out.push(Token::Word(word)),
-        }
-    }
-    Ok(out)
-}
-
-/// 读取一个完整词元（保留引号内空格，自动剥离外层双引号）。
-fn read_word(chars: &[char], idx: &mut usize) -> Result<String, QueryError> {
-    let mut buf = String::new();
-    let mut in_quote = false;
-    while *idx < chars.len() {
-        let c = chars[*idx];
-        if c == '"' {
-            in_quote = !in_quote;
-            *idx += 1;
-            continue;
-        }
-        if !in_quote && (c.is_whitespace() || c == '(' || c == ')') {
-            break;
-        }
-        buf.push(c);
-        *idx += 1;
-    }
-    if in_quote {
-        return Err(QueryError("引号未闭合".into()));
-    }
-    Ok(buf)
-}
+use crate::ast::{ObjectScope, QUERY_AST_VERSION, QueryAst, QueryError, QueryExpr};
+use crate::lexer::{Token, tokenize};
+use crate::query_fields::parse_atom;
 
 struct Parser {
     tokens: Vec<Token>,
@@ -70,21 +14,23 @@ impl Parser {
         self.tokens.get(self.pos)
     }
 
-    fn parse_or(&mut self) -> Result<QueryExpr, QueryError> {
-        let mut items = vec![self.parse_and()?];
+    /// 解析由或操作符连接的查询表达式。
+    fn parse_or(&mut self, scope: Option<ObjectScope>) -> Result<QueryExpr, QueryError> {
+        let mut items = vec![self.parse_and(scope)?];
         while matches!(self.peek(), Some(Token::Or)) {
             self.pos += 1;
-            items.push(self.parse_and()?);
+            items.push(self.parse_and(scope)?);
         }
         Ok(if items.len() == 1 {
-            items.pop().unwrap_or(QueryExpr::Or { children: Vec::new() })
+            items.remove(0)
         } else {
             QueryExpr::Or { children: items }
         })
     }
 
-    fn parse_and(&mut self) -> Result<QueryExpr, QueryError> {
-        let mut items = vec![self.parse_unary()?];
+    /// 解析显式及隐式的与操作符表达式。
+    fn parse_and(&mut self, scope: Option<ObjectScope>) -> Result<QueryExpr, QueryError> {
+        let mut items = vec![self.parse_unary(scope)?];
         while let Some(tok) = self.peek() {
             if matches!(tok, Token::Or | Token::RParen) {
                 break;
@@ -92,130 +38,91 @@ impl Parser {
             if matches!(tok, Token::And) {
                 self.pos += 1;
             }
-            items.push(self.parse_unary()?);
+            items.push(self.parse_unary(scope)?);
         }
         Ok(if items.len() == 1 {
-            items.pop().unwrap_or(QueryExpr::And { children: Vec::new() })
+            items.remove(0)
         } else {
             QueryExpr::And { children: items }
         })
     }
 
-    fn parse_unary(&mut self) -> Result<QueryExpr, QueryError> {
+    /// 递归解析一元否定及其操作对象。
+    fn parse_unary(&mut self, scope: Option<ObjectScope>) -> Result<QueryExpr, QueryError> {
         if matches!(self.peek(), Some(Token::Not)) {
             self.pos += 1;
-            return Ok(QueryExpr::Not { child: Box::new(self.parse_unary()?) });
+            return Ok(QueryExpr::Not {
+                child: Box::new(self.parse_unary(scope)?),
+            });
         }
-        self.parse_primary()
+        self.parse_primary(scope)
     }
 
-    fn parse_primary(&mut self) -> Result<QueryExpr, QueryError> {
-        match self.peek().cloned() {
-            Some(Token::LParen) => {
-                self.pos += 1;
-                let expr = self.parse_or()?;
-                if !matches!(self.peek(), Some(Token::RParen)) {
-                    return Err(QueryError("括号未闭合".into()));
-                }
-                self.pos += 1;
-                Ok(expr)
-            }
-            Some(Token::Word(w)) => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(Token::LParen))
-                    && matches!(w.to_ascii_lowercase().as_str(), "ann" | "note")
+    /// 解析基本词、括号表达式、实体组及正则。
+    fn parse_primary(&mut self, scope: Option<ObjectScope>) -> Result<QueryExpr, QueryError> {
+        let token = self
+            .peek()
+            .cloned()
+            .ok_or_else(|| QueryError("意外的查询语法结尾".into()))?;
+        self.pos += 1;
+        match token {
+            Token::LParen => self.parse_parenthesized(scope),
+            Token::Word(word, exact) => {
+                if !exact
+                    && scope.is_none()
+                    && matches!(self.peek(), Some(Token::LParen))
+                    && let Some(kind) = group_scope(&word)
                 {
-                    return self.parse_group(&w.to_ascii_lowercase());
+                    self.pos += 1;
+                    return Ok(QueryExpr::ObjectGroup {
+                        scope: kind,
+                        child: Box::new(self.parse_parenthesized(Some(kind))?),
+                    });
                 }
-                Ok(parse_atom(&w))
+                parse_atom(&word, exact, scope)
             }
-            _ => Err(QueryError("意外的查询语法结尾".into())),
+            Token::Regex(pattern) if scope.is_none() => Ok(QueryExpr::Regex { pattern }),
+            _ => Err(QueryError("意外的查询语法片段".into())),
         }
     }
 
-    fn parse_group(&mut self, kind: &str) -> Result<QueryExpr, QueryError> {
-        self.pos += 1;
-        let mut conds = Vec::new();
-        let mut pending_not = false;
-        while !matches!(self.peek(), Some(Token::RParen) | None) {
-            match self.peek().cloned() {
-                Some(Token::Not) => {
-                    pending_not = !pending_not;
-                    self.pos += 1;
-                }
-                Some(Token::Word(w)) => {
-                    self.pos += 1;
-                    conds.push(parse_sub_cond(&w, pending_not));
-                    pending_not = false;
-                }
-                _ => {
-                    self.pos += 1;
-                }
-            }
-        }
+    /// 解析括号内表达式并检查右括号闭合。
+    fn parse_parenthesized(&mut self, scope: Option<ObjectScope>) -> Result<QueryExpr, QueryError> {
+        let expr = self.parse_or(scope)?;
         if !matches!(self.peek(), Some(Token::RParen)) {
-            return Err(QueryError(format!("{kind}(...) 括号未闭合")));
+            return Err(QueryError("括号未闭合".into()));
         }
         self.pos += 1;
-        Ok(if kind == "ann" { QueryExpr::AnnGroup { conds } } else { QueryExpr::NoteGroup { conds } })
+        Ok(expr)
     }
 }
 
-/// 将单个词元拆解为字段过滤、快捷谓词或自由检索词。
-fn parse_atom(word: &str) -> QueryExpr {
-    for (sep, op) in [(">=", CmpOp::Ge), ("<=", CmpOp::Le), (">", CmpOp::Gt), ("<", CmpOp::Lt), (":", CmpOp::Eq)] {
-        if let Some((lhs, rhs)) = word.split_once(sep) && !lhs.is_empty() && !rhs.is_empty() {
-            let key = lhs.to_ascii_lowercase();
-            if op == CmpOp::Eq {
-                return match key.as_str() {
-                    "has" => QueryExpr::Has { target: rhs.to_ascii_lowercase() },
-                    "missing" => QueryExpr::Missing { target: rhs.to_ascii_lowercase() },
-                    "is" => QueryExpr::Is { state: rhs.to_ascii_lowercase() },
-                    "folder" => QueryExpr::Folder { name: rhs.to_owned() },
-                    _ => QueryExpr::Field { field: normalize_field(&key), op, value: rhs.to_owned() },
-                };
-            }
-            return QueryExpr::Field { field: normalize_field(&key), op, value: rhs.to_owned() };
-        }
+/// 识别批注、笔记及附件对象组名称。
+fn group_scope(word: &str) -> Option<ObjectScope> {
+    match word.to_ascii_lowercase().as_str() {
+        "ann" => Some(ObjectScope::Annotation),
+        "note" => Some(ObjectScope::Note),
+        "attachment" | "att" => Some(ObjectScope::Attachment),
+        _ => None,
     }
-    QueryExpr::Term { value: word.to_owned() }
 }
 
-/// 解析跨层级组内的单个子条件（支持 `!` / `NOT` 取反）。
-fn parse_sub_cond(word: &str, negated: bool) -> SubCond {
-    for (sep, op) in [(">=", CmpOp::Ge), ("<=", CmpOp::Le), (">", CmpOp::Gt), ("<", CmpOp::Lt), (":", CmpOp::Eq)] {
-        if let Some((lhs, rhs)) = word.split_once(sep) && !lhs.is_empty() && !rhs.is_empty() {
-            return SubCond { field: lhs.to_ascii_lowercase(), op, value: rhs.to_owned(), negated };
-        }
-    }
-    SubCond { field: String::new(), op: CmpOp::Eq, value: word.to_owned(), negated }
-}
-
-/// 归一化字段别名到主模型字段名。
-fn normalize_field(key: &str) -> String {
-    match key {
-        "author" | "authors" => "authors",
-        "journal" | "venue" => "venue",
-        "tag" | "tags" => "tags",
-        "type" | "entrytype" => "entryType",
-        "cited" | "citations" => "citations",
-        "bibkey" | "key" => "key",
-        "note" | "notes" => "notes",
-        other => other,
-    }
-    .to_owned()
-}
-
-/// 解析检索字符串为版本化 `QueryAst`。
+/// 解析版本化查询 AST，非法语法返回明确错误。
 pub fn parse_query(input: &str) -> Result<QueryAst, QueryError> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
-        return Ok(QueryAst { version: QUERY_AST_VERSION, root: None });
+        return Ok(QueryAst {
+            version: QUERY_AST_VERSION,
+            root: None,
+        });
     }
     let mut parser = Parser { tokens, pos: 0 };
-    let root = parser.parse_or()?;
+    let root = parser.parse_or(None)?;
     if parser.pos < parser.tokens.len() {
         return Err(QueryError("多余的右括号或语法片段".into()));
     }
-    Ok(QueryAst { version: QUERY_AST_VERSION, root: Some(root) })
+    Ok(QueryAst {
+        version: QUERY_AST_VERSION,
+        root: Some(root),
+    })
 }

@@ -2,9 +2,10 @@
 
 use crate::discovery::{DiscoverySource, MergedCandidate};
 use crate::models::ResearchWork;
-use crate::normalize::{generate_local_id, normalize_doi, normalize_title_key, openalex_work_id};
+use crate::normalize::{generate_local_id, normalize_doi, openalex_work_id};
+use crate::db_ops::is_native_identity;
 
-/// 跨多源去重合并：优先归并同 DOI -> 同原生外部 ID -> 同规范化标题（排除 DOI 冲突），保留 `W...` 身份。
+/// 按 DOI 或可信来源编号归并，不串接同名题录。
 pub fn merge_discovery_results(items: Vec<(DiscoverySource, ResearchWork)>) -> Vec<MergedCandidate> {
     let mut merged: Vec<MergedCandidate> = Vec::new();
     for (source, mut work) in items {
@@ -27,30 +28,23 @@ pub fn merge_discovery_results(items: Vec<(DiscoverySource, ResearchWork)>) -> V
     merged
 }
 
-/// 在已合并列表中寻找匹配项（DOI -> 原生别名 -> 标题且 DOI 不冲突）。
+/// 先查规范 DOI，再查兼容的已知身份。
 fn find_matching_index(list: &[MergedCandidate], incoming: &ResearchWork) -> Option<usize> {
-    let in_title = normalize_title_key(&incoming.title);
-    for (idx, item) in list.iter().enumerate() {
-        let cur = &item.work;
-        if !incoming.doi.is_empty() && cur.doi == incoming.doi {
-            return Some(idx);
-        }
-        if shares_native_ext(cur, incoming) {
-            return Some(idx);
-        }
-        let doi_conflict = !incoming.doi.is_empty() && !cur.doi.is_empty() && incoming.doi != cur.doi;
-        if !doi_conflict && in_title.chars().count() >= 8 && normalize_title_key(&cur.title) == in_title {
-            return Some(idx);
-        }
+    if !incoming.doi.is_empty() && let Some(index) = list.iter().position(|item| item.work.doi == incoming.doi) {
+        return Some(index);
     }
-    None
+    list.iter().position(|item| {
+        let cur = &item.work;
+        let doi_compatible = incoming.doi.is_empty() || cur.doi.is_empty() || incoming.doi == cur.doi;
+        doi_compatible && ((!incoming.id.is_empty() && incoming.id == cur.id) || shares_native_ext(cur, incoming))
+    })
 }
 
 /// 判断两篇记录是否共享非 URL/DOI 的原生外部编号。
 fn shares_native_ext(a: &ResearchWork, b: &ResearchWork) -> bool {
     a.extra_ids
         .iter()
-        .any(|ea| ea.kind != "url" && ea.kind != "doi" && b.extra_ids.iter().any(|eb| eb == ea))
+        .any(|ea| is_native_identity(&ea.kind) && !ea.value.is_empty() && b.extra_ids.iter().any(|eb| eb == ea))
 }
 
 /// 将后到的来源元数据按「保留更长摘要、保留 `W...` 身份、保留更高被引与学位细分」并入主记录。
@@ -75,15 +69,22 @@ fn merge_into(dst: &mut ResearchWork, mut src: ResearchWork) {
 /// 合并出版源、年份、OA 直链、类型、被引与外部标识。
 fn merge_secondary_fields(dst: &mut ResearchWork, src: ResearchWork) {
     if dst.source_name.is_empty() {
-        dst.source_name = src.source_name;
+        dst.source_name.clone_from(&src.source_name);
     }
-    if dst.year.is_none() {
-        dst.year = src.year;
+    if dst.source_id.is_empty() { dst.source_id = src.source_id; }
+    if dst.page_url.is_empty() { dst.page_url = src.page_url; }
+    if dst.authors.is_empty() { dst.authors = src.authors; }
+    if dst.refs.is_empty() { dst.refs = src.refs; }
+    if dst.issns.is_empty() || dst.source_name.eq_ignore_ascii_case(&src.source_name) {
+        for issn in src.issns { if !dst.issns.contains(&issn) { dst.issns.push(issn); } }
     }
+    if dst.year.is_none() { dst.year = src.year; }
+    if dst.pubdate.is_empty() { dst.pubdate = src.pubdate; }
+    if dst.lang.is_empty() { dst.lang = src.lang; }
     if dst.oa_url.is_empty() && !src.oa_url.is_empty() {
         dst.oa_url = src.oa_url;
-        dst.is_oa = true;
     }
+    dst.is_oa |= src.is_oa;
     if matches!(src.work_type.as_str(), "master-thesis" | "doctoral-thesis") || dst.work_type.is_empty() {
         dst.work_type = src.work_type;
     }

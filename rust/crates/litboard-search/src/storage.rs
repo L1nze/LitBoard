@@ -1,6 +1,7 @@
 //! SQLite `pdf_text` / `pdf_fts` 持久化、gzip 编解码、失效清理与覆盖率统计。
 
 use crate::SearchError;
+use crate::fts_write::replace_fts;
 use crate::matcher::has_cjk_pages;
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -176,25 +177,6 @@ pub(crate) fn write_pages(tx: &Connection, entry: &FulltextEntry) -> Result<usiz
     )?;
     replace_fts(tx, entry, pages)?;
     Ok(pages.len())
-}
-
-/// 与正文同步替换逐页检索记录。
-fn replace_fts(tx: &Connection, entry: &FulltextEntry, pages: &[String]) -> Result<(), SearchError> {
-    tx.execute(
-        "DELETE FROM pdf_fts WHERE paper_id = ?1 AND attachment_id = ?2",
-        params![entry.paper_id, entry.attachment_id],
-    )?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO pdf_fts(paper_id, attachment_id, page, text) VALUES(?1, ?2, ?3, ?4)",
-        )?;
-        for (idx, text) in pages.iter().enumerate() {
-            if !text.is_empty() {
-                stmt.execute(params![entry.paper_id, entry.attachment_id, idx as i64, text])?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// 严格读取全文，显式允许时回退旧记录。

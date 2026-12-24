@@ -1,18 +1,18 @@
 //! 同步基线、保留表、附件/限流台账的磁盘原子持久化及完整云同步提交管线。
 
 use crate::SyncError;
-use crate::assets_sync::{AssetSyncContext, AssetSyncReport, sync_workspace_assets};
-use crate::backup::backup_cloud_library;
-use crate::envelope::create_sync_envelope;
+use crate::assets_sync::AssetSyncReport;
+#[path = "commit_steps.rs"]
+mod commit_steps;
+use commit_steps::run_commit_steps;
+#[path = "ledger_identity.rs"]
+mod identity;
+pub use identity::*;
 use crate::pacer::{PacedTransport, PacerState, RateLimitPause, WebDavPacer};
-use crate::pins::{PinMap, apply_pins_to_workspace};
+use crate::pins::PinMap;
 use crate::plan_apply::AppliedSyncPlan;
-use crate::portable_config::{PortableConfigPayload, sync_portable_config};
-use crate::sanitize::sanitize_cloud_assets;
-use crate::webdav::{
-    WebDavOptions, WebDavTransport, conditional_put, ensure_remote_folder_chain,
-    read_remote_library, verify_remote_library_write, walk_remote_assets,
-};
+use crate::portable_config::PortableConfigPayload;
+use crate::webdav::{WebDavOptions, WebDavTransport};
 use litboard_protocol::WorkspaceSnapshot;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,12 @@ pub struct LedgerObject {
     /// 最近核实时间戳（毫秒）。
     #[serde(default)]
     pub updated_at: u64,
+    /// 核实内容时服务端返回的强 ETag。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    /// 核实的完整对象地址。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_url: Option<String>,
 }
 
 /// 单个云端同步目录对应的附件台账与限流窗口状态。
@@ -57,14 +63,18 @@ pub struct AssetLedgerStore {
     /// 台账格式版本。
     #[serde(default = "default_ledger_version")]
     pub version: u16,
+    /// 当前台账所属账号与库文件 URL。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_key: Option<String>,
     /// 按 `folder_url` 分桶存储的台账条目。
     #[serde(default)]
     pub folders: BTreeMap<String, FolderAssetLedger>,
 }
 
 impl Default for AssetLedgerStore {
+    /// 初始化空台账。
     fn default() -> Self {
-        Self { version: 1, folders: BTreeMap::new() }
+        Self { version: 1, remote_key: None, folders: BTreeMap::new() }
     }
 }
 
@@ -101,14 +111,17 @@ pub struct FullSyncCommitResult {
     pub backup_created: bool,
 }
 
-/// 从配置目录加载上次同步基线 `sync-base.json`（损坏时自动回退 `.bak`）。
-pub fn load_sync_base(config_dir: &Path) -> Option<WorkspaceSnapshot> { read_json_with_bak(&config_dir.join(SYNC_BASE_FILE)) }
+/// 读取同步基线，损坏时回退备份。
+pub fn load_sync_base(config_dir: &Path) -> Option<WorkspaceSnapshot> { load_sync_state(config_dir).map(|s| s.workspace) }
 /// 原子保存同步基线至 `<config_dir>/sync-base.json`。
 pub fn save_sync_base(config_dir: &Path, ws: &WorkspaceSnapshot) -> Result<(), SyncError> {
     atomic_write_with_bak(&config_dir.join(SYNC_BASE_FILE), &serde_json::to_vec(ws).map_err(|e| SyncError::InvalidPayload(e.to_string()))?)
 }
-/// 从配置目录加载本机保留登记表 `sync-pins.json`。
-pub fn load_sync_pins(config_dir: &Path) -> PinMap { read_json_with_bak(&config_dir.join(SYNC_PINS_FILE)).unwrap_or_default() }
+/// 读取同源保留表或旧版独立登记。
+pub fn load_sync_pins(config_dir: &Path) -> PinMap {
+    if let Some(state) = load_sync_state(config_dir) && !state.remote_key.is_empty() { return state.pins; }
+    read_json_with_bak(&config_dir.join(SYNC_PINS_FILE)).unwrap_or_default()
+}
 /// 原子保存本机保留登记表至 `<config_dir>/sync-pins.json`。
 pub fn save_sync_pins(config_dir: &Path, pins: &PinMap) -> Result<(), SyncError> {
     atomic_write_with_bak(&config_dir.join(SYNC_PINS_FILE), &serde_json::to_vec(pins).map_err(|e| SyncError::InvalidPayload(e.to_string()))?)
@@ -120,15 +133,16 @@ pub fn save_asset_ledger(config_dir: &Path, store: &AssetLedgerStore) -> Result<
     atomic_write_with_bak(&config_dir.join(ASSET_LEDGER_FILE), &serde_json::to_vec(store).map_err(|e| SyncError::InvalidPayload(e.to_string()))?)
 }
 
-/// 在台账中登记已成功上传或下载核实的云端对象。
+/// 登记历史摘要（无版本凭证）。
 pub fn record_ledger_object(
     store: &mut AssetLedgerStore, folder_url: &str, cloud_name: &str, hash: &str, size: u64, now_ms: u64,
 ) {
     let bucket = store.folders.entry(normalize_folder_key(folder_url)).or_default();
-    bucket.objects.insert(cloud_name.to_owned(), LedgerObject { hash: hash.to_ascii_lowercase(), size, updated_at: now_ms });
+    bucket.objects.insert(cloud_name.to_owned(), LedgerObject { hash: hash.to_ascii_lowercase(), size,
+        updated_at: now_ms, etag: None, object_url: None });
 }
 
-/// 检查台账是否已证明对象已在云端存在（远端清单明确缺失时不信任台账）。
+/// 查询历史摘要登记，不作为当前内容凭证。
 pub fn has_ledger_proof(
     store: &AssetLedgerStore, folder_url: &str, cloud_name: &str, hash: &str, size: u64,
     known_remote: Option<&BTreeSet<String>>,
@@ -149,9 +163,14 @@ pub fn set_folder_pacer_state(store: &mut AssetLedgerStore, folder_url: &str, pa
     store.folders.entry(normalize_folder_key(folder_url)).or_default().pacing = pacing;
 }
 
-/// 入口守卫：若台账中记录的限流恢复时刻尚未到达，直接快速失败避免撞墙。
+/// 拒绝尚处于限流暂停窗口的请求。
 pub fn assert_not_rate_limited(config_dir: &Path, folder_url: &str, now_ms: u64) -> Result<(), SyncError> {
     let resume_at = get_folder_pacer_state(&load_asset_ledger(config_dir), folder_url).resume_at;
+    check_pause(resume_at, now_ms)
+}
+
+/// 判断台账中记录的暂停窗口是否已结束。
+fn check_pause(resume_at: u64, now_ms: u64) -> Result<(), SyncError> {
     if resume_at > now_ms {
         let remain = resume_at.saturating_sub(now_ms).div_ceil(1000);
         return Err(SyncError::RateLimited(RateLimitPause {
@@ -170,15 +189,15 @@ pub fn persist_rate_limit_pause(config_dir: &Path, folder_url: &str, pause: &Rat
     let _ = save_asset_ledger(config_dir, &store);
 }
 
-/// 执行完整坚果云同步提交：限流守卫、逐段 MKCOL、备份、附件同步、净化条件写与核读。
+/// 同源限流、对象同步、备份与核验提交。
 pub fn commit_full_sync_to_webdav<T: WebDavTransport>(
     transport: T,
     params: &FullSyncCommitParams<'_>,
     mut applied: AppliedSyncPlan,
     expected_etag: Option<&str>,
 ) -> Result<FullSyncCommitResult, SyncError> {
-    assert_not_rate_limited(params.config_dir, &params.opts.folder_url, params.now_ms)?;
-    let mut ledger = load_asset_ledger(params.config_dir);
+    assert_remote_not_rate_limited(params.config_dir, params.opts, params.now_ms)?;
+    let mut ledger = load_remote_ledger(params.config_dir, params.opts);
     let pacer_state = get_folder_pacer_state(&ledger, &params.opts.folder_url);
     let mut paced = PacedTransport::new(transport, WebDavPacer::new(params.opts.pacing, pacer_state))
         .with_sleep_enabled(params.sleep_enabled);
@@ -186,85 +205,43 @@ pub fn commit_full_sync_to_webdav<T: WebDavTransport>(
     set_folder_pacer_state(&mut ledger, &params.opts.folder_url, paced.pacer_state());
     let _ = save_asset_ledger(params.config_dir, &ledger);
     if let Err(SyncError::RateLimited(ref pause)) = res {
-        persist_rate_limit_pause(params.config_dir, &params.opts.folder_url, pause);
+        persist_remote_pause(params.config_dir, params.opts, pause);
     }
     res.map(|(assets, portable_merged, backup_created)| FullSyncCommitResult {
         applied, assets, portable_merged, backup_created,
     })
 }
 
-/// 执行覆盖前备份、附件双向同步与两阶段净化写回。
-fn run_commit_steps<T: WebDavTransport>(
-    paced: &mut PacedTransport<T>,
-    p: &FullSyncCommitParams<'_>,
-    applied: &mut AppliedSyncPlan,
-    expected_etag: Option<&str>,
-    ledger: &mut AssetLedgerStore,
-) -> Result<(AssetSyncReport, Option<PortableConfigPayload>, bool), SyncError> {
-    let mut created = BTreeSet::new();
-    ensure_remote_folder_chain(paced, p.base_url, p.relative_folder, &p.opts.headers, &mut created)?;
-    let baseline = read_remote_library(paced, p.opts)?;
-    let backed = if baseline.exists {
-        let stamp = format!("{:016}", p.now_ms);
-        let _ = backup_cloud_library(paced, p.opts, &baseline, &p.config_dir.join("sync-history"), &stamp)?;
-        true
-    } else { false };
-    let known: Option<BTreeSet<String>> = if baseline.exists {
-        walk_remote_assets(paced, p.opts, false, None)?.map(|m| m.into_keys().collect())
-    } else { Some(BTreeSet::new()) };
-    let mut ctx = AssetSyncContext {
-        opts: p.opts, config_dir: p.config_dir, known_remote: known.as_ref(),
-        ledger, created_dirs: &mut created, now_ms: p.now_ms,
-    };
-    let assets = sync_workspace_assets(paced, &mut applied.local_workspace, &mut ctx)?;
-    write_verified_envelope(paced, p, applied, &assets.verified_names, known.as_ref(), expected_etag, &baseline)?;
-    let portable = match p.portable_local {
-        Some(local) if !p.password.is_empty() => sync_portable_config(paced, p.opts, p.password, local, &mut created)?,
-        _ => None,
-    };
-    Ok((assets, portable, backed))
-}
-
-/// 净化云端元数据、紧凑 JSON 条件写并立即 `no-cache` 回读校验。
-fn write_verified_envelope<T: WebDavTransport>(
-    paced: &mut PacedTransport<T>,
-    p: &FullSyncCommitParams<'_>,
-    applied: &mut AppliedSyncPlan,
-    verified_names: &BTreeSet<String>,
-    known_remote: Option<&BTreeSet<String>>,
-    expected_etag: Option<&str>,
-    baseline: &crate::webdav::RemoteLibraryState,
-) -> Result<(), SyncError> {
-    let pinned = apply_pins_to_workspace(&applied.local_workspace, &applied.pins);
-    let sanitized = sanitize_cloud_assets(&pinned, verified_names, known_remote, None);
-    let env = create_sync_envelope(&sanitized.workspace);
-    let payload = serde_json::to_vec(&env).map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
-    let put_etag = expected_etag.or(baseline.etag.as_deref());
-    conditional_put(paced, &p.opts.file_url, payload, &p.opts.headers, put_etag, !baseline.exists && put_etag.is_none())?;
-    let _ = verify_remote_library_write(paced, p.opts, &sanitized.workspace)?;
-    applied.cloud_workspace = sanitized.workspace;
-    applied.envelope = env;
-    Ok(())
-}
-
 /// 原子写文件并维护同目录 `.bak` 副本，兼容 Windows 覆盖语义。
 pub fn atomic_write_with_bak(path: &Path, bytes: &[u8]) -> Result<(), SyncError> {
+    if identical_file(path, bytes) { return Ok(()); }
     if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| SyncError::Storage(e.to_string()))?; }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("sync.json");
     let tmp = path.with_file_name(format!(".{name}.{}.{stamp}.tmp", std::process::id()));
     let bak = bak_path(path);
     fs::write(&tmp, bytes).map_err(|e| SyncError::Storage(e.to_string()))?;
-    if path.exists() { let _ = fs::copy(path, &bak); }
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            if bak.exists() { let _ = fs::copy(&bak, path); }
-            return Err(SyncError::Storage(format!("原子落盘失败：{err}")));
-        }
+    let publish = || -> std::io::Result<()> {
+        if path.try_exists()? { fs::copy(path, &bak)?; }
+        fs::rename(&tmp, path)
+    };
+    if let Err(err) = publish() {
+        let _ = fs::remove_file(&tmp);
+        return Err(SyncError::Storage(format!("原子落盘失败：{err}")));
     }
     Ok(())
+}
+
+/// 逐块比对相同长度的基线，避免重复覆盖备份。
+fn identical_file(path: &Path, bytes: &[u8]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else { return false };
+    if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) { return false; }
+    let mut buffer = [0u8; 16 * 1024];
+    bytes.chunks(buffer.len()).all(|chunk| {
+        let part = &mut buffer[..chunk.len()];
+        file.read_exact(part).is_ok() && part == chunk
+    })
 }
 
 /// 通过 `.part` -> `.previous` -> 目标路径执行 Windows 安全原子落盘与失败回滚。

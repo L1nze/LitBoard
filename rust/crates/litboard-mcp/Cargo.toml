@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+litboard-citation = { path = "../litboard-citation" }
+litboard-search = { path = "../litboard-search" }
 litboard-types = { path = "../litboard-types" }
 litboard-protocol = { path = "../litboard-protocol" }
 miniz_oxide.workspace = true
@@ -17,7 +19,6 @@ serde_json.workspace = true
 [dev-dependencies]
 litboard-library = { path = "../litboard-library" }
 litboard-model = { path = "../litboard-model" }
-litboard-search = { path = "../litboard-search" }
 tempfile.workspace = true
 
 [lints]

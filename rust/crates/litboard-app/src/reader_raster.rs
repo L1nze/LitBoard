@@ -2,16 +2,17 @@
 #![forbid(unsafe_code)]
 
 use crate::reader_services::{detect_scanned_no_text, render_doc_styled_bitmap_dpr};
+use crate::source_link::SourcePosition;
 use crate::tools_bridge::LoadedReaderDoc;
 use cpui::{Bitmap, Waker};
 use litboard_reader_pdf::PdfDocument;
-use litboard_ui::{ReaderFindState, reader_types::ReaderPaperTheme};
+use litboard_ui::{ReaderFindState, reader_types::{ReaderImageSource, ReaderPaperTheme, ReaderPdfPage}};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 pub(super) enum Update {
     Open(Box<LoadedReaderDoc>, Vec<[f64; 4]>),
-    Bitmap(usize, Bitmap),
+    Bitmap(usize, Bitmap, Option<ReaderPdfPage>),
     Details(String, [f64; 4], ReaderFindState, Vec<[f64; 4]>),
     Thumb(usize, Bitmap),
     Scanned(bool),
@@ -28,6 +29,8 @@ pub(super) struct Request {
     pub rotation: u16,
     pub theme: ReaderPaperTheme,
     pub pages: Vec<usize>,
+    pub root: Option<PathBuf>,
+    pub images: Vec<(usize, Vec<ReaderImageSource>)>,
     pub thumbs: Vec<usize>,
     pub find: Option<ReaderFindState>,
     pub scan: bool,
@@ -39,6 +42,7 @@ pub(crate) struct PdfJob {
     pub(super) busy: bool,
     pub(super) scanned: bool,
     pub(super) failed: Vec<usize>,
+    pub(crate) pending_source: Option<SourcePosition>,
 }
 
 impl PdfJob {
@@ -57,7 +61,7 @@ impl PdfJob {
                 if out.send(Update::Done).is_ok() { waker.wake(); }
             }
         })?;
-        Ok(Self { queue, results, busy: true, scanned: false, failed: Vec::new() })
+        Ok(Self { queue, results, busy: true, scanned: false, failed: Vec::new(), pending_source: None })
     }
 
     /// 替换接收端，旧请求不可再更新界面。
@@ -106,7 +110,11 @@ impl Request {
     fn render(&self, page: usize, out: &Sender<Update>) -> bool {
         let bitmap = render_doc_styled_bitmap_dpr(&self.doc, page, self.zoom, self.dpr, self.rotation, self.theme);
         match bitmap {
-            Some(b) => out.send(Update::Bitmap(page, b)).is_ok(),
+            Some(b) => {
+                let images = self.images.iter().find(|(p, _)| *p == page).map_or(&[][..], |(_, list)| list.as_slice());
+                let data = super::surface::page(&self.doc, page, self.rotation, self.root.as_deref(), images);
+                out.send(Update::Bitmap(page, b, data)).is_ok()
+            }
             None if page == self.index => out.send(Update::Error(format!("无法渲染第 {} 页", page + 1))).is_ok(),
             None => out.send(Update::Skipped(page)).is_ok(),
         }

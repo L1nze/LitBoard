@@ -1,6 +1,6 @@
 //! 阅读器右侧工作台批注全生命周期（点击跳页、删除、行内评论、标签芯片、多选入笔记）与内嵌笔记面板。
 
-use crate::markdown::render_markdown;
+use crate::epub_reader::EpubAction;
 use crate::reader_types::{ReaderAction, ReaderTabView};
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::PaperAnnotationView;
@@ -29,7 +29,9 @@ pub(crate) fn render_workbench_annotations_full(
     let target_note = state.reader_workbench.active_note_id.clone();
     render_annot_header(ui, palette, tab, selected_ids.len(), Some((&selected_ids, target_note.clone())), actions);
     if tab.annotations.is_empty() {
-        ui.text(palette.t("暂无批注，可在左侧 PDF 划词后点击「新建批注」。", "Select text in the PDF and click Annotate.")).text_sm().muted();
+        let label = if tab.kind == "EPUB" { palette.t("请选择正文段落创建批注。", "Select a paragraph to annotate.") }
+            else { palette.t("暂无批注，可在左侧 PDF 划词后点击「新建批注」。", "Select text in the PDF and click Annotate.") };
+        ui.text(label).text_sm().muted();
         return;
     }
     for ann in &tab.annotations {
@@ -42,65 +44,108 @@ fn render_annot_header(
     ui: &mut Ui<'_>, palette: &UiPalette, tab: &ReaderTabView, sel_count: usize,
     batch_ctx: Option<(&[String], Option<String>)>, actions: &mut Vec<UiAction>,
 ) {
-    ui.text(format_args!("{} ({})", palette.t("本篇批注","Marks"), tab.annotations.len())).text_sm().font_semibold().muted();
+    ui.text(format_args!("{} ({})", palette.t("本附件批注", "Annotations"), tab.annotations.len())).text_sm().font_semibold().muted();
     ui.row().w_fill().flex_wrap().gap(4).items_center().children(|ui| {
         if let Some((ids, target_note_id)) = batch_ctx
-            && ui.button(format!("{} ({sel_count})", palette.t("选中加入笔记","Add"))).primary().small().disabled(ids.is_empty()).clicked()
+            && ui.button(format!("{} ({sel_count})", palette.t("选中加入笔记", "Add selected"))).primary().small().disabled(ids.is_empty()).clicked()
         {
-            actions.push(UiAction::BatchAnnotationsToNote {
-                paper_id: tab.paper_id.clone(), annotation_ids: ids.to_vec(), target_note_id,
-            });
+            actions.push(if tab.kind == "EPUB" { epub_action(tab, EpubAction::AnnotationsToNote(ids.to_vec())) }
+                else { UiAction::BatchAnnotationsToNote { paper_id: tab.paper_id.clone(), annotation_ids: ids.to_vec(), target_note_id } });
         }
-        if ui.button(palette.t("整篇生成", "Summarize")).outline().small().disabled(tab.annotations.is_empty()).tooltip("汇总全部批注生成笔记").clicked() {
-            actions.push(UiAction::Reader(ReaderAction::AllAnnotationsToNote { tab_id: tab.id.clone() }));
+        if ui.button(palette.t("整篇生成", "New summary")).outline().small().disabled(tab.annotations.is_empty()).tooltip(palette.t("汇总本附件批注生成新笔记", "Create a note from all annotations in this attachment")).clicked() {
+            actions.push(if tab.kind == "EPUB" { epub_action(tab, EpubAction::SummarizeAnnotations) }
+                else { UiAction::Reader(ReaderAction::AllAnnotationsToNote { tab_id: tab.id.clone() }) });
         }
-        if ui.button(palette.t("导出 Word", "Word")).ghost().small().tooltip("导出本篇笔记与批注为 .docx").clicked() {
-            actions.push(UiAction::Reader(ReaderAction::RequestExportNoteDocx { tab_id: tab.id.clone() }));
+        if tab.kind != "EPUB" && ui.button(palette.t("批注 Word", "Export marks to Word")).ghost().small().disabled(tab.annotations.is_empty()).clicked() {
+            actions.push(UiAction::Reader(ReaderAction::RequestExportAnnotationsDocx { tab_id: tab.id.clone() }));
         }
     });
 }
 
-/// 渲染完整交互的单条批注卡片（勾选框、跳页、删除、行内评论编辑与标签增删）。
+/// 显示批注卡片和选中状态。
 fn render_full_annot_card(
     ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView,
     ann: &PaperAnnotationView, palette: &UiPalette, border: Color, actions: &mut Vec<UiAction>,
 ) {
-    let page = resolve_ann_page(Some(state), ann);
-    let mut checked = state.reader_workbench.selected_annotation_ids.contains(&ann.id);
-    ui.column().w_fill().p(8).gap(5).rounded(7).bg(palette.surface_2).border(1, border).children(|ui| {
-        ui.row().w_fill().gap(4).items_center().children(|ui| {
-            if ui.checkbox(&mut checked, "").changed() {
-                if checked { state.reader_workbench.selected_annotation_ids.insert(ann.id.clone()); }
-                else { state.reader_workbench.selected_annotation_ids.remove(&ann.id); }
-            }
-            ui.column().size(8, 8).rounded(999).bg(Color::hex(ann.color_hex));
-            if ui.button(format!("{} · {}", ann.page_label, ann.kind)).ghost().small().tooltip("点击跳页").clicked() && let Some(p) = page {
-                actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: p }));
-            }
-            ui.spacer();
-            if ui.button("×").danger().ghost().small().tooltip("删除批注（支持撤销）").clicked() {
-                state.reader_workbench.selected_annotation_ids.remove(&ann.id);
-                actions.push(UiAction::DeletePaperAnnotation { paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone() });
-            }
-        });
+    let (bg, border) = if tab.kind == "EPUB" {
+        (palette.surface_2, border)
+    } else if state.reader_workbench.selected_annotation_ids.contains(&ann.id) {
+        (palette.accent_soft, palette.accent_text)
+    } else {
+        (palette.card_bg, palette.glass_rim)
+    };
+    ui.column().w_fill().p(8).gap(5).rounded(7).bg(bg).border(1, border).children(|ui| {
+        render_annotation_card_header(ui, state, tab, ann, palette, actions);
         let (_, body) = ui.row().w_fill().children_with_response(|ui| { ui.text(&ann.text).text_sm().selectable(); });
-        if body.clicked() && let Some(p) = page { actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: p })); }
-        render_annot_comment_editor(ui, state, tab, ann, actions);
+        if body.clicked() && let Some(action) = focus_annotation(state, tab, ann) { actions.push(action); }
+        render_annot_comment_editor(ui, state, tab, ann, palette, actions);
         render_annot_tags_row(ui, state, tab, ann, palette, actions);
     });
+}
+
+/// 显示批注选择、定位与删除按钮。
+fn render_annotation_card_header(ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView, ann: &PaperAnnotationView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let mut checked = state.reader_workbench.selected_annotation_ids.contains(&ann.id);
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        if ui.checkbox(&mut checked, "").changed() {
+            if checked { state.reader_workbench.selected_annotation_ids.insert(ann.id.clone()); }
+            else { state.reader_workbench.selected_annotation_ids.remove(&ann.id); }
+        }
+        ui.column().size(8, 8).rounded(999).bg(Color::hex(ann.color_hex));
+        if ui.button(annotation_label(state, ann, palette)).ghost().small()
+            .tooltip(palette.t("定位原文", "Go to source")).clicked()
+            && let Some(action) = focus_annotation(state, tab, ann) { actions.push(action); }
+        ui.spacer();
+        if tab.kind == "EPUB" && ui.button(palette.t("加到笔记", "Add to note")).ghost().small().clicked() {
+            actions.push(epub_action(tab, EpubAction::AnnotationsToNote(vec![ann.id.clone()])));
+        }
+        let delete = palette.t("删除批注（支持撤销）", "Delete annotation (can be undone)");
+        if ui.button(delete).icon(IconName::Close).icon_only().danger().ghost().small().tooltip(delete).clicked() {
+            state.reader_workbench.selected_annotation_ids.remove(&ann.id);
+            actions.push(UiAction::DeletePaperAnnotation { paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone() });
+        }
+    });
+}
+
+/// 显示批注类型和投影页码。
+fn annotation_label(state: &UiViewState, ann: &PaperAnnotationView, palette: &UiPalette) -> String {
+    let kind = match ann.kind.as_str() {
+        "highlight" => palette.t("高亮", "Highlight"),
+        "underline" => palette.t("下划线", "Underline"),
+        "note" => palette.t("笔记", "Note"),
+        "ink" => palette.t("手写", "Ink"),
+        other => other,
+    };
+    if palette.language == crate::UiLanguage::EnUs
+        && let Some(page) = state.annotation_pages.get(&ann.id) {
+        format!("Page {page} · {kind}")
+    } else {
+        format!("{} · {kind}", ann.page_label)
+    }
+}
+
+/// 选择当前附件的原文定位方式。
+fn focus_annotation(state: &UiViewState, tab: &ReaderTabView, ann: &PaperAnnotationView) -> Option<UiAction> {
+    if tab.kind == "EPUB" { return Some(epub_action(tab, EpubAction::FocusAnnotation(ann.id.clone()))); }
+    resolve_ann_page(Some(state), ann).map(|p| UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab.id.clone(), page_1based: p }))
+}
+
+/// 绑定当前电子书标签。
+fn epub_action(tab: &ReaderTabView, action: EpubAction) -> UiAction {
+    UiAction::Epub { tab_id: tab.id.clone(), action }
 }
 
 /// 渲染批注行内评论查看与原地编辑保存控件。
 fn render_annot_comment_editor(
     ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView,
-    ann: &PaperAnnotationView, actions: &mut Vec<UiAction>,
+    ann: &PaperAnnotationView, palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
     let is_editing = state.reader_workbench.editing_comment_id.as_deref() == Some(ann.id.as_str());
     if !is_editing {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
             if !ann.comment.is_empty() { ui.text(&ann.comment).text_sm().muted().selectable(); }
             ui.spacer();
-            let lbl = if ann.comment.is_empty() { "添加评论" } else { "编辑评论" };
+            let lbl = if ann.comment.is_empty() { palette.t("添加评论", "Add comment") } else { palette.t("编辑评论", "Edit comment") };
             if ui.button(lbl).ghost().small().clicked() {
                 state.reader_workbench.editing_comment_id = Some(ann.id.clone());
                 state.reader_workbench.editing_comment_draft = ann.comment.clone();
@@ -109,15 +154,16 @@ fn render_annot_comment_editor(
         return;
     }
     ui.row().w_fill().gap(4).items_center().children(|ui| {
-        let resp = ui.text_input(&mut state.reader_workbench.editing_comment_draft).placeholder("输入批注评论…").w_fill().small().response();
-        if resp.submitted() || ui.button("保存").primary().small().clicked() {
+        let resp = ui.text_input(&mut state.reader_workbench.editing_comment_draft).placeholder(palette.t("输入批注评论…", "Annotation comment…")).w_fill().small().response();
+        state.reader_workbench.inline_text_focused |= resp.focused() || resp.lost_focus();
+        if resp.submitted() || ui.button(palette.t("保存", "Save")).primary().small().clicked() {
             actions.push(UiAction::UpdateAnnotationComment {
                 paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone(),
                 comment: state.reader_workbench.editing_comment_draft.clone(),
             });
             state.reader_workbench.editing_comment_id = None;
         }
-        if ui.button("取消").ghost().small().clicked() { state.reader_workbench.editing_comment_id = None; }
+        if ui.button(palette.t("取消", "Cancel")).ghost().small().clicked() { state.reader_workbench.editing_comment_id = None; }
     });
 }
 
@@ -136,113 +182,19 @@ fn render_annot_tags_row(
             if chip.clicked() { actions.push(UiAction::RemoveAnnotationTag { paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone(), tag: tag.clone() }); }
         }
         if adding {
-            let inp = ui.text_input(&mut state.reader_workbench.tag_input_draft).placeholder("新标签，回车确认").w(104).small().response();
+            let inp = ui.text_input(&mut state.reader_workbench.tag_input_draft).placeholder(palette.t("新标签，回车确认", "New tag, press Enter")).w(148).small().response();
+            state.reader_workbench.inline_text_focused |= inp.focused() || inp.lost_focus();
             if inp.submitted() {
                 let t = state.reader_workbench.tag_input_draft.trim().to_owned();
                 if !t.is_empty() { actions.push(UiAction::AddAnnotationTag { paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone(), tag: t }); }
                 (state.reader_workbench.tag_input_draft, state.reader_workbench.tag_input_id) = (String::new(), None);
             }
-        } else if ui.button("+ 标签").ghost().small().clicked() {
+        } else if ui.button(palette.t("+ 标签", "+ Tag")).ghost().small().clicked() {
             (state.reader_workbench.tag_input_id, state.reader_workbench.tag_input_draft) = (Some(ann.id.clone()), String::new());
         }
     });
 }
 
-/// 渲染阅读器右侧内嵌笔记面板（多笔记下拉切换、`+ 新建`、编辑/预览分段与保存）。
-pub(crate) fn render_embedded_note_panel(
-    ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>,
-) {
-    let border = ui.theme().border;
-    let notes: Vec<_> = state.selected_paper_notes.iter()
-        .filter(|n| n.paper_id == tab.paper_id.as_str()).cloned().collect();
-    sync_active_note_draft(state, &notes);
-    ui.column().w_fill().p(9).gap(6).rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
-        render_note_panel_header(ui, state, &notes, palette);
-        if state.reader_workbench.note_new_open {
-            render_new_note_inline_row(ui, state, tab, actions);
-        }
-        render_note_selector_and_body(ui, state, &notes, palette, border, actions);
-    });
-}
-
-/// 确保内嵌笔记面板的选中笔记 ID 与编辑草稿与当前文献笔记列表保持一致。
-fn sync_active_note_draft(state: &mut UiViewState, notes: &[crate::state_types::PaperNoteView]) {
-    let cur_valid = state.reader_workbench.active_note_id.as_deref()
-        .is_some_and(|id| notes.iter().any(|n| n.id == id));
-    if !cur_valid {
-        if let Some(first) = notes.first() {
-            state.reader_workbench.active_note_id = Some(first.id.clone());
-            state.reader_workbench.note_draft_content = first.content.clone();
-        } else {
-            state.reader_workbench.active_note_id = None;
-            state.reader_workbench.note_draft_content.clear();
-        }
-    }
-}
-
-/// 切换编辑和预览。
-fn render_note_panel_header(
-    ui: &mut Ui<'_>, state: &mut UiViewState, notes: &[crate::state_types::PaperNoteView], palette: &UiPalette,
-) {
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
-        ui.icon(IconName::FileText).size(13).text_color(palette.accent_text);
-        ui.text(format_args!("{} ({})", palette.t("文献笔记","Notes"), notes.len())).text_sm().font_semibold();
-        ui.spacer();
-        if ui.button(palette.t("+ 新建", "+ New")).ghost().small().clicked() {
-            state.reader_workbench.note_new_open = !state.reader_workbench.note_new_open;
-        }
-        let mut mode = usize::from(state.reader_workbench.note_preview_mode);
-        if ui.segmented(&mut mode).small().children(|g| { g.item(0, palette.t("编辑", "Edit")); g.item(1, palette.t("预览", "Preview")); }) {
-            state.reader_workbench.note_preview_mode = mode == 1;
-        }
-    });
-}
-
-/// 渲染内嵌笔记面板的新建笔记标题输入行。
-fn render_new_note_inline_row(
-    ui: &mut Ui<'_>, state: &mut UiViewState, tab: &ReaderTabView, actions: &mut Vec<UiAction>,
-) {
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
-        let resp = ui.text_input(&mut state.reader_workbench.note_new_title).placeholder("新笔记标题…").w_fill().small().response();
-        if resp.submitted() || ui.button("创建").primary().small().clicked() {
-            let title = if state.reader_workbench.note_new_title.trim().is_empty() {
-                "阅读笔记".to_owned()
-            } else { state.reader_workbench.note_new_title.trim().to_owned() };
-            actions.push(UiAction::CreateNote {
-                paper_id: tab.paper_id.clone(), title: title.clone(), content: format!("# {title}\n\n"),
-            });
-            state.reader_workbench.note_new_title.clear();
-            state.reader_workbench.note_new_open = false;
-        }
-    });
-}
-
-/// 渲染多笔记下拉选择器与编辑/Markdown 预览正文区。
-fn render_note_selector_and_body(
-    ui: &mut Ui<'_>, state: &mut UiViewState, notes: &[crate::state_types::PaperNoteView],
-    palette: &UiPalette, border: Color, actions: &mut Vec<UiAction>,
-) {
-    if notes.is_empty() { ui.text(palette.t("当前文献暂无独立笔记，点击「+ 新建」开始记录。", "Choose + New to add a note.")).text_sm().muted(); return; }
-    let opts: Vec<(String, String)> = notes.iter().map(|n| (n.id.clone(), n.title.clone())).collect();
-    let mut active_id = state.reader_workbench.active_note_id.clone().unwrap_or_else(|| notes[0].id.clone());
-    let prev_id = active_id.clone();
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
-        ui.select(&mut active_id, &opts).w_fill().small();
-        if ui.button("删除").icon(IconName::Trash).icon_only().danger().ghost().small().tooltip("删除当前笔记（可撤销）").clicked() {
-            actions.push(UiAction::Agent(crate::ai_state::AgentAction::DeleteNote(active_id.clone())));
-        }
-    });
-    if active_id != prev_id && let Some(chosen) = notes.iter().find(|n| n.id == active_id) {
-        (state.reader_workbench.active_note_id, state.reader_workbench.note_draft_content) = (Some(chosen.id.clone()), chosen.content.clone());
-    }
-    if state.reader_workbench.note_preview_mode {
-        ui.column().w_fill().p(8).rounded(7).bg(palette.card_bg).border(1, border).children(|ui| { render_markdown(ui, &state.reader_workbench.note_draft_content, palette); });
-    } else {
-        ui.textarea(&mut state.reader_workbench.note_draft_content).placeholder(palette.t("输入 Markdown 笔记内容…", "Write a Markdown note…")).w_fill().multiline(4);
-        ui.row().w_fill().justify_end().children(|ui| {
-            if ui.button(palette.t("保存笔记", "Save note")).icon(IconName::Save).primary().small().clicked() {
-                actions.push(UiAction::UpdateNoteContent { note_id: active_id.clone(), content: state.reader_workbench.note_draft_content.clone() });
-            }
-        });
-    }
-}
+#[path = "reader_note_editor.rs"]
+mod editor;
+pub(crate) use editor::render_embedded_note_panel;

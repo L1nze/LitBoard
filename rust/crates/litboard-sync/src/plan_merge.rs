@@ -1,11 +1,16 @@
-//! 实体字段级三方合并、墓碑传播冲突裁决与 `lastReadAt` 传播。
+//! 实体字段级三方合并、墓碑传播冲突裁决与时间传播。
 
+#[path = "plan_merge_arrays.rs"]
+mod arrays;
+
+pub(crate) use arrays::{apply_item_choice, deduplicate_paper_arrays};
+use crate::pins::same_optional_content;
 use crate::plan::entity_time;
-use crate::plan_types::{ConflictChoice, EntityPlan, SyncConflict, SyncMode};
+use crate::plan_types::{ConflictChoice, EntityCollection, EntityPlan, SyncConflict, SyncMode};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
-/// 字段级三方合并：忽略时间戳冲突，单侧修改自动采纳，双侧修改或旧墓碑冲突产出字段冲突。
+/// 合并字段及集合，返回默认结果与未决冲突。
 pub(crate) fn merge_fields_three_way(
     plan: &EntityPlan,
     base: Option<&Value>,
@@ -18,62 +23,57 @@ pub(crate) fn merge_fields_three_way(
     let b_obj = base.and_then(Value::as_object).unwrap_or(&empty);
     let l_obj = local.as_object().unwrap_or(&empty);
     let r_obj = remote.as_object().unwrap_or(&empty);
-    let mut keys = BTreeSet::new();
-    keys.extend(b_obj.keys().chain(l_obj.keys()).chain(r_obj.keys()).cloned());
+    let keys: BTreeSet<_> = b_obj.keys().chain(l_obj.keys()).chain(r_obj.keys()).collect();
     let mut merged = l_obj.clone();
     let mut conflicts = Vec::new();
     for field in keys {
-        if !matches!(field.as_str(), "updatedAt" | "addedAt" | "lastReadAt") {
-            resolve_single_field(
-                plan,
-                &field,
-                b_obj.get(&field),
-                l_obj.get(&field),
-                r_obj.get(&field),
-                mode,
-                &mut merged,
-                &mut conflicts,
-            );
+        if comparable_field(plan.collection, field) {
+            resolve_single_field(plan, field, [b_obj.get(field), l_obj.get(field), r_obj.get(field)],
+                mode, &mut merged, &mut conflicts);
         }
     }
     let mut out = Value::Object(merged);
-    let max_t = entity_time(local).max(entity_time(remote)).max(now);
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert("updatedAt".into(), Value::from(max_t));
-    }
-    propagate_last_read_at(&mut out, local, remote);
+    let synthesized = !same_optional_content(Some(&out), Some(local))
+        && !same_optional_content(Some(&out), Some(remote));
+    propagate_times(&mut out, base, local, remote, if synthesized { now } else { 0 });
     (out, conflicts)
 }
 
-/// 裁决单个字段并按需记录冲突（墓碑 `deletedAt` 优先按时间戳传播；旧删除与较新编辑产生冲突）。
-#[allow(clippy::too_many_arguments)]
+/// 跳过实体时间和主附件兼容字段。
+fn comparable_field(collection: EntityCollection, field: &str) -> bool {
+    if matches!(field, "updatedAt" | "addedAt" | "lastReadAt") {
+        return false;
+    }
+    collection != EntityCollection::Papers || !matches!(field,
+        "pdfFileName" | "pdfPath" | "pdfFingerprint" | "pdfCloudName" | "pdfSyncSignature")
+}
+
+/// 裁决集合、标量及墓碑的单字段差异。
 fn resolve_single_field(
     plan: &EntityPlan,
     field: &str,
-    b: Option<&Value>,
-    l: Option<&Value>,
-    r: Option<&Value>,
+    [b, l, r]: [Option<&Value>; 3],
     mode: SyncMode,
     merged: &mut Map<String, Value>,
     conflicts: &mut Vec<SyncConflict>,
 ) {
-    if l == r {
-        return;
-    }
-    if field == "deletedAt" {
-        if resolve_tombstone_field(plan, l, r, merged) {
+    if plan.collection == EntityCollection::Papers {
+        if arrays::is_set_field(field) {
+            merged.insert(field.to_owned(), arrays::merge_set([b, l, r]));
             return;
         }
-        push_field_conflict(plan, field, b, l, r, mode, conflicts);
+        if arrays::is_id_field(field) {
+            merged.insert(field.to_owned(), arrays::merge_items(plan, field, [b, l, r], mode, conflicts));
+            return;
+        }
+    }
+    if l == r || (field == "deletedAt" && resolve_tombstone_field(plan, l, r, merged)) {
         return;
     }
-    if l == b {
-        if let Some(rv) = r {
-            merged.insert(field.to_owned(), rv.clone());
-        } else {
-            merged.remove(field);
-        }
-    } else if r != b {
+    if field != "deletedAt" && l == b {
+        if let Some(rv) = r { merged.insert(field.to_owned(), rv.clone()); }
+        else { merged.remove(field); }
+    } else if field == "deletedAt" || r != b {
         push_field_conflict(plan, field, b, l, r, mode, conflicts);
     }
 }
@@ -106,7 +106,7 @@ fn push_field_conflict(
     });
 }
 
-/// 墓碑传播：`deletedAt >= 对方 updatedAt` 时直接传播删除。
+/// 墓碑不早于对侧更新时直接传播删除。
 fn resolve_tombstone_field(
     plan: &EntityPlan,
     l: Option<&Value>,
@@ -125,13 +125,17 @@ fn resolve_tombstone_field(
     }
 }
 
-/// 传播 `lastReadAt`（取双侧较大值，不产生内容冲突）。
-pub(crate) fn propagate_last_read_at(target: &mut Value, local: &Value, remote: &Value) {
-    let l = local.get("lastReadAt").and_then(Value::as_i64);
-    let r = remote.get("lastReadAt").and_then(Value::as_i64);
-    if let Some(best) = l.into_iter().chain(r).max()
-        && let Some(obj) = target.as_object_mut()
-    {
-        obj.insert("lastReadAt".into(), Value::from(best));
+/// 保持更新时间单调并传播最早入库和最近阅读时间。
+pub(crate) fn propagate_times(target: &mut Value, base: Option<&Value>, local: &Value, remote: &Value, minimum: i64) {
+    let sources = [Some(local), Some(remote), base];
+    let max_t = sources.into_iter().flatten().map(entity_time).fold(minimum, i64::max);
+    if let Some(obj) = target.as_object_mut() {
+        obj.insert("updatedAt".into(), Value::from(max_t));
+        if let Some(added) = sources.into_iter().flatten().filter_map(|v| v.get("addedAt").and_then(Value::as_i64)).min() {
+            obj.insert("addedAt".into(), Value::from(added));
+        }
+        if let Some(best) = [local, remote].into_iter().filter_map(|v| v.get("lastReadAt").and_then(Value::as_i64)).max() {
+            obj.insert("lastReadAt".into(), Value::from(best));
+        }
     }
 }

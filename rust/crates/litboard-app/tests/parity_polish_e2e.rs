@@ -145,7 +145,7 @@ fn composer_and_math() {
         content: "## Citation matrix\n\\begin{pmatrix}\n1 & 2 \\\\\n3 & 4\n\\end{pmatrix}\n```rust\nlet n = 4;\r\n    // 中文🧪  \r\n```".into() });
     let mut app = Screen { view, epub: None, actions: vec![] };
     let (mut ctx, mut target) = snapshot(&mut app,"markdown");
-    let bounds = ctx.accessibility().nodes.iter().find(|(_,n)| n.label()==Some("复制")).unwrap().1.bounds().unwrap();
+    let bounds = ctx.accessibility().nodes.iter().find(|(_,n)| n.label()==Some("复制代码")).unwrap().1.bounds().unwrap();
     click(&mut app, &mut ctx, &mut target, bounds);
     assert!(app.actions.iter().any(|a| matches!(a,UiAction::CopyCitation(s) if s=="let n = 4;\r\n    // 中文🧪  ")));
     keyboard(&mut app,&mut ctx,&mut target);
@@ -182,7 +182,10 @@ fn chinese_sources() {
     use litboard_net::{CancelToken, HttpResponse, MockHttpClient};
     use litboard_research::{DiscoveryQuery, DiscoverySource::*, LiveDiscoveryClient};
     let mock = MockHttpClient::default();
-    let client = LiveDiscoveryClient::new(std::sync::Arc::new(mock.clone()));
+    // 这里模拟结构化题录接口，官方浏览器站与 OpenAIRE 另有专项回归。
+    let client = LiveDiscoveryClient::new(std::sync::Arc::new(mock.clone()))
+        .with_cn_endpoints("https://example.org/pubscholar".into(), "https://example.org/cnki".into(), "https://example.org/wanfang".into())
+        .with_cqvip_endpoint("https://example.org/cqvip".into());
     for source in [PubScholar, Cnki, Wanfang, Cqvip] {
         let query = DiscoveryQuery { query: "研究".into(), sources: vec![source], per_source: 8, year_from: None, year_to: None };
         let data = serde_json::json!({"data":{"rows":[{"articleTitle":"文献研究","id":"1234","year":2025}]}});
@@ -190,6 +193,7 @@ fn chinese_sources() {
             mock.push_response(Ok(HttpResponse { status: 200, body: body.into_bytes(), headers: Default::default() }));
         }
         let report = client.search(&query, &CancelToken::new()).unwrap();
+        assert_eq!(report.candidates.len(),1,"{source:?} {:?}",report.statuses);
         assert_eq!(report.candidates[0].work.title, "文献研究");
         let blocked = client.search(&query, &CancelToken::new()).unwrap();
         assert!(blocked.statuses[0].error.as_ref().unwrap().contains("浏览器"));

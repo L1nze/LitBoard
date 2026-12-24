@@ -2,12 +2,13 @@
 
 use crate::SyncError;
 use crate::envelope::{
-    SyncEnvelope, create_sync_envelope, rebuild_tag_colors, restore_local_note_fields,
+    SyncEnvelope, create_sync_envelope, rebuild_tag_colors, reproject_primary_pdf, restore_local_note_fields,
     restore_local_paper_fields,
 };
 use crate::pins::{
     PinMap, apply_pins_to_workspace, extract_workspace_pins, merge_pin_maps, pin_key,
 };
+use crate::plan_merge::{apply_item_choice, deduplicate_paper_arrays};
 use crate::plan::{
     ConflictChoice, EntityCollection, EntityPlan, EntityStatus, SyncConflict, SyncMode, SyncPlan,
 };
@@ -31,6 +32,8 @@ pub struct AppliedSyncPlan {
     pub pins: PinMap,
     /// 未被决议的冲突列表（若为空则计划可提交）。
     pub unresolved: Vec<SyncConflict>,
+    /// 已审阅的远端内容摘要。
+    pub remote_hash: String,
 }
 
 /// 按用户决议应用同步计划；若存在未决冲突或未确认的批量删除保护则返回错误。
@@ -39,6 +42,9 @@ pub fn apply_sync_plan(
     choices: &BTreeMap<String, ConflictChoice>,
     allow_bulk_delete: bool,
 ) -> Result<AppliedSyncPlan, SyncError> {
+    if let Some(reason) = &plan.review_warning && !allow_bulk_delete {
+        return Err(SyncError::GuardBlocked(reason.clone()));
+    }
     if plan.bulk_delete_guard.triggered && !allow_bulk_delete {
         return Err(SyncError::GuardBlocked(format!(
             "远端有效文献将减少 {} 篇（阈值 {}），需用户明确确认",
@@ -58,7 +64,8 @@ pub fn apply_sync_plan(
     let pins = merge_pin_maps(&plan.active_pins, &extracted);
     let cloud_workspace = apply_pins_to_workspace(&local_ws, &pins);
     let envelope = create_sync_envelope(&cloud_workspace);
-    Ok(AppliedSyncPlan { local_workspace: local_ws, cloud_workspace, envelope, pins, unresolved })
+    Ok(AppliedSyncPlan { local_workspace: local_ws, cloud_workspace, envelope, pins, unresolved,
+        remote_hash: plan.remote_hash.clone() })
 }
 
 /// 将用户显式选择的「本机」翻转为「远端」，用于计算云端保留工作区。
@@ -114,7 +121,8 @@ fn resolve_entity_entry(
     unresolved: &mut Vec<SyncConflict>,
 ) -> Option<Value> {
     if let Some(pin) = plan.active_pins.get(&pin_key(entry.collection, &entry.id)) {
-        return if for_cloud { pin.remote.clone() } else { entry.local.clone().or_else(|| pin.local.clone()) };
+        return if for_cloud { entry.cloud_remote.clone().or_else(|| pin.remote.clone()) }
+            else { entry.local.clone().or_else(|| pin.local.clone()) };
     }
     if entry.conflicts.is_empty() {
         return match entry.status {
@@ -139,12 +147,8 @@ fn apply_entry_conflicts(
             continue;
         };
         if let Some(field) = &conflict.field {
-            if let Some(obj) = selected.as_mut().and_then(Value::as_object_mut) {
-                let picked = match choice {
-                    ConflictChoice::Local => conflict.local.clone(),
-                    ConflictChoice::Remote => conflict.remote.clone(),
-                };
-                if let Some(v) = picked { obj.insert(field.clone(), v); } else { obj.remove(field); }
+            if let Some(target) = selected.as_mut() {
+                apply_field_choice(target, field, conflict, choice);
             }
         } else {
             selected = match choice {
@@ -156,7 +160,47 @@ fn apply_entry_conflicts(
     selected
 }
 
-/// 将决议后的实体反序列化为强类型快照并回填本机路径。
+/// 应用标量或单个列表对象的用户决议。
+fn apply_field_choice(target: &mut Value, field: &str, conflict: &SyncConflict, choice: ConflictChoice) {
+    let picked = match choice {
+        ConflictChoice::Local => conflict.local.clone(),
+        ConflictChoice::Remote => conflict.remote.clone(),
+    };
+    if field.contains('#') && apply_item_choice(target, field, picked.clone()) {
+        return;
+    }
+    if let Some(obj) = target.as_object_mut() {
+        if let Some(v) = picked { obj.insert(field.to_owned(), v); } else { obj.remove(field); }
+    }
+}
+
+/// 反序列化文献、去重并重投影附件字段。
+fn typed_paper(mut value: Value, local_raw: Option<&Value>, for_cloud: bool) -> Result<PaperSnapshot, SyncError> {
+    deduplicate_paper_arrays(&mut value);
+    let mut paper: PaperSnapshot = serde_json::from_value(value)
+        .map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
+    if !for_cloud && let Some(raw) = local_raw
+        && let Ok(local) = serde_json::from_value::<PaperSnapshot>(raw.clone())
+    {
+        return Ok(restore_local_paper_fields(&paper, &local));
+    }
+    reproject_primary_pdf(&mut paper);
+    Ok(paper)
+}
+
+/// 反序列化笔记并回填本机资产路径。
+fn typed_note(value: Value, local_raw: Option<&Value>, for_cloud: bool) -> Result<NoteSnapshot, SyncError> {
+    let mut note: NoteSnapshot = serde_json::from_value(value)
+        .map_err(|e| SyncError::InvalidPayload(e.to_string()))?;
+    if !for_cloud && let Some(raw) = local_raw
+        && let Ok(local) = serde_json::from_value::<NoteSnapshot>(raw.clone())
+    {
+        note = restore_local_note_fields(&note, &local);
+    }
+    Ok(note)
+}
+
+/// 将决议后的实体反序列化并回填路径。
 #[allow(clippy::too_many_arguments)]
 fn push_typed_entity(
     col: EntityCollection,
@@ -171,26 +215,8 @@ fn push_typed_entity(
 ) -> Result<(), SyncError> {
     let err = |e: serde_json::Error| SyncError::InvalidPayload(e.to_string());
     match col {
-        EntityCollection::Papers => {
-            let mut paper: PaperSnapshot = serde_json::from_value(value).map_err(err)?;
-            if !for_cloud
-                && let Some(raw) = local_raw
-                && let Ok(local_paper) = serde_json::from_value::<PaperSnapshot>(raw.clone())
-            {
-                paper = restore_local_paper_fields(&paper, &local_paper);
-            }
-            papers.push(paper);
-        }
-        EntityCollection::Notes => {
-            let mut note: NoteSnapshot = serde_json::from_value(value).map_err(err)?;
-            if !for_cloud
-                && let Some(raw) = local_raw
-                && let Ok(local_note) = serde_json::from_value::<NoteSnapshot>(raw.clone())
-            {
-                note = restore_local_note_fields(&note, &local_note);
-            }
-            notes.push(note);
-        }
+        EntityCollection::Papers => papers.push(typed_paper(value, local_raw, for_cloud)?),
+        EntityCollection::Notes => notes.push(typed_note(value, local_raw, for_cloud)?),
         EntityCollection::Folders => folders.push(serde_json::from_value(value).map_err(err)?),
         EntityCollection::SavedSearches => {
             saved_searches.push(serde_json::from_value(value).map_err(err)?);

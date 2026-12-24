@@ -9,11 +9,12 @@ use litboard_ui::{
 };
 use std::path::PathBuf;
 
+#[path = "language.rs"]
+mod language;
 struct Panel {
     state: UiViewState,
     actions: Vec<UiAction>,
 }
-
 impl App for Panel {
     /// 渲染正常工作区并记录界面动作。
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -74,22 +75,30 @@ fn toolbar_cycles_in_place_and_opens_only_the_model_picker() {
     let (mut app, mut ctx, mut target) = panel();
     app.state.agent.model_name = "deepseek/deepseek-flash".into();
     render(&mut app, &mut ctx, &mut target);
-    click(&mut app, &mut ctx, &mut target, "自动批准");
+    click(&mut app, &mut ctx, &mut target, "自动批准", None);
     assert!(matches!(app.actions.pop(), Some(UiAction::CycleAgentPermissionMode)));
-    click(&mut app, &mut ctx, &mut target, "推理 · 默认");
+    click(&mut app, &mut ctx, &mut target, "推理 · 默认", None);
     assert!(matches!(app.actions.pop(), Some(UiAction::Agent(AgentAction::CycleReasoningEffort))));
     assert!(!app.state.agent.provider_picker_open);
-    click(&mut app, &mut ctx, &mut target, "deepseek-flash");
+    click(&mut app, &mut ctx, &mut target, "deepseek-flash", None);
     assert!(app.state.agent.provider_picker_open);
     render(&mut app, &mut ctx, &mut target);
     assert_composer(&ctx, "发送");
 }
 
-/// 在指定的控件中心按下并释放鼠标。
-fn click(app: &mut Panel, ctx: &mut Context, target: &mut Offscreen, text: &str) {
-    let tree = ctx.accessibility();
-    let rect = tree.nodes.iter().find(|(_, n)| n.role() == Role::Button && n.label() == Some(text)
-        && n.bounds().is_some_and(|r| r.x0 > 900.0)).unwrap_or_else(|| panic!("missing {text}")).1.bounds().unwrap();
+/// 在右栏唯一可见按钮中心点击。
+fn click(app: &mut Panel, ctx: &mut Context, target: &mut Offscreen, text: &str, row_title: Option<&str>) {
+    let nodes = &ctx.accessibility().nodes;
+    let rail = bound(nodes, litboard_ui::research_view::t(app.state.language, "文献详情", "Details"));
+    let row = row_title.map(|title| bound(nodes, title));
+    let divider = nodes.iter().filter(|(_, n)| n.role() == Role::Splitter).filter_map(|(_, n)| n.bounds())
+        .filter(|r| r.y0 <= rail.y0 && r.y1 >= rail.y1).max_by(|a, b| a.x1.total_cmp(&b.x1)).expect("missing right splitter");
+    let panel = Rect::new(divider.x1, divider.y0, rail.x0, divider.y1);
+    let mut matches = nodes.iter().filter(|(_, n)| n.role() == Role::Button && !n.is_disabled() && n.label() == Some(text))
+        .filter_map(|(_, n)| n.bounds()).filter(|r| r.area() > 0.0 && r.intersect(panel) == *r)
+        .filter(|r| row.is_none_or(|title| r.y0 < title.y1 && title.y0 < r.y1));
+    let rect = matches.next().unwrap_or_else(|| panic!("missing visible {text} in {panel:?}"));
+    assert!(matches.next().is_none(), "multiple visible {text} buttons in {panel:?}");
     ctx.input.pointer = Some(((rect.x0 + rect.x1) as f32 / 2.0, (rect.y0 + rect.y1) as f32 / 2.0));
     ctx.input.pressed = true;
     ctx.input.down = true;
@@ -98,7 +107,6 @@ fn click(app: &mut Panel, ctx: &mut Context, target: &mut Offscreen, text: &str)
     ctx.input.released = true;
     ctx.frame(target, app);
 }
-
 #[test]
 /// 验证最窄英文侧栏在高用量下可用。
 fn narrow_english_toolbar_fits_large_usage() {
@@ -128,18 +136,19 @@ fn history_delete_requires_inline_confirmation() {
         msg_count: 123, updated_at: String::new(),
     }).collect();
     render(&mut app, &mut ctx, &mut target);
+    let first_title = app.state.agent.sessions[0].title.clone();
     let trash = bound(&ctx.accessibility().nodes, "删除会话");
     assert!(trash.x1 < 1280.0);
-    click(&mut app, &mut ctx, &mut target, "删除会话");
+    click(&mut app, &mut ctx, &mut target, "删除会话", Some(&first_title));
     assert_eq!(app.state.agent.pending_history_delete, ["s0"]);
     render(&mut app, &mut ctx, &mut target);
-    click(&mut app, &mut ctx, &mut target, "取消");
+    click(&mut app, &mut ctx, &mut target, "取消", Some(&first_title));
     assert!(app.state.agent.pending_history_delete.is_empty());
     assert!(app.actions.is_empty());
     render(&mut app, &mut ctx, &mut target);
-    click(&mut app, &mut ctx, &mut target, "删除会话");
+    click(&mut app, &mut ctx, &mut target, "删除会话", Some(&first_title));
     render(&mut app, &mut ctx, &mut target);
-    click(&mut app, &mut ctx, &mut target, "移入回收站");
+    click(&mut app, &mut ctx, &mut target, "移入回收站", Some(&first_title));
     assert!(matches!(&app.actions[..], [UiAction::Agent(AgentAction::DeleteSessions(ids))] if ids == &["s0"]));
     assert!(app.state.agent.history_open);
 }
@@ -162,7 +171,7 @@ fn bulk_history_delete_confirms_selection() {
     for text in ["多选", "全选", "删除所选", "移入回收站"] {
         render(&mut app, &mut ctx, &mut target);
         assert!(app.actions.is_empty(), "{text} {:?}", app.actions);
-        click(&mut app, &mut ctx, &mut target, text);
+        click(&mut app, &mut ctx, &mut target, text, None);
     }
     assert!(matches!(&app.actions[..], [UiAction::Agent(AgentAction::DeleteSessions(list))] if list == &ids));
 }
@@ -265,7 +274,6 @@ fn send_key(ctx: &mut Context) {
     ctx.input.command = true;
     ctx.input.push_shortcut(Shortcut::command(Key::Enter));
 }
-
 /// 渲染并读取稳定后的滚动数据。
 fn render(app: &mut Panel, ctx: &mut Context, target: &mut Offscreen) {
     for _ in 0..3 { ctx.frame(target, app); }

@@ -9,7 +9,7 @@ use crate::settings_bg::BgJobResult;
 use crate::state::{AppState, DispatchEffects};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot};
 use litboard_net::CancelToken;
-use litboard_pdf_sys::extract_pdf_plain_text_pages;
+use litboard_pdf_sys::PdfTextSource;
 use litboard_reader_core::ReaderDocument;
 use litboard_reader_epub::EpubDocument;
 use litboard_search::{FulltextEntry, SharedFulltextStore};
@@ -119,16 +119,19 @@ fn should_skip_existing(store: &SharedFulltextStore, t: &IndexTarget, force: boo
 }
 
 /// 无锁读取文件并单次提取逐页纯文本（必要时回退元数据）。
-fn extract_target_pages(t: &IndexTarget) -> Option<Vec<String>> {
+fn extract_target_pages(t: &IndexTarget,cancel:&CancelToken) -> Option<Vec<String>> {
     if let Ok(bytes) = fs::read(&t.path) {
-        if t.kind == "pdf" && let Ok(pages) = extract_pdf_plain_text_pages(&bytes, MAX_FULLTEXT_PAGES)
-            && pages.iter().any(|p| !p.trim().is_empty())
-        {
-            return Some(pages);
+        if t.kind == "pdf" && let Ok(doc) = PdfTextSource::open(&bytes) {
+            let mut pages = Vec::new();
+            for i in 0..doc.page_count().min(MAX_FULLTEXT_PAGES) {
+                if cancel.is_cancelled() {return None;}
+                pages.push(doc.read(i,false).map(|p|p.0).unwrap_or_default());
+            }
+            if pages.iter().any(|p| !p.trim().is_empty()) { return Some(pages); }
         }
         if t.kind == "epub" && let Ok(doc) = EpubDocument::open(&bytes) {
             let pages: Vec<String> = (0..doc.page_count().min(MAX_FULLTEXT_PAGES))
-                .filter_map(|i| doc.page_plain_text(i).ok()).collect();
+                .filter_map(|i| doc.research_page_text(i).ok()).collect();
             if pages.iter().any(|p| !p.trim().is_empty()) { return Some(pages); }
         }
     }
@@ -148,7 +151,7 @@ fn run_fulltext_worker(
         }
         if should_skip_existing(&store, &t, force) {
             skipped += 1;
-        } else if let Some(pages) = extract_target_pages(&t) {
+        } else if let Some(pages) = extract_target_pages(&t, &cancel) {
             if cancel.is_cancelled() {
                 return BgJobResult::FulltextDone(FulltextBuildSummary { done, total, indexed, skipped, cancelled: true });
             }
@@ -175,6 +178,7 @@ impl AppState {
             fx.toast = Some("全文索引正在后台构建中…".into());
             return;
         }
+        self.pause_auto_index(paper_ids.is_some());
         self.ensure_fulltext_loaded();
         let Some(store) = self.fulltext.clone() else {
             self.view.settings.pdf_index_status = "全文存储初始化失败".into();
@@ -187,16 +191,20 @@ impl AppState {
             fx.toast = Some(msg.into());
             return;
         }
-        let total = targets.len();
+        self.start_index_progress(targets.len(),fx);
+        self.settings_rt.bg.spawn_fulltext(move |cancel, tx, waker| {
+            run_fulltext_worker(store, targets, force, cancel, tx, waker)
+        });
+    }
+
+    /// 显示本次手动索引进度。
+    fn start_index_progress(&mut self,total:usize,fx:&mut DispatchEffects) {
         self.settings_rt.bg.fulltext_busy = true;
         self.view.settings.pdf_index_running = true;
         self.view.settings.pdf_index_done = 0;
         self.view.settings.pdf_index_total = total;
         self.view.settings.pdf_index_status = format!("后台构建全文索引：0 / {total}…");
         fx.toast = Some(format!("已在后台开始构建全文索引（共 {total} 份附件）"));
-        self.settings_rt.bg.spawn_fulltext(move |cancel, tx, waker| {
-            run_fulltext_worker(store, targets, force, cancel, tx, waker)
-        });
     }
 
     /// 取消进行中的后台全文索引构建任务。

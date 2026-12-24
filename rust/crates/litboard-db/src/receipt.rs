@@ -44,6 +44,8 @@ pub struct SaveConflict {
 pub struct SaveReceipt {
     /// 已删除的实体主键。
     pub removed: Vec<RemovedId>,
+    /// 实际落盘的文献标识，true 表示新建或从回收站恢复为活跃文献。
+    pub saved_papers: Vec<(String, bool)>,
     /// 本次写入文献数。
     pub papers_written: usize,
     /// 本次写入笔记数。

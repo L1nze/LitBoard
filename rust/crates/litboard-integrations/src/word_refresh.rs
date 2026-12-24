@@ -68,6 +68,25 @@ pub trait WordBridgeTransport {
         document_id: &str,
         command: WordCommand,
     ) -> Result<WordWireResponse, IntegrationError>;
+
+    /// 写回前校验当前引文快照。
+    fn invoke_checked(
+        &mut self,
+        document_id: &str,
+        command: WordCommand,
+        _expected: &[DocumentFieldSnapshot],
+    ) -> Result<WordWireResponse, IntegrationError> {
+        self.invoke(document_id, command)
+    }
+
+    /// 解除引文关联并发布到指定的新路径。
+    fn unlink_to(
+        &mut self,
+        _document_id: &str,
+        _target: &std::path::Path,
+    ) -> Result<WordWireResponse, IntegrationError> {
+        Err(IntegrationError::WordBridge("COPY_TARGET_UNSUPPORTED".into()))
+    }
 }
 
 /// 生成顺序编码或作者-年份格式的参考文献条目列表。

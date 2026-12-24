@@ -83,6 +83,7 @@ fn live_client_streams_sse_lines_and_normal_json_over_loopback() {
     let _ = h2.join();
 }
 
+/// 验证跨源跳转时敏感头被剥离，普通头继续传递。
 #[test]
 fn live_client_strips_sensitive_headers_on_cross_origin_redirect() {
     let captured = Arc::new(Mutex::new(String::new()));
@@ -101,11 +102,7 @@ fn live_client_strips_sensitive_headers_on_cross_origin_redirect() {
     });
 
     let client = LiveHttpClient::for_llm();
-    let mut req = HttpRequest::get(format!("{redir_base}/start"));
-    req.headers.insert("Authorization".into(), "Bearer super-secret".into());
-    req.headers.insert("Cookie".into(), "sid=abc".into());
-    req.headers.insert("x-api-key".into(), "ant-secret".into());
-    req.headers.insert("X-Trace".into(), "keep-me".into());
+    let req = cross_origin_redirect_request(&redir_base);
     let resp = client.send(&req, &CancelToken::new()).expect("redirect ok");
     assert_eq!(resp.text(), "ok");
     let _ = h_redir.join();
@@ -115,7 +112,39 @@ fn live_client_strips_sensitive_headers_on_cross_origin_redirect() {
     assert!(!forwarded.contains("authorization:"), "Authorization must be stripped: {forwarded}");
     assert!(!forwarded.contains("cookie:"), "Cookie must be stripped: {forwarded}");
     assert!(!forwarded.contains("x-api-key:"), "x-api-key must be stripped: {forwarded}");
+    assert!(!forwarded.contains("x-els-apikey:"), "Elsevier key must be stripped");
     assert!(forwarded.contains("x-trace: keep-me"), "non-sensitive header should remain");
+}
+
+/// 构造携带合成认证头与普通跟踪头的请求。
+fn cross_origin_redirect_request(redir_base: &str) -> HttpRequest {
+    let mut req = HttpRequest::get(format!("{redir_base}/start"));
+    req.headers.insert("Authorization".into(), "Bearer super-secret".into());
+    req.headers.insert("Cookie".into(), "sid=abc".into());
+    req.headers.insert("x-api-key".into(), "ant-secret".into());
+    req.headers.insert("X-ELS-APIKey".into(), "simulated-elsevier".into());
+    req.headers.insert("X-Trace".into(), "keep-me".into());
+    req
+}
+
+/// 验证授权头不会随重定向到达第二站。
+#[test]
+fn live_client_app_key_redirect_never_reaches_second_origin() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let loc = format!("http://{}/final", target.local_addr().unwrap());
+    let (base, handle) = spawn_one_shot(move |mut stream| {
+        let head = read_http_head(&mut stream).to_ascii_lowercase();
+        assert!(head.contains("x-app-key: simulated"));
+        stream.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    });
+    let mut req = HttpRequest::post_json(format!("{base}/start"), "{}");
+    req.timeout_ms = 1000;
+    req.headers.insert("X-App-Key".into(), "simulated".into());
+    let result = LiveHttpClient::for_llm().send(&req, &CancelToken::new());
+    handle.join().unwrap();
+    assert!(matches!(result, Err(NetError::HttpStatus { status: 307, .. })));
+    assert!(matches!(target.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
 }
 
 #[test]

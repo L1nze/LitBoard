@@ -135,11 +135,8 @@ fn open_citation_graph_renders_vector_canvas_toggles_color_and_collects_work() {
     assert_eq!(app.state.view.visible_papers.len(), before + 1);
 }
 
-#[test]
-fn live_sse_research_plan_and_graph_workflow_with_session_fork() {
-    install_translations();
-    let mut app = LitBoardApp::with_synthetic_count(18);
-    let seed_id = app.state.view.visible_papers[0].id.as_str().to_owned();
+/// 构造检索、更新调研计划、构图和最终回复的 SSE 夹具。
+fn research_plan_responses(seed_id: &str) -> Vec<Vec<String>> {
     let step1 = vec![
         r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_r1","function":{"name":"search_research","arguments":"{\"limit\":5}"}}]}}]}"#.into(),
         "data: [DONE]".into(),
@@ -154,7 +151,41 @@ fn live_sse_research_plan_and_graph_workflow_with_session_fork() {
         r#"data: {"choices":[{"delta":{"content":"已完成文献脉络梳理 [c1]，并构建了引文网络图谱。"}}],"usage":{"prompt_tokens":140,"completion_tokens":36}}"#.into(),
         "data: [DONE]".into(),
     ];
-    let (base, handle) = spawn_sse_server(vec![step1, step2, step3]);
+    vec![step1, step2, step3]
+}
+
+/// 校验调研计划、图谱与引用投影。
+fn assert_research_plan_and_graph(app: &LitBoardApp, seed_id: &str, first_target: &str) {
+    let plan = app.state.view.agent.plan.as_ref().expect("research plan should be projected");
+    assert_eq!(plan.steps.iter().filter(|s| s.status == "completed").count(), 1);
+    assert_eq!(plan.steps.len(), 2);
+    let summary = app.state.view.agent.latest_graph_summary.as_ref().expect("graph summary should be projected");
+    assert!(summary.node_count >= 2);
+    assert!(app.state.view.graph_view.nodes.iter().any(|n| n.id == seed_id && n.seed));
+    assert!(app.state.view.graph_view.nodes.iter().any(|n| n.id == first_target));
+    assert!(app.state.view.agent.messages.iter().any(|m| m.content.contains("[c1]")));
+}
+
+/// 校验在首条消息处创建独立的会话分叉。
+fn assert_session_fork(app: &mut LitBoardApp) {
+    let orig_session = app.state.view.agent.active_session_id.clone().expect("active session");
+    let orig_count = app.state.view.agent.sessions.len();
+    let fx = app.state.dispatch(UiAction::Agent(AgentAction::ForkSessionAt(0)));
+    assert!(fx.toast.as_deref().unwrap_or("").contains("分叉"));
+    assert_eq!(app.state.view.agent.sessions.len(), orig_count + 1);
+    assert_ne!(app.state.view.agent.active_session_id.as_deref(), Some(orig_session.as_str()));
+}
+
+/// 验证调研 SSE 工作流、离屏渲染以及会话分叉。
+#[test]
+fn live_sse_research_plan_and_graph_workflow_with_session_fork() {
+    install_translations();
+    let mut app = LitBoardApp::with_synthetic_count(18);
+    // 使用真实有出边的种子，孤立种子不应带回任意其他文献。
+    let references = app.state.research_db.as_ref().unwrap().with_db(|db| db.get_refs_snapshot()).unwrap();
+    let seed_id = references.keys().min().expect("synthetic work with references").clone();
+    let first_target = references[&seed_id][0].clone();
+    let (base, handle) = spawn_sse_server(research_plan_responses(&seed_id));
     app.state.configure_agent_provider(base, "sk-res", "gpt-4o-mini", Some(ApiDialect::Chat));
     app.state.dispatch(UiAction::SetRightPanel(RightPanelTab::AiAssistant));
     app.state.dispatch(UiAction::SendAgentPrompt("请调研当前库中的关键引文脉络并生成引文图".into()));
@@ -166,20 +197,8 @@ fn live_sse_research_plan_and_graph_workflow_with_session_fork() {
     }
     let _ = handle.join();
 
-    let plan = app.state.view.agent.plan.as_ref().expect("research plan should be projected");
-    assert_eq!(plan.steps.iter().filter(|s| s.status == "completed").count(), 1);
-    assert_eq!(plan.steps.len(), 2);
-    let summary = app.state.view.agent.latest_graph_summary.as_ref().expect("graph summary should be projected");
-    assert!(summary.node_count >= 2);
-    assert!(app.state.view.agent.messages.iter().any(|m| m.content.contains("[c1]")));
-
+    assert_research_plan_and_graph(&app, &seed_id, &first_target);
     let panel_colors = render_and_maybe_export(&mut app, ThemePreset::AcademicSlate, "ai_panel_research_plan.png");
     assert!(panel_colors > 24);
-
-    let orig_session = app.state.view.agent.active_session_id.clone().expect("active session");
-    let orig_count = app.state.view.agent.sessions.len();
-    let fx = app.state.dispatch(UiAction::Agent(AgentAction::ForkSessionAt(0)));
-    assert!(fx.toast.as_deref().unwrap_or("").contains("分叉"));
-    assert_eq!(app.state.view.agent.sessions.len(), orig_count + 1);
-    assert_ne!(app.state.view.agent.active_session_id.as_deref(), Some(orig_session.as_str()));
+    assert_session_fork(&mut app);
 }

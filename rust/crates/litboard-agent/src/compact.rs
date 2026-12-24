@@ -1,4 +1,4 @@
-//! 上下文手动压缩：将较旧历史整理为紧凑摘要消息、记录压缩前后估算 token，并将原文归档。
+//! 会话上下文压缩、估算 token 与原文归档。
 
 use crate::budget::estimate_tokens;
 use crate::convert::ChatMessage;
@@ -33,7 +33,7 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> u64 {
                 .iter()
                 .map(|c| estimate_tokens(&c.function.name) + estimate_tokens(&c.function.arguments))
                 .sum();
-            base + reason + calls + 4
+            base + reason + calls + 4 + 1000 * m.media.len() as u64
         })
         .sum()
 }
@@ -51,12 +51,13 @@ pub fn compact_messages(messages: &[ChatMessage], keep_recent: usize) -> Option<
     let before_tokens = estimate_messages_tokens(messages);
     let body = summarize_older_messages(&messages[..split]);
     let draft = format!("### 上下文压缩摘要\n> 已合并较旧的 **{split}** 条对话记录，原始完整记录已保留在历史存档中。\n\n{body}");
-    let mut compacted = vec![ChatMessage { role: "assistant".into(), content: draft.clone(), ..Default::default() }];
+    let mut compacted = vec![ChatMessage { role: "assistant".into(), content: draft, ..Default::default() }];
     compacted.extend_from_slice(&messages[split..]);
-    let after_tokens = estimate_messages_tokens(&compacted);
-    let summary_text = format!("{draft}\n\n- 估算 Token：`{before_tokens}` → `{after_tokens}`");
+    let after = estimate_messages_tokens(&compacted);
+    let summary_text = format!("{}\n\n- 估算 Token：`{before_tokens}` → `约 {after}`", compacted[0].content);
     compacted[0].content = summary_text.clone();
-    Some(CompactionResult {
+    let after_tokens = estimate_messages_tokens(&compacted);
+    (after_tokens < before_tokens).then_some(CompactionResult {
         compacted_messages: compacted, summarized_count: split, before_tokens, after_tokens, summary_text,
     })
 }
@@ -67,23 +68,31 @@ pub fn compact_session_with_archive(
     session_id: &str,
     keep_recent: usize,
 ) -> Result<Option<(SessionIndexEntry, CompactionResult)>, AgentError> {
-    let mut doc = store.read(session_id)?;
-    let Some(result) = compact_messages(&doc.messages, keep_recent) else {
-        return Ok(None);
-    };
+    let _lock = store.try_run_lock(session_id)?;
+    let doc = crate::CheckpointManager::new(store.clone()).recover_locked(session_id)?.document;
+    compact_locked(store, &doc, keep_recent)
+}
+
+/// 在运行锁内归档所见历史并提交压缩。
+pub fn compact_locked(
+    store: &SessionStore, doc: &crate::SessionDocument, keep_recent: usize,
+) -> Result<Option<(SessionIndexEntry, CompactionResult)>, AgentError> {
+    let Some(result) = compact_messages(&doc.messages, keep_recent) else { return Ok(None); };
     let archive_title = format!("{} (压缩前存档)", doc.title);
-    let (archive_entry, _) = store.fork(session_id, Some(&archive_title), None)?;
-    doc.messages = result.compacted_messages.clone();
-    store.commit(session_id, doc)?;
+    let (archive_entry, archive) = store.fork_if_unchanged(doc, Some(&archive_title), None)?;
+    let mut next = doc.clone();
+    next.messages = result.compacted_messages.clone();
+    crate::plan::PlanArchive::bind(&mut next, &archive, result.summarized_count)?;
+    if let Err(err) = store.commit_compaction(doc, next) {
+        if matches!(err, AgentError::SessionBusy(_)) { store.delete_many(&[archive_entry.id])?; }
+        return Err(err);
+    }
     Ok(Some((archive_entry, result)))
 }
 
-/// 调整切分点，确保不会把 `tool` 响应与其前置 `assistant.tool_calls` 拆开。
-fn safe_split_index(messages: &[ChatMessage], mut split: usize) -> usize {
-    while split > 0 && messages.get(split).is_some_and(|m| m.role == "tool") {
-        split -= 1;
-    }
-    split
+/// 从真实用户消息处切分完整轮次。
+fn safe_split_index(messages: &[ChatMessage], split: usize) -> usize {
+    crate::session_types::user_turn_indices(&messages[..=split]).last().unwrap_or(0)
 }
 
 /// 将旧消息列表提炼为要点清单，控制单条摘录长度与总条数。

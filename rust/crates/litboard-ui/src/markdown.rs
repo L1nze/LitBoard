@@ -1,6 +1,7 @@
 //! 原生 CPUI Markdown 渲染器：支持标题、粗斜体、代码、引用、列表、表格、二维 LaTeX 与可点击 `litboard://` 深链。
 
 use crate::ai_state::AgentAction;
+use crate::markdown_links::{markdown_link, next_internal};
 use crate::markdown_math::{render_math_block, render_math_inline, render_md_table};
 use crate::math_symbols::{
     InlineSeg, extract_math_block, is_table_line, is_table_sep, split_inline_math,
@@ -9,6 +10,17 @@ use crate::math_symbols::{
 use crate::state::UiAction;
 use crate::theme::UiPalette;
 use cpui::{Color, IconName, Ui};
+/// 提示旧版正文编辑后会转换格式。
+pub(crate) fn legacy_note_notice(ui: &mut Ui<'_>) {
+    legacy_note_notice_in(ui, crate::UiLanguage::ZhCn);
+}
+
+/// 按界面语言说明旧笔记的格式转换。
+pub(crate) fn legacy_note_notice_in(ui: &mut Ui<'_>, language: crate::UiLanguage) {
+    ui.text(crate::research_view::t(language, "编辑正文后将保存为 Markdown，并保留原始 HTML。",
+        "Editing saves the note as Markdown and keeps the original HTML.")).text_sm().muted();
+}
+
 /// 渲染只读内容并处理代码复制。
 pub(crate) fn render_markdown(ui: &mut Ui<'_>, source: &str, palette: &UiPalette) {
     let mut ignored = Vec::new();
@@ -20,30 +32,29 @@ pub(crate) fn render_markdown(ui: &mut Ui<'_>, source: &str, palette: &UiPalette
 /// 渲染交互式 Markdown。
 pub(crate) fn render_markdown_interactive(ui: &mut Ui<'_>, source: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let lines: Vec<&str> = source.split_terminator('\n').collect();
-    let (mut i, mut lbex_url, mut lbex_has_link) = (0, None::<String>, false);
+    let (mut i, mut excerpt, mut explicit_backlink) = (0, None, false);
     ui.column().w_fill().gap(5).children(|ui| {
-        while i < lines.len() {
-            let trimmed = lines[i].trim();
+        while let Some(line) = lines.get(i) {
+            let trimmed = line.trim();
             if trimmed.is_empty() { i += 1; continue; }
-            if let Some(url) = parse_lbex_comment_url(trimmed) {
-                (lbex_url, lbex_has_link) = (Some(url), false);
-                i += 1;
+            if trimmed.starts_with("<!--lbex ") {
+                (excerpt, explicit_backlink) = (Some(trimmed), false);
             } else if trimmed == "<!--/lbex-->" {
-                if let Some(url) = lbex_url.take() && !lbex_has_link { render_backlink_button(ui, "↩ 定位原文", &url, actions); }
-                i += 1;
-            } else if let Some((alt, src)) = trimmed.strip_prefix("![").and_then(|s| s.strip_suffix(')')).and_then(|s| s.split_once("](")) {
+                if let Some(marker) = excerpt.take().filter(|_| !explicit_backlink) {
+                    render_legacy_backlink(ui, marker, palette, actions);
+                }
+            } else if let Some((alt, src, _)) = trimmed.strip_prefix('!').and_then(markdown_link) {
                 image_card(ui, alt, src, palette);
-                i += 1;
-            } else if trimmed.starts_with("```") { i = render_code_fence(ui, &lines, i, palette, actions);
+            } else if trimmed.starts_with("```") { i = render_code_fence(ui, &lines, i, palette, actions); continue;
             } else if let Some(next_i) = try_consume_math_block(ui, &lines, i, palette) {
-                i = next_i;
+                i = next_i; continue;
             } else if is_table_line(trimmed) && lines.get(i + 1).is_some_and(|l| is_table_sep(l.trim())) {
-                i = consume_table_block(ui, &lines, i, palette);
+                i = consume_table_block(ui, &lines, i, palette); continue;
             } else {
-                if trimmed.contains("litboard://") { lbex_has_link = true; }
+                explicit_backlink |= trimmed.starts_with("[↩") && next_internal(trimmed).is_some();
                 render_single_line(ui, trimmed, palette, actions);
-                i += 1;
             }
+            i += 1;
         }
     });
 }
@@ -94,7 +105,7 @@ fn render_code_fence(ui: &mut Ui<'_>, lines: &[&str], start: usize, palette: &Ui
         ui.row().w_fill().items_center().children(|ui| {
             ui.text(if lang.is_empty() { "text" } else { lang }).text_sm().muted().mono();
             ui.spacer();
-            if ui.button(palette.t("复制","Copy")).small().ghost().icon(IconName::Copy).clicked() {
+            if ui.button(palette.t("复制代码","Copy code")).small().ghost().icon(IconName::Copy).clicked() {
                 actions.push(UiAction::CopyCitation(code.clone()));
             }
         });
@@ -141,9 +152,9 @@ fn split_ordered_item(trimmed: &str) -> Option<(&str, &str)> {
     (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit())).then_some((num, &trimmed[dot + 2..]))
 }
 
-/// 渲染单行内容：含 `litboard://` 深链时渲染可点击跳转按钮，含公式时混排二维公式。
+/// 混排单行正文、深链与公式。
 fn render_inline_line(ui: &mut Ui<'_>, line: &str, base_color: Color, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    if line.contains("litboard://") {
+    if next_internal(line).is_some() {
         render_line_with_litboard_links(ui, line, base_color, palette, actions);
         return;
     }
@@ -165,7 +176,7 @@ fn render_inline_line(ui: &mut Ui<'_>, line: &str, base_color: Color, palette: &
     flush_inline_flow(ui, &flow_buf, base_color, palette);
 }
 
-/// 将含 `[文字](litboard://...)` 或裸 `litboard://...` 的行拆分为正文与可点击跳转按钮。
+/// 混排正文与可点击深链。
 fn render_line_with_litboard_links(
     ui: &mut Ui<'_>,
     line: &str,
@@ -176,7 +187,7 @@ fn render_line_with_litboard_links(
     ui.flow().w_fill().items_center().gap(4).children(|ui| {
         let mut rest = line;
         while !rest.is_empty() {
-            if let Some((before, label, url, after)) = split_next_litboard_link(rest) {
+            if let Some((before, label, url, after)) = next_internal(rest) {
                 if !before.is_empty() { render_inline_rich(ui, before, base_color, palette, false); }
                 render_backlink_button(ui, label, url, actions);
                 rest = after;
@@ -195,45 +206,11 @@ fn render_backlink_button(ui: &mut Ui<'_>, label: &str, url: &str, actions: &mut
     }
 }
 
-/// 查找行内下一处 `[label](litboard://...)` 或裸 `litboard://...` 深链。
-fn split_next_litboard_link(s: &str) -> Option<(&str, &str, &str, &str)> {
-    let bare = s.find("litboard://")?;
-    if let Some(open) = s[..bare].rfind('[') && s[open..bare].ends_with("](") {
-        let end = s[bare..].find(')')?;
-        let label = &s[open + 1..bare - 2];
-        let url = &s[bare..bare + end];
-        return Some((&s[..open], if label.is_empty() { url } else { label }, url, &s[bare + end + 1..]));
+/// 点击时由应用解析完整的旧摘录元数据。
+fn render_legacy_backlink(ui: &mut Ui<'_>, marker: &str, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    if ui.button(palette.t("↩ 定位原文", "↩ Go to source")).outline().small().clicked() {
+        actions.push(UiAction::Agent(AgentAction::JumpToExcerpt(marker.to_owned())));
     }
-    let end = s[bare..].find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | '，' | '。')).unwrap_or(s.len() - bare);
-    let url = &s[bare..bare + end];
-    Some((&s[..bare], url, url, &s[bare + end..]))
-}
-
-/// 提取摘录元注释的回跳链接。
-fn parse_lbex_comment_url(trimmed: &str) -> Option<String> {
-    let json = trimmed.strip_prefix("<!--lbex ")?.strip_suffix("-->")?.trim();
-    let pid = extract_json_str(json, "paperId")?;
-    if pid.is_empty() { return None; }
-    let mut params = Vec::new();
-    if let Some(p) = extract_json_u64(json, "pageIndex") { params.push(format!("page={}", p.saturating_add(1))); }
-    if let Some(ann) = extract_json_str(json, "annotationId") && !ann.is_empty() { params.push(format!("ann={ann}")); }
-    Some(if params.is_empty() { format!("litboard://paper/{pid}") } else { format!("litboard://paper/{pid}?{}", params.join("&")) })
-}
-
-/// 轻量提取单行 JSON 注释中的字符串字段值（无 `serde_json` 依赖）。
-fn extract_json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\":\"");
-    let start = json.find(&pat)? + pat.len();
-    let end = json[start..].find('"')?;
-    Some(&json[start..start + end])
-}
-
-/// 轻量提取单行 JSON 注释中的无符号整数字段值。
-fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{key}\":");
-    let rest = json[json.find(&pat)? + pat.len()..].trim_start();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
 }
 
 /// 将连续正文与行内公式片段渲染为自适应换行的 `ui.flow()` 混排行。
@@ -250,7 +227,7 @@ fn flush_inline_flow(ui: &mut Ui<'_>, segs: &[InlineSeg<'_>], base_color: Color,
     });
 }
 
-/// 使用 CPUI `rich_text` 解析行内 `**粗体**`、`*斜体*`、`` `代码` ``、`~~删除线~~` 与 `[链接](url)`。
+/// 显示正文的基础 Markdown 样式。
 fn render_inline_rich(ui: &mut Ui<'_>, line: &str, base_color: Color, palette: &UiPalette, fill: bool) {
     let accent = palette.accent_text;
     let rt = ui.rich_text::<()>(|t| {
@@ -260,7 +237,7 @@ fn render_inline_rich(ui: &mut Ui<'_>, line: &str, base_color: Color, palette: &
             else if let Some((c, after)) = take_delimited(rest, "`") { t.code(c); rest = after; }
             else if let Some((c, after)) = take_delimited(rest, "~~") { t.text(c).line_through().muted(); rest = after; }
             else if let Some((c, after)) = take_delimited(rest, "*") { t.italic(c); rest = after; }
-            else if let Some((lbl, after)) = take_md_link(rest) { t.text(lbl).text_color(accent).underline(); rest = after; }
+            else if let Some((lbl, _, after)) = markdown_link(rest) { t.text(lbl).text_color(accent).underline(); rest = after; }
             else { let n = next_special_offset(rest); t.text(&rest[..n]); rest = &rest[n..]; }
         }
     }).text_sm().text_color(base_color).selectable();
@@ -272,15 +249,6 @@ fn take_delimited<'a>(s: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
     let after_open = s.strip_prefix(delim)?;
     let close = after_open.find(delim)?;
     (close > 0).then(|| (&after_open[..close], &after_open[close + delim.len()..]))
-}
-
-/// 提取 `[标签](链接)` 语法中的展示文字。
-fn take_md_link(s: &str) -> Option<(&str, &str)> {
-    let after_open = s.strip_prefix('[')?;
-    let mid = after_open.find("](")?;
-    let rest = &after_open[mid + 2..];
-    let end = rest.find(')')?;
-    Some((&after_open[..mid], &rest[end + 1..]))
 }
 
 /// 查找下一个可能触发行内样式的字节偏移（至少前进一个完整 UTF-8 字符）。

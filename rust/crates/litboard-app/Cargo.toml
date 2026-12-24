@@ -15,6 +15,7 @@ litboard-assets = { path = "../litboard-assets" }
 litboard-bridge = { path = "../litboard-bridge" }
 litboard-citation = { path = "../litboard-citation" }
 litboard-core = { path = "../litboard-core" }
+litboard-db = { path = "../litboard-db" }
 litboard-import = { path = "../litboard-import" }
 litboard-integrations = { path = "../litboard-integrations" }
 litboard-library = { path = "../litboard-library" }
@@ -35,20 +36,20 @@ litboard-sync = { path = "../litboard-sync" }
 litboard-types = { path = "../litboard-types" }
 litboard-ui = { path = "../litboard-ui" }
 png.workspace = true
+quick-xml.workspace = true
 rusqlite.workspace = true
+rusty-leveldb = { version = "=4.0.2", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 digest-io.workspace = true
 hex.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 ureq = { workspace = true, features = ["json"] }
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-dpapi = "0.2"
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

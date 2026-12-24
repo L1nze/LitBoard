@@ -56,6 +56,11 @@ impl MockHttpClient {
 }
 
 impl HttpClient for MockHttpClient {
+    /// 记录模拟单次请求并回放队列中的预设响应。
+    fn send_once(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, NetError> {
+        self.send(req, cancel)
+    }
+
     fn send(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, NetError> {
         cancel.check()?;
         self.recorded.lock().unwrap_or_else(|e| e.into_inner()).push(req.clone());

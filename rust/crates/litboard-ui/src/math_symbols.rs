@@ -256,18 +256,33 @@ pub(crate) fn combining_accent(mark: &str) -> Option<char> {
 }
 
 /// 判断一行是否为 Markdown 表格行（至少含两个 `|`）。
-pub(crate) fn is_table_line(trimmed: &str) -> bool {
+pub fn is_table_line(trimmed: &str) -> bool {
     trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 2
 }
 
 /// 判断一行是否为 Markdown 表格分隔行（如 `| --- | :---: |`）。
-pub(crate) fn is_table_sep(trimmed: &str) -> bool {
+pub fn is_table_sep(trimmed: &str) -> bool {
     is_table_line(trimmed) && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && trimmed.contains('-')
 }
 
 /// 拆分单行 Markdown 表格单元格文本（清理简单包裹反引号与粗体星号）。
-pub(crate) fn split_table_cells(trimmed: &str) -> Vec<String> {
-    trimmed.trim_matches('|').split('|').map(|s| s.trim().trim_matches('`').trim_matches('*').to_owned()).collect()
+pub fn split_table_cells(trimmed: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut text = String::new();
+    let mut input = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    input = input.strip_suffix('|').unwrap_or(input);
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            text.push('|');
+        } else if ch == '|' {
+            cells.push(text.trim().trim_matches('`').trim_matches('*').to_owned());
+            text.clear();
+        } else { text.push(ch); }
+    }
+    cells.push(text.trim().trim_matches('`').trim_matches('*').to_owned());
+    cells
 }
 
 /// 截取完整的多行数学环境。
@@ -281,17 +296,4 @@ fn environment(lines: &[&str], start: usize) -> Option<(String, usize)> {
         return Some((lines[start..=last].join(" "), last + 1));
     }
     None
-}
-
-/// 多行环境应构造两行二维数学节点。
-#[test]
-fn display_environments() {
-    for env in ["align","aligned","cases","matrix","pmatrix","bmatrix","vmatrix"] {
-        let source = format!("\\begin{{{env}}}\na&b\\\\\nc&d\n\\end{{{env}}}");
-        let (body,n) = extract_math_block(&source.lines().collect::<Vec<_>>(),0).unwrap();
-        assert_eq!(n,4);
-        let MathNode::Matrix { rows, .. } = crate::math_parser::parse_latex(&body) else { panic!("matrix") };
-        assert_eq!(rows.len(),2);
-        assert!(rows.iter().all(|row| row.len() == 2));
-    }
 }

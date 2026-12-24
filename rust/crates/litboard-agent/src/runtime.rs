@@ -1,27 +1,35 @@
 //! 真实多轮 Agent 流式运行时：三协议实时 SSE 消费、工具闭环、权限审批、预算/卡死护栏与取消中断。
 
+#[path = "runtime_receipt.rs"]
+mod receipt;
+#[path = "runtime_tools.rs"]
+mod runtime_tools;
+#[path = "runtime_limits.rs"]
+mod runtime_limits;
+use runtime_limits::{context_overflow, limit_error, output_limit, trim_request};
+pub use receipt::DomainReceipt;
+
 pub use crate::runtime_types::{
     AgentRunEvent, AgentRuntimeConfig, AgentTurnOutcome, dialect_display_name,
 };
 
-use crate::budget::{RequestBudget, TurnPin, TurnPinStore};
-use crate::convert::{ChatMessage, ChatRequest, TokenUsage, ToolCall, ToolDefinition};
+use crate::budget::{TurnPin, TurnPinStore};
+use crate::convert::{ChatMessage, ChatRequest, TokenUsage, ToolDefinition};
 use crate::error::AgentError;
-use crate::permissions::{ApprovalGrant, ApprovalLedger};
-use crate::plan::{SharedPlanState, SharedTranscriptSlot};
+use crate::permissions::{ApprovalLedger, PermissionMode};
+use crate::plan::{SharedPlanState, SharedTranscriptSlot, tool_alias_map};
 use crate::protocol::detect_dialect;
 use crate::research_tools::SharedGraphSlot;
 use crate::runner::{build_stream_http_request, compute_retry_delay};
 use crate::runtime_types::{
     StepResult, aborted_outcome, build_chat_request, build_initial_messages, emit_stream_deltas,
-    finalize_step, finish_or_continue_step, handle_tool_loop_error, make_tool_ctx, short_args,
-    truncate_tool_output,
+    finalize_step, finish_or_continue_step, handle_tool_loop_error,
 };
 use crate::sse::StreamAccumulator;
-use crate::tools::{ToolOutcome, ToolRegistry};
+use crate::tools::ToolRegistry;
 use litboard_net::{CancelToken, Clock, HttpClient, HttpRequest, NetError, UrlPolicy, validate_url};
-use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// 审批等待回调别名：接收 `(call_id, tool, summary, cancel)`，返回是否批准。
 pub type ApprovalWaiter<'a> =
@@ -54,62 +62,78 @@ pub struct AgentRuntime<C> {
     clock: Arc<dyn Clock>,
     pins: TurnPinStore,
     approvals: ApprovalLedger,
+    live_permission: Option<Arc<Mutex<PermissionMode>>>,
+    historical_retry: bool,
 }
 
 impl<C: HttpClient> AgentRuntime<C> {
     /// 创建多轮流式 Agent 运行时实例。
     pub fn new(client: C, clock: Arc<dyn Clock>) -> Self {
-        Self { client, clock, pins: TurnPinStore::new(50), approvals: ApprovalLedger::default() }
+        Self { client, clock, pins: TurnPinStore::new(50), approvals: ApprovalLedger::default(), live_permission: None, historical_retry: false }
     }
 
-    /// 运行完整一轮多步流式对话（模型流式输出 -> 工具执行/审批 -> 继续生成直至收尾）。
+    /// 禁止历史重试执行写入工具。
+    pub fn set_historical_retry(&mut self, enabled: bool) {
+        self.historical_retry = enabled;
+    }
+
+    /// 绑定宿主在生成中可更新的权限档位。
+    pub fn set_live_permission(&mut self, mode: Arc<Mutex<PermissionMode>>) {
+        self.live_permission = Some(mode);
+    }
+
+    /// 未绑定实时档位的调用方继续使用轮配置。
+    fn current_permission(&self, fallback: PermissionMode) -> PermissionMode {
+        self.live_permission.as_ref().map_or(fallback, |mode| {
+            *mode.lock().unwrap_or_else(|err| err.into_inner())
+        })
+    }
+
+    /// 运行完整一轮模型与工具闭环。
     pub fn run_turn(
-        &mut self,
-        cfg: &AgentRuntimeConfig,
-        history: &[ChatMessage],
-        tools: AgentToolSet<'_>,
-        cancel: &CancelToken,
-        on_event: &mut dyn FnMut(AgentRunEvent),
-        wait_approval: ApprovalWaiter<'_>,
+        &mut self, cfg: &AgentRuntimeConfig, history: &[ChatMessage], tools: AgentToolSet<'_>,
+        cancel: &CancelToken, on_event: &mut dyn FnMut(AgentRunEvent), wait_approval: ApprovalWaiter<'_>,
     ) -> Result<AgentTurnOutcome, AgentError> {
         let pin = self.resolve_pin(cfg)?;
-        let mut budget = cfg.budget.clone();
-        budget.reset_turn();
-        let mut working = build_initial_messages(&cfg.system_prompt, history, budget.history_message_cap());
+        let mut cfg = cfg.clone();
+        let mut tool_budget = cfg.budget.clone();
+        tool_budget.reset_turn();
+        let mut working = build_initial_messages(&cfg.system_prompt, history);
         let (mut generated, mut usage) = (Vec::new(), TokenUsage::default());
         loop {
             if cancel.is_cancelled() {
                 on_event(AgentRunEvent::Cancelled);
                 return Ok(aborted_outcome(generated, usage));
             }
-            let step = self.run_model_step(&pin, cfg, &working, tools.definitions, cancel, on_event)?;
+            let (mut step, aliases) = self.run_model_step(&pin, &mut cfg, &working, tools.definitions, cancel, on_event)?;
+            step.message.turn_id = Some(cfg.turn_id.clone());
             if let Some(done) = finish_or_continue_step(step, &mut working, &mut generated, &mut usage, on_event) {
                 return Ok(done);
             }
             let calls = working.last().map(|m| m.tool_calls.clone()).unwrap_or_default();
-            if let Err(err) = self.execute_tool_batch(cfg, &calls, &tools, &mut budget, cancel, &mut working, &mut generated, on_event, wait_approval) {
+            if let Err(err) = self.execute_tool_batch(&cfg, &calls, &tools, &aliases, &mut tool_budget, cancel, &mut working, &mut generated, on_event, wait_approval) {
                 return handle_tool_loop_error(err, generated, usage, on_event);
             }
         }
     }
 
-    /// 构造请求并驱动单步模型流式输出，失败时统一发出 `Failed` 事件。
+    /// 按实际请求窗口编号并处理服务商限额。
     fn run_model_step(
-        &self,
-        pin: &TurnPin,
-        cfg: &AgentRuntimeConfig,
-        working: &[ChatMessage],
-        tool_defs: &[ToolDefinition],
-        cancel: &CancelToken,
-        on_event: &mut dyn FnMut(AgentRunEvent),
-    ) -> Result<StepResult, AgentError> {
-        let req = build_chat_request(cfg, working, tool_defs);
-        match self.stream_one_step(pin, cfg, &req, cancel, on_event) {
-            Ok(step) => Ok(step),
-            Err(AgentError::Cancelled) => Ok(finalize_step(&StreamAccumulator::new(pin.dialect), &req, true)),
-            Err(err) => {
-                on_event(AgentRunEvent::Failed(err.to_string()));
-                Err(err)
+        &self, pin: &TurnPin, cfg: &mut AgentRuntimeConfig, working: &[ChatMessage],
+        tool_defs: &[ToolDefinition], cancel: &CancelToken, on_event: &mut dyn FnMut(AgentRunEvent),
+    ) -> Result<(StepResult, HashMap<String, String>), AgentError> {
+        let (mut retried_output, mut retried_context) = (false, false);
+        loop {
+            let window = trim_request(working, tool_defs, &cfg.budget);
+            let req = build_chat_request(cfg, &window, tool_defs);
+            match self.stream_one_step(pin, cfg, &req, cancel, on_event) {
+                Ok(step) => return Ok((step, tool_alias_map(&req.messages).1)),
+                Err(AgentError::Cancelled) => return Ok((finalize_step(&StreamAccumulator::new(pin.dialect), &req, true), HashMap::new())),
+                Err(err) => {
+                    if adjust_limits(cfg, &err, &mut retried_output, &mut retried_context) { continue; }
+                    on_event(AgentRunEvent::Failed(err.to_string()));
+                    return Err(err);
+                }
             }
         }
     }
@@ -130,13 +154,9 @@ impl<C: HttpClient> AgentRuntime<C> {
         Ok(if cfg.turn_id.is_empty() { pin } else { self.pins.get_or_pin(&cfg.session_id, &cfg.turn_id, pin) })
     }
 
-    /// 流式请求单步模型回复：仅在未吐出任何内容前对暂态网络/429/5xx 做有限重试。
+    /// 取消后收尾，已输出内容的步骤不重试。
     fn stream_one_step(
-        &self,
-        pin: &TurnPin,
-        cfg: &AgentRuntimeConfig,
-        req: &ChatRequest,
-        cancel: &CancelToken,
+        &self, pin: &TurnPin, cfg: &AgentRuntimeConfig, req: &ChatRequest, cancel: &CancelToken,
         on_event: &mut dyn FnMut(AgentRunEvent),
     ) -> Result<StepResult, AgentError> {
         let http_req = build_stream_http_request(pin, &cfg.session_id, &cfg.provider.user_agent, req)?;
@@ -147,12 +167,13 @@ impl<C: HttpClient> AgentRuntime<C> {
             match self.drive_sse_once(&http_req, &mut acc, cancel, on_event) {
                 Ok(()) => return Ok(finalize_step(&acc, req, false)),
                 Err(AgentError::Cancelled) => return Ok(finalize_step(&acc, req, true)),
-                Err(AgentError::Network(err))
-                    if !acc.has_emitted_content()
-                        && err.is_retryable()
-                        && attempt < cfg.retry.max_retries
-                        && err.retry_after_secs().unwrap_or(0) <= cfg.retry.max_retry_after_secs =>
-                {
+                Err(err) if acc.has_emitted_content() => {
+                    let mut partial = finalize_step(&acc, req, false);
+                    partial.partial = true;
+                    partial.error_text = Some(err.to_string());
+                    return Ok(partial);
+                }
+                Err(AgentError::Network(err)) if retryable(cfg, &err, attempt) => {
                     let delay = compute_retry_delay(cfg.retry.base_delay_ms, attempt, err.retry_after_secs());
                     attempt += 1;
                     self.clock.sleep_ms(delay, cancel)?;
@@ -187,105 +208,27 @@ impl<C: HttpClient> AgentRuntime<C> {
         }
         Ok(())
     }
-
-    /// 逐个执行本步工具调用（含预算/卡死检测、交互审批与计划/引文图事件回传）。
-    #[allow(clippy::too_many_arguments)]
-    fn execute_tool_batch(
-        &mut self,
-        cfg: &AgentRuntimeConfig,
-        calls: &[ToolCall],
-        tools: &AgentToolSet<'_>,
-        budget: &mut RequestBudget,
-        cancel: &CancelToken,
-        working: &mut Vec<ChatMessage>,
-        generated: &mut Vec<ChatMessage>,
-        on_event: &mut dyn FnMut(AgentRunEvent),
-        wait_approval: ApprovalWaiter<'_>,
-    ) -> Result<(), AgentError> {
-        for call in calls {
-            cancel.check()?;
-            budget.record_step(&call.function.name, &call.function.arguments)?;
-            if budget.is_stuck() {
-                return Err(AgentError::BudgetExceeded(format!("检测到重复工具调用卡死：{}", call.function.name)));
-            }
-            sync_transcript_slot(&tools.transcript_slot, working);
-            on_event(AgentRunEvent::ToolCallStarted { id: call.id.clone(), name: call.function.name.clone(), args: call.function.arguments.clone() });
-            let (content, summary) = self.run_single_tool(cfg, call, tools.registry, cancel, on_event, wait_approval)?;
-            on_event(AgentRunEvent::ToolCallFinished { id: call.id.clone(), name: call.function.name.clone(), summary });
-            emit_post_tool_state(&call.function.name, tools, on_event);
-            let msg = ChatMessage {
-                role: "tool".into(), content: truncate_tool_output(&content, budget.tool_output_cap),
-                tool_call_id: Some(call.id.clone()), name: Some(call.function.name.clone()), ..Default::default()
-            };
-            working.push(msg.clone());
-            generated.push(msg);
-        }
-        Ok(())
-    }
-
-    /// 执行单个工具调用并在触发审批时等待宿主决策。
-    fn run_single_tool(&mut self, cfg: &AgentRuntimeConfig, call: &ToolCall, registry: &ToolRegistry, cancel: &CancelToken, on_event: &mut dyn FnMut(AgentRunEvent), wait_approval: ApprovalWaiter<'_>) -> Result<(String, String), AgentError> {
-        let raw_args: Value = serde_json::from_str(&call.function.arguments).unwrap_or_else(|_| json!({}));
-        let first = {
-            let mut ctx = make_tool_ctx(cfg, &call.id, &mut self.approvals, cancel);
-            registry.execute(&call.function.name, &raw_args, &mut ctx)
-        };
-        let outcome = match first {
-            Ok(ok) => ok,
-            Err(AgentError::ApprovalRequired { tool, reason }) => {
-                match self.resolve_approval_and_retry(cfg, call, &tool, &reason, &raw_args, registry, cancel, on_event, wait_approval)? {
-                    Some(ok) => ok,
-                    None => return Ok((json!({ "ok": false, "denied": true, "reason": "用户拒绝了该操作" }).to_string(), "已拒绝".into())),
-                }
-            }
-            Err(err) => return Ok((json!({ "ok": false, "error": err.to_string() }).to_string(), format!("失败：{err}"))),
-        };
-        Ok(project_tool_outcome(call, outcome, on_event))
-    }
-
-    /// 审批后重试工具调用。
-    #[allow(clippy::too_many_arguments)]
-    fn resolve_approval_and_retry(&mut self, cfg: &AgentRuntimeConfig, call: &ToolCall, tool: &str, reason: &str, raw_args: &Value, registry: &ToolRegistry, cancel: &CancelToken, on_event: &mut dyn FnMut(AgentRunEvent), wait_approval: ApprovalWaiter<'_>) -> Result<Option<ToolOutcome>, AgentError> {
-        let summary = format!("{tool}（{reason}）：{}", short_args(&call.function.arguments));
-        let diff = if tool == "edit_file" { crate::file_tools::preview(raw_args) } else { Vec::new() };
-        on_event(AgentRunEvent::ApprovalRequired { diff, id: call.id.clone(), tool: tool.to_string(), summary: summary.clone() });
-        if !wait_approval(&call.id, tool, &summary, cancel)? {
-            return Ok(None);
-        }
-        self.approvals.grant(ApprovalGrant {
-            session_id: cfg.session_id.clone(), turn_id: cfg.turn_id.clone(),
-            call_id: call.id.clone(), tool_name: tool.to_string(),
-        });
-        let mut ctx = make_tool_ctx(cfg, &call.id, &mut self.approvals, cancel);
-        registry.execute(&call.function.name, raw_args, &mut ctx).map(Some)
-    }
 }
 
-/// 回传工具结果并分发领域命令。
-fn project_tool_outcome(call: &ToolCall, outcome: ToolOutcome, on_event: &mut dyn FnMut(AgentRunEvent)) -> (String, String) {
-    match outcome {
-        ToolOutcome::ReadOnly(val) if call.function.name == "edit_file" => {
-            (val.to_string(), "已保存本地文件".into())
-        }
-        ToolOutcome::ReadOnly(val) => (val.to_string(), "已返回查询结果".into()),
-        ToolOutcome::DomainCommand { command, summary } => {
-            on_event(AgentRunEvent::DomainCommandEmitted { id: call.id.clone(), tool: call.function.name.clone(), command, summary: summary.clone() });
-            (json!({ "ok": true, "dispatched": true, "summary": summary }).to_string(), summary)
-        }
-    }
+/// 检查暂态错误的重试次数与等待上限。
+fn retryable(cfg: &AgentRuntimeConfig, err: &NetError, attempt: usize) -> bool {
+    err.is_retryable() && attempt < cfg.retry.max_retries
+        && err.retry_after_secs().unwrap_or(0) <= cfg.retry.max_retry_after_secs
 }
 
-/// 同步当前工作消息序列至实时快照槽，供 `update_research_plan` 核验 `[cN]` 证据链。
-fn sync_transcript_slot(slot: &Option<SharedTranscriptSlot>, working: &[ChatMessage]) {
-    if let Some(s) = slot { *s.lock().unwrap_or_else(|e| e.into_inner()) = working.to_vec(); }
-}
-
-/// 工具完成后自动将更新后的调研计划或新建引文图推送给宿主 UI。
-fn emit_post_tool_state(tool_name: &str, tools: &AgentToolSet<'_>, on_event: &mut dyn FnMut(AgentRunEvent)) {
-    if tool_name == "update_research_plan" && let Some(slot) = &tools.plan_slot && let Some(plan) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        on_event(AgentRunEvent::PlanUpdated(plan));
+/// 每种明确限制在同一步只降额一次。
+fn adjust_limits(cfg: &mut AgentRuntimeConfig, err: &AgentError, output: &mut bool, context: &mut bool) -> bool {
+    let Some(text) = limit_error(err) else { return false };
+    if !*output && let Some(limit) = output_limit(text).filter(|&limit| limit > 0 && limit < cfg.budget.max_output_tokens) {
+        cfg.budget.max_output_tokens = limit;
+        *output = true;
+        return true;
     }
-    if tool_name == "build_graph" && let Some(slot) = &tools.graph_slot && let Some(graph) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        on_event(AgentRunEvent::CitationGraphBuilt(graph));
+    let smaller = (cfg.budget.context_tokens / 2).max(8000);
+    if !*context && context_overflow(text) && smaller < cfg.budget.context_tokens {
+        cfg.budget.context_tokens = smaller;
+        *context = true;
+        return true;
     }
+    false
 }

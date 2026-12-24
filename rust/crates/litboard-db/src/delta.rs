@@ -4,7 +4,7 @@ use crate::read::{
     read_folder_by_id, read_note_by_id, read_paper_by_id, read_saved_search_by_id,
     read_tag_color_by_tag,
 };
-use crate::write::{write_folder, write_note, write_paper, write_saved_search, write_tag_color};
+use crate::write::{write_folder, write_note, write_paper_with_receipt, write_saved_search, write_tag_color};
 use crate::{DbError, SaveConflict, SaveReceipt};
 use litboard_core::{SaveVerdict, WorkspaceSignatures, decide_entity_save, entity_signature};
 use litboard_model::{
@@ -78,16 +78,14 @@ fn apply_delta_papers(
                 entity_signature(&row)
             }))
         })?;
-        let base_sig = base.and_then(|b| b.papers.get(key)).map(String::as_str);
-        match decide_entity_save(base_sig, db_sig.as_deref(), &next_sig) {
+        match crate::write::paper_verdict(base, key, db_sig.as_deref(), &next_sig) {
             SaveVerdict::Skip => {}
             SaveVerdict::Conflict => {
                 rcpt.conflicts.push(SaveConflict { collection: "papers", id: key.to_owned() });
             }
             SaveVerdict::Write => {
-                write_paper(conn, p, now).map_err(DbError::Io)?;
+                write_paper_with_receipt(conn, p, now, rcpt)?;
                 record_written(&mut rcpt.signatures.papers, cache.as_deref_mut().map(|c| &mut c.papers), key, next_sig);
-                rcpt.papers_written += 1;
             }
         }
     }

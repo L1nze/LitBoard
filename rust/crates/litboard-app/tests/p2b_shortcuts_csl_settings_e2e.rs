@@ -61,8 +61,8 @@ const ZOTERO_SQL: &str = concat!(
     "INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment'), (3, 'note');",
     "INSERT INTO items VALUES (10, 1, 'ZOTNEW01'), (11, 1, 'ZOTDUP01'), (20, 2, 'ATT001'), (30, 3, 'NOTE01');",
     "INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI');",
-    "INSERT INTO itemDataValues VALUES (1, 'Fresh Zotero Quantum Paper'), (2, '2025-05-01'), (3, '10.1000/fresh'), (4, 'Existing Local Paper');",
-    "INSERT INTO itemData VALUES (10, 1, 1), (10, 2, 2), (10, 3, 3), (11, 1, 4);",
+    "INSERT INTO itemDataValues VALUES (1, 'Fresh Zotero Quantum Paper'), (2, '2025-05-01'), (3, '10.1000/fresh'), (4, 'Existing Local Paper'), (5, '10.1000/existing');",
+    "INSERT INTO itemData VALUES (10, 1, 1), (10, 2, 2), (10, 3, 3), (11, 1, 4), (11, 3, 5);",
     "INSERT INTO creators VALUES (1, 'Ada', 'Lovelace', 0);",
     "INSERT INTO itemCreators VALUES (10, 1, 0), (11, 1, 0);",
     "INSERT INTO itemAttachments VALUES (20, 10, 'application/pdf', 'storage:quantum.pdf');",
@@ -109,7 +109,7 @@ fn check_single_keys(app: &mut AppState) {
     assert!(matches!(run_shortcut_frame(&mut app.view, |i| i.text.push('x')).first(), Some(UiAction::Governance(GovAction::ToggleCheckPaper(_)))));
     assert!(matches!(run_shortcut_frame(&mut app.view, |i| i.text.push('s')).first(), Some(UiAction::SetPaperStatus(_, _))));
     assert!(matches!(run_shortcut_frame(&mut app.view, |i| i.text.push('e')).first(), Some(UiAction::Integration(IntegrationAction::StartBatchEnrich))));
-    assert!(matches!(run_shortcut_frame(&mut app.view, |i| i.push_key(Key::Delete)).first(), Some(UiAction::Governance(GovAction::BulkSoftDelete))));
+    assert!(matches!(run_shortcut_frame(&mut app.view, |i| i.push_key(Key::Delete)).first(), Some(UiAction::Governance(GovAction::RequestDelete { paper_id: None, permanent: false }))));
     assert!(matches!(run_shortcut_frame(&mut app.view, |i| i.push_key(Key::SelectAll)).first(), Some(UiAction::Governance(GovAction::SelectAllVisible))));
     let _ = run_shortcut_frame(&mut app.view, |i| i.text.push('/'));
     assert!(app.view.search_focused);
@@ -242,7 +242,7 @@ fn zotero_two_step_preview_wizard_and_granular_three_way_sync_plan() {
     let (cfg, lib, zot) = (root.join("cfg"), root.join("lib"), root.join("zotero"));
     create_rich_zotero_sqlite(&zot);
     let mut app = AppState::open_library(&cfg, &lib).expect("open");
-    app.dispatch(UiAction::SubmitPasteBibtex("@article{dup, title={Existing Local Paper}, author={Lovelace, Ada}, year={2025}}".into()));
+    app.dispatch(UiAction::SubmitPasteBibtex("@article{dup, title={Existing Local Paper}, author={Lovelace, Ada}, year={2025}, doi={10.1000/existing}}".into()));
     app.view.settings.zotero_dir = zot.to_string_lossy().into_owned();
 
     // Zotero 两步向导：第 1 步只读预览
@@ -287,7 +287,7 @@ fn render_p2b_visual_audit_screenshots() {
         sd.item_meta.insert("papers:p2:notes".into(), SyncItemMetaView { title: "Local-First Sync Engine".into(), local_updated_at: "2026-12-19 10:00".into(), remote_updated_at: "2026-12-20 09:40".into(), diff_fields: vec!["notes".into()] });
     });
     render_app_png(&out.join("p2b-shortcuts-cheatsheet.png"), |app| { app.state.view.gov.shortcuts_open = true; });
-    for name in ["p2b-word-citation-picker.png", "p2b-settings-translator-dynamic.png", "p2b-settings-zotero-preview.png", "p2b-sync-granular-plan.png", "p2b-shortcuts-cheatsheet.png"] {
+    for name in ["p2b-word-citation-picker.png", "p2b-settings-translator-dynamic.png", "p2b-settings-zotero-preview.png", "p2b-settings-zotero-report.png", "p2b-sync-granular-plan.png", "p2b-shortcuts-cheatsheet.png"] {
         assert!(fs::metadata(out.join(name)).expect("png").len() > 2000);
     }
 }

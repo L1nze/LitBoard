@@ -25,14 +25,28 @@ pub(super) fn file_roots(state: &AppState, store: &SessionStore) -> FileToolRoot
 pub(super) fn register_research(
     registry: &mut ToolRegistry, definitions: &mut Vec<ToolDefinition>,
     workspace: Arc<WorkspaceSnapshot>, fulltext: Option<Arc<SharedFulltextStore>>,
-    research_db: Arc<SharedResearchDb>, graph: &SharedGraphSlot, store: &SessionStore, cancel: &CancelToken,
+    research_db: Arc<SharedResearchDb>, discovery: LiveDiscoveryClient, graph: &SharedGraphSlot, store: &SessionStore, cancel: &CancelToken,
 ) {
     let http: Arc<dyn HttpClient> = Arc::new(LiveHttpClient::for_llm());
+    let web_search = WebSearchConfig::from_env();
+    let allow_web = web_search.enabled && !web_search.api_key.trim().is_empty();
     register_research_tools(registry, ResearchToolDeps {
-        workspace, fulltext, research_db, http: Arc::clone(&http),
-        discovery: LiveDiscoveryClient::new(http), graph_slot: Arc::clone(graph),
-        session_store: Some(store.clone()), web_search: WebSearchConfig::from_env(),
+        workspace, fulltext, research_db, http,
+        discovery, graph_slot: Arc::clone(graph),
+        session_store: Some(store.clone()), web_search,
         cancel: cancel.clone(),
     });
-    definitions.extend(research_tool_definitions());
+    definitions.extend(research_tool_definitions().into_iter().filter(|t| t.name != "web_search" || allow_web));
+}
+
+/// 只从宿主凭据库获取已配置的下载解析服务凭据。
+pub(crate) fn pdf_access(state: &AppState) -> litboard_research::acquisition::PdfAccess {
+    use crate::cred_vault::{CRED_ELSEVIER, CRED_OPENALEX, CRED_S2};
+    litboard_research::acquisition::PdfAccess {
+        openalex_email: state.settings.openalex_email.clone(),
+        openalex_key: state.credentials.get(CRED_OPENALEX).ok().flatten().unwrap_or_default(),
+        s2_api_key: state.credentials.get(CRED_S2).ok().flatten().unwrap_or_default(),
+        elsevier_api_key: state.credentials.get(CRED_ELSEVIER).ok().flatten().unwrap_or_default(),
+        allow_loopback: false,
+    }
 }

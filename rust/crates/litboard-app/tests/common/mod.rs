@@ -52,9 +52,15 @@ impl MockWebDavServer {
 }
 
 impl WebDavTransport for MockWebDavServer {
+    /// 分发合成 WebDAV 请求。
     fn execute(&mut self, req: WebDavRequest) -> Result<WebDavResponse, SyncError> {
         match req.method {
             WebDavMethod::Get => Ok(self.handle_get(&req.url)),
+            WebDavMethod::Head => {
+                let mut resp = self.handle_get(&req.url);
+                resp.body.clear();
+                Ok(resp)
+            }
             WebDavMethod::Put => Ok(self.handle_put(&req)),
             WebDavMethod::Mkcol => Ok(WebDavResponse { status: 201, headers: BTreeMap::new(), body: Vec::new() }),
             WebDavMethod::Propfind => Ok(self.handle_propfind(&req.url)),
@@ -88,14 +94,16 @@ impl MockWebDavServer {
         WebDavResponse { status: 201, headers, body: Vec::new() }
     }
 
+    /// 返回目录自身与成功的文件类型属性。
     fn handle_propfind(&self, dir_url: &str) -> WebDavResponse {
         let prefix = format!("{}/", dir_url.trim_end_matches('/'));
         let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">"#);
+        xml.push_str(&format!("<d:response><d:href>{dir_url}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"));
         for (url, (_, etag)) in &self.files {
             if let Some(rel) = url.strip_prefix(&prefix) && !rel.contains('/') {
                 let path_part = url.split("dav.example.com").nth(1).unwrap_or(url);
                 xml.push_str(&format!(
-                    "<d:response><d:href>{path_part}</d:href><d:propstat><d:prop><d:getetag>{etag}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                    "<d:response><d:href>{path_part}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{etag}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
                 ));
             }
         }

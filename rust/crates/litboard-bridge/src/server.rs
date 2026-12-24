@@ -19,7 +19,7 @@ const DEFAULT_MAX_JSON_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
 
 /// 桥接服务器启动配置。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeConfig {
     /// 监听端口（设为 `0` 时由操作系统分配本机回环临时端口）。
     pub port: u16,
@@ -29,6 +29,17 @@ pub struct BridgeConfig {
     pub max_json_bytes: usize,
     /// PDF 上传大小上限（默认 64 MiB）。
     pub max_pdf_bytes: usize,
+}
+
+impl std::fmt::Debug for BridgeConfig {
+    /// 调试输出省略配对令牌。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BridgeConfig")
+            .field("port", &self.port)
+            .field("max_json_bytes", &self.max_json_bytes)
+            .field("max_pdf_bytes", &self.max_pdf_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BridgeConfig {

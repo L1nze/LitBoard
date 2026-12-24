@@ -13,6 +13,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "tools_read.rs"]
+mod read;
+pub(crate) use read::{ReadResult, ReadView, ToolExecution, MAX_TOOL_IMAGE_BYTES, MAX_TOOL_IMAGES, approve_image, fits_json};
+
 static CMD_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 单个工具的元数据与安全策略声明。
@@ -66,6 +70,7 @@ struct RegisteredTool {
     spec: ToolSpec,
     read_handler: Option<ReadToolHandler>,
     context_handler: Option<ContextHandler>,
+    paged_read_handler: Option<read::PagedReadHandler>,
 }
 
 /// AI 助手工具注册与受控执行中心。
@@ -128,6 +133,7 @@ impl ToolRegistry {
                 },
                 read_handler: Some(Arc::new(handler)),
                 context_handler: None,
+                paged_read_handler: None,
             },
         );
     }
@@ -152,6 +158,7 @@ impl ToolRegistry {
                 },
                 read_handler: None,
                 context_handler: None,
+                paged_read_handler: None,
             },
         );
     }
@@ -172,6 +179,51 @@ impl ToolRegistry {
             },
             read_handler: None,
             context_handler: Some(Arc::new(handler)),
+            paged_read_handler: None,
+        });
+    }
+
+    /// 注册需要宿主审批和取消检查的上下文工具（仅会话附件等宿主本地操作）。
+    pub(crate) fn register_approved_context_tool<F>(&mut self, name: &str, description: &str, policy: ToolSecurityPolicy, handler: F)
+    where
+        F: Fn(&Value, &mut ToolExecutionContext<'_>) -> Result<Value, AgentError> + Send + Sync + 'static,
+    {
+        let spec = ToolSpec { name: name.into(), description: description.into(), policy, domain_channel: None };
+        let guard_spec = spec.clone();
+        self.tools.insert(name.into(), RegisteredTool {
+            spec, read_handler: None, paged_read_handler: None,
+            context_handler: Some(Arc::new(move |args, ctx| {
+                enforce_approval(&guard_spec, ctx)?;
+                ctx.cancel.check()?;
+                handler(args, ctx)
+            })),
+        });
+    }
+
+    /// 正文获取须在任何联网或缓存动作前另行审批。
+    pub(crate) fn register_retrieval<F>(
+        &mut self, name: &str, description: &str, network_by_default: bool, can_fetch: bool, handler: F,
+    ) where F: Fn(&Value, &str) -> Result<Value, AgentError> + Send + Sync + 'static {
+        let policy = ToolSecurityPolicy { is_write: false, is_network: network_by_default, is_sensitive: false };
+        let spec = ToolSpec { name: name.into(), description: description.into(), policy, domain_channel: None };
+        let check = spec.clone();
+        self.tools.insert(name.into(), RegisteredTool {
+            spec, read_handler: None, paged_read_handler: None,
+            context_handler: Some(Arc::new(move |args, ctx| {
+                if args.get("fetch_fulltext").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
+                    return Err(AgentError::InvalidInput("fetch_fulltext 只能是布尔值".into()));
+                }
+                if args.get("use_openalex_content_api").is_some_and(|v| !v.is_null() && v.as_bool()!=Some(false)) {
+                    return Err(AgentError::InvalidInput("未启用付费 OpenAlex Content 接口".into()));
+                }
+                let mut actual = check.clone();
+                if can_fetch && args["fetch_fulltext"] == true {
+                    actual.policy = ToolSecurityPolicy { is_write: true, is_network: true, is_sensitive: true };
+                }
+                enforce_approval(&actual, ctx)?;
+                ctx.cancel.check()?;
+                handler(args, ctx.session_id)
+            })),
         });
     }
 
@@ -182,25 +234,8 @@ impl ToolRegistry {
         raw_args: &Value,
         ctx: &mut ToolExecutionContext<'_>,
     ) -> Result<ToolOutcome, AgentError> {
-        ctx.cancel.check()?;
-        let entry = self
-            .tools
-            .get(tool_name)
-            .ok_or_else(|| AgentError::NotFound(format!("未注册的工具：{tool_name}")))?;
-        let clean_args = strip_reserved_security_keys(raw_args, ctx.session_id, ctx.turn_id)?;
-        if let Some(handler) = &entry.context_handler {
-            return Ok(ToolOutcome::ReadOnly(handler(&clean_args, ctx)?));
-        }
-        enforce_approval(&entry.spec, ctx)?;
-        ctx.cancel.check()?;
-        if entry.spec.policy.is_write {
-            return build_write_command(&entry.spec, &clean_args, ctx);
-        }
-        let handler = entry
-            .read_handler
-            .as_ref()
-            .ok_or_else(|| AgentError::InvalidInput(format!("只读工具缺少处理器：{tool_name}")))?;
-        Ok(ToolOutcome::ReadOnly(handler(&clean_args, ctx.session_id)?))
+        let view = ReadView { transcript: &[], text_cap: 10_000, image_bytes: MAX_TOOL_IMAGE_BYTES, image_slots: MAX_TOOL_IMAGES, vision: true };
+        self.execute_for_model(tool_name, raw_args, ctx, &view).map(|result| result.outcome)
     }
 
     /// 查询已注册的工具规范。

@@ -2,24 +2,23 @@
 
 use crate::actions_library::now_millis;
 use crate::ai_provider_probe::{fetch_ai_models_real, test_ai_provider_real};
-use crate::app_settings::{AiProviderConfig, language_from_id, preset_from_theme_id};
+use crate::app_settings::{appearance_for_theme_id, canonical_theme_id, language_from_id, preset_from_theme_id};
 use crate::cred_vault::{
     CRED_ELSEVIER, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT,
     cred_ai_provider_key, cred_translator_key,
 };
 use crate::settings_bg::BgJobResult;
 use crate::settings_ops::{
-    export_bibtex_to_path_op, generate_mcp_config_json, register_library_to_research_op,
+    register_library_to_research_op,
     research_stats_op,
 };
 use crate::settings_probes::{
     ServiceEndpoints, backfill_research_abstracts_real, probe_journal_rank_real,
     probe_research_sources_real, probe_translator_real,
 };
-use crate::settings_projection::{project_settings_view, sync_view_to_settings};
 use crate::state::{AppState, DispatchEffects};
 use litboard_platform::ClipboardAction;
-use litboard_ui::{SettingsAction, UiAppearance};
+use litboard_ui::{AiProviderView, SettingsAction, UiAppearance};
 use std::path::PathBuf;
 
 impl AppState {
@@ -55,9 +54,9 @@ impl AppState {
 
     /// 按配置路径立即导出全库 `.bib`。
     fn handle_export_bib_now(&mut self, fx: &mut DispatchEffects) {
-        self.save_settings_now(fx);
+        if !self.save_settings_checked(fx) { return; }
         let path = PathBuf::from(self.settings.bib_export_path.trim());
-        match export_bibtex_to_path_op(self.workspace_ref(), &path) {
+        match self.export_bib_now(&path) {
             Ok(msg) => { self.view.settings.bib_export_status = msg.clone(); fx.toast = Some(msg); }
             Err(err) => { self.view.settings.bib_export_status = format!("导出失败：{err}"); }
         }
@@ -65,7 +64,7 @@ impl AppState {
 
     /// 复制动态生成的 MCP 配置到系统剪贴板。
     fn handle_copy_mcp(&mut self, fx: &mut DispatchEffects) {
-        let json = generate_mcp_config_json(&self.settings_rt.library_dir);
+        let json = self.current_mcp_config();
         self.view.settings.mcp_config_json = json.clone();
         self.view.settings.mcp_status = "已复制 MCP 配置 JSON".into();
         fx.clipboard = Some(ClipboardAction::CopyText(json));
@@ -102,15 +101,18 @@ impl AppState {
 
     /// 添加一个新 AI 服务商（先同步已有草稿再追加，避免冲掉未落盘修改）。
     fn handle_add_ai_provider(&mut self, fx: &mut DispatchEffects) {
-        let _ = sync_view_to_settings(&mut self.settings, &mut self.view.settings, self.credentials.as_ref());
-        let id = format!("provider_{}", self.next_seq());
-        self.settings.providers.push(AiProviderConfig {
-            id, name: format!("新服务商 {}", self.settings.providers.len() + 1),
+        let id = loop {
+            let candidate = format!("provider_{}", self.next_seq());
+            if !self.view.settings.providers.iter().any(|p| p.id == candidate) { break candidate; }
+        };
+        let providers = &mut self.view.settings.providers;
+        providers.push(AiProviderView {
+            id, name: format!("新服务商 {}", providers.len() + 1),
             protocol: "openai_chat".into(), base_url: "https://api.openai.com/v1".into(),
-            models: vec!["gpt-4.1-mini".into()],
+            models: vec!["gpt-4.1-mini".into()], has_api_key: false,
+            api_key_draft: String::new(), new_model_draft: String::new(),
         });
-        self.view.settings = project_settings_view(&self.settings, self.credentials.as_ref(), &self.view.settings);
-        self.view.settings.selected_provider_idx = self.view.settings.providers.len().saturating_sub(1);
+        self.view.settings.selected_provider_idx = providers.len().saturating_sub(1);
         self.save_settings_now(fx);
     }
 
@@ -146,10 +148,10 @@ impl AppState {
     /// 切换全局默认 AI 服务商与模型。
     fn handle_set_active_ai_model(&mut self, pid: String, model: String, fx: &mut DispatchEffects) {
         self.view.settings.active_provider_id = pid;
-        self.view.settings.active_model = model.clone();
-        self.view.agent.model_name = model.clone();
-        self.save_settings_now(fx);
-        fx.toast = Some(format!("已切换默认模型：{model}"));
+        self.view.settings.active_model = model;
+        if self.save_settings_checked(fx) {
+            fx.toast = Some(format!("已切换默认模型：{}", self.settings.active_model));
+        }
     }
 
     /// 后台真实请求当前服务商 `/models` 接口拉取可用模型列表。
@@ -194,22 +196,12 @@ impl AppState {
 
     /// 应用固定主题或跟随系统并落盘。
     fn handle_select_theme_id(&mut self, id: String, fx: &mut DispatchEffects) {
-        self.view.settings.theme_id = id.clone();
-        let preset = preset_from_theme_id(&id);
+        let id = canonical_theme_id(&id);
+        self.view.settings.theme_id = id.into();
+        let preset = preset_from_theme_id(id);
         self.view.theme_preset = preset;
-        self.view.appearance = if id == "auto" {
-            UiAppearance::System
-        } else if preset.is_dark() {
-            UiAppearance::Dark
-        } else {
-            UiAppearance::Light
-        };
-        self.settings.appearance = match self.view.appearance {
-            UiAppearance::Dark => "dark".into(),
-            UiAppearance::Light => "light".into(),
-            UiAppearance::System => "system".into(),
-        };
-        fx.theme_preset = (id != "auto").then_some(preset);
+        self.view.appearance = appearance_for_theme_id(id);
+        fx.theme_preset = (self.view.appearance != UiAppearance::System).then_some(preset);
         fx.appearance = Some(self.view.appearance);
         self.save_settings_now(fx);
     }
@@ -233,10 +225,13 @@ impl AppState {
 
     /// 将文献库活跃文献注册关联到调研库。
     fn handle_register_research(&mut self, fx: &mut DispatchEffects) {
-        let ws = self.workspace_ref().clone();
-        match register_library_to_research_op(&self.settings_rt.config_dir, &ws) {
+        if self.has_unsaved_library_changes() {
+            self.view.settings.research_status = "请先保存文献库修改".into();
+            return;
+        }
+        match register_library_to_research_op(self.research_db.as_deref(), self.workspace_ref()) {
             Ok(msg) => {
-                self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir);
+                self.view.settings.research_stats_text = research_stats_op(self.research_db.as_deref());
                 self.view.settings.research_status = msg.clone();
                 fx.toast = Some(msg);
             }
@@ -247,13 +242,17 @@ impl AppState {
     /// 后台真实扫描 `ResearchDb` 缺摘要文献并经 Crossref/OpenAlex/Elsevier 回填写库。
     fn handle_backfill_abstracts(&mut self, fx: &mut DispatchEffects) {
         self.save_settings_now(fx);
-        let cfg_dir = self.settings_rt.config_dir.clone();
+        if self.research_db.is_none() {
+            self.view.settings.research_status = "调研库不可用".into();
+            return;
+        }
+        let dir = self.settings_rt.library_dir.clone();
         let email = self.settings.openalex_email.clone();
         let els_key = self.credentials.get(CRED_ELSEVIER).ok().flatten().unwrap_or_default();
         let ep = self.settings_rt.endpoints.clone();
         self.view.settings.research_status = "正在后台扫描调研库并回填摘要…".into();
         self.settings_rt.bg.spawn(move |cancel| {
-            BgJobResult::AbstractBackfillDone(backfill_research_abstracts_real(&cfg_dir, &email, &els_key, &ep, Some(cancel)))
+            BgJobResult::AbstractBackfillDone(backfill_research_abstracts_real(&dir, &email, &els_key, &ep, Some(cancel)))
         });
     }
 }

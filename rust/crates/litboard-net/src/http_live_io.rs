@@ -40,13 +40,16 @@ pub(crate) fn find_header<'a>(headers: &'a HashMap<String, String>, name: &str) 
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
-/// 计算重定向目标，在跨源跳转时剥离 `Authorization` / `Cookie` / `x-api-key`。
+/// 万方密钥不允许重定向；其他凭据在跨源跳转时剥离。
 pub(crate) fn advance_redirect(
     current: &mut HttpRequest,
     parsed: &ParsedUrl,
     loc: &str,
     status: u16,
 ) -> Result<(), NetError> {
+    if current.headers.keys().any(|key| key.eq_ignore_ascii_case("x-app-key")) {
+        return Err(NetError::HttpStatus { status, retry_after_secs: None, body_snippet: "已拒绝带应用密钥的重定向".into() });
+    }
     let next_url = resolve_redirect(parsed, loc)?;
     if let Ok(next_parsed) = parse_url(&next_url)
         && (next_parsed.scheme != parsed.scheme
@@ -57,6 +60,8 @@ pub(crate) fn advance_redirect(
             !k.eq_ignore_ascii_case("authorization")
                 && !k.eq_ignore_ascii_case("cookie")
                 && !k.eq_ignore_ascii_case("x-api-key")
+                && !k.eq_ignore_ascii_case("x-els-apikey")
+                && !k.eq_ignore_ascii_case("x-app-key")
         });
     }
     if matches!(status, 301..=303) && current.method == HttpMethod::Post {

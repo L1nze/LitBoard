@@ -25,10 +25,7 @@ pub const CRED_WANFANG: &str = "research:wanfang";
 pub const CRED_S2: &str = "research:semanticscholar";
 /// Elsevier Key 凭据键。
 pub const CRED_ELSEVIER: &str = "research:elsevier";
-/// TinyFish 网页检索 Key 凭据键。
-pub const CRED_TINYFISH: &str = "research:tinyfish";
-/// 向量嵌入模型 API Key 凭据键。
-pub const CRED_EMBED: &str = "embed:api_key";
+
 
 /// 生成指定 AI 服务商的凭据键。
 pub fn cred_ai_provider_key(provider_id: &str) -> String {

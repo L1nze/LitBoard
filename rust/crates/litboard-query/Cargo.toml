@@ -10,6 +10,8 @@ license.workspace = true
 litboard-model = { path = "../litboard-model" }
 serde.workspace = true
 serde_json.workspace = true
+regex.workspace = true
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [lints]
 workspace = true

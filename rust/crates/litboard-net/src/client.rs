@@ -4,7 +4,8 @@ use crate::cancel::{CancelToken, Clock, TimeoutGuard};
 use crate::error::NetError;
 use crate::throttle::{HostThrottle, parse_retry_after_secs};
 pub use crate::types::{HttpMethod, HttpRequest, HttpResponse, SseStream, SseStreamMeta};
-use crate::url::{ParsedUrl, UrlPolicy, is_public_ip, resolve_redirect, validate_url};
+use crate::url::{ParsedUrl, UrlPolicy, is_public_ip, validate_url};
+use crate::http_live_io::advance_redirect;
 use crate::whitelist::HostWhitelist;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -19,6 +20,12 @@ pub trait DnsResolver: Send + Sync {
 pub trait HttpClient: Send + Sync {
     /// 执行单次非流式 HTTP 请求。
     fn send(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, NetError>;
+
+    /// 执行单跳 HTTP 请求；没有单跳保证的实现默认拒绝，避免转发凭据。
+    fn send_once(&self, _req: &HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, NetError> {
+        cancel.check()?;
+        Err(NetError::Transport("HTTP 客户端不支持单跳请求".into()))
+    }
 
     /// 执行流式 SSE 请求。
     fn send_stream(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<SseStream, NetError>;
@@ -197,21 +204,7 @@ impl<C: HttpClient, D: DnsResolver> SafeHttpClient<C, D> {
                 if hop == self.config.max_redirects {
                     return Err(NetError::TooManyRedirects(self.config.max_redirects));
                 }
-                let next_url = resolve_redirect(&parsed, loc)?;
-                if let Ok(next_parsed) = crate::url::parse_url(&next_url)
-                    && (next_parsed.host != parsed.host || next_parsed.port != parsed.port)
-                {
-                    current.headers.retain(|k, _| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("cookie")
-                            && !k.eq_ignore_ascii_case("x-api-key")
-                    });
-                }
-                if matches!(resp.status, 301..=303) && current.method == HttpMethod::Post {
-                    current.method = HttpMethod::Get;
-                    current.body = None;
-                }
-                current.url = next_url;
+                advance_redirect(&mut current, &parsed, loc, resp.status)?;
                 continue;
             }
             return self.check_response_status(&parsed.host_key(), resp);

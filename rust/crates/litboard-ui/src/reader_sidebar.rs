@@ -119,10 +119,14 @@ fn render_thumbs_grid(
         ui.text(palette.t("暂无页面缩略图", "No page thumbnails")).text_sm().muted();
         return;
     }
-    for pair in thumbs.chunks(2) {
+    let columns = if ui.available_width() >= 180.0 { 2 } else { 1 };
+    let previous = ui.local("thumbnail-current", || None::<usize>);
+    let reveal = previous != Some(current_page);
+    if reveal { ui.local_mut("thumbnail-current", || None, |stored| *stored = Some(current_page)); }
+    for pair in thumbs.chunks(columns) {
         ui.row().w_fill().gap(6).children(|ui| {
             for item in pair {
-                render_thumb_card(ui, tab_id, current_page, item, palette, actions);
+                render_thumb_card(ui, tab_id, (current_page, reveal), item, palette, actions);
             }
         });
     }
@@ -130,12 +134,13 @@ fn render_thumbs_grid(
 
 /// 渲染单张缩略图。
 fn render_thumb_card(
-    ui: &mut Ui<'_>, tab_id: &str, current_page: usize,
+    ui: &mut Ui<'_>, tab_id: &str, (current_page, reveal): (usize, bool),
     item: &PageThumbView, palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) {
     let active = item.page_index == current_page;
-    let border = if active { palette.accent_text } else { ui.theme().border };
+    let border = if active { palette.accent_text } else { palette.glass_rim };
     let bg = if active { palette.accent_soft } else { palette.card_bg };
+    let label = if active { palette.accent_text } else { palette.text_secondary };
     let (_, resp) = ui.column().w(84).p(5).gap(4).center().rounded(8).bg(bg).border(1, border).children_with_response(|ui| {
         if let Some(bmp) = &item.bitmap {
             let (bw, bh) = bmp.size();
@@ -146,14 +151,16 @@ fn render_thumb_card(
                 ui.icon(IconName::FileText).size(18).text_color(palette.text_secondary);
             });
         }
-        ui.text(format_args!("{} {}", palette.t("页码", "Page"), item.page_index + 1)).text_size(11).tabular_nums(true);
+        ui.text(format_args!("{} {}", palette.t("页码", "Page"), item.page_index + 1))
+            .text_size(11).text_color(label).tabular_nums(true);
     });
+    if active && reveal { ui.scroll_into_view(&resp); }
     if resp.clicked() {
         actions.push(UiAction::Reader(ReaderAction::JumpToPage { tab_id: tab_id.to_owned(), page_1based: item.page_index + 1 }));
     }
 }
 
-/// 渲染按深度缩进的可点击大纲章节树（点击直接跳转到目标页）。
+/// 渲染可点击跳页的缩进大纲。
 fn render_outline_tree(
     ui: &mut Ui<'_>, tab_id: &str, current_page: usize,
     outline: &[OutlineNodeView], palette: &UiPalette, actions: &mut Vec<UiAction>,
@@ -166,9 +173,11 @@ fn render_outline_tree(
         let indent = (node.depth.min(6) as f32) * 12.0;
         let active = node.page_index == Some(current_page);
         let bg = if active { palette.accent_soft } else { palette.glass_sidebar };
+        let hover_bg = if active { bg } else { palette.surface_2 };
+        let label = if active { palette.accent_text } else { ui.theme().foreground };
         let (_, resp) = ui.row().w_fill().pl(6.0 + indent).pr(6.0).py(4.0).gap(4).items_center().rounded(6).bg(bg)
-            .hover(|s| s.bg(palette.accent_soft)).children_with_response(|ui| {
-                ui.text(&node.title).text_sm().truncate();
+            .hover(|s| s.bg(hover_bg)).children_with_response(|ui| {
+                ui.text(&node.title).text_sm().text_color(label).truncate();
                 ui.spacer();
                 if let Some(p) = node.page_index {
                     ui.text(format_args!("{}", p + 1)).text_size(11).muted().tabular_nums(true);
@@ -185,10 +194,15 @@ pub fn render_reader_find_bar(
     ui: &mut Ui<'_>, tab_id: &str, find: &mut ReaderFindState,
     palette: &UiPalette, actions: &mut Vec<UiAction>,
 ) -> bool {
+    render_find_controls(ui, tab_id, find, palette, actions).0
+}
+
+/// 返回查询变化及输入焦点。
+fn render_find_controls(ui: &mut Ui<'_>, tab_id: &str, find: &mut ReaderFindState, palette: &UiPalette, actions: &mut Vec<UiAction>) -> (bool, bool) {
     let (prev_q, prev_case, prev_word) = (find.query.clone(), find.case_sensitive, find.whole_word);
     let border = ui.theme().border;
-    ui.row().px(8).py(4).gap(4).items_center().rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
-        ui.text_input(&mut find.query).icon(IconName::Search).placeholder(palette.t("文内查找…", "Find in document…")).w(140).small();
+    let focused = ui.row().flex_wrap().px(8).py(4).gap(4).items_center().rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
+        let input = ui.text_input(&mut find.query).icon(IconName::Search).placeholder(palette.t("文内查找…", "Find in document…")).w(140).small().response();
         let aa_btn = if find.case_sensitive { ui.button("Aa").primary().small() } else { ui.button("Aa").ghost().small() };
         if aa_btn.tooltip(palette.t("区分大小写", "Match case")).clicked() { find.case_sensitive = !find.case_sensitive; }
         let w_btn = if find.whole_word { ui.button("W").primary().small() } else { ui.button("W").ghost().small() };
@@ -201,30 +215,33 @@ pub fn render_reader_find_bar(
                 actions.push(UiAction::Reader(ReaderAction::StepFind { tab_id: tab_id.to_owned(), forward }));
             }
         }
+        input.focused() || input.lost_focus()
     });
     let changed = find.query != prev_q || find.case_sensitive != prev_case || find.whole_word != prev_word;
     if changed {
         find.active_hit_idx = 0;
         actions.push(UiAction::Reader(ReaderAction::SearchInPage { tab_id: tab_id.to_owned(), query: find.query.clone() }));
     }
-    changed
+    (changed, focused)
 }
 
 /// 仅在阅读后台任务运行时请求刷新。
 pub(crate) fn reader_jobs_running(state: &crate::UiViewState) -> bool {
-    state.reader_tabs.iter().any(|t| t.ocr_running)
+    state.reader_tabs.iter().any(|t| t.ocr_running || t.embedded_annotation_scanning)
         || state.reader_workbench.epub_views.values().any(|v| v.tts_playing && !v.tts_paused)
 }
 
 /// 使用当前标签独立的查找状态。
-pub(crate) fn render_reader_find_strip(ui: &mut Ui<'_>, state: &mut crate::UiViewState, tab: &mut crate::ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>, open_now: bool) {
-    let find = &mut state.reader_workbench.find_state;
-    *find = tab.find.clone();
+pub(crate) fn render_reader_find_strip(ui: &mut Ui<'_>, state: &mut crate::UiViewState, tab: &mut crate::ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>, open_now: bool, focused_pane: bool) {
+    let mut find = tab.find.clone();
     if !open_now && tab.search_query.is_empty() { return; }
     find.query = tab.search_query.clone();
-    if render_reader_find_bar(ui, &tab.id, find, palette, actions) {
+    let (changed, focused) = render_find_controls(ui, &tab.id, &mut find, palette, actions);
+    if focused_pane { state.reader_workbench.find_state = find.clone(); }
+    tab.pdf_input_focused |= focused;
+    if changed {
         tab.search_query = find.query.clone();
-        tab.find = find.clone();
+        tab.find = find;
     }
 }
 

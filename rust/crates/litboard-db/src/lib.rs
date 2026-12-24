@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod delta;
+mod delta_save;
+mod folder_assignment;
+mod pdf_relinks;
+mod pdf_reading_status;
 pub mod migrate;
 mod read;
 #[path = "receipt.rs"]
@@ -10,8 +14,11 @@ mod receipt;
 #[path = "removals.rs"]
 mod removals;
 mod write;
+#[path = "restore_fulltext.rs"]
+mod restore_fulltext;
+#[path = "fresh_pdf_merge.rs"]
+mod fresh_pdf_merge;
 
-use delta::apply_delta_tx;
 use litboard_core::{WorkspaceSignatures, workspace_signatures};
 use litboard_model::{WorkspaceSnapshot, normalize_workspace};
 use migrate::migrate_schema;
@@ -89,6 +96,18 @@ impl LibraryDb {
         Ok((ws, sigs))
     }
 
+    /// 在同一读事务内确认同步版本及基线。
+    pub fn verify_sync_base(&self, base: &WorkspaceSignatures, version: i64) -> Result<(), DbError> {
+        let tx = self.conn.unchecked_transaction().map_err(io)?;
+        if read_data_version(&tx)? != version { return Err(io("同步期间文献库已变化")); }
+        let matches = match self.signatures_cache.as_ref() {
+            Some((at, current)) if *at == version => current == base,
+            _ => &workspace_signatures(&self.load_state()?) == base,
+        };
+        if !matches { return Err(io("本地文献库已被修改，请重新打开后再同步")); }
+        tx.commit().map_err(io)
+    }
+
     /// 持有写锁后再校验跨连接版本和删除基线。
     pub fn save_state(&mut self, incoming: WorkspaceSnapshot, base: Option<&WorkspaceSignatures>) -> Result<SaveReceipt, DbError> {
         let ws = normalize_workspace(incoming);
@@ -127,32 +146,43 @@ impl LibraryDb {
         Ok(rcpt)
     }
 
-    /// 按变更集合执行增量写入和冲突检测。
-    pub fn save_delta(&mut self, delta: &WorkspaceDelta, base: Option<&WorkspaceSignatures>) -> Result<SaveReceipt, DbError> {
-        if delta.is_empty() { return Ok(SaveReceipt::default()); }
-        let mut rcpt = SaveReceipt::default();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(io)?;
-        let ver = read_data_version(&tx)?;
-        let mut cached = self.signatures_cache.take().and_then(|(v, s)| (v == ver).then_some(s));
-        apply_delta_tx(&tx, delta, base, cached.as_mut(), &mut rcpt, now_ms())?;
-        rcpt.check_deletions()?;
-        tx.commit().map_err(io)?;
-        self.commit_revision += 1;
-        self.signatures_cache = cached.map(|s| (ver, s));
-        Ok(rcpt)
-    }
-
     /// 整库替换工作区，保留设置及其他表。
     pub fn replace_state(&mut self, incoming: WorkspaceSnapshot) -> Result<WorkspaceSignatures, DbError> {
-        let ws = normalize_workspace(incoming);
+        self.replace_state_inner(normalize_workspace(incoming), None)
+    }
+
+    /// 在写事务内核对恢复确认时的数据库版本和工作区基线，并清理无法核实的正文索引。
+    pub fn replace_state_checked(&mut self, incoming: WorkspaceSnapshot, base: &WorkspaceSignatures, version: i64,
+        mut verify_attachment: impl FnMut(&Path, &str) -> bool) -> Result<WorkspaceSignatures, DbError> {
+        let next = normalize_workspace(incoming);
+        // 快照内核对旧关联，仅在释放读事务后进行文件哈希计算。
+        let tx = self.conn.unchecked_transaction().map_err(io)?;
+        let previous = self.load_state()?;
+        if read_data_version(&tx)? != version || &workspace_signatures(&previous) != base {
+            return Err(io("恢复确认期间文献库已变化，请重新打开文献库后重试"));
+        }
+        let candidates = restore_fulltext::candidates(&tx, &previous, &next)?;
+        tx.commit().map_err(io)?;
+        let stale = restore_fulltext::stale_indexes(candidates, &mut verify_attachment);
+        self.replace_state_inner(next, Some((base, version, &stale)))
+    }
+
+    /// 事务内按需复查基线、清理索引并替换工作区。
+    fn replace_state_inner(&mut self, ws: WorkspaceSnapshot, expected: Option<(&WorkspaceSignatures, i64, &[i64])>) -> Result<WorkspaceSignatures, DbError> {
         let now = now_ms();
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(io)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(io)?;
+        let ver = read_data_version(&tx)?;
+        if let Some((base, version, stale)) = expected {
+            if ver != version || &workspace_signatures(&self.load_state()?) != base {
+                return Err(io("恢复确认期间文献库已变化，请重新打开文献库后重试"));
+            }
+            restore_fulltext::prune(&tx, stale)?;
+        }
         tx.execute_batch(
             "DELETE FROM papers; DELETE FROM authors; DELETE FROM tags; DELETE FROM folder_items;
              DELETE FROM attachments; DELETE FROM annotations; DELETE FROM notes;
              DELETE FROM folders; DELETE FROM saved_searches; DELETE FROM tag_colors;",
         ).map_err(io)?;
-        let ver = read_data_version(&tx)?;
         for p in &ws.papers { write_paper(&tx, p, now).map_err(io)?; }
         for n in &ws.notes { write_note(&tx, n).map_err(io)?; }
         for f in &ws.folders { write_folder(&tx, f, now).map_err(io)?; }
@@ -177,14 +207,13 @@ impl LibraryDb {
 
     /// 轻量更新阅读时间，保留签名缓存。
     pub fn record_read_at(&self, paper_id: &str, at: i64) -> Result<bool, DbError> {
-        let raw: Option<String> = self.conn.query_row("SELECT data FROM papers WHERE id = ?1", [paper_id], |r| r.get(0))
-            .optional().map_err(io)?;
-        let Some(text) = raw else { return Ok(false) };
-        let mut val: Value = serde_json::from_str(&text).map_err(|e| DbError::Corrupt(e.to_string()))?;
-        if let Some(obj) = val.as_object_mut() { obj.insert("lastReadAt".into(), Value::from(at)); }
-        let updated = serde_json::to_string(&val).map_err(io)?;
-        self.conn.execute("UPDATE papers SET data = ?1 WHERE id = ?2", params![updated, paper_id]).map_err(io)?;
-        Ok(true)
+        let affected = self.conn.execute(
+            "UPDATE papers SET data = CASE
+                WHEN json_type(data,'$.lastReadAt') = 'integer' AND json_extract(data,'$.lastReadAt') >= ?2 THEN data
+                ELSE json_set(data,'$.lastReadAt',?2) END WHERE id = ?1",
+            params![paper_id, at],
+        ).map_err(io)?;
+        Ok(affected != 0)
     }
 
     /// 写入设置或阅读位置。
@@ -215,11 +244,9 @@ impl LibraryDb {
     }
 }
 
-/// 为受管的调研双库生成独立的一致性副本。
-pub fn copy_database(source: &Path, destination: &Path) -> Result<(), DbError> {
-    let db = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(io)?;
-    copy_connection(&db, destination)
-}
+#[path = "database_copy.rs"]
+mod database_copy;
+pub use database_copy::{DatabaseCopyGuard, RESEARCH_MIGRATION_RECORD, copy_database, copy_database_guarded, research_database_exists, research_file_exists, validate_research_directory};
 
 /// 通过在线压缩复制并检查目标库。
 fn copy_connection(db: &Connection, destination: &Path) -> Result<(), DbError> {

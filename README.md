@@ -46,7 +46,7 @@ AI research data is separate from the main library; collecting papers requires c
 
 Download a Windows x64 installer or portable build from [GitHub Releases](https://github.com/L1nze/LitBoard/releases); see the [download guide](docs/release.md) for checksums. Packaged builds need no Node.js.
 
-1. Import PDF, BibTeX, RIS, CSL-JSON, or a document folder. For Zotero, use **Settings → Integrations → Zotero local library**.
+1. Import PDF, BibTeX, RIS, CSL-JSON, or a document folder. For Zotero, use **Settings → Data management → Zotero library**.
 2. Configure the AI endpoint, model, and credentials if needed.
 3. Add Nutstore WebDAV for cross-device sync.
 
@@ -56,7 +56,7 @@ For Chrome / Edge capture, load the unpacked `extension/` directory from an inst
 
 ## Data and updates
 
-Data defaults to `%APPDATA%\LitBoard`; you can choose another directory. Snapshots support restore. Updates download in the background and require a matching SHA-256 checksum; **Update now** launches the installer, or locates the new portable file for replacement. Current builds are unsigned.
+Both editions store the library, research catalog, and settings in `%APPDATA%\LitBoard` by default. Move them together or merge legacy folders under **Settings → Data management**. LitBoard downloads updates in the background and verifies the SHA-256 checksum. The installed edition exits after the installer starts successfully. For portable updates, keep the release filename so LitBoard recognizes the edition. Select **Show File**, close LitBoard, then replace the old executable. Current builds are unsigned.
 
 ## Run from source
 

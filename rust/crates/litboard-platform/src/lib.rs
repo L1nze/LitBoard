@@ -25,12 +25,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    /// 验证协议解析和网页安全边界。
     #[test]
     fn parses_valid_litboard_deep_links_and_blocks_unsafe_urls() {
         let parsed = parse_litboard_url("LITBOARD://open/paper/p_active_1?attachment=att_1&annotation=ann_2&page=3#top");
         assert_eq!(parsed, Some(DeepLinkTarget::Paper {
             paper_id: litboard_types::PaperId::new("p_active_1").expect("id"),
-            attachment_id: "att_1".into(), annotation_id: "ann_2".into(), page: 3,
+            attachment_id: "att_1".into(), annotation_id: "ann_2".into(), page: 3, epubcfi: String::new(),
         }));
         assert!(parse_litboard_url("litboard://open/output/s123/o0123456789abcdef0123456789abcdef").is_some());
         assert!(parse_litboard_url("litboard://open/item-file/p_1/att_1").is_some());

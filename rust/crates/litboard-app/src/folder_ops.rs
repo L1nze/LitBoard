@@ -1,9 +1,19 @@
 //! 文件夹树排序、拖动嵌套、根级移动与删除持久化实现（对齐 Electron `folder-drag.js` 语义）。
 
+#[path = "folder_import.rs"]
+pub(crate) mod folder_import;
+
 use crate::actions_library::now_millis;
 use crate::state::{AppState, DispatchEffects};
 use litboard_model::{FolderSnapshot, normalize_workspace};
 use litboard_ui::FolderDropMode;
+use std::collections::BTreeSet;
+#[path = "folder_move.rs"]
+mod folder_move;
+#[path = "folder_delete.rs"]
+mod folder_delete;
+#[path = "trash_ops.rs"]
+pub(crate) mod trash;
 
 impl AppState {
     /// 移动或重排文件夹（支持同级前插/后插、拖入嵌套、移回根级并严防循环嵌套）。
@@ -14,21 +24,18 @@ impl AppState {
         mode: FolderDropMode,
         fx: &mut DispatchEffects,
     ) {
+        self.handle_move_folders(&[source_id.to_owned()], target_id, mode, fx);
+    }
+
+    /// 一次拖动按整树顺序放置源集合并统一保存。
+    pub(crate) fn handle_move_folders(&mut self, source_ids: &[String], target_id: Option<&str>, mode: FolderDropMode, fx: &mut DispatchEffects) {
         let mut folders = self.workspace_ref().folders.clone();
-        if !folders.iter().any(|f| f.id == source_id && f.deleted_at.is_none()) {
-            return;
+        match folder_move::apply_move(&mut folders, source_ids, target_id, mode, now_millis()) {
+            Ok(true) => {},
+            Ok(false) => return,
+            Err(reason) => { fx.toast = Some(reason.into()); return; }
         }
-        if let Some(tid) = target_id
-            && (tid == source_id || is_descendant(&folders, source_id, tid))
-        {
-            fx.toast = Some("不能将文件夹移入自身或子文件夹中".into());
-            return;
-        }
-        let Some((new_parent, insert_before)) = resolve_drop_target(&folders, source_id, target_id, mode) else {
-            return;
-        };
-        reorder_siblings(&mut folders, source_id, &new_parent, insert_before.as_deref(), now_millis());
-        self.persist_folders_mutation(folders);
+        if !self.persist_folders_mutation(folders, fx) { return; }
         if mode == FolderDropMode::Inside
             && let Some(tid) = target_id
         {
@@ -37,39 +44,68 @@ impl AppState {
         fx.toast = Some("已更新文件夹排序与层级".into());
     }
 
-    /// 软删除指定文件夹（文献保留不删，并清除该目录在文献上的失效引用）。
+    /// 删除单目录兼容入口沿用子树事务。
     pub(crate) fn handle_delete_folder(&mut self, folder_id: &str, fx: &mut DispatchEffects) {
-        let now = now_millis();
-        let mut folders = self.workspace_ref().folders.clone();
-        let mut found = false;
-        for f in &mut folders {
-            if f.id == folder_id && f.deleted_at.is_none() {
-                f.deleted_at = Some(now);
-                f.updated_at = now;
-                found = true;
-            } else if f.parent_id == folder_id && f.deleted_at.is_none() {
-                f.parent_id.clear();
-                f.updated_at = now;
-            }
-        }
-        if !found {
-            return;
-        }
-        if self.view.selected_folder.as_deref() == Some(folder_id) {
-            self.view.selected_folder = None;
-        }
-        self.persist_folders_mutation(folders);
-        fx.toast = Some("已删除文件夹（文献已保留）".into());
+        self.delete_folder_subtrees(&BTreeSet::from([folder_id.to_owned()]), None, fx);
     }
 
-    /// 将更新后的文件夹集合写入真实 SQLite 或内存快照并刷新视图投影。
-    fn persist_folders_mutation(&mut self, folders: Vec<FolderSnapshot>) {
+    /// 记住选择器打开时的实际目标目录。
+    pub(crate) fn request_folder_import(&mut self, target: Option<String>, fx: &mut DispatchEffects) {
+        if self.pending_folder_import_target.is_some() { return; }
+        let target = target.unwrap_or_default();
+        if !self.is_folder_import_target(&target) {
+            fx.toast = Some("导入目标文件夹已不存在".into());
+            return;
+        }
+        self.pending_folder_import_target = Some(target);
+        self.record_command("files:pick-folder", "{}");
+        fx.file_dialog = Some(litboard_platform::DialogRequest::PickFolder);
+    }
+
+    /// 接收选择器结果并复核已有导入目标。
+    pub fn complete_folder_import_dialog(&mut self, paths: Vec<std::path::PathBuf>) -> Result<(), String> {
+        let Some(target) = self.pending_folder_import_target.take() else { return Ok(()); };
+        if paths.is_empty() { return Ok(()); }
+        if !self.is_folder_import_target(&target) { return Err("导入目标文件夹已不存在".into()); }
+        if !target.is_empty() && let Some(service) = &self.library
+            && !service.has_committed_folder(&target).map_err(|e| format!("无法确认导入目标：{e}"))?
+        {
+            return Err("导入目标文件夹已不存在".into());
+        }
+        self.start_folder_import(paths, (!target.is_empty()).then_some(target))
+    }
+
+    /// 根目录和存在的有效目录允许导入。
+    fn is_folder_import_target(&self, target: &str) -> bool {
+        target.is_empty() || self.workspace_ref().folders.iter().any(|folder| folder.id == target && folder.deleted_at.is_none())
+    }
+
+    /// 重命名有效目录，同级名称不区分大小写。
+    pub(crate) fn handle_rename_folder(&mut self, folder_id: &str, name: &str, fx: &mut DispatchEffects) {
+        let name: String = name.trim().chars().take(80).collect();
+        let mut folders = self.workspace_ref().folders.clone();
+        let Some(pos) = folders.iter().position(|f| f.id == folder_id && f.deleted_at.is_none()) else { return };
+        if name.is_empty() || folder_name_exists(&folders, &folders[pos].parent_id, &name, Some(folder_id)) {
+            fx.toast = Some("文件夹名称为空或该位置已存在同名文件夹".into());
+            return;
+        }
+        if name == folders[pos].name { return; }
+        folders[pos].name = name.clone();
+        folders[pos].updated_at = now_millis();
+        if !self.persist_folders_mutation(folders, fx) { return; }
+        fx.toast = Some(format!("已重命名为「{name}」"));
+    }
+
+    /// 只保存变化的目录并检查提交结果。
+    fn persist_folders_mutation(&mut self, folders: Vec<FolderSnapshot>, fx: &mut DispatchEffects) -> bool {
         if let Some(svc) = &mut self.library {
-            for f in folders {
-                svc.upsert_folder(f);
-            }
-            let _ = svc.save_incremental();
-            self.sync_undo_flags(true, false);
+            let changed: Vec<_> = folders.into_iter().filter(|f| {
+                svc.workspace().folders.iter().find(|old| old.id == f.id) != Some(f)
+            }).collect();
+            svc.begin_history_group();
+            for f in changed { svc.upsert_folder(f); }
+            svc.finish_history_group("folder_mutation");
+            if !self.persist_action(fx) { return false; }
         } else {
             self.push_memory_undo();
             self.memory_ws.folders = folders;
@@ -77,80 +113,28 @@ impl AppState {
             self.mark_memory_dirty();
         }
         self.rebuild_projection();
+        true
     }
 }
 
-/// 解析拖放落点对应的 `(目标父目录 ID, 同级插入锚点 ID)`（`None` 表示插入该父级末尾）。
-fn resolve_drop_target(
-    folders: &[FolderSnapshot],
-    source_id: &str,
-    target_id: Option<&str>,
-    mode: FolderDropMode,
-) -> Option<(String, Option<String>)> {
-    if mode == FolderDropMode::RootEnd {
-        return Some((String::new(), None));
-    }
-    let tid = target_id?;
-    let target = folders.iter().find(|f| f.id == tid && f.deleted_at.is_none())?;
-    match mode {
-        FolderDropMode::Inside => Some((target.id.clone(), None)),
-        FolderDropMode::Before => Some((target.parent_id.clone(), Some(target.id.clone()))),
-        FolderDropMode::After => {
-            let siblings = sorted_sibling_ids(folders, &target.parent_id, Some(source_id));
-            let next = siblings.iter().position(|id| id == tid).and_then(|pos| siblings.get(pos + 1)).cloned();
-            Some((target.parent_id.clone(), next))
-        }
-        FolderDropMode::RootEnd => Some((String::new(), None)),
-    }
+/// 检测同一父目录中已存在的名称。
+pub(crate) fn folder_name_exists(folders: &[FolderSnapshot], parent: &str, name: &str, exclude: Option<&str>) -> bool {
+    let name = name.to_lowercase();
+    folders.iter().any(|f| f.deleted_at.is_none() && f.parent_id == parent
+        && exclude != Some(f.id.as_str()) && f.name.to_lowercase() == name)
 }
 
-/// 更新源文件夹的 `parent_id` 并按目标位置重新编排同级 `sort_index`。
-fn reorder_siblings(
-    folders: &mut [FolderSnapshot],
-    source_id: &str,
-    new_parent: &str,
-    insert_before: Option<&str>,
-    now: i64,
-) {
-    let mut order = sorted_sibling_ids(folders, new_parent, Some(source_id));
-    let pos = insert_before
-        .and_then(|anchor| order.iter().position(|id| id == anchor))
-        .unwrap_or(order.len());
-    order.insert(pos, source_id.to_owned());
-    for f in folders.iter_mut() {
-        if f.id == source_id {
-            f.parent_id = new_parent.to_owned();
-            f.updated_at = now;
-        }
+/// 多选并集包含每个实际选中节点的所有活跃后代。
+pub(crate) fn selected_folder_descendants(folders: &[FolderSnapshot], selected: &BTreeSet<String>) -> BTreeSet<String> {
+    if selected.is_empty() { return BTreeSet::new(); }
+    let mut children: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for folder in folders.iter().filter(|f| f.deleted_at.is_none()) {
+        children.entry(&folder.parent_id).or_default().push(&folder.id);
     }
-    for (idx, id) in order.iter().enumerate() {
-        if let Some(f) = folders.iter_mut().find(|f| &f.id == id) {
-            f.sort_index = idx as i64;
-            f.updated_at = now;
-        }
+    let mut pending: Vec<&str> = selected.iter().map(String::as_str).collect();
+    let mut found = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if found.insert(id.to_owned()) && let Some(kids) = children.get(id) { pending.extend(kids); }
     }
-}
-
-/// 返回指定父目录下按 `(sort_index, name)` 排序的活跃子文件夹 ID 列表。
-fn sorted_sibling_ids(folders: &[FolderSnapshot], parent_id: &str, exclude: Option<&str>) -> Vec<String> {
-    let mut list: Vec<&FolderSnapshot> = folders
-        .iter()
-        .filter(|f| f.deleted_at.is_none() && f.parent_id == parent_id && exclude != Some(f.id.as_str()))
-        .collect();
-    list.sort_by(|a, b| a.sort_index.cmp(&b.sort_index).then_with(|| a.name.cmp(&b.name)));
-    list.into_iter().map(|f| f.id.clone()).collect()
-}
-
-/// 检测 `candidate_id` 是否位于 `source_id` 的后代子树中。
-fn is_descendant(folders: &[FolderSnapshot], source_id: &str, candidate_id: &str) -> bool {
-    let mut cur = candidate_id;
-    let mut hops = 0usize;
-    while !cur.is_empty() && hops <= folders.len() {
-        if cur == source_id {
-            return true;
-        }
-        cur = folders.iter().find(|f| f.id == cur).map(|f| f.parent_id.as_str()).unwrap_or("");
-        hops += 1;
-    }
-    false
+    found
 }

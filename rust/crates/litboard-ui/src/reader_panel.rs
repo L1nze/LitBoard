@@ -2,7 +2,7 @@
 
 use crate::markdown::render_markdown;
 use crate::reader_panel_notes::{render_embedded_note_panel, render_workbench_annotations_full};
-use crate::reader_types::{ReaderAction, ReaderTabView};
+use crate::reader_types::{ReaderAction, ReaderTabView, ReaderTranslationSource};
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::{Color, IconName, Ui};
@@ -46,6 +46,7 @@ fn render_vlm_formula_card(
             if ui.button(palette.t("清空", "Clear")).ghost().small().clicked() {
                 tab.vlm_result.clear();
                 tab.vlm_status.clear();
+                tab.invalidate_stale_translation();
             }
         });
         if !tab.vlm_status.is_empty() {
@@ -67,9 +68,9 @@ fn render_vlm_actions(ui: &mut Ui<'_>, palette: &UiPalette, tab: &ReaderTabView,
             actions.push(UiAction::Reader(ReaderAction::CopyText(tab.vlm_result.clone())));
         }
         if ui.button(palette.t("翻译", "Translate")).icon(IconName::Globe).ghost().small().clicked() {
-            actions.push(UiAction::Reader(ReaderAction::TranslateSelection {
+            actions.push(UiAction::Reader(ReaderAction::TranslateFrom {
                 tab_id: tab.id.clone(),
-                text: tab.vlm_result.clone(),
+                source: ReaderTranslationSource::Formula,
                 target_lang: tab.translate_target_lang.clone(),
                 api_key: tab.translate_api_key.clone(),
             }));
@@ -92,30 +93,34 @@ fn render_excerpt_annot_card(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let border = ui.theme().border;
-    ui.column().w_fill().p(9).gap(6).rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
-        ui.row().w_fill().items_center().children(|ui| {
+    ui.column().w_fill().p(9).gap(6).rounded(8).bg(palette.card_bg).border(1, palette.glass_rim).children(|ui| {
+        ui.row().w_fill().gap(5).items_center().children(|ui| {
             ui.icon(IconName::Highlight).size(13).text_color(palette.accent_text);
             ui.text(palette.t("批注与一键摘录", "Annotations and excerpts")).text_sm().font_semibold();
             ui.spacer();
             if !tab.selection_rects.is_empty() {
-                ui.text(format_args!("{} 处选区", tab.selection_rects.len())).text_sm().text_color(palette.accent_text);
+                let count = tab.selection_rects.len();
+                let label = if palette.language == crate::UiLanguage::EnUs {
+                    if count == 1 { "region selected" } else { "regions selected" }
+                } else { "处选区" };
+                ui.text(format_args!("{count} {label}")).text_sm().text_color(palette.accent_text);
             }
         });
-        ui.textarea(&mut tab.excerpt_text).placeholder(palette.t("在左侧 PDF 页面拖动划词，或手动输入摘录…", "Select text in the PDF or type an excerpt…")).w_fill().multiline(3);
-        ui.text_input(&mut tab.excerpt_comment).placeholder(palette.t("补充批注评论（可选）…", "Optional comment…")).w_fill().small();
+        let text = ui.textarea(&mut tab.excerpt_text).placeholder(palette.t("在左侧 PDF 页面拖动划词，或手动输入摘录…", "Select text in the PDF or type an excerpt…")).w_fill().multiline(3).response();
+        let comment = ui.text_input(&mut tab.excerpt_comment).placeholder(palette.t("补充批注评论（可选）…", "Optional comment…")).w_fill().small().response();
+        tab.pdf_input_focused |= text.focused() || text.lost_focus() || comment.focused() || comment.lost_focus();
         render_annot_kind_and_colors(ui, palette, tab);
         ui.checkbox(&mut tab.write_back_pdf, palette.t("同步写回本地 PDF 批注", "Write changes to the PDF"));
         render_excerpt_buttons(ui, palette, tab, actions);
     });
 }
 
-/// 渲染批注类型切换按钮与 5 色高亮色点选择器。
+/// 渲染批注类型与颜色选择。
 fn render_annot_kind_and_colors(ui: &mut Ui<'_>, palette: &UiPalette, tab: &mut ReaderTabView) {
     ui.row().w_fill().gap(4).items_center().children(|ui| {
         for (kind, label) in [("highlight", palette.t("高亮", "Highlight")), ("underline", palette.t("下划线", "Underline")), ("note", palette.t("笔记", "Note"))] {
             let active = tab.annot_kind == kind;
-            if (if active { ui.button(label).primary().small() } else { ui.button(label).outline().small() }).clicked() {
+            if (if active { ui.button(label).primary().small() } else { ui.button(label).ghost().small() }).clicked() {
                 tab.annot_kind = kind.to_owned();
             }
         }
@@ -144,14 +149,14 @@ fn render_excerpt_buttons(ui: &mut Ui<'_>, palette: &UiPalette, tab: &ReaderTabV
                 write_back_pdf: tab.write_back_pdf,
             }));
         }
-        if ui.button(palette.t("追加笔记", "Append")).outline().small().disabled(empty).tooltip("追加摘录到当前文献主笔记").clicked() {
+        if ui.button(palette.t("追加笔记", "Append")).outline().small().disabled(empty).tooltip(palette.t("追加摘录到当前文献主笔记", "Append this excerpt to the current note")).clicked() {
             actions.push(UiAction::Reader(ReaderAction::ExcerptToNote {
                 paper_id: tab.paper_id.clone(), text: tab.excerpt_text.clone(),
                 comment: tab.excerpt_comment.clone(),
                 create_new_note: false,
             }));
         }
-        if ui.button(palette.t("新笔记", "New note")).ghost().small().disabled(empty).tooltip("以本条摘录新建独立关联笔记").clicked() {
+        if ui.button(palette.t("新笔记", "New note")).ghost().small().disabled(empty).tooltip(palette.t("以本条摘录新建独立关联笔记", "Create a linked note from this excerpt")).clicked() {
             actions.push(UiAction::Reader(ReaderAction::ExcerptToNote {
                 paper_id: tab.paper_id.clone(), text: tab.excerpt_text.clone(),
                 comment: tab.excerpt_comment.clone(),
@@ -174,6 +179,7 @@ fn render_translate_card(
     let prev_auto = tab.auto_translate;
     ui.column().w_fill().p(9).gap(6).rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
         translation_language(ui, tab, palette, provider_tag);
+        tab.invalidate_stale_translation();
         ui.checkbox(&mut tab.auto_translate, palette.t("划词后自动翻译（同步设置中心）", "Translate selections automatically"));
         translate_button(ui, tab, palette, actions);
         if !tab.translate_status.is_empty() {
@@ -208,7 +214,7 @@ fn render_translate_result_box(
             if ui.button(palette.t("加入笔记", "Add to notes")).icon(IconName::Plus).outline().small().clicked() {
                 actions.push(UiAction::Reader(ReaderAction::ExcerptToNote {
                     paper_id: tab.paper_id.clone(),
-                    text: tab.excerpt_text.clone(),
+                    text: tab.translation_text().to_owned(),
                     comment: format!("译文：{}", tab.translate_result),
                     create_new_note: false,
                 }));
@@ -227,7 +233,8 @@ fn translation_language(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPa
         });
         ui.spacer();
         let lang_opts = [("zh-CN".to_owned(), palette.t("中文", "ZH")), ("en".to_owned(), palette.t("英文", "EN"))];
-        ui.select(&mut tab.translate_target_lang, &lang_opts).w(66).small();
+        let language = ui.select(&mut tab.translate_target_lang, &lang_opts).w(66).small().response();
+        tab.pdf_input_focused |= language.focused() || language.lost_focus();
     });
 }
 
@@ -235,9 +242,9 @@ fn translation_language(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPa
 fn translate_button(ui: &mut Ui<'_>, tab: &ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let empty = tab.excerpt_text.trim().is_empty();
     if ui.button(palette.t("翻译选中文本", "Translate selection")).icon(IconName::Sparkle).primary().small().w_fill().disabled(empty).clicked() {
-        actions.push(UiAction::Reader(ReaderAction::TranslateSelection {
+        actions.push(UiAction::Reader(ReaderAction::TranslateFrom {
             tab_id: tab.id.clone(),
-            text: tab.excerpt_text.clone(),
+            source: ReaderTranslationSource::Excerpt,
             target_lang: tab.translate_target_lang.clone(),
             api_key: tab.translate_api_key.clone(),
         }));

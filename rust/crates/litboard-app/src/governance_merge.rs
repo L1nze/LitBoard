@@ -3,12 +3,14 @@
 use crate::actions_library::now_millis;
 use crate::governance_scan::{scan_author_groups, scan_dedupe_groups};
 use crate::state::{AppState, DispatchEffects};
-use litboard_core::merge_into_base;
+use litboard_core::dedupe::merge_into_base_with_aliases;
 use litboard_model::{
-    NoteSnapshot, PaperSnapshot, TagColorRecordSnapshot, WorkspaceSnapshot, normalize_paper,
+    PaperSnapshot, TagColorRecordSnapshot, WorkspaceSnapshot, normalize_paper,
 };
 use litboard_types::PaperId;
-use litboard_ui::BulkEditDraft;
+#[path = "governance_merge_notes.rs"]
+mod notes;
+use notes::merge_related_and_notes;
 
 impl AppState {
     /// 扫描并打开库内查重与合并弹窗。
@@ -24,32 +26,36 @@ impl AppState {
         dup_ids: &[PaperId],
         fx: &mut DispatchEffects,
     ) {
-        let Some(mut base) = self.find_paper_clone(keep_id) else { return };
-        let now = now_millis();
-        let mut merged = 0usize;
-        let mut notes_to_upsert: Vec<NoteSnapshot> = Vec::new();
-        for dup_id in dup_ids.iter().filter(|id| *id != keep_id) {
-            let Some(dup) = self.find_paper_clone(dup_id) else { continue };
-            merge_into_base(&mut base, &dup);
-            merge_related_and_notes(&mut base, &dup, self.workspace_ref(), &mut notes_to_upsert, now);
-            merged += 1;
-        }
-        if merged == 0 {
+        if !self.merge_dedupe_group_quiet(keep_id, dup_ids) {
+            fx.toast = Some("查重分组已变化，请重新扫描".into());
             return;
         }
+        if !self.commit_governance(fx) { return; }
+        self.view.gov.dedupe_groups = scan_dedupe_groups(self.workspace_ref());
+        fx.toast = Some(format!("已无损合并 {} 篇重复文献至主条目", dup_ids.len()));
+    }
+
+    /// 合并一个分组的实体，由外层动作统一提交。
+    fn merge_dedupe_group_quiet(&mut self, keep_id: &PaperId, dup_ids: &[PaperId]) -> bool {
+        if !valid_dedupe_group(self.workspace_ref(), keep_id, dup_ids) { return false; }
+        let Some(mut base) = self.find_paper_clone(keep_id) else { return false };
+        let now = now_millis();
+        let mut merged_notes = self.workspace_ref().notes.clone();
+        for dup_id in dup_ids {
+            let Some(dup) = self.find_paper_clone(dup_id) else { continue };
+            let aliases = merge_into_base_with_aliases(&mut base, &dup);
+            merge_related_and_notes(&mut base, &dup, &mut merged_notes, &aliases, now);
+        }
+        let notes_to_upsert: Vec<_> = merged_notes.into_iter().enumerate()
+            .filter_map(|(i, note)| (self.workspace_ref().notes.get(i) != Some(&note)).then_some(note)).collect();
         base.related_ids.retain(|rid| rid != keep_id.as_str() && !dup_ids.iter().any(|d| d.as_str() == rid));
         base.updated_at = now;
         normalize_paper(&mut base);
         self.upsert_paper_quiet(base);
-        for note in notes_to_upsert {
-            self.upsert_note_quiet(note);
-        }
-        for dup_id in dup_ids.iter().filter(|id| *id != keep_id) {
-            let _ = self.soft_delete_quiet(dup_id, now);
-        }
-        self.flush_and_rebuild();
-        self.view.gov.dedupe_groups = scan_dedupe_groups(self.workspace_ref());
-        fx.toast = Some(format!("已无损合并 {merged} 篇重复文献至主条目"));
+        self.redirect_duplicate_links(keep_id, dup_ids, now);
+        for note in notes_to_upsert { self.upsert_note_quiet(note); }
+        for dup_id in dup_ids { let _ = self.soft_delete_quiet(dup_id, now); }
+        true
     }
 
     /// 一键合并当前查重列表中的全部重复组。
@@ -58,10 +64,31 @@ impl AppState {
             let dups = g.items.iter().filter(|i| i.id != g.keep_id).map(|i| i.id.clone()).collect();
             (g.keep_id.clone(), dups)
         }).collect();
-        for (keep_id, dup_ids) in plan {
-            self.handle_merge_dedupe_group(&keep_id, &dup_ids, fx);
+        if plan.iter().any(|(keep, dups)| !valid_dedupe_group(self.workspace_ref(), keep, dups)) {
+            fx.toast = Some("查重分组已变化，请重新扫描".into());
+            return;
         }
+        for (keep_id, dup_ids) in plan { self.merge_dedupe_group_quiet(&keep_id, &dup_ids); }
+        if !self.commit_governance(fx) { return; }
+        self.view.gov.dedupe_groups = scan_dedupe_groups(self.workspace_ref());
         fx.toast = Some("已合并全部疑似重复文献组".into());
+    }
+
+    /// 将其他文献的关联目标重定向至保留条目，避免指向回收站。
+    fn redirect_duplicate_links(&mut self, keep_id: &PaperId, dup_ids: &[PaperId], now: i64) {
+        let affected: Vec<_> = self.workspace_ref().papers.iter()
+            .filter(|p| p.id != *keep_id && !dup_ids.contains(&p.id))
+            .filter(|p| p.related_ids.iter().any(|r| dup_ids.iter().any(|d| d.as_str() == r)))
+            .cloned().collect();
+        for mut p in affected {
+            for id in &mut p.related_ids {
+                if dup_ids.iter().any(|d| d.as_str() == id) { *id = keep_id.as_str().to_owned(); }
+            }
+            let mut seen = std::collections::HashSet::new();
+            p.related_ids.retain(|id| id != p.id.as_str() && seen.insert(id.clone()));
+            p.updated_at = now;
+            self.upsert_paper_quiet(p);
+        }
     }
 
     /// 批量将多个作者变体统一替换为规范作者名并落盘。
@@ -75,24 +102,14 @@ impl AppState {
         let active: Vec<PaperSnapshot> = self.workspace_ref().papers.iter().filter(|p| p.deleted_at.is_none()).cloned().collect();
         let mut updated = 0usize;
         for mut p in active {
-            let mut changed = false;
-            let mut next_authors = Vec::with_capacity(p.authors.len());
-            for a in &p.authors {
-                let rep = if variants.iter().any(|v| v == a) { changed = true; target } else { a.as_str() };
-                if !next_authors.iter().any(|x: &String| x == rep) {
-                    next_authors.push(rep.to_owned());
-                }
-            }
-            if changed {
-                p.authors = next_authors;
-                p.creators.clear();
+            if replace_author_names(&mut p, variants, target) {
                 p.updated_at = now;
                 normalize_paper(&mut p);
                 self.upsert_paper_quiet(p);
                 updated += 1;
             }
         }
-        self.flush_and_rebuild();
+        if !self.commit_governance(fx) { return; }
         self.view.gov.author_groups = scan_author_groups(self.workspace_ref());
         fx.toast = Some(format!("作者规范化完成：已更新 {updated} 篇文献"));
     }
@@ -103,14 +120,10 @@ impl AppState {
         if src.is_empty() || dst.is_empty() || src == dst {
             return;
         }
-        let old_color = self.workspace_ref().tag_colors.get(src).cloned();
         let updated = self.rewrite_tags_in_papers(&[src.to_owned()], Some(dst));
-        let now = now_millis();
-        if let Some(color) = old_color {
-            self.set_tag_color_quiet(TagColorRecordSnapshot { tag: dst.to_owned(), color, updated_at: now, deleted_at: None });
-            self.set_tag_color_quiet(TagColorRecordSnapshot { tag: src.to_owned(), color: String::new(), updated_at: now, deleted_at: Some(now) });
-        }
-        self.flush_and_rebuild();
+        self.migrate_tag_color(src, dst, now_millis());
+        if self.view.selected_tag.as_deref() == Some(src) { self.view.selected_tag = Some(dst.to_owned()); }
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some(format!("已将标签「{src}」重命名为「{dst}」（{updated} 篇）"));
     }
 
@@ -121,7 +134,12 @@ impl AppState {
             return;
         }
         let updated = self.rewrite_tags_in_papers(sources, Some(dst));
-        self.flush_and_rebuild();
+        let now = now_millis();
+        for source in sources.iter().filter(|source| source.as_str() != dst) {
+            self.migrate_tag_color(source, dst, now);
+        }
+        if self.view.selected_tag.as_ref().is_some_and(|t| sources.contains(t)) { self.view.selected_tag = Some(dst.to_owned()); }
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some(format!("已合并 {} 个标签至「{dst}」（{updated} 篇）", sources.len()));
     }
 
@@ -138,7 +156,7 @@ impl AppState {
             deleted_at: None,
         };
         self.set_tag_color_quiet(rec);
-        self.flush_and_rebuild();
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some(format!("已更新标签「{clean}」配色"));
     }
 
@@ -154,7 +172,7 @@ impl AppState {
         if self.view.selected_tag.as_deref() == Some(clean) {
             self.view.selected_tag = None;
         }
-        self.flush_and_rebuild();
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some(format!("已删除标签「{clean}」（影响 {updated} 篇）"));
     }
 
@@ -176,19 +194,25 @@ impl AppState {
         pb.updated_at = now;
         self.upsert_paper_quiet(pa);
         self.upsert_paper_quiet(pb);
-        self.flush_and_rebuild();
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some(if link { "已建立相关文献双向互链" } else { "已解除相关文献互链" }.into());
     }
 
-    /// 批量替换或删除全库活跃文献中的指定标签并返回受影响篇数。
+    /// 按源标签顺序迁移颜色并写入来源墓碑。
+    fn migrate_tag_color(&mut self, src: &str, dst: &str, now: i64) {
+        if let Some(color) = self.workspace_ref().tag_colors.get(src).cloned() {
+            self.set_tag_color_quiet(TagColorRecordSnapshot { tag: dst.to_owned(), color, updated_at: now, deleted_at: None });
+            self.set_tag_color_quiet(TagColorRecordSnapshot { tag: src.to_owned(), color: String::new(), updated_at: now, deleted_at: Some(now) });
+        }
+    }
+
+    /// 批量替换或删除标签，包含回收站文献。
     fn rewrite_tags_in_papers(&mut self, sources: &[String], replacement: Option<&str>) -> usize {
         let now = now_millis();
-        let papers: Vec<PaperSnapshot> = self.workspace_ref().papers.iter().filter(|p| p.deleted_at.is_none()).cloned().collect();
-        let mut updated = 0usize;
+        let papers: Vec<PaperSnapshot> = self.workspace_ref().papers.iter()
+            .filter(|p| p.tags.iter().any(|t| sources.contains(t))).cloned().collect();
+        let updated = papers.len();
         for mut p in papers {
-            if !p.tags.iter().any(|t| sources.iter().any(|s| s == t)) {
-                continue;
-            }
             let mut next = Vec::with_capacity(p.tags.len());
             for t in &p.tags {
                 if sources.iter().any(|s| s == t) {
@@ -203,62 +227,35 @@ impl AppState {
             p.updated_at = now;
             normalize_paper(&mut p);
             self.upsert_paper_quiet(p);
-            updated += 1;
         }
         updated
     }
 }
 
-/// 将重复项的互链、独立笔记与遗留笔记文本无损并入主条目。
-fn merge_related_and_notes(
-    base: &mut PaperSnapshot,
-    dup: &PaperSnapshot,
-    ws: &WorkspaceSnapshot,
-    notes_out: &mut Vec<NoteSnapshot>,
-    now: i64,
-) {
-    for rid in &dup.related_ids {
-        if rid != base.id.as_str() && !base.related_ids.iter().any(|x| x == rid) {
-            base.related_ids.push(rid.clone());
-        }
-    }
-    let mut reparented = false;
-    for note in ws.notes.iter().filter(|n| n.deleted_at.is_none() && n.paper_id == dup.id.as_str()) {
-        let mut moved = note.clone();
-        moved.paper_id = base.id.as_str().to_owned();
-        moved.updated_at = now;
-        notes_out.push(moved);
-        reparented = true;
-    }
-    if !reparented && !dup.notes.trim().is_empty() && !base.notes.contains(dup.notes.trim()) {
-        notes_out.push(NoteSnapshot {
-            id: format!("nmerge_{}_{}", base.id.as_str(), dup.id.as_str()),
-            paper_id: base.id.as_str().to_owned(),
-            source_library_id: None, zotero_key: None,
-            title: format!("合并自：{}", dup.title), content: dup.notes.clone(),
-            format: "markdown".into(), source_markdown: None, source_html: None,
-            source_meta: None, assets: None, created_at: now, updated_at: now, deleted_at: None,
-        });
-    }
+/// 更新作者变体，保留编辑者等其他创作者角色。
+fn replace_author_names(p: &mut PaperSnapshot, variants: &[String], target: &str) -> bool {
+    if !p.authors.iter().any(|a| variants.contains(a)) { return false; }
+    let mut seen = std::collections::HashSet::new();
+    p.authors = p.authors.iter().map(|a| if variants.contains(a) { target.to_owned() } else { a.clone() })
+        .filter(|a| seen.insert(a.clone())).collect();
+    p.creators.retain(|c| c.creator_type != "author");
+    p.creators.extend(p.authors.iter().filter_map(|a| litboard_model::parse_creator_name(a)));
+    true
 }
 
-/// 将单次批量编辑草稿字段应用到单篇文献并归一化。
-pub(crate) fn apply_bulk_draft_to_paper(
-    p: &mut PaperSnapshot,
-    draft: &BulkEditDraft,
-    parsed_year: Option<i64>,
-    add_tags: &[String],
-    remove_tags: &[String],
-    now: i64,
-) {
-    if !draft.status.is_empty() { p.status = draft.status.clone(); }
-    if draft.clear_year { p.year = None; p.date.clear(); } else if let Some(y) = parsed_year { p.year = Some(y); p.date = y.to_string(); }
-    if draft.clear_venue { p.venue.clear(); } else if !draft.venue.trim().is_empty() { p.venue = draft.venue.trim().to_owned(); }
-    if let Some(r) = draft.rating { p.rating = i64::from(r.min(5)); }
-    for t in add_tags { if !p.tags.iter().any(|x| x == t) { p.tags.push(t.clone()); } }
-    if !remove_tags.is_empty() { p.tags.retain(|t| !remove_tags.iter().any(|r| r == t)); }
-    p.updated_at = now;
-    normalize_paper(p);
+/// 重新验证用户选中的主条目和重复项仍在同一身份分组。
+fn valid_dedupe_group(ws: &WorkspaceSnapshot, keep_id: &PaperId, dup_ids: &[PaperId]) -> bool {
+    !dup_ids.is_empty() && !dup_ids.contains(keep_id)
+        && dup_ids.iter().collect::<std::collections::HashSet<_>>().len() == dup_ids.len()
+        && scan_dedupe_groups(ws).iter().any(|group| {
+            group.items.iter().any(|p| p.id == *keep_id)
+                && dup_ids.iter().all(|id| group.items.iter().any(|p| p.id == *id))
+        })
+}
+
+/// 应用批量字段改动并归一化文献。
+pub(crate) fn apply_bulk_draft_to_paper(paper: &mut PaperSnapshot, fields: &litboard_ui::PaperFieldEdits) {
+    crate::governance_ops::apply_fields(paper, fields);
 }
 
 /// 按逗号或分号拆分非空标签词元。

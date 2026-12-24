@@ -7,6 +7,7 @@ mod container;
 mod loader;
 pub mod blocks;
 mod package;
+mod research;
 mod search;
 mod xhtml;
 
@@ -127,6 +128,20 @@ impl EpubDocument {
     /// 返回全部章节纯文本数组（spine 序 = 页序，供全文索引共用）。
     pub fn chapter_plain_texts(&self) -> Vec<String> {
         self.chapters.iter().map(|c| c.plain_text.clone()).collect()
+    }
+
+    /// 供调研阅读使用的章节正文，保留明确的公式与表格结构。
+    pub fn research_page_text(&self, page_index: usize) -> Result<String, ReaderError> {
+        let chapter = self.chapters.get(page_index).ok_or(ReaderError::PageOutOfBounds {
+            index: page_index,
+            total: self.chapters.len(),
+        })?;
+        Ok(research::extract(&chapter.xhtml))
+    }
+
+    /// 供调研索引使用的结构化章节正文，顺序与 spine 一致。
+    pub fn research_chapter_texts(&self) -> Vec<String> {
+        self.chapters.iter().map(|chapter| research::extract(&chapter.xhtml)).collect()
     }
 
     /// 按 CFI -> textAnchor -> 章节定位兜底链解析目标位置。

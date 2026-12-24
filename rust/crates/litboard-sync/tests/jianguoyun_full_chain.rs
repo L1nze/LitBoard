@@ -217,7 +217,7 @@ fn jianguoyun_mkcol_backup_assets_snapshot_and_nocache_verify() {
     assert_device_b_restore(&mut dav, &opts, dir_b.path(), &pdf, &png, &html);
 }
 
-/// 验证对象先行不变式（上传失败不留假 cloudName）与 ZIP 路径穿越拦截。
+/// 验证上传失败与 ZIP 路径穿越拦截。
 #[test]
 fn object_first_invariant_and_zip_traversal_guard() {
     let mut dav = StrictJianguoyunMock::new();
@@ -227,7 +227,8 @@ fn object_first_invariant_and_zip_traversal_guard() {
     let (papers, _, _, _) = build_device_a_papers(dir.path());
     let (mut ws, opts) = (ws_with_papers(papers), StrictJianguoyunMock::nested_opts());
     let (mut ledger, mut created) = (load_asset_ledger(dir.path()), BTreeSet::new());
-    let mut ctx = AssetSyncContext { opts: &opts, config_dir: dir.path(), known_remote: Some(&BTreeSet::new()), ledger: &mut ledger, created_dirs: &mut created, now_ms: 100 };
+    let mut versions = BTreeMap::new();
+    let mut ctx = AssetSyncContext { opts: &opts, config_dir: dir.path(), known_remote: &mut versions, remote_workspace: None, ledger: &mut ledger, created_dirs: &mut created, now_ms: 100 };
     let rep = sync_workspace_assets(&mut dav, &mut ws, &mut ctx).expect("partial ok");
     assert!(rep.failures.len() == 1 && rep.uploaded == 2 && ws.papers[0].attachments[0].cloud_name.is_empty());
     assert!(sanitize_cloud_assets(&ws, &rep.verified_names, Some(&BTreeSet::new()), None).workspace.papers[0].attachments[0].cloud_name.is_empty());

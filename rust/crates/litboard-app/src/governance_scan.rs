@@ -1,6 +1,6 @@
 //! 文献库治理扫描、作者变体聚类、相关文献投影与 Excel 兼容 CSV 导出算法。
 
-use litboard_core::{completeness_score, normalize_title_key, paper_pdf_fingerprints};
+use litboard_core::{completeness_score, paper_pdf_fingerprints};
 use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_doi};
 use litboard_types::PaperId;
 use litboard_ui::{
@@ -35,14 +35,13 @@ impl UnionFind {
     }
 }
 
-/// 调用 `litboard-core` 查重逻辑按 PDF 指纹 / DOI / 规范化标题+年份扫描疑似重复分组。
+/// 按旧版 PDF 指纹及规范化 DOI 扫描疑似重复分组。
 pub(crate) fn scan_dedupe_groups(ws: &WorkspaceSnapshot) -> Vec<DedupeGroupView> {
     let active: Vec<&PaperSnapshot> = ws.papers.iter().filter(|p| p.deleted_at.is_none()).collect();
     let mut uf = UnionFind::new(active.len());
     let mut reasons = vec![String::new(); active.len()];
     let mut by_fp: HashMap<String, usize> = HashMap::new();
     let mut by_doi: HashMap<String, usize> = HashMap::new();
-    let mut by_title_yr: HashMap<(String, Option<i64>), usize> = HashMap::new();
     for (idx, p) in active.iter().enumerate() {
         for fp in paper_pdf_fingerprints(p) {
             link_key(&mut uf, &mut reasons, &mut by_fp, fp, idx, "PDF 指纹");
@@ -50,10 +49,6 @@ pub(crate) fn scan_dedupe_groups(ws: &WorkspaceSnapshot) -> Vec<DedupeGroupView>
         let doi = normalize_doi(&p.doi).to_ascii_lowercase();
         if !doi.is_empty() {
             link_key(&mut uf, &mut reasons, &mut by_doi, doi, idx, "DOI");
-        }
-        let tk = normalize_title_key(&p.title);
-        if !tk.is_empty() {
-            link_key(&mut uf, &mut reasons, &mut by_title_yr, (tk, p.year), idx, "标题+年份");
         }
     }
     collect_dedupe_views(ws, &active, &mut uf, &reasons)
@@ -255,7 +250,7 @@ fn to_related_view(p: &PaperSnapshot) -> RelatedPaperView {
 
 /// 导出 Excel 兼容 CSV（带 UTF-8 BOM `\u{FEFF}` 与 RFC 4180 字段转义）。
 pub fn export_csv(papers: &[PaperSnapshot]) -> String {
-    let mut out = String::from("\u{FEFF}ID,CiteKey,Title,Authors,Year,Venue,DOI,Status,Rating,Tags,Notes\r\n");
+    let mut out = String::from("\u{FEFF}ID,CiteKey,Title,Authors,Year,Venue,DOI,Status,Rating,Tags,Notes,Citations,CitationSource,Abstract\r\n");
     for p in papers.iter().filter(|p| p.deleted_at.is_none()) {
         let yr = p.year.map(|y| y.to_string()).unwrap_or_default();
         let fields = [
@@ -270,6 +265,9 @@ pub fn export_csv(papers: &[PaperSnapshot]) -> String {
             &p.rating.to_string(),
             &p.tags.join("; "),
             &p.notes,
+            &p.citations.map(|n| n.to_string()).unwrap_or_default(),
+            &p.citation_source,
+            &p.abstract_text,
         ];
         for (i, field) in fields.iter().enumerate() {
             if i > 0 {
@@ -284,9 +282,10 @@ pub fn export_csv(papers: &[PaperSnapshot]) -> String {
 
 /// 按 RFC 4180 转义单个 CSV 单元格（含逗号、引号或换行时双引号包裹并双写内部引号）。
 fn csv_escape(field: &str) -> String {
+    let prefix = if field.trim_start().starts_with(['=', '+', '-', '@']) { "'" } else { "" };
     if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+        format!("\"{prefix}{}\"", field.replace('"', "\"\""))
     } else {
-        field.to_owned()
+        format!("{prefix}{field}")
     }
 }

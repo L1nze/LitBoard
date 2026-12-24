@@ -143,22 +143,9 @@ fn configure_webdav(state: &mut AppState, url: &str, user: &str, pass: &str, fol
     state.dispatch(UiAction::Settings(SettingsAction::SaveNow));
 }
 
-/// 为设备 A 写入含真实二进制 PDF 与目录快照的 2 篇文献。
-fn seed_device_a_library(cfg: &Path, lib: &Path) -> (Vec<u8>, Vec<u8>) {
-    let (pdf_path, snap_dir) = (cfg.join("src_a.pdf"), cfg.join("src_snap"));
-    fs::create_dir_all(&snap_dir).expect("snap");
-    let pdf: Vec<u8> = (0..32_000u32).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
-    let html = b"<!doctype html><title>Saved</title><p>Hello Jianguoyun</p>".to_vec();
-    fs::write(&pdf_path, &pdf).unwrap();
-    fs::write(snap_dir.join("index.html"), &html).unwrap();
-    let mut p1: PaperSnapshot = serde_json::from_value(serde_json::json!({"id": "p1", "title": "Alpha Paper", "updatedAt": 100})).unwrap();
-    p1.attachments.push(make_att("att_pdf", "pdf", "alpha.pdf", &pdf_path));
-    let mut p2: PaperSnapshot = serde_json::from_value(serde_json::json!({"id": "p2", "title": "Beta Snapshot", "updatedAt": 100})).unwrap();
-    p2.attachments.push(make_att("att_snap", "snapshot", "index.html", &snap_dir));
-    let ws = WorkspaceSnapshot { papers: vec![p1, p2], notes: vec![], folders: vec![], saved_searches: vec![], tag_colors: BTreeMap::new(), tag_color_records: vec![] };
-    WorkspaceService::open(cfg, lib).expect("svc").replace_all(ws).expect("seed");
-    (pdf, html)
-}
+#[path = "webdav_jianguoyun_e2e/fixture.rs"]
+mod fixture;
+use fixture::seed_device_a_library;
 
 /// 验证设备 A 登录探测（错密码 401 / 新建子目录提示）与首次完整同步。
 fn verify_device_a_login_and_sync(dav_url: &str, cfg_a: &Path, lib_a: &Path, wait: Duration) {
@@ -175,6 +162,12 @@ fn verify_device_a_login_and_sync(dav_url: &str, cfg_a: &Path, lib_a: &Path, wai
     dev_a.wait_for_background_jobs(wait);
     assert!(dev_a.view.settings.webdav_test_status.contains("目标子目录将在首次同步时自动创建"));
     dev_a.dispatch(UiAction::Settings(SettingsAction::RunSyncNow));
+    dev_a.wait_for_background_jobs(wait);
+    assert!(dev_a.view.sync_dialogs.remote_plan_open);
+    assert!(dev_a.view.sync_dialogs.bulk_delete_warning.as_deref().unwrap().contains("首次上传"));
+    assert!(!cfg_a.join("sync-base.json").exists());
+    dev_a.view.sync_dialogs.allow_bulk_delete = true;
+    dev_a.dispatch(UiAction::Settings(SettingsAction::ApplyRemotePlan));
     dev_a.wait_for_background_jobs(wait);
     assert!(dev_a.view.sync_status.contains("云同步完成"), "got: {}", dev_a.view.settings.remote_status);
     assert!(cfg_a.join("sync-base.json").exists() && cfg_a.join("sync-pins.json").exists() && cfg_a.join("sync-asset-ledger.json").exists());

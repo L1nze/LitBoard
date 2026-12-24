@@ -68,6 +68,29 @@ impl AppState {
         self.epub_tts = EpubTtsController::new(backend);
     }
 
+    /// 离开标签时结束该标签的交互。
+    pub(crate) fn finish_epub_navigation(&mut self, previous: Option<&str>) {
+        let Some(previous) = previous.filter(|id| self.view.active_tab_id.as_deref() != Some(*id)) else { return };
+        self.stop_epub_speech(previous);
+        if let Some(view) = self.view.reader_workbench.epub_views.get_mut(previous)
+            && (!view.popover_open || view.popover_comment.trim().is_empty())
+        {
+            view.popover_open = false;
+            view.selected_para_idx = None;
+            view.selected_text.clear();
+            view.pending_scroll_para = Some(view.visible_para);
+        }
+    }
+
+    /// 只结束已离开的朗读会话。
+    pub(crate) fn stop_epub_speech(&mut self, tab_id: &str) {
+        if self.epub_tts.owner.as_deref() != Some(tab_id) { return; }
+        self.epub_tts.stop();
+        if let Some(view) = self.view.reader_workbench.epub_views.get_mut(tab_id) {
+            self.epub_tts.sync_to_view(view);
+        }
+    }
+
     /// 朗读会话始终归属于启动它的标签。
     pub(super) fn handle_tts_play_pause(&mut self, doc: &EpubDocument, view: &mut EpubReaderViewState, tts: &mut EpubTtsController, fx: &mut DispatchEffects) {
         if let Some(owner) = tts.owner.clone().filter(|id| id != &view.tab_id) {
@@ -75,8 +98,10 @@ impl AppState {
             if let Some(old) = self.view.reader_workbench.epub_views.get_mut(&owner) { tts.sync_to_view(old); }
         }
         let res = if tts.is_playing() { tts.toggle_pause().map(|_| ()) } else {
-            let text = doc.chapters().get(view.chapter_index).map(|c| c.plain_text.as_str()).unwrap_or("");
-            tts.start_chapter(view.chapter_index, doc.chapters().len(), text)
+            let text = view.chapter_paragraphs.get(view.visible_para..).unwrap_or_default().join("\n");
+            if doc.chapters().get(view.chapter_index).is_none_or(|chapter| chapter.plain_text.trim().is_empty()) {
+                Err("本章没有可朗读的文本".into())
+            } else { tts.start_chapter(view.chapter_index, doc.chapters().len(), &text) }
         };
         match res {
             Ok(()) => tts.owner = Some(view.tab_id.clone()),

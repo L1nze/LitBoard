@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -156,27 +156,27 @@ fn background_sync_is_nonblocking_supports_stop_cancel_and_auto_sync() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn real_http_probes_translator_journal_rank_sources_and_abstract_backfill() {
-    let root = unique_temp_dir("litboard-real-probes");
-    let (cfg, lib) = (root.join("cfg"), root.join("lib"));
-    let base = spawn_http_server(8, |_method, path, _body| {
+/// 启动翻译、期刊分区与调研数据源的 HTTP 夹具。
+fn spawn_probe_server() -> String {
+    spawn_http_server(8, |_method, path, _body| {
         if path.starts_with("/open/getPublicationRank") {
             (200, "application/json", r#"{"code":200,"data":{"officialRank":{"all":{"sci":"Q1","sciUp":"1区","sciif":"64.8"}}}}"#.as_bytes().to_vec())
         } else if path.starts_with("/v1/chat/completions") {
             (200, "application/json", r#"{"choices":[{"message":{"content":"这是一次真实译文回传"}}]}"#.as_bytes().to_vec())
-        } else if path.starts_with("/cr/works/10.1000/cr1") {
-            (200, "application/json", br#"{"message":{"abstract":"<jats:p>Crossref real abstract.</jats:p>"}}"#.to_vec())
-        } else if path.starts_with("/oa/works/https://doi.org/10.1000/oa1") {
-            (200, "application/json", br#"{"abstract_inverted_index":{"OpenAlex":[0],"abstract":[1],"restored.":[2]}}"#.to_vec())
+        } else if path.starts_with("/cr/works/10.1000%2Fcr1") {
+            (200, "application/json", br#"{"message":{"DOI":"10.1000/cr1","abstract":"<jats:p>Crossref real abstract.</jats:p>"}}"#.to_vec())
+        } else if path.starts_with("/oa/works/https://doi.org/10.1000%2Foa1") {
+            (200, "application/json", br#"{"doi":"https://doi.org/10.1000/oa1","abstract_inverted_index":{"OpenAlex":[0],"abstract":[1],"restored.":[2]}}"#.to_vec())
         } else if path.starts_with("/oa/works") || path.starts_with("/cr/works") {
             (200, "application/json", br#"{"results":[]}"#.to_vec())
         } else {
             (404, "application/json", b"{}".to_vec())
         }
-    });
+    })
+}
 
-    // 向调研库预置 2 篇缺摘要文献（分别命中 Crossref 与 OpenAlex 回填）
+/// 向调研库预置两篇缺摘要文献（分别命中 Crossref 与 OpenAlex 回填）。
+fn seed_missing_abstracts(cfg: &Path) {
     let mut rdb = ResearchDb::open(&cfg.join("research")).expect("rdb");
     rdb.upsert_works(&[
         ResearchWork { id: "local:p1".into(), doi: "10.1000/cr1".into(), title: "Paper CR".into(), ..Default::default() },
@@ -184,8 +184,11 @@ fn real_http_probes_translator_journal_rank_sources_and_abstract_backfill() {
     ]).expect("seed");
     assert_eq!(rdb.stats().unwrap().with_abstract, 0);
     drop(rdb);
+}
 
-    let mut state = AppState::open_library(&cfg, &lib).expect("open");
+/// 将各数据源指向回环测试服务，并保存探测设置。
+fn open_probe_state(cfg: &Path, lib: &Path, base: String) -> AppState {
+    let mut state = AppState::open_library(cfg, lib).expect("open");
     state.set_service_endpoints(ServiceEndpoints {
         openalex_base: format!("{base}/oa"),
         crossref_base: format!("{base}/cr"),
@@ -201,6 +204,17 @@ fn real_http_probes_translator_journal_rank_sources_and_abstract_backfill() {
     state.view.settings.rank_key_draft = "es-test".into();
     state.view.settings.openalex_email = "researcher@example.edu".into();
     state.dispatch(UiAction::Settings(SettingsAction::SaveNow));
+    state
+}
+
+/// 验证真实 HTTP 探测及调研库摘要回填。
+#[test]
+fn real_http_probes_translator_journal_rank_sources_and_abstract_backfill() {
+    let root = unique_temp_dir("litboard-real-probes");
+    let (cfg, lib) = (root.join("cfg"), root.join("lib"));
+    let base = spawn_probe_server();
+    seed_missing_abstracts(&cfg);
+    let mut state = open_probe_state(&cfg, &lib, base);
 
     let wait = Duration::from_secs(3);
     state.dispatch(UiAction::Settings(SettingsAction::TestTranslator));
@@ -213,7 +227,11 @@ fn real_http_probes_translator_journal_rank_sources_and_abstract_backfill() {
     assert!(state.view.settings.rank_test_status.contains("Nature") && state.view.settings.rank_test_status.contains("Q1"), "got: {}", state.view.settings.rank_test_status);
     assert!(state.view.settings.sources_test_status.contains("HTTP 200"), "got: {}", state.view.settings.sources_test_status);
     assert!(state.view.settings.research_status.contains("补全 2 篇"), "got: {}", state.view.settings.research_status);
-    let rdb2 = ResearchDb::open(&cfg.join("research")).expect("rdb2");
+    assert!(lib.join("research.db").is_file());
+    let original = ResearchDb::open(&cfg.join("research")).expect("old source");
+    assert_eq!(original.stats().unwrap().with_abstract, 0);
+    drop(original);
+    let rdb2 = ResearchDb::open(&lib).expect("rdb2");
     assert_eq!(rdb2.stats().unwrap().with_abstract, 2);
 
     assert!(!state.view.settings.research_stats_text.contains("向量"));

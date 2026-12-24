@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "common/pdf_gesture.rs"]
+mod pdf_gesture;
+
 use cpui::{Context, Key, Offscreen};
 use litboard_app::LitBoardApp;
 use litboard_app::reader_services::{TranslateClient, TranslateRequest};
@@ -88,16 +91,28 @@ fn open_multipage_app(dir: &Path, page_count: usize, title: &str) -> (LitBoardAp
     (app, pid, tab_id)
 }
 
-/// 在离屏画布中模拟真实鼠标拖拽手势。
-fn simulate_drag(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp, p0: (f32, f32), p1: (f32, f32)) {
-    ctx.input.pointer = Some(p0); ctx.input.pressed = true; ctx.input.down = true;
-    ctx.frame(target, app);
-    ctx.input.pressed = false; ctx.input.pointer = Some(p1);
-    ctx.frame(target, app);
-    ctx.input.down = false; ctx.input.released = true;
-    ctx.frame(target, app);
-    ctx.input.released = false;
-    ctx.frame(target, app);
+/// 验证分栏双页中右页划选的页码回执。
+#[test]
+fn split_reader_selects_second_visible_page() {
+    use litboard_ui::{TabDrop, WorkspaceAction, WorkspaceTab};
+    let dir = temp_dir("split-selection");
+    let (mut app, _, id) = open_multipage_app(&dir, 2, "Split PDF");
+    let lib = app.state.view.workspace.recent_library().expect("library");
+    app.state.dispatch(UiAction::ToggleRightSidebar);
+    app.state.dispatch(UiAction::Workspace(WorkspaceAction::Move {
+        tab: WorkspaceTab::Reader(id.clone()), pane: 0, drop: TabDrop::Right,
+    }));
+    assert!(app.state.view.workspace.library_in_other_pane(lib));
+    app.state.dispatch(UiAction::Reader(ReaderAction::SetZoom { tab_id: id.clone(), zoom_pct: 50 }));
+    app.state.dispatch(UiAction::Reader(ReaderAction::ToggleSpreadMode { tab_id: id }));
+    let mut ctx = Context::new(litboard_light_theme());
+    let mut target = Offscreen::new(2048.0, 900.0, 1.0).expect("offscreen");
+    pdf_gesture::drag_pdf_text_at(&mut ctx, &mut target, &mut app, &dir.join("multipage_p0.pdf"), 1, "Section 2");
+    let tab = &app.state.view.reader_tabs[0];
+    assert_eq!(tab.page_index, 0);
+    assert_eq!(tab.selection_page_index, 1);
+    assert_eq!(tab.popover.page_index, 1);
+    assert!(tab.excerpt_text.contains("Section 2"), "{:?}", tab.excerpt_text);
 }
 
 /// 验收连续多页垂直滚动、自动翻页同步、LRU<=8 淘汰、双页并排与 Shift+滚轮横移，并输出视觉截图。
@@ -174,9 +189,7 @@ fn floating_selection_popover_translate_note_highlight_and_dismiss_e2e() {
     app.state.set_translate_client(Arc::new(MockAcademicTranslator));
     app.state.settings.translator_provider = "volc".into();
     let (mut target, mut ctx) = (Offscreen::new(1440.0, 900.0, 1.0).expect("off"), Context::new(litboard_light_theme()));
-    ctx.frame(&mut target, &mut app); ctx.frame(&mut target, &mut app);
-
-    simulate_drag(&mut ctx, &mut target, &mut app, (350.0, 145.0), (880.0, 225.0));
+    pdf_gesture::drag_pdf_text(&mut ctx, &mut target, &mut app, &dir.join("multipage_p0.pdf"), "Neural Attention");
     let tab = &app.state.view.reader_tabs[0];
     assert!(tab.popover.open && tab.excerpt_text.contains("Neural Attention"));
     assert!(tab.popover.anchor_vp[0] >= 0.0 && tab.popover.anchor_vp[1] >= 0.0);

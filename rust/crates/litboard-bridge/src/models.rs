@@ -57,12 +57,72 @@ pub struct BridgeSaveRequest {
     /// 摘要。
     #[serde(rename = "abstract", default, deserialize_with = "nullable")]
     pub abstract_text: String,
+    /// 是否采自文章正文的正式摘要。
+    #[serde(default, deserialize_with = "nullable")]
+    pub abstract_from_article: bool,
+    /// 扩展来源信息，只落库协议认可的摘要预览。
+    #[serde(default)]
+    pub source_meta: serde_json::Value,
+    /// 页面采集器诊断。
+    #[serde(default, deserialize_with = "nullable")]
+    pub translator_error: String,
     /// 标签列表。
     #[serde(default, deserialize_with = "nullable")]
     pub tags: Vec<String>,
+    /// 期刊标识。
+    #[serde(default, deserialize_with = "nullable")]
+    pub issn: String,
+    /// 卷号。
+    #[serde(default, deserialize_with = "nullable")]
+    pub volume: String,
+    /// 期号。
+    #[serde(default, deserialize_with = "nullable")]
+    pub issue: String,
+    /// 页码。
+    #[serde(default, deserialize_with = "nullable")]
+    pub pages: String,
+    /// 出版日期。
+    #[serde(default, deserialize_with = "nullable")]
+    pub date: String,
+    /// 文献类型。
+    #[serde(default, deserialize_with = "nullable")]
+    pub entry_type: String,
+    /// 来源类型。
+    #[serde(default, deserialize_with = "nullable")]
+    pub source_type: String,
+    /// 出版社。
+    #[serde(default, deserialize_with = "nullable")]
+    pub publisher: String,
+    /// 书号。
+    #[serde(default, deserialize_with = "nullable")]
+    pub isbn: String,
+    /// 语言。
+    #[serde(default, deserialize_with = "nullable")]
+    pub language: String,
+    /// 论文下载地址。
+    #[serde(default, deserialize_with = "nullable")]
+    pub pdf_url: String,
+    /// 开放获取地址。
+    #[serde(default, deserialize_with = "nullable")]
+    pub oa_url: String,
+    /// 页面列出的附加文档。
+    #[serde(default, deserialize_with = "nullable")]
+    pub attachments: Vec<BridgeFile>,
     /// 可选目标文件夹 ID。
     #[serde(default, deserialize_with = "nullable")]
     pub folder_id: String,
+}
+
+/// 只接受扩展提供的链接，不信任本机路径。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeFile {
+    /// 附件地址。
+    #[serde(default, deserialize_with = "nullable")]
+    pub url: String,
+    /// 原始名称。
+    #[serde(default, deserialize_with = "nullable")]
+    pub file_name: String,
 }
 
 /// 接受旧扩展的年份、完整日期和空值。
@@ -141,6 +201,8 @@ pub fn clean_doi(raw: &str) -> String {
         "http://doi.org/",
         "https://dx.doi.org/",
         "http://dx.doi.org/",
+        "doi.org/",
+        "dx.doi.org/",
         "doi:",
     ] {
         if lower.starts_with(prefix) {

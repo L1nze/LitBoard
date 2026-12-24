@@ -8,8 +8,12 @@ use litboard_model::{
 };
 use rusqlite::{Connection, params};
 
+#[path = "write_attachment_indexes.rs"]
+mod attachment_indexes;
+
 /// 写入单篇文献及其全部子表（authors、tags、folder_items、attachments、annotations）。
 pub(crate) fn write_paper(conn: &Connection, paper: &PaperSnapshot, now: i64) -> Result<(), String> {
+    attachment_indexes::prune_merged_indexes(conn, paper)?;
     let hash = entity_sha1_hash(paper);
     let updated_at = if paper.updated_at > 0 { paper.updated_at } else { now };
     let mut stored = paper.clone();
@@ -21,13 +25,31 @@ pub(crate) fn write_paper(conn: &Connection, paper: &PaperSnapshot, now: i64) ->
          ON CONFLICT(id) DO UPDATE SET citekey=excluded.citekey, entry_type=excluded.entry_type, title=excluded.title,
            year=excluded.year, venue=excluded.venue, doi=excluded.doi, citations=excluded.citations,
            rating=excluded.rating, status=excluded.status, added_at=excluded.added_at, updated_at=excluded.updated_at,
-           deleted_at=excluded.deleted_at, hash=excluded.hash, data=excluded.data",
+           deleted_at=excluded.deleted_at, hash=excluded.hash,
+           data=CASE WHEN json_type(papers.data,'$.lastReadAt')='integer' AND
+              (json_type(excluded.data,'$.lastReadAt') IS NOT 'integer' OR
+               json_extract(papers.data,'$.lastReadAt') > json_extract(excluded.data,'$.lastReadAt'))
+             THEN json_set(excluded.data,'$.lastReadAt',json_extract(papers.data,'$.lastReadAt'))
+             ELSE excluded.data END",
     ).map_err(|e| e.to_string())?.execute(params![
         paper.id.as_str(), &paper.key, &paper.entry_type, &paper.title, paper.year, &paper.venue,
         &paper.doi, paper.citations, paper.rating, &paper.status, paper.added_at, updated_at,
         paper.deleted_at, hash, json
     ]).map_err(|e| e.to_string())?;
     write_paper_children(conn, paper)
+}
+
+/// 写入成功裁决的文献，并记录本次是否使文献进入活跃集合。
+pub(crate) fn write_paper_with_receipt(conn: &Connection, paper: &PaperSnapshot, now: i64,
+    rcpt: &mut SaveReceipt) -> Result<(), DbError> {
+    let id = paper.id.as_str();
+    let newly_active = paper.deleted_at.is_none() && !conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM papers WHERE id=?1 AND deleted_at IS NULL)",
+    ).map_err(crate::io)?.query_row([id], |row| row.get::<_, bool>(0)).map_err(crate::io)?;
+    write_paper(conn, paper, now).map_err(DbError::Io)?;
+    rcpt.saved_papers.push((id.to_owned(), newly_active));
+    rcpt.papers_written += 1;
+    Ok(())
 }
 
 /// 同步更新文献的 5 张派生子表。
@@ -148,6 +170,15 @@ pub(crate) fn write_tag_color(conn: &Connection, r: &TagColorRecordSnapshot) -> 
     Ok(())
 }
 
+/// 已知基线没有的同名主键可能来自另一窗口。
+pub(crate) fn paper_verdict(base: Option<&WorkspaceSignatures>, id: &str, current: Option<&str>, incoming: &str) -> SaveVerdict {
+    let original = base.and_then(|b| b.papers.get(id)).map(String::as_str);
+    if base.is_some() && original.is_none() && current.is_some_and(|sig| sig != incoming) {
+        return SaveVerdict::Conflict;
+    }
+    decide_entity_save(original, current, incoming)
+}
+
 /// 在事务内写入全量快照的差异。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_incremental(
@@ -160,15 +191,7 @@ pub(crate) fn apply_incremental(
         crate::removals::apply(conn, &removed, base, rcpt)?;
         crate::forget(result_sigs, &rcpt.removed);
     }
-    for p in &ws.papers {
-        let k = p.id.as_str();
-        let sig = &next.papers[k];
-        match decide_entity_save(base.and_then(|b| b.papers.get(k)).map(String::as_str), current.papers.get(k).map(String::as_str), sig) {
-            SaveVerdict::Skip => {}
-            SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "papers", id: k.to_owned() }),
-            SaveVerdict::Write => { write_paper(conn, p, now).map_err(DbError::Io)?; result_sigs.papers.insert(k.to_owned(), sig.clone()); rcpt.papers_written += 1; }
-        }
-    }
+    apply_incremental_papers(conn, ws, base, current, next, result_sigs, rcpt, now)?;
     for n in &ws.notes {
         let sig = &next.notes[&n.id];
         match decide_entity_save(base.and_then(|b| b.notes.get(&n.id)).map(String::as_str), current.notes.get(&n.id).map(String::as_str), sig) {
@@ -178,6 +201,28 @@ pub(crate) fn apply_incremental(
         }
     }
     apply_incremental_meta(conn, ws, base, current, next, result_sigs, rcpt, now)
+}
+
+/// 裁决并写入全量保存中的文献差异。
+#[allow(clippy::too_many_arguments)]
+fn apply_incremental_papers(
+    conn: &Connection, ws: &WorkspaceSnapshot, base: Option<&WorkspaceSignatures>,
+    current: &WorkspaceSignatures, next: &WorkspaceSignatures,
+    result_sigs: &mut WorkspaceSignatures, rcpt: &mut SaveReceipt, now: i64,
+) -> Result<(), DbError> {
+    for p in &ws.papers {
+        let k = p.id.as_str();
+        let sig = &next.papers[k];
+        match paper_verdict(base, k, current.papers.get(k).map(String::as_str), sig) {
+            SaveVerdict::Skip => {}
+            SaveVerdict::Conflict => rcpt.conflicts.push(SaveConflict { collection: "papers", id: k.to_owned() }),
+            SaveVerdict::Write => {
+                write_paper_with_receipt(conn, p, now, rcpt)?;
+                result_sigs.papers.insert(k.to_owned(), sig.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 裁决并写入目录、智能检索与标签颜色差异。

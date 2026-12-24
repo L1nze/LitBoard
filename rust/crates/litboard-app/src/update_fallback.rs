@@ -13,13 +13,13 @@ const TAG_PREFIX: &str = "https://github.com/L1nze/LitBoard/releases/tag/";
 const REL_TAG_PREFIX: &str = "/L1nze/LitBoard/releases/tag/";
 
 /// 通过 GitHub 网页发布页（不受 60 次/小时 API 限流）兜底检查最新版本与附件。
-pub(super) fn fetch_via_web_fallback(current: &str) -> Result<(UpdateStatus, Option<ReleaseAsset>, String), String> {
+pub(super) fn fetch_via_web_fallback(current: &str, portable: bool) -> Result<(UpdateStatus, Option<ReleaseAsset>, String), String> {
     let tag = fetch_latest_web_tag()?;
     let release_url = format!("{TAG_PREFIX}{tag}");
     if compare_semver(&tag, current) != Ordering::Greater {
         return Ok((UpdateStatus::UpToDate { current_version: normalize_tag(current) }, None, String::new()));
     }
-    let asset = fetch_expanded_asset(&tag).ok().flatten();
+    let asset = fetch_expanded_asset(&tag, portable).ok().flatten();
     let status = UpdateStatus::Available { version: normalize_tag(&tag), release_url };
     Ok((status, asset, String::new()))
 }
@@ -38,13 +38,13 @@ fn fetch_latest_web_tag() -> Result<String, String> {
 }
 
 /// 请求 `expanded_assets/<tag>` 页面并提取官方安装包与可选 SHA-256 摘要。
-fn fetch_expanded_asset(tag: &str) -> Result<Option<ReleaseAsset>, String> {
+fn fetch_expanded_asset(tag: &str, portable: bool) -> Result<Option<ReleaseAsset>, String> {
     let url = format!("{RELEASE_ROOT}/expanded_assets/{tag}");
     let resp = litboard_net::builtin_request("GET", &url, 20)?
         .set("Accept", "text/html").call().map_err(format_ureq_err)?;
     if resp.status() != 200 { return Ok(None); }
     let html = read_limited(resp, 1_048_576)?;
-    Ok(parse_asset_from_expanded_html(&html, tag))
+    Ok(parse_for(&html, tag, Some(portable)))
 }
 
 /// 读取有限长度的 HTTP 文本响应，防止超大响应占满内存。
@@ -95,22 +95,24 @@ fn is_stable_tag(tag: &str) -> bool {
 }
 
 /// 从 GitHub `expanded_assets` HTML 中解析官方安装包下载链接与摘要。
+#[cfg(test)]
 pub(super) fn parse_asset_from_expanded_html(html: &str, tag: &str) -> Option<ReleaseAsset> {
-    if !is_stable_tag(tag) { return None; }
-    let ver = tag.strip_prefix('v').or_else(|| tag.strip_prefix('V')).unwrap_or(tag);
+    parse_for(html, tag, None)
+}
+
+/// 将摘要限制在同一附件行内。
+pub(super) fn parse_for(html: &str, tag: &str, portable: Option<bool>) -> Option<ReleaseAsset> {
+    let ver = super::identity::stable_version(tag)?;
     let root = format!("{RELEASE_ROOT}/download/{tag}");
     let rel_root = format!("/L1nze/LitBoard/releases/download/{tag}");
-    let candidates = [
-        format!("LitBoard-Setup-{ver}-x64.exe"),
-        "LitBoard-Rust-Setup.exe".to_owned(),
-        format!("LitBoard-Portable-{ver}-x64.exe"),
-    ];
-    for name in candidates {
+    for name in super::identity::candidates(ver, portable) {
         let rel = format!("{rel_root}/{name}");
         let abs = format!("{root}/{name}");
-        if let Some(pos) = html.find(&rel).or_else(|| html.find(&abs)) {
-            let slice = &html[pos..html.len().min(pos + 2048)];
-            let digest = extract_sha256_digest(slice);
+        let row = html.split("</li>").find(|row| [rel.as_str(), abs.as_str()].iter().any(|url| {
+            row.contains(&format!("href=\"{url}\"")) || row.contains(&format!("href='{url}'"))
+        }));
+        if let Some(row) = row {
+            let digest = extract_sha256_digest(row);
             return Some(ReleaseAsset {
                 name, url: abs, digest, sums_url: format!("{root}/SHA256SUMS.txt"),
             });
@@ -123,7 +125,8 @@ pub(super) fn parse_asset_from_expanded_html(html: &str, tag: &str) -> Option<Re
 fn extract_sha256_digest(snippet: &str) -> Option<String> {
     let rest = snippet.split_once("sha256:")?.1;
     let hex: String = rest.chars().take(64).collect();
-    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && !rest.as_bytes().get(64).is_some_and(u8::is_ascii_hexdigit) {
         Some(format!("sha256:{}", hex.to_ascii_lowercase()))
     } else {
         None

@@ -2,13 +2,13 @@
 
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::{
-    export_library_text, format_citation, next_permission_mode, open_reader_for_paper,
+    format_citation, next_permission_mode,
     open_real_reader_tab, open_synthetic_reader_tab, permission_mode_label,
 };
-use litboard_model::PaperSnapshot;
+use litboard_model::{AttachmentSnapshot, PaperSnapshot};
 use litboard_platform::ClipboardAction;
 use litboard_types::PaperId;
-use litboard_ui::{CitationStyle, ExportFormat};
+use litboard_ui::CitationStyle;
 use std::path::Path;
 
 /// 生成按 `(paper_id, attachment_id)` 隔离的阅读标签页唯一键。
@@ -31,99 +31,97 @@ impl AppState {
         style: CitationStyle,
         fx: &mut DispatchEffects,
     ) {
-        if let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() {
-            let formatted = format_citation(&paper, style);
-            self.copy_text_effect("citation:copy", formatted, fx);
-        }
-    }
-
-    /// 刷新导出预览文本。
-    pub(crate) fn refresh_export_preview(&mut self, fmt: ExportFormat) {
-        self.view.export_format = fmt;
-        let full = export_library_text(self.workspace_ref(), fmt);
-        self.view.export_preview = full.chars().take(1200).collect();
-    }
-
-    /// 执行多格式导出并复制到剪贴板。
-    pub(crate) fn execute_export(&mut self, fmt: ExportFormat, fx: &mut DispatchEffects) {
-        let text = export_library_text(self.workspace_ref(), fmt);
-        self.copy_text_effect("library:export", text, fx);
-    }
-
-    /// 打开指定文献的 PDF/EPUB 阅读标签页（真实库严禁合成假 PDF）。
-    pub(crate) fn open_paper_reader(&mut self, pid: &PaperId, fx: &mut DispatchEffects) {
-        if self.library.is_some() {
-            let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
-            let primary = paper.attachments.iter().find(|a| a.kind == "pdf")
-                .or_else(|| paper.attachments.iter().find(|a| a.kind == "epub"))
-                .or_else(|| paper.attachments.first());
-            if let Some(att) = primary {
-                let att_id = att.id.as_str().to_owned();
-                self.handle_open_attachment(pid, &att_id, fx);
-            } else {
-                fx.toast = Some("该文献暂无本地附件，请先添加或获取 PDF".into());
+        if let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid) {
+            match format_citation(paper, style) {
+                Ok(text) if !text.is_empty() => self.copy_text_effect("citation:copy", text, fx),
+                Ok(_) => fx.toast = Some("此样式没有生成书目条目。".into()),
+                Err(error) => fx.toast = Some(format!("CSL 渲染失败：{error}")),
             }
-            return;
         }
-        if let Some(existing) = self.view.reader_tabs.iter().find(|t| &t.paper_id == pid) {
-            self.view.active_tab_id = Some(existing.id.clone());
-            self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
-            return;
+    }
+
+    /// 按 PDF、EPUB 或可用样本打开文献。
+    pub(crate) fn open_paper_reader(&mut self, pid: &PaperId, fx: &mut DispatchEffects) {
+        let Some(paper) = self.workspace_ref().papers.iter()
+            .find(|p| &p.id == pid && p.deleted_at.is_none()) else { return };
+        let attachment = self.preferred_reader_attachment(paper).or_else(|| paper.attachments.first());
+        if let Some(att) = attachment {
+            let id = att.id.as_str().to_owned();
+            self.handle_open_attachment(pid, &id, fx);
+        } else if self.is_reader_sample(paper) {
+            let paper = paper.clone();
+            self.activate_or_open_synthetic_tab(&paper, &reader_tab_key(pid, ""), &paper.title, fx);
+        } else {
+            fx.toast = Some("该文献暂无本地附件，请先添加或获取 PDF".into());
         }
-        let Some(paper) = self.workspace_ref().papers.iter().find(|p| &p.id == pid).cloned() else { return };
-        let seq = self.next_seq() as usize;
-        let (doc, tab) = open_reader_for_paper(&paper, seq);
-        let tab_id = tab.id.clone();
-        self.open_docs.insert(tab_id.clone(), doc);
-        self.populate_reader_sidebar_and_epub(&paper, &tab_id);
-        self.view.reader_tabs.push(tab);
-        self.view.active_tab_id = Some(tab_id);
-        self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
-        fx.toast = Some(format!("已打开阅读：{}", paper.title));
+    }
+
+    /// 优先选用真实阅读附件，PDF 优先于 EPUB。
+    pub(crate) fn preferred_reader_attachment<'a>(&self, paper: &'a PaperSnapshot) -> Option<&'a AttachmentSnapshot> {
+        paper.attachments.iter().filter(|att| matches!(att.kind.as_str(), "pdf" | "epub"))
+            .min_by_key(|att| (self.is_reader_sample_attachment(paper, att), att.kind != "pdf"))
+    }
+
+    /// 判断文献是否属于内置演示样本。
+    pub(crate) fn is_reader_sample(&self, paper: &PaperSnapshot) -> bool {
+        self.library.is_none() && paper.id.as_str().starts_with("p_syn_")
+    }
+
+    /// 识别原始示例附件，避免读取其占位路径。
+    pub(crate) fn is_reader_sample_attachment(&self, paper: &PaperSnapshot, att: &AttachmentSnapshot) -> bool {
+        self.is_reader_sample(paper)
+            && att.id.as_str().strip_prefix("att_") == paper.id.as_str().strip_prefix("p_syn_")
+            && att.fingerprint.is_empty() && Path::new(&att.path).starts_with("pdfs")
     }
 
     /// 打开指定文献阅读标签并立即跳转到指定 0 基页码（供全文命中页徽标直达）。
     pub(crate) fn handle_open_paper_at_page(&mut self, pid: &PaperId, page_index: usize, fx: &mut DispatchEffects) {
-        self.open_paper_reader(pid, fx);
-        self.on_reader_opened(pid);
-        let tab_id = self
-            .view
-            .active_tab_id
-            .clone()
-            .filter(|id| self.view.reader_tabs.iter().any(|t| &t.id == id && &t.paper_id == pid))
-            .or_else(|| self.view.reader_tabs.iter().find(|t| &t.paper_id == pid).map(|t| t.id.clone()));
-        if let Some(tid) = tab_id {
-            self.dispatch_reader(
-                litboard_ui::ReaderAction::JumpToPage { tab_id: tid, page_1based: page_index + 1 },
-                fx,
-            );
+        let attachment = self.view.visible_papers.iter()
+            .find(|row| &row.id == pid && row.fulltext_hit_pages.contains(&page_index.saturating_add(1)))
+            .and_then(|row| row.fulltext_attachment_id.clone());
+        let query = attachment.as_ref().filter(|_| self.view.fulltext_enabled).map(|_| self.view.search_query.clone());
+        if let Some(id) = &attachment { self.handle_open_attachment(pid, id, fx); }
+        else { self.open_paper_reader(pid, fx); }
+        let active = self.view.active_tab_id.as_ref();
+        let Some(tab) = self.view.reader_tabs.iter().find(|tab| {
+            Some(&tab.id) == active && &tab.paper_id == pid
+                && attachment.as_ref().is_none_or(|id| id == &tab.attachment_id)
+        }) else { return };
+        let id = tab.id.clone();
+        if tab.kind == "EPUB" && let Some(query) = query {
+            self.open_epub_fulltext_hit(&id, page_index, &query);
+        } else {
+            self.on_reader_opened(pid);
+            self.reader_jump_page(&id, page_index.saturating_add(1));
         }
     }
 
-    /// 关闭标签并停止对应的后台渲染。
+    /// 关闭阅读标签并保留恢复记录。
     pub(crate) fn close_reader_tab(&mut self, tab_id: &str) {
+        self.close_workspace_tab(&litboard_ui::WorkspaceTab::Reader(tab_id.to_owned()), &mut DispatchEffects::default());
+    }
+
+    /// 释放关闭标签对应的阅读资源。
+    pub(crate) fn release_reader_tab(&mut self, tab_id: &str) {
+        self.save_pdf_scroll(tab_id);
+        self.reader_cancel_ocr(tab_id, &mut DispatchEffects::default());
         self.pdf_jobs.remove(tab_id);
+        self.embedded_scans.remove(tab_id);
         self.open_docs.remove(tab_id);
         self.view.reader_workbench.sidebar_outline.remove(tab_id);
         self.view.reader_workbench.sidebar_thumbs.remove(tab_id);
-        if self.view.reader_workbench.epub_views.remove(tab_id).is_some() { self.epub_tts.stop(); }
+        self.view.reader_workbench.epub_views.remove(tab_id);
+        self.view.workspace_reader_labels.remove(tab_id);
+        self.epub_tts.stop_if_owner(tab_id);
         self.view.reader_tabs.retain(|t| t.id != tab_id);
-        if self.view.active_tab_id.as_deref() == Some(tab_id) {
-            self.view.active_tab_id = self.view.reader_tabs.last().map(|t| t.id.clone());
-        }
     }
 
     /// 打开附件，桌面阅读器异步加载 PDF。
     pub(crate) fn open_real_reader_attachment(
-        &mut self,
-        paper: &PaperSnapshot,
-        path: &Path,
-        tab_id: &str,
-        title: &str,
-        fx: &mut DispatchEffects,
+        &mut self, paper: &PaperSnapshot, path: &Path, tab_id: &str, title: &str, fx: &mut DispatchEffects,
     ) {
         if self.view.reader_tabs.iter().any(|t| t.id == tab_id) {
-            self.view.active_tab_id = Some(tab_id.to_owned());
+            self.activate_reader(tab_id.to_owned());
             self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
             return;
         }
@@ -133,9 +131,11 @@ impl AppState {
                 self.open_docs.insert(tab_id.to_owned(), doc);
                 self.populate_reader_sidebar_and_epub(paper, tab_id);
                 self.view.reader_tabs.push(tab);
-                self.view.active_tab_id = Some(tab_id.to_owned());
+                self.activate_reader(tab_id.to_owned());
                 self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
                 self.restore_readpos_and_touch_recent(tab_id);
+                self.start_embedded_scan(tab_id);
+                self.suppress_indexed_ocr_banner(tab_id);
                 fx.toast = Some(format!("已打开阅读：{title}"));
             }
             Err(err) => fx.toast = Some(err),
@@ -151,7 +151,7 @@ impl AppState {
         fx: &mut DispatchEffects,
     ) {
         if self.view.reader_tabs.iter().any(|t| t.id == tab_id) {
-            self.view.active_tab_id = Some(tab_id.to_owned());
+            self.activate_reader(tab_id.to_owned());
             self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
             return;
         }
@@ -159,8 +159,9 @@ impl AppState {
         self.open_docs.insert(tab_id.to_owned(), doc);
         self.populate_reader_sidebar_and_epub(paper, tab_id);
         self.view.reader_tabs.push(tab);
-        self.view.active_tab_id = Some(tab_id.to_owned());
+        self.activate_reader(tab_id.to_owned());
         self.view.right_panel = litboard_ui::RightPanelTab::AnnotationsNotes;
+        self.restore_readpos_and_touch_recent(tab_id);
         fx.toast = Some(format!("已打开阅读：{title}"));
     }
 
@@ -206,7 +207,7 @@ impl AppState {
     pub(crate) fn create_agent_session(&mut self, fx: &mut DispatchEffects) {
         let title = self
             .view
-            .selected_paper()
+            .focused_paper()
             .map(|p| format!("研读：{}", p.title))
             .unwrap_or_else(|| "新调研会话".into());
         let model = self.agent_bridge.provider.model.clone();
@@ -265,6 +266,7 @@ impl AppState {
     /// 循环切换 AI 助手权限档位并双向同步至设置中心与磁盘配置。
     pub(crate) fn cycle_agent_permission(&mut self) {
         self.permission_mode = next_permission_mode(self.permission_mode);
+        self.agent_bridge.update_permission(self.permission_mode);
         let code = match self.permission_mode {
             litboard_agent::PermissionMode::Ask => "ask",
             litboard_agent::PermissionMode::Full => "full",

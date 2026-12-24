@@ -9,7 +9,7 @@ pub use crate::reader_types::{ReaderAction, ReaderTabView};
 use litboard_types::PaperId;
 
 /// 左侧顶层文献导航范围。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum LibraryScope {
     /// 全部未删除文献。
     #[default]
@@ -23,7 +23,7 @@ pub enum LibraryScope {
 }
 
 /// 中间筛选栏阅读状态分段。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum StatusFilter {
     /// 全部状态。
     #[default]
@@ -42,7 +42,7 @@ impl StatusFilter {
 }
 
 /// 检索结果视图切换（对齐发布版 文献 / 批注 / 笔记 / 附件）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ResultViewMode {
     /// 文献矩阵表。
     #[default]
@@ -147,6 +147,8 @@ pub struct YearBucketView {
 pub struct LibraryStatsView {
     /// 活跃文献总数。
     pub total_active: usize,
+    /// 近 30 天加入的活跃文献数。
+    pub added_last_30_days: usize,
     /// 未读篇数。
     pub unread_count: usize,
     /// 在读篇数。
@@ -220,13 +222,17 @@ pub struct PaperNoteView {
     pub title: String,
     /// Markdown 正文。
     pub content: String,
+    /// 正文编辑后需保存原始 HTML。
+    pub legacy_html: bool,
 }
 
 /// 批注/笔记/附件/全文命中的跨文献结果条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityHitView {
-    /// 所属文献标识。
-    pub paper_id: PaperId,
+    /// 所属文献，独立主题笔记为空。
+    pub paper_id: Option<PaperId>,
+    /// 批注、笔记或附件的稳定标识。
+    pub entity_id: String,
     /// 可选关联附件标识（附件结果视图点击直达）。
     pub attachment_id: Option<String>,
     /// 所属文献标题。
@@ -272,5 +278,16 @@ pub struct AddPaperDraft {
     #[doc = "年份。"] pub year: String,
     #[doc = "期刊或会议。"] pub venue: String,
     #[doc = "DOI。"] pub doi: String,
+    #[doc = "卷。"] pub volume: String,
+    #[doc = "期。"] pub issue: String,
+    #[doc = "页码。"] pub pages: String,
+    #[doc = "期刊标识。"] pub issn: String,
+    #[doc = "书籍标识。"] pub isbn: String,
+    #[doc = "出版社。"] pub publisher: String,
+    #[doc = "原文链接。"] pub url: String,
+    #[doc = "被引次数。"] pub citations: String,
+    #[doc = "引用来源。"] pub citation_source: String,
+    #[doc = "开放获取链接。"] pub oa_url: String,
+    #[doc = "OpenAlex 标识。"] pub openalex_id: String,
     #[doc = "是否切为手动完整录入表单。"] pub manual_mode: bool,
 }

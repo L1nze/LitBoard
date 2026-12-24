@@ -1,16 +1,16 @@
 //! Electron 对齐的 PDF 悬浮划词弹层：五色高亮/下划线/内联批注、异步学术翻译与一键摘录。
 
-use crate::reader_types::{ReaderAction, ReaderTabView};
+use crate::reader_types::{ReaderAction, ReaderTabView, ReaderTranslationSource};
 use crate::state::UiAction;
 use crate::theme::UiPalette;
 use cpui::{Color, Rect, Ui};
 
-const HIGHLIGHT_SWATCHES: [(u32, &str); 5] = [
-    (0xffd400, "黄色高亮"),
-    (0x4ade80, "绿色高亮"),
-    (0x60a5fa, "蓝色高亮"),
-    (0xf472b6, "粉色高亮"),
-    (0xc084fc, "紫色高亮"),
+const HIGHLIGHT_SWATCHES: [(u32, &str, &str); 5] = [
+    (0xffd400, "黄色高亮", "Yellow highlight"),
+    (0x4ade80, "绿色高亮", "Green highlight"),
+    (0x60a5fa, "蓝色高亮", "Blue highlight"),
+    (0xf472b6, "粉色高亮", "Pink highlight"),
+    (0xc084fc, "紫色高亮", "Purple highlight"),
 ];
 
 /// 在视口内显示可滚动的划词弹层。
@@ -22,10 +22,12 @@ pub(crate) fn render_selection_popover(ui: &mut Ui<'_>, tab: &mut ReaderTabView,
     ui.scroll().absolute().left(left).top(top).w(pop_w).max_h(max_h).p(10).gap(6)
         .rounded(10).bg(palette.card_bg).border(1, border).shadow_lg().children(|ui| {
             render_source_header(ui, tab, palette);
-            render_action_buttons_row(ui, tab, actions);
-            render_colors_and_auto_row(ui, tab, border, actions);
-            if tab.popover.note_open { render_inline_note_composer(ui, tab, actions); }
-            render_inline_translation_panel(ui, tab, palette, actions);
+            render_action_buttons_row(ui, tab, palette, actions);
+            render_colors_and_auto_row(ui, tab, palette, border, actions);
+            if tab.popover.note_open { render_inline_note_composer(ui, tab, palette, actions); }
+            if tab.translation_request.as_ref().is_none_or(|r| r.source != ReaderTranslationSource::Formula) {
+                render_inline_translation_panel(ui, tab, palette, actions);
+            }
         });
 }
 
@@ -56,38 +58,39 @@ fn render_source_header(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPa
         ui.row().w_fill().px(7).py(4).rounded(6).bg(palette.surface_2).children(|ui| {
             ui.text(&preview).text_sm().muted().truncate();
         });
-        if ui.button("×").ghost().small().tooltip("关闭悬浮栏 (Esc)").clicked() {
+        if ui.button("×").ghost().small().tooltip(palette.t("关闭悬浮栏 (Esc)", "Close selection toolbar (Esc)")).clicked() {
             dismiss_popover(tab);
         }
     });
 }
 
 /// 渲染标注、翻译与复制操作。
-fn render_action_buttons_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actions: &mut Vec<UiAction>) {
+fn render_action_buttons_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     ui.row().w_fill().flex_wrap().gap(5).items_center().children(|ui| {
-        if ui.button("高亮").ghost().small().clicked() {
+        if ui.button(palette.t("高亮", "Highlight")).ghost().small().clicked() {
             emit_annotation_and_close(tab, "highlight", "", actions);
         }
-        if ui.button("下划线").ghost().small().clicked() {
+        if ui.button(palette.t("下划线", "Underline")).ghost().small().clicked() {
             emit_annotation_and_close(tab, "underline", "", actions);
         }
-        let note_btn = if tab.popover.note_open { ui.button("批注").outline().small() } else { ui.button("批注").ghost().small() };
+        let note = palette.t("批注", "Annotate");
+        let note_btn = if tab.popover.note_open { ui.button(note).outline().small() } else { ui.button(note).ghost().small() };
         if note_btn.clicked() {
             tab.popover.note_open = !tab.popover.note_open;
         }
-        if ui.button("翻译").primary().small().clicked() {
+        if ui.button(palette.t("翻译", "Translate")).primary().small().clicked() {
             request_translation(tab, actions);
         }
-        if ui.button("复制").ghost().small().clicked() {
+        if ui.button(palette.t("复制", "Copy")).ghost().small().clicked() {
             actions.push(UiAction::Reader(ReaderAction::CopyText(tab.excerpt_text.clone())));
         }
     });
 }
 
-/// 渲染 5 枚高亮色点、翻译服务商提示与「自动翻译」复选框（同步设置中心）。
-fn render_colors_and_auto_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, accent: Color, actions: &mut Vec<UiAction>) {
+/// 显示高亮色点和自动翻译开关。
+fn render_colors_and_auto_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, accent: Color, actions: &mut Vec<UiAction>) {
     ui.row().w_fill().gap(6).items_center().children(|ui| {
-        for (hex, tip) in HIGHLIGHT_SWATCHES {
+        for (hex, zh, en) in HIGHLIGHT_SWATCHES {
             let active = tab.annot_color_hex == hex;
             let ring = if active { accent } else { Color::hex(hex) };
             let (_, resp) = ui.row()
@@ -97,30 +100,32 @@ fn render_colors_and_auto_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, accent: 
                 .bg(Color::hex(hex))
                 .border(if active { 2 } else { 1 }, ring)
                 .children_with_response(|_| {});
-            ui.tooltip(&resp, tip);
+            ui.tooltip(&resp, palette.t(zh, en));
             if resp.clicked() {
                 tab.annot_color_hex = hex;
             }
         }
         ui.spacer();
         let mut auto = tab.auto_translate;
-        if ui.checkbox(&mut auto, "自动翻译").changed() {
+        if ui.checkbox(&mut auto, palette.t("自动翻译", "Auto-translate")).changed() {
             tab.auto_translate = auto;
             actions.push(UiAction::Reader(ReaderAction::ToggleAutoTranslate { tab_id: tab.id.clone(), enabled: auto }));
         }
     });
 }
 
-/// 渲染内联批注输入面板（文本框 + `取消` / `保存批注`）。
-fn render_inline_note_composer(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actions: &mut Vec<UiAction>) {
+/// 显示批注输入框和保存按钮。
+fn render_inline_note_composer(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     ui.column().w_fill().gap(5).children(|ui| {
-        ui.textarea(&mut tab.excerpt_comment).placeholder("输入批注内容…").w_fill().h(62);
+        let input = ui.textarea(&mut tab.excerpt_comment).placeholder(palette.t("输入批注内容…", "Write an annotation…")).w_fill().h(62).response();
+        tab.pdf_input_focused |= input.focused() || input.lost_focus();
         ui.row().w_fill().gap(6).items_center().children(|ui| {
             ui.spacer();
-            if ui.button("取消").ghost().small().clicked() {
+            if ui.button(palette.t("取消", "Cancel")).ghost().small().clicked() {
                 tab.popover.note_open = false;
+                tab.excerpt_comment.clear();
             }
-            if ui.button("保存批注").primary().small().clicked() {
+            if ui.button(palette.t("保存批注", "Save annotation")).primary().small().clicked() {
                 let comment = tab.excerpt_comment.clone();
                 tab.excerpt_comment.clear();
                 emit_annotation_and_close(tab, "note", &comment, actions);
@@ -131,8 +136,8 @@ fn render_inline_note_composer(ui: &mut Ui<'_>, tab: &mut ReaderTabView, actions
 
 /// 从当前标签页提交翻译。
 fn request_translation(tab: &ReaderTabView, actions: &mut Vec<UiAction>) {
-    actions.push(UiAction::Reader(ReaderAction::TranslateSelection {
-        tab_id: tab.id.clone(), text: tab.excerpt_text.clone(),
+    actions.push(UiAction::Reader(ReaderAction::TranslateFrom {
+        tab_id: tab.id.clone(), source: ReaderTranslationSource::Popover,
         target_lang: tab.translate_target_lang.clone(), api_key: tab.translate_api_key.clone(),
     }));
 }
@@ -141,13 +146,14 @@ fn request_translation(tab: &ReaderTabView, actions: &mut Vec<UiAction>) {
 fn translation_header(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     ui.row().w_fill().gap(6).items_center().children(|ui| {
         let name = tab.translator_provider_label.trim();
-        let provider = if name.is_empty() { "学术翻译" } else { name };
+        let provider = if name.is_empty() { palette.t("学术翻译", "Academic translation") } else { name };
         ui.text(provider).w_fill().text_sm().font_semibold().text_color(palette.accent_text).truncate();
         let english = tab.translate_target_lang.starts_with("en");
-        let label = if english { "译为中文" } else { "译为英文" };
+        let label = if english { palette.t("译为中文", "Translate to Chinese") }
+            else { palette.t("译为英文", "Translate to English") };
         if ui.button(label).outline().small().clicked() {
             tab.translate_target_lang = if english { "zh-CN" } else { "en" }.into();
-            tab.translate_result.clear();
+            tab.invalidate_translation();
             request_translation(tab, actions);
         }
     });
@@ -164,9 +170,9 @@ fn render_inline_translation_panel(ui: &mut Ui<'_>, tab: &mut ReaderTabView, pal
             });
         }
         if !tab.translate_result.is_empty() {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                if ui.button("复制译文").ghost().small().clicked() { actions.push(UiAction::Reader(ReaderAction::CopyText(tab.translate_result.clone()))); }
-                if ui.button("+ 加入笔记").outline().small().clicked() {
+            ui.row().w_fill().flex_wrap().gap(6).items_center().children(|ui| {
+                if ui.button(palette.t("复制译文", "Copy translation")).ghost().small().clicked() { actions.push(UiAction::Reader(ReaderAction::CopyText(tab.translate_result.clone()))); }
+                if ui.button(palette.t("+ 加入笔记", "+ Add to notes")).outline().small().clicked() {
                     actions.push(UiAction::Reader(ReaderAction::ExcerptToNote {
                         paper_id: tab.paper_id.clone(), text: tab.excerpt_text.clone(), comment: tab.translate_result.clone(), create_new_note: false,
                     }));
@@ -186,13 +192,13 @@ fn emit_annotation_and_close(tab: &mut ReaderTabView, kind: &str, comment: &str,
         comment: comment.to_owned(),
         write_back_pdf: tab.write_back_pdf,
     }));
-    dismiss_popover(tab);
 }
 
 /// 关闭悬浮弹层并清理当前页面蓝选区。
 pub(crate) fn dismiss_popover(tab: &mut ReaderTabView) {
     tab.popover.open = false;
     tab.popover.note_open = false;
+    if tab.translation_request.as_ref().is_some_and(|r| r.source == ReaderTranslationSource::Popover) { tab.invalidate_translation(); }
     tab.selection_rects.clear();
 }
 

@@ -74,47 +74,52 @@ fn multimodal_media_and_evidence_aliases_encode_across_three_protocols() {
     assert!(anth["messages"][0]["content"][2]["content"].as_str().unwrap().starts_with("[c1] "));
 }
 
-#[test]
-fn plan_evidence_validation_session_files_and_graph_tools_work_end_to_end() {
-    let root = std::env::temp_dir().join(format!("litboard-p2-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let store = SessionStore::at_workspace_root(&root);
-    let (entry, _) = store.create("调研闭环测试", "gpt-4o").expect("create");
-    store.save_attachment(&entry.id, "notes.txt", b"Line1 Rust\nLine2 Citation Graph\n", "text/plain", "文本").expect("att");
+/// 构造有真实调用与对应回执的计划证据。
+fn graph_transcript() -> SharedTranscriptSlot {
+    Arc::new(Mutex::new(vec![
+        ChatMessage { role: "assistant".into(), tool_calls: vec![litboard_agent::ToolCall {
+            id: "call_real_1".into(), function: litboard_agent::ToolFunctionCall {
+                name: "build_graph".into(), arguments: "{}".into(),
+            }, ..Default::default()
+        }], ..Default::default() },
+        ChatMessage { role: "tool".into(), tool_call_id: Some("call_real_1".into()), name: Some("build_graph".into()), content: r#"{"nodeCount":2}"#.into(), ..Default::default() },
+    ]))
+}
 
+/// 注册使用内存调研库和测试会话的工具。
+fn workflow_registry(store: SessionStore, http: Arc<dyn litboard_net::HttpClient>, cancel: &CancelToken)
+    -> (ToolRegistry, SharedPlanState, SharedGraphSlot) {
     let db = Arc::new(SharedResearchDb::open_in_memory().expect("db"));
     let w1 = ResearchWork { id: "W1".into(), title: "Paper One".into(), year: Some(2024), cited_by: 50, refs: vec!["W2".into()], ..Default::default() };
     let w2 = ResearchWork { id: "W2".into(), title: "Paper Two".into(), year: Some(2023), cited_by: 30, ..Default::default() };
     db.with_db_mut(|d| d.upsert_works(&[w1, w2])).expect("seed");
-
     let plan_slot: SharedPlanState = Arc::new(Mutex::new(None));
-    let transcript: SharedTranscriptSlot = Arc::new(Mutex::new(vec![
-        ChatMessage { role: "tool".into(), tool_call_id: Some("call_real_1".into()), name: Some("build_graph".into()), content: r#"{"nodeCount":2}"#.into(), ..Default::default() },
-    ]));
     let graph_slot: SharedGraphSlot = Arc::new(Mutex::new(None));
-    let http: Arc<dyn litboard_net::HttpClient> = Arc::new(LiveHttpClient::for_llm());
-    let cancel = CancelToken::new();
-
     let mut reg = ToolRegistry::with_defaults();
     register_research_tools(&mut reg, ResearchToolDeps {
         workspace: Arc::new(WorkspaceSnapshot {
             papers: Vec::new(), notes: Vec::new(), folders: Vec::new(),
             saved_searches: Vec::new(), tag_colors: Default::default(), tag_color_records: Vec::new(),
         }),
-        fulltext: None, research_db: Arc::clone(&db), http: Arc::clone(&http),
-        discovery: LiveDiscoveryClient::new(Arc::clone(&http)),
+        fulltext: None, research_db: db, http: Arc::clone(&http),
+        discovery: LiveDiscoveryClient::new(http),
         graph_slot: Arc::clone(&graph_slot), session_store: Some(store.clone()),
-        web_search: litboard_agent::WebSearchConfig::from_env(), cancel: cancel.clone(),
+        web_search: litboard_agent::WebSearchConfig { enabled: false, api_key: String::new(), base_url: String::new() }, cancel: cancel.clone(),
     });
-    register_plan_tools(&mut reg, Arc::clone(&plan_slot), Arc::clone(&transcript));
+    register_plan_tools(&mut reg, Arc::clone(&plan_slot), graph_transcript());
     register_session_file_tools(&mut reg, store);
     register_download_tools(&mut reg);
     assert!(research_tool_definitions().len() >= 26);
+    (reg, plan_slot, graph_slot)
+}
 
+/// 验证计划证据、文件读写边界和引文关系。
+fn check_workflow(store: SessionStore, session: &str, http: Arc<dyn litboard_net::HttpClient>, cancel: &CancelToken) {
+    let (reg, plan_slot, graph_slot) = workflow_registry(store, http, cancel);
     let mut ledger = ApprovalLedger::default();
     let mut ctx = ToolExecutionContext {
-        session_id: &entry.id, turn_id: "t1", call_id: "c_test",
-        permission_mode: PermissionMode::Full, approvals: &mut ledger, cancel: &cancel,
+        session_id: session, turn_id: "t1", call_id: "c_test",
+        permission_mode: PermissionMode::Full, approvals: &mut ledger, cancel,
     };
     // 1. 伪造证据 ID 必须被拒绝
     let bad_plan = json!({ "goal": "调研", "steps": [{ "id": "s1", "content": "建图", "status": "completed", "evidenceIds": ["c99"] }] });
@@ -136,8 +141,19 @@ fn plan_evidence_validation_session_files_and_graph_tools_work_end_to_end() {
     assert!(graph_slot.lock().unwrap().is_some());
     let ToolOutcome::ReadOnly(nb) = reg.execute("graph_neighbors", &json!({ "workId": "W1" }), &mut ctx).unwrap() else { panic!() };
     assert_eq!(nb["referencesInGraph"][0], "W2");
+}
 
-    // 5. OA PDF 下载魔数检验（拒绝 HTML 付费墙、接受有效 %PDF-）
+/// 联验会话、引文图和回环 PDF 下载。
+#[test]
+fn plan_evidence_validation_session_files_and_graph_tools_work_end_to_end() {
+    let root = std::env::temp_dir().join(format!("litboard-p2-test-{}", std::process::id()));
+    std::fs::create_dir(&root).expect("独占测试目录");
+    let store = SessionStore::at_workspace_root(&root);
+    let (entry, _) = store.create("调研闭环测试", "gpt-4o").expect("create");
+    store.save_attachment(&entry.id, "notes.txt", b"Line1 Rust\nLine2 Citation Graph\n", "text/plain", "文本").expect("att");
+    let http: Arc<dyn litboard_net::HttpClient> = Arc::new(LiveHttpClient::for_llm());
+    let cancel = CancelToken::new();
+    check_workflow(store, &entry.id, Arc::clone(&http), &cancel);
     let (bad_base, h1) = spawn_bytes_server("text/html", b"<html>login</html>".to_vec());
     assert!(fetch_oa_pdf(http.as_ref(), &format!("{bad_base}/paywall.pdf"), &root, "p1", true, &cancel).is_err());
     let _ = h1.join();

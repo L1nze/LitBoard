@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>引文网络</title>
+<style>
+:root { color-scheme: light; font-family: system-ui, 'Microsoft YaHei', sans-serif; color: #172c42; background: #f0f4f8; }
+* { box-sizing: border-box; } body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; }
+header { display: flex; align-items: baseline; gap: 16px; padding: 18px 24px 10px; background: #fff; border-bottom: 1px solid #d8e2ec; }
+h1 { font-size: 21px; margin: 0; font-weight: 650; } #summary { font-size: 13px; color: #596b7c; }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 12px 24px; background: #fff; }
+label { font-size: 12px; display: flex; gap: 6px; align-items: center; color: #43586f; }
+input, select, button { font: inherit; font-size: 13px; border: 1px solid #c6d4e1; border-radius: 5px; padding: 8px; background: #fff; color: #172c42; }
+input[type=search] { width: min(280px, 70vw); } input[type=number] { width: 90px; } button { cursor: pointer; } button:hover { background: #e6eef7; }
+#matching { font-size: 12px; color: #596b7c; margin-left: auto; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, 330px); gap: 12px; padding: 12px 16px 16px; flex: 1; }
+.canvas { background: #fff; border: 1px solid #d8e2ec; border-radius: 8px; display: flex; flex-direction: column; min-height: 500px; }
+.legend { padding: 9px 13px; font-size: 12px; color: #51677d; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; border-bottom: 1px solid #ecf1f5; }
+.gradient { width: 74px; height: 8px; border-radius: 3px; background: linear-gradient(90deg,#dce9f6,#225284); }
+svg { width: 100%; min-height: 480px; height: 68vh; flex: 1; touch-action: none; user-select: none; cursor: grab; }
+svg:active { cursor: grabbing; } .edge { stroke: #8299ac; stroke-width: 1.15; opacity: .43; } .edge.active { stroke: #b46b12; stroke-width: 2.2; opacity: .9; }
+.node { cursor: grab; outline: none; } .node circle { stroke: #6685a2; stroke-width: 1; } .node.selected circle, .node:focus circle { stroke: #b46b12; stroke-width: 3; }
+.node text { font-size: 12px; fill: #183451; paint-order: stroke; stroke: #fff; stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+aside { border: 1px solid #d8e2ec; border-radius: 8px; background: #fff; padding: 17px; overflow: auto; max-height: 76vh; }
+aside h2 { font-size: 16px; margin-top: 0; overflow-wrap: anywhere; } .field { display: block; font-weight: 600; font-size: 12px; color: #53687d; margin-top: 14px; }
+aside p { font-size: 13px; line-height: 1.6; margin: 5px 0; overflow-wrap: anywhere; white-space: pre-wrap; } #abstract { white-space: pre-wrap; }
+@media (max-width: 850px) { main { grid-template-columns: 1fr; } aside { max-height: none; } svg { height: 60vh; } }
+</style>
+</head>
+<body>
+<header><h1>引文网络</h1><span id="summary"></span></header>
+<div class="controls">
+<label>检索 <input id="search" type="search" placeholder="题名、作者或 ID"></label>
+<label>社区 <select id="community"><option value="">全部</option></select></label>
+<label>起始年份 <input id="yearFrom" type="number" placeholder="不限"></label>
+<label>截止年份 <input id="yearTo" type="number" placeholder="不限"></label>
+<button id="reset" type="button">重置视图</button><span id="matching"></span>
+</div>
+<main>
+<section class="canvas" aria-label="交互式引文网络">
+<div class="legend"><span>较早</span><span class="gradient"></span><span>较新</span><span>年份色彩 · 节点大小为被引量 · 箭头指向被引论文</span><span>滚轮缩放、拖动画布或节点、点击高亮</span></div>
+<svg id="graph" viewBox="0 0 1200 800" aria-label="引文网络画布">
+<defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L6,3 L0,6 Z" fill="#8299ac"/></marker></defs>
+<g id="edges"></g><g id="nodes"></g>
+</svg>
+</section>
+<aside aria-label="论文详情"><h2 id="title">选择论文</h2><span class="field">文献 ID</span><p id="id"></p><span class="field">作者</span><p id="authors"></p><span class="field">年份 / 期刊</span><p id="publication"></p><span class="field">被引 / 社区 / 图内邻居</span><p id="metrics"></p><span class="field">已存摘要</span><p id="abstract"></p></aside>
+</main>
+<script type="application/json" id="graph-data">__GRAPH_JSON__</script>
+<script>
+'use strict';
+const graph = JSON.parse(document.getElementById('graph-data').textContent);
+const svg = document.getElementById('graph');
+const ns = 'http://www.w3.org/2000/svg';
+const byId = new Map();
+const positions = new Map();
+const nodeElements = new Map();
+const edgeElements = [];
+let selected = null;
+let drag = null;
+let view = [0, 0, 1200, 800];
+// 创建 SVG 元素并设置指定属性。
+function el(tag, attrs) {
+    const node = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
+    return node;
+}
+// 用纯文本更新详情字段。
+function text(id, value) { document.getElementById(id).textContent = String(value ?? ''); }
+// 按社区分组并依重要性安排节点位置。
+function layout() {
+    const groups = new Map();
+    for (const node of graph.nodes) {
+        if (!groups.has(node.community)) groups.set(node.community, []);
+        groups.get(node.community).push(node);
+    }
+    const list = [...groups.values()];
+    const cols = Math.max(1, Math.ceil(Math.sqrt(list.length * 1.5)));
+    const rows = Math.max(1, Math.ceil(list.length / cols));
+    const w = 1200 / cols, h = 800 / rows;
+    list.forEach((group, index) => {
+        const cx = ((index % cols) + .5) * w, cy = (Math.floor(index / cols) + .5) * h;
+        const radius = Math.max(10, Math.min(w, h) * .39);
+        group.sort((a,b) => b.importance - a.importance || a.id.localeCompare(b.id));
+        group.forEach((node, i) => {
+            const r = radius * Math.sqrt(i / Math.max(1, group.length - 1));
+            const angle = i * 2.399963229728653;
+            positions.set(node.id, {x:cx + r * Math.cos(angle), y:cy + r * Math.sin(angle)});
+        });
+    });
+}
+const years = graph.nodes.map(n => n.year).filter(Number.isInteger);
+const lo = years.length ? Math.min(...years) : 0, hi = years.length ? Math.max(...years) : 0;
+const maxCited = Math.max(1, ...graph.nodes.map(n => Math.log1p(n.citedBy)));
+// 按论文年份映射节点色彩。
+function color(node) {
+    const t = Number.isInteger(node.year) && hi > lo ? (node.year - lo) / (hi - lo) : .45;
+    return `rgb(${Math.round(220-186*t)},${Math.round(233-151*t)},${Math.round(246-114*t)})`;
+}
+// 按被引量的对数计算节点半径。
+function radius(node) { return 5 + 12 * Math.log1p(node.citedBy) / maxCited; }
+// 生成第一作者姓氏及年份标签。
+function label(node) { const author = (node.authors[0] || '').trim().split(/\s+/).pop(); return [author, node.year].filter(Boolean).join(' ') || node.id; }
+// 将选中或悬停题录填入详情区。
+function describe(node) {
+    text('title',node.title || '无题名'); text('id',node.id); text('authors',node.authors.join('、') || '未知');
+    text('publication',`${node.year ?? '未知'} / ${node.source || '未知'}`);
+    text('metrics',`被引 ${node.citedBy} · 社区 ${node.community} · 入度 ${node.inDegree} · 出度 ${node.outDegree}`);
+    text('abstract',node.abstract || '未保存摘要');
+}
+// 更新当前节点选择及高亮。
+function selectNode(id) { selected = id; describe(byId.get(id)); refresh(); }
+// 创建初始引文边、节点与交互事件。
+function draw() {
+    layout();
+    const prominent = new Set([...graph.nodes].sort((a,b)=>b.importance-a.importance || a.id.localeCompare(b.id)).slice(0,18).map(n=>n.id));
+    for (const node of graph.nodes) byId.set(node.id,node);
+    for (const edge of graph.edges) {
+        if (!byId.has(edge.from) || !byId.has(edge.to)) continue;
+        const line = el('line',{class:'edge','marker-end':'url(#arrow)'});
+        document.getElementById('edges').append(line); edgeElements.push({edge,line});
+    }
+    for (const node of graph.nodes) {
+        const g = el('g',{class:'node',tabindex:0,role:'button','aria-label':node.title || '论文'});
+        const dot = el('circle',{r:radius(node),fill:color(node)});
+        const caption = el('text',{x:radius(node)+4,y:4}); caption.textContent = prominent.has(node.id) ? label(node) : '';
+        const tip = el('title',{}); tip.textContent = node.title;
+        g.append(dot,caption,tip); document.getElementById('nodes').append(g);
+        nodeElements.set(node.id,{g,caption,prominent:prominent.has(node.id)});
+        g.addEventListener('pointerdown',event=>{ if(event.button!==0)return; event.stopPropagation(); startDrag(event,node.id); });
+        g.addEventListener('pointerenter',()=>{ describe(node); caption.textContent=label(node); });
+        g.addEventListener('pointerleave',()=>{ if(!nodeElements.get(node.id).prominent && selected!==node.id)caption.textContent=''; });
+        g.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();selectNode(node.id);}});
+    }
+    refresh();
+}
+// 检查节点是否匹配当前检索、社区及年份。
+function matches(node) {
+    const term = document.getElementById('search').value.trim().toLowerCase();
+    const community = document.getElementById('community').value;
+    const from = document.getElementById('yearFrom').value, to = document.getElementById('yearTo').value;
+    return (!term || [node.title,node.id,...node.authors].join(' ').toLowerCase().includes(term))
+        && (!community || String(node.community)===community)
+        && (!from || Number.isInteger(node.year) && node.year>=Number(from))
+        && (!to || Number.isInteger(node.year) && node.year<=Number(to));
+}
+// 更新节点位置、高亮、匹配样式及引用箭头。
+function refresh() {
+    const visible = new Set(graph.nodes.filter(matches).map(n=>n.id));
+    for (const node of graph.nodes) {
+        const {g,caption,prominent}=nodeElements.get(node.id), pos=positions.get(node.id);
+        g.setAttribute('transform',`translate(${pos.x} ${pos.y})`);
+        g.setAttribute('opacity',visible.has(node.id)?1:.13);
+        g.classList.toggle('selected',selected===node.id);
+        caption.textContent=prominent || selected===node.id ? label(node) : '';
+    }
+    for (const {edge,line} of edgeElements) {
+        const a=positions.get(edge.from), b=positions.get(edge.to);
+        const dx=b.x-a.x, dy=b.y-a.y, length=Math.hypot(dx,dy)||1;
+        const start=radius(byId.get(edge.from)), end=radius(byId.get(edge.to))+2;
+        line.setAttribute('x1',a.x+dx/length*start); line.setAttribute('y1',a.y+dy/length*start);
+        line.setAttribute('x2',b.x-dx/length*end); line.setAttribute('y2',b.y-dy/length*end);
+        line.style.display=visible.has(edge.from)&&visible.has(edge.to)?'':'none';
+        line.classList.toggle('active',selected===edge.from||selected===edge.to);
+    }
+    text('matching',`匹配 ${visible.size} / ${graph.nodes.length} 篇`);
+}
+// 将指针坐标换算为 SVG 内部坐标。
+function point(event) { const p=svg.createSVGPoint();p.x=event.clientX;p.y=event.clientY;return p.matrixTransform(svg.getScreenCTM().inverse()); }
+// 将当前视野应用到 SVG。
+function setView() { svg.setAttribute('viewBox',view.join(' ')); }
+// 冻结拖动起点及对应的节点或视野。
+function startDrag(event,id) {
+    const p=point(event), start=id===null?null:{...positions.get(id)};
+    drag={id,p,start,view:[...view],x:event.clientX,y:event.clientY,moved:false}; svg.setPointerCapture(event.pointerId);
+}
+// 根据指针动作保持节点拖动、画布平移及取消语义。
+svg.addEventListener('pointerdown',event=>{if(event.button===0)startDrag(event,null);});
+svg.addEventListener('pointermove',event=>{
+    if(!drag)return;
+    if(Math.hypot(event.clientX-drag.x,event.clientY-drag.y)>3)drag.moved=true;
+    if(drag.id!==null){const p=point(event);positions.set(drag.id,{x:drag.start.x+p.x-drag.p.x,y:drag.start.y+p.y-drag.p.y});refresh();}
+    else {const scale=Math.max(view[2]/svg.clientWidth,view[3]/svg.clientHeight);view[0]=drag.view[0]-(event.clientX-drag.x)*scale;view[1]=drag.view[1]-(event.clientY-drag.y)*scale;setView();}
+});
+svg.addEventListener('pointerup',event=>{if(drag&&drag.id!==null&&!drag.moved)selectNode(drag.id);drag=null;if(svg.hasPointerCapture(event.pointerId))svg.releasePointerCapture(event.pointerId);});
+svg.addEventListener('pointercancel',()=>{drag=null;});
+// 围绕指针位置缩放视野并限制缩放范围。
+svg.addEventListener('wheel',event=>{event.preventDefault();const p=point(event),old=view[2],next=Math.min(4800,Math.max(240,old*Math.exp(event.deltaY*.001)));const factor=next/old;view=[p.x+(view[0]-p.x)*factor,p.y+(view[1]-p.y)*factor,next,view[3]*factor];setView();},{passive:false});
+for (const id of ['search','community','yearFrom','yearTo']) document.getElementById(id).addEventListener('input',refresh);
+document.getElementById('reset').addEventListener('click',()=>{view=[0,0,1200,800];setView();});
+for (const id of [...new Set(graph.nodes.map(n=>n.community))].sort((a,b)=>a-b)) { const option=document.createElement('option');option.value=String(id);option.textContent=`社区 ${id}`;document.getElementById('community').append(option); }
+text('summary',`${graph.nodes.length} 篇 · ${graph.edges.length} 条引用 · ${graph.communities} 个社区${graph.hidden?` · 隐藏 ${graph.hidden} 篇`:''}${graph.missing?` · 缺失 ${graph.missing} 项`:''}`);
+draw();
+const first=[...graph.nodes].sort((a,b)=>b.importance-a.importance)[0];if(first)selectNode(first.id);
+</script>
+</body>
+</html>

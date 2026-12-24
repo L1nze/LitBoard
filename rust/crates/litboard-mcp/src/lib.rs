@@ -5,9 +5,12 @@
 pub mod bibtex;
 pub mod budget;
 pub mod catalog;
+mod fulltext;
+mod fulltext_page;
 pub mod reading;
 pub mod rpc;
 pub mod store;
+mod tool_schema;
 
 use std::fmt;
 

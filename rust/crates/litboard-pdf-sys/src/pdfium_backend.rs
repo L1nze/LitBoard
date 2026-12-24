@@ -144,15 +144,10 @@ impl PdfiumBackend {
         Ok(Self { pdfium, docs: Arc::new(Mutex::new(DocTable::default())) })
     }
 
-    /// 取出已注册文档缓存条目。
+    /// 通过文档句柄读取已注册的数据。
     fn entry(&self, doc_id: u64) -> Result<Arc<PdfiumDocEntry>, PdfSysError> {
-        self.docs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .items
-            .get(&doc_id)
-            .cloned()
-            .ok_or(PdfSysError::ClosedDocument(doc_id))
+        let docs = self.docs.lock().unwrap_or_else(|e| e.into_inner());
+        docs.items.get(&doc_id).cloned().ok_or(PdfSysError::ClosedDocument(doc_id))
     }
 
     /// 一次打开文档批量获取页面显示尺寸。
@@ -215,15 +210,23 @@ impl PdfBackend for PdfiumBackend {
         Ok(self.entry(doc_id)?.outline.clone())
     }
 
+    /// 读取页面裁剪边界及旋转角度。
     fn page_info(&self, doc_id: u64, page_index: usize) -> Result<RawPageInfo, PdfSysError> {
         let entry = self.entry(doc_id)?;
         let idx = checked_page_idx(page_index, entry.page_count)?;
         self.with_doc(&entry.bytes, |doc| {
             let page = doc.pages().get(idx).map_err(map_pdfium_err)?;
-            let w = f64::from(page.width().value).max(1.0);
-            let h = f64::from(page.height().value).max(1.0);
-            let rotate = page.rotation().map(|r| r.as_degrees() as u16).unwrap_or(0);
-            Ok(RawPageInfo { bounds: [0.0, 0.0, w, h], rotate, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] })
+            let (bounds, rotate) = crate::page_links::page_geometry(&page);
+            Ok(RawPageInfo { bounds, rotate, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] })
+        })
+    }
+    /// 校验并转换页索引。
+    fn page_links(&self, doc_id: u64, index: usize) -> Result<crate::PageLinks, PdfSysError> {
+        let entry = self.entry(doc_id)?;
+        let idx = checked_page_idx(index, entry.page_count)?;
+        self.with_doc(&entry.bytes, |doc| {
+            let page = doc.pages().get(idx).map_err(map_pdfium_err)?;
+            Ok(crate::page_links::native(&page, entry.page_count))
         })
     }
 
@@ -236,30 +239,13 @@ impl PdfBackend for PdfiumBackend {
         })
     }
 
+    /// 渲染页面并叠加内嵌批注。
     fn render_page_rgba(&self, doc_id: u64, page_index: usize, scale: f64, rotation: u16) -> Result<RawPixmap, PdfSysError> {
         let entry = self.entry(doc_id)?;
         let idx = checked_page_idx(page_index, entry.page_count)?;
-        let zoom = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         self.with_doc(&entry.bytes, |doc| {
             let page = doc.pages().get(idx).map_err(map_pdfium_err)?;
-            let turn = (rotation / 90 * 90) % 360;
-            let (bw, bh) = (f64::from(page.width().value).max(1.0), f64::from(page.height().value).max(1.0));
-            let (tw, th) = if turn == 90 || turn == 270 { (bh * zoom, bw * zoom) } else { (bw * zoom, bh * zoom) };
-            let target_w = (tw.round() as i32).clamp(1, 16_384);
-            let target_h = (th.round() as i32).clamp(1, 16_384);
-            let rot = match turn {
-                90 => PdfPageRenderRotation::Degrees90,
-                180 => PdfPageRenderRotation::Degrees180,
-                270 => PdfPageRenderRotation::Degrees270,
-                _ => PdfPageRenderRotation::None,
-            };
-            let cfg = PdfRenderConfig::new()
-                .set_target_width(target_w)
-                .set_target_height(target_h)
-                .rotate(rot, false)
-                .render_annotations(true)
-                .use_lcd_text_rendering(true)
-                .clear_before_rendering(true);
+            let cfg = render_config(&page, scale, rotation);
             let bmp = page.render_with_config(&cfg).map_err(map_pdfium_err)?;
             let rgba = bmp.as_rgba_bytes();
             Ok(RawPixmap { width: bmp.width() as u32, height: bmp.height() as u32, rgba })
@@ -286,6 +272,23 @@ impl PdfBackend for PdfiumBackend {
     ) -> Result<WriteAnnotationsResult, PdfSysError> {
         write_annotations_incremental(bytes, annotations, options)
     }
+}
+
+/// 计算显示方向的目标像素尺寸。
+fn render_config(page: &PdfPage<'_>, scale: f64, rotation: u16) -> PdfRenderConfig {
+    let zoom = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let turn = (rotation / 90 * 90) % 360;
+    let (bw, bh) = (f64::from(page.width().value).max(1.0), f64::from(page.height().value).max(1.0));
+    let (tw, th) = if turn == 90 || turn == 270 { (bh * zoom, bw * zoom) } else { (bw * zoom, bh * zoom) };
+    let rot = match turn {
+        90 => PdfPageRenderRotation::Degrees90,
+        180 => PdfPageRenderRotation::Degrees180,
+        270 => PdfPageRenderRotation::Degrees270,
+        _ => PdfPageRenderRotation::None,
+    };
+    PdfRenderConfig::new().set_target_width((tw.round() as i32).clamp(1, 16_384))
+        .set_target_height((th.round() as i32).clamp(1, 16_384)).rotate(rot, false)
+        .render_annotations(true).use_lcd_text_rendering(true).clear_before_rendering(true)
 }
 
 /// 校验并转换 0 基页索引为 `PdfPageIndex`。

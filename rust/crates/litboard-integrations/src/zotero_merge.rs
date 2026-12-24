@@ -8,6 +8,9 @@ use litboard_protocol::{
     WorkspaceSnapshot,
 };
 use litboard_types::{AttachmentId, PaperId};
+#[path = "zotero_merge_fields.rs"]
+mod fields;
+use fields::fill_extra_fields;
 
 /// 单项 Zotero 导入失败记录（失败隔离，不阻断整批）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,7 @@ pub fn merge_zotero_into_workspace(
         }
         merge_single_item(&mut ws, &batch.source_library_id, item, now, &mut stats, &mut failures);
     }
+    fields::merge_related(&mut ws, batch);
     ZoteroMergeOutcome { workspace: ws, stats, failures }
 }
 
@@ -120,15 +124,16 @@ fn fill_missing_paper_fields(target: &mut PaperSnapshot, item: &ZoteroRawItem) -
             changed = true;
         }
     }
-    if target.authors.is_empty() && !item.authors.is_empty() {
+    if target.authors.is_empty() && target.creators.is_empty() && !item.authors.is_empty() {
         target.authors = item.authors.clone();
+        target.creators = item.creators.clone();
         changed = true;
     }
     if target.year.is_none() && item.year.is_some() {
         target.year = item.year;
         changed = true;
     }
-    changed
+    fill_extra_fields(target, item) || changed
 }
 
 /// 构造来自 Zotero 的新 `PaperSnapshot`。
@@ -144,26 +149,18 @@ fn create_paper_from_zotero(
         .find(|a| a.kind == "pdf")
         .map(|a| a.zotero_key.clone())
         .unwrap_or_default();
-    serde_json::from_value(serde_json::json!({
-        "id": id,
-        "key": format!("z_{}", item.zotero_key.to_ascii_lowercase()),
-        "entryType": map_entry_type(&item.item_type),
-        "originalType": item.item_type,
-        "title": item.title,
-        "authors": item.authors,
-        "date": item.year.map(|y| y.to_string()).unwrap_or_default(),
-        "year": item.year,
-        "venue": item.venue,
-        "doi": item.doi,
-        "abstract": item.abstract_text,
-        "sourceLibraryId": lib_id,
-        "zoteroKey": item.zotero_key,
-        "zoteroAttachmentKey": primary_att_key,
-        "tags": item.tags,
-        "addedAt": now,
-        "updatedAt": now
-    }))
-    .map_err(|e| e.to_string())
+    let mut paper: PaperSnapshot = serde_json::from_value(serde_json::json!({
+        "id": id, "key": format!("z_{}", item.zotero_key.to_ascii_lowercase()),
+        "entryType": map_entry_type(&item.item_type), "originalType": item.item_type,
+        "title": item.title, "authors": item.authors, "creators": item.creators,
+        "year": item.year, "venue": item.venue, "doi": item.doi, "abstract": item.abstract_text,
+        "sourceLibraryId": lib_id, "zoteroKey": item.zotero_key,
+        "zoteroAttachmentKey": primary_att_key, "tags": item.tags, "addedAt": now, "updatedAt": now
+    })).map_err(|e| e.to_string())?;
+    fill_extra_fields(&mut paper, item);
+    fields::apply_legacy_extra(&mut paper, item);
+    if paper.date.is_empty() { paper.date = item.year.map(|y| y.to_string()).unwrap_or_default(); }
+    Ok(paper)
 }
 
 /// 按 `(sourceLibraryId, zoteroKey)` 幂等补挂附件。
@@ -221,24 +218,40 @@ fn merge_annotations(
         if exists {
             continue;
         }
-        let att_id = paper
+        let Some(att_id) = paper
             .attachments
             .iter()
-            .find(|a| a.zotero_key.as_deref() == Some(&raw.parent_attachment_key))
-            .map(|a| a.id.as_str().to_owned())
-            .unwrap_or_default();
-        paper.pdf_annotations.push(AnnotationSnapshot {
-            id: format!("zann_{}", raw.zotero_key), kind: raw.kind.clone(), color: raw.color.clone(),
-            attachment_id: att_id, tags: Vec::new(), text: raw.text.clone(), comment: raw.comment.clone(),
-            position: AnnotationPositionSnapshot {
-                page_index: raw.page_index, rects: Vec::new(), cfi: None, text_anchor: None, points: None,
-            },
-            created_at: now, updated_at: now,
-            source_library_id: Some(lib_id.to_owned()), zotero_key: Some(raw.zotero_key.clone()),
-            image_path: None, cloud_name: None, cloud_hash: None, cloud_size: None, source_status: None,
-        });
+            .find(|a| a.source_library_id == lib_id && a.zotero_key.as_deref() == Some(&raw.parent_attachment_key))
+            .map(|a| a.id.as_str().to_owned()) else { continue };
+        paper.pdf_annotations.push(annotation_snapshot(raw, lib_id, att_id, now));
         stats.annotations_added += 1;
     }
+}
+
+/// 构造已关联本地附件的 Zotero 批注快照。
+fn annotation_snapshot(
+    raw: &ZoteroRawAnnotation,
+    lib_id: &str,
+    att_id: String,
+    now: i64,
+) -> AnnotationSnapshot {
+    AnnotationSnapshot {
+        id: format!("zann_{}", raw.zotero_key), kind: raw.kind.clone(), color: raw.color.clone(),
+        attachment_id: att_id, tags: Vec::new(), text: raw.text.clone(), comment: raw.comment.clone(),
+        position: AnnotationPositionSnapshot {
+            page_index: raw.page_index, rects: raw.rects.clone(), cfi: None, text_anchor: None, points: raw.points.clone(),
+        },
+        created_at: now, updated_at: now,
+        source_library_id: Some(lib_id.to_owned()), zotero_key: Some(raw.zotero_key.clone()),
+        image_path: None, cloud_name: None, cloud_hash: None, cloud_size: None, source_status: None,
+    }
+}
+
+/// 按来源键补挂没有父文献的笔记。
+pub fn merge_zotero_topic_notes(ws: &mut WorkspaceSnapshot, source: &str, notes: &[ZoteroRawNote], now: i64) -> usize {
+    let mut stats = ZoteroMergeStats::default();
+    merge_notes(&mut ws.notes, "", source, notes, now, &mut stats);
+    stats.notes_added
 }
 
 /// 按 `(sourceLibraryId, zoteroKey)` 幂等补挂笔记。
@@ -251,29 +264,16 @@ fn merge_notes(
     stats: &mut ZoteroMergeStats,
 ) {
     for raw in incoming {
-        let exists = notes.iter().any(|n| {
-            n.deleted_at.is_none()
-                && n.source_library_id.as_deref() == Some(lib_id)
-                && n.zotero_key.as_deref() == Some(&raw.zotero_key)
-        });
-        if exists {
-            continue;
-        }
+        if notes.iter().any(|n| n.source_library_id.as_deref() == Some(lib_id) && n.zotero_key.as_deref() == Some(&raw.zotero_key)) { continue; }
         notes.push(NoteSnapshot {
-            id: format!("zn_{}", raw.zotero_key),
-            paper_id: paper_id.to_owned(),
-            source_library_id: Some(lib_id.to_owned()),
-            zotero_key: Some(raw.zotero_key.clone()),
-            title: raw.title.clone(),
-            content: raw.content.clone(),
-            format: "richtext".into(),
-            source_markdown: None,
-            source_html: Some(raw.content.clone()),
-            source_meta: None,
-            assets: Some(Vec::new()),
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
+            id: format!("zn_{}", raw.zotero_key), paper_id: paper_id.to_owned(),
+            source_library_id: Some(lib_id.to_owned()), zotero_key: Some(raw.zotero_key.clone()),
+            title: raw.title.clone(), content: raw.content.clone(),
+            format: if raw.markdown { "markdown".into() } else { "richtext".into() },
+            source_markdown: raw.markdown.then(|| raw.content.clone()),
+            source_html: (!raw.markdown).then(|| raw.content.clone()),
+            source_meta: None, assets: Some(Vec::new()),
+            created_at: now, updated_at: now, deleted_at: None,
         });
         stats.notes_added += 1;
     }
@@ -286,7 +286,12 @@ fn map_entry_type(zotero_type: &str) -> &'static str {
         "book" => "book",
         "bookSection" => "incollection",
         "thesis" => "phdthesis",
-        "report" => "techreport",
+        "report" => "report",
+        "webpage" => "webpage",
+        "newspaperArticle" => "newspaper",
+        "preprint" => "preprint",
+        "patent" => "patent",
+        "attachment" => "misc",
         _ => "article",
     }
 }

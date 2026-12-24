@@ -1,142 +1,161 @@
 //! BibTeX 解析与导出（对齐 `js/bibtex.js`）。
 
-use litboard_model::{PaperSnapshot, normalize_paper};
-use litboard_types::PaperId;
-use std::collections::BTreeMap;
+mod fields;
+mod files;
+mod latex;
+mod parse;
+
+use litboard_model::PaperSnapshot;
 
 /// 解析 BibTeX 文本为规范化文献列表。
 pub fn parse_bibtex(input: &str) -> Vec<PaperSnapshot> {
-    let mut out = Vec::new();
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'@' {
-            i += 1;
-            continue;
-        }
-        if let Some((paper, next)) = parse_single_entry(input, i, out.len()) {
-            out.push(paper);
-            i = next;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// 解析单个 `@type{key, field = {value}, ...}` 条目。
-fn parse_single_entry(input: &str, start: usize, seq: usize) -> Option<(PaperSnapshot, usize)> {
-    let rest = &input[start + 1..];
-    let brace = rest.find('{')?;
-    let entry_type = rest[..brace].trim().to_ascii_lowercase();
-    if matches!(entry_type.as_str(), "comment" | "preamble" | "string") {
-        return None;
-    }
-    let body_start = start + 1 + brace + 1;
-    let body_end = find_matching_brace(input, body_start)?;
-    let body = &input[body_start..body_end];
-    let (key, fields_str) = body.split_once(',').unwrap_or((body, ""));
-    let fields = parse_bib_fields(fields_str);
-    let paper = paper_from_bib(&entry_type, key.trim(), &fields, seq);
-    Some((paper, body_end + 1))
-}
-
-/// 找到与条目起始 `{` 匹配的 `}` 字节位置。
-fn find_matching_brace(input: &str, start: usize) -> Option<usize> {
-    let mut depth = 1_usize;
-    for (offset, ch) in input[start..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(start + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// 提取 BibTeX 字段键值对。
-fn parse_bib_fields(body: &str) -> BTreeMap<String, String> {
-    let (mut map, mut rest) = (BTreeMap::new(), body.trim());
-    while !rest.is_empty() {
-        let Some(eq) = rest.find('=') else { break };
-        let name = rest[..eq].trim().trim_start_matches(',').trim().to_ascii_lowercase();
-        let after = rest[eq + 1..].trim_start();
-        let (val, next_rest) = read_bib_value(after);
-        if !name.is_empty() && !val.is_empty() {
-            map.insert(name, val);
-        }
-        rest = next_rest.trim_start_matches(',').trim_start();
-    }
-    map
-}
-
-/// 读取花括号、双引号或裸值形态的 BibTeX 字段值。
-fn read_bib_value(input: &str) -> (String, &str) {
-    if let Some(after) = input.strip_prefix('{') {
-        let mut depth = 1_usize;
-        for (i, ch) in after.char_indices() {
-            if ch == '{' { depth += 1; }
-            else if ch == '}' {
-                depth -= 1;
-                if depth == 0 {
-                    return (after[..i].trim().to_owned(), &after[i + 1..]);
-                }
-            }
-        }
-        return (after.trim().to_owned(), "");
-    }
-    if let Some(after) = input.strip_prefix('"') && let Some(end) = after.find('"') {
-        return (after[..end].trim().to_owned(), &after[end + 1..]);
-    }
-    let end = input.find(',').unwrap_or(input.len());
-    (input[..end].trim().to_owned(), &input[end..])
-}
-
-/// 将 BibTeX 字段映射为规范化 `PaperSnapshot`。
-fn paper_from_bib(entry_type: &str, key: &str, f: &BTreeMap<String, String>, seq: usize) -> PaperSnapshot {
-    let id = PaperId::new(format!("p_bib_{}", seq + 1)).expect("bib id");
-    let mut paper: PaperSnapshot = serde_json::from_value(serde_json::json!({"id": id.as_str()})).expect("base");
-    paper.key = key.to_owned();
-    paper.entry_type = entry_type.to_owned();
-    paper.title = f.get("title").cloned().unwrap_or_default();
-    paper.authors = f.get("author").map(|a| a.split(" and ").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
-    paper.year = f.get("year").and_then(|y| y.parse::<i64>().ok());
-    paper.venue = f.get("journal").or_else(|| f.get("booktitle")).cloned().unwrap_or_default();
-    paper.volume = f.get("volume").cloned().unwrap_or_default();
-    paper.issue = f.get("number").cloned().unwrap_or_default();
-    paper.pages = f.get("pages").cloned().unwrap_or_default();
-    paper.publisher = f.get("publisher").cloned().unwrap_or_default();
-    paper.doi = f.get("doi").cloned().unwrap_or_default();
-    paper.url = f.get("url").cloned().unwrap_or_default();
-    paper.abstract_text = f.get("abstract").cloned().unwrap_or_default();
-    normalize_paper(&mut paper);
-    paper
+    parse::entries(input)
+        .into_iter()
+        .enumerate()
+        .map(|(seq, entry)| fields::paper_from_bib(entry, seq))
+        .collect()
 }
 
 /// 将文献列表导出为标准 BibTeX 文本。
 pub fn export_bibtex(papers: &[PaperSnapshot]) -> String {
-    papers.iter().filter(|p| p.deleted_at.is_none()).map(format_single_bib).collect::<Vec<_>>().join("\n\n")
+    papers
+        .iter()
+        .filter(|p| p.deleted_at.is_none())
+        .map(format_single_bib)
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
-/// 格式化单篇文献为 BibTeX 条目。
+/// 将单篇文献组装为BibTeX条目。
 fn format_single_bib(p: &PaperSnapshot) -> String {
-    let mut lines = vec![format!("@{}{{{},", p.entry_type, if p.key.is_empty() { p.id.as_str() } else { &p.key })];
-    lines.push(format!("  title = {{{}}},", p.title));
-    if !p.authors.is_empty() { lines.push(format!("  author = {{{}}},", p.authors.join(" and "))); }
-    if let Some(y) = p.year { lines.push(format!("  year = {{{y}}},")); }
-    if !p.venue.is_empty() {
-        let field = if p.entry_type == "inproceedings" { "booktitle" } else { "journal" };
-        lines.push(format!("  {field} = {{{}}},", p.venue));
-    }
-    if !p.volume.is_empty() { lines.push(format!("  volume = {{{}}},", p.volume)); }
-    if !p.issue.is_empty() { lines.push(format!("  number = {{{}}},", p.issue)); }
-    if !p.pages.is_empty() { lines.push(format!("  pages = {{{}}},", p.pages)); }
-    if !p.doi.is_empty() { lines.push(format!("  doi = {{{}}},", p.doi)); }
+    let key = if p.key.is_empty() {
+        p.id.as_str()
+    } else {
+        &p.key
+    };
+    let mut lines = vec![format!("@{}{{{},", p.entry_type, key)];
+    add_field(&mut lines, "title", &bib_escape(&p.title));
+    add_creators(&mut lines, p);
+    add_date_and_venue(&mut lines, p);
+    add_publication(&mut lines, p);
+    add_extras(&mut lines, p);
     lines.push("}".to_owned());
     lines.join("\n")
+}
+
+/// 将非空字段追加为引文格式行。
+fn add_field(lines: &mut Vec<String>, name: &str, value: &str) {
+    if !value.is_empty() {
+        lines.push(format!("  {name} = {{{value}}},"));
+    }
+}
+
+/// 导出作者和编辑者，兼容旧作者列表。
+fn add_creators(lines: &mut Vec<String>, p: &PaperSnapshot) {
+    let authors = creator_text(p, "author");
+    let authors = if authors.is_empty() {
+        bib_escape(&p.authors.join(" and "))
+    } else {
+        authors
+    };
+    add_field(
+        lines,
+        "author",
+        &authors.replace(['\u{2010}', '\u{2011}', '\u{2212}'], "-"),
+    );
+    add_field(lines, "editor", &creator_text(p, "editor"));
+}
+
+/// 按日期精度及条目类型导出日期、期刊或书名。
+fn add_date_and_venue(lines: &mut Vec<String>, p: &PaperSnapshot) {
+    if !p.date.is_empty() && p.date != p.year.map(|y| y.to_string()).unwrap_or_default() {
+        add_field(lines, "date", &bib_escape(&p.date));
+    } else if let Some(year) = p.year {
+        add_field(lines, "year", &year.to_string());
+    }
+    if p.entry_type != "book" {
+        let venue_field = match p.entry_type.as_str() {
+            "inproceedings" | "incollection" => "booktitle",
+            _ if p.bibtex_flavor == "biblatex" => "journaltitle",
+            _ => "journal",
+        };
+        add_field(lines, venue_field, &bib_escape(&p.venue));
+    }
+}
+
+/// 导出出版信息、标识符和摘要等字段。
+fn add_publication(lines: &mut Vec<String>, p: &PaperSnapshot) {
+    let pages = p
+        .pages
+        .split_once('-')
+        .filter(|(a, b)| a == b && a.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(p.pages.as_str(), |(a, _)| a);
+    let place = if p.bibtex_flavor == "biblatex" {
+        "location"
+    } else {
+        "address"
+    };
+    for (name, value) in [
+        ("volume", p.volume.as_str()),
+        ("number", &p.issue),
+        ("pages", pages),
+        ("publisher", &p.publisher),
+        (place, &p.place),
+        ("series", &p.series),
+        ("issn", &p.issn),
+        ("isbn", &p.isbn),
+        ("edition", &p.edition),
+        ("language", &p.language),
+        ("doi", &p.doi),
+        ("url", &p.url),
+        ("abstract", &p.abstract_text),
+        ("urldate", &p.access_date),
+    ] {
+        add_field(lines, name, &bib_escape(value));
+    }
+}
+
+/// 导出字段名合法的扩展元数据，排除引用键。
+fn add_extras(lines: &mut Vec<String>, p: &PaperSnapshot) {
+    for (name, value) in &p.bibtex_extra {
+        if !matches!(name.as_str(), "citationkey" | "citekey")
+            && !name.is_empty()
+            && name.len() <= 80
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        {
+            add_field(lines, name, &bib_escape(value));
+        }
+    }
+}
+
+/// 按创作者角色拼接姓名并保护机构名。
+fn creator_text(p: &PaperSnapshot, role: &str) -> String {
+    p.creators
+        .iter()
+        .filter(|c| c.creator_type == role)
+        .map(|c| {
+            if !c.name.is_empty() {
+                format!("{{{}}}", bib_escape(&c.name))
+            } else if c.given.is_empty() {
+                bib_escape(&c.family)
+            } else {
+                format!("{}, {}", bib_escape(&c.family), bib_escape(&c.given))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// 转义引文字段中的花括号、反斜线和波浪号。
+fn bib_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if matches!(ch, '{' | '}' | '\\' | '~') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }

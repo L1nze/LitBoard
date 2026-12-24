@@ -192,7 +192,7 @@ fn system_time_ms(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
-/// 同步目录型快照附件（确定性 STORE ZIP 打包上传 / 防越界原子解压）。
+/// 同步目录型网页快照。
 pub(crate) fn sync_snapshot_dir<T: crate::webdav::WebDavTransport>(
     transport: &mut T,
     pid: &str,
@@ -205,11 +205,13 @@ pub(crate) fn sync_snapshot_dir<T: crate::webdav::WebDavTransport>(
     }
     if let Some(cloud_name) = crate::sanitize::safe_cloud_name(&att.cloud_name) {
         download_snapshot_dir(transport, pid, att, &cloud_name, ctx, report)?;
+    } else if !att.cloud_name.is_empty() {
+        crate::assets_sync::push_failure(report, pid, att.id.as_str(), true, "快照云端对象名非法");
     }
     Ok(())
 }
 
-/// 上传本机快照目录（清单签名命中免打包；遵循对象先行不变式）。
+/// 核验并上传本机快照目录。
 fn upload_snapshot_dir<T: crate::webdav::WebDavTransport>(
     transport: &mut T, pid: &str, att: &mut litboard_protocol::AttachmentSnapshot,
     ctx: &mut crate::assets_sync::AssetSyncContext<'_>, report: &mut crate::assets_sync::AssetSyncReport,
@@ -222,16 +224,16 @@ fn upload_snapshot_dir<T: crate::webdav::WebDavTransport>(
         Ok(s) => s, Err(e) => return crate::assets_sync::handle_asset_err(e, report, pid, &aid, true),
     };
     let exp_hash = att.cloud_hash.as_deref().unwrap_or("").to_ascii_lowercase();
+    let exp_size = att.cloud_size.flatten().and_then(|v| u64::try_from(v).ok());
     if !exp_hash.is_empty() && att.sync_signature == format!("{list_sig}:{exp_hash}")
-        && !crate::assets_sync::missing_remotely(ctx.known_remote, &cloud_name)
+        && crate::assets_sync::version_proven(ctx, &cloud_name, &exp_hash, exp_size)
     { report.verified_names.insert(cloud_name); report.verified += 1; return Ok(()); }
     let zip = match pack_snapshot_dir(Path::new(&att.path)) {
         Ok(b) => b, Err(e) => return crate::assets_sync::handle_asset_err(e, report, pid, &aid, true),
     };
     let (actual_hash, size) = (sha256_hex(&zip), zip.len() as u64);
-    let exp_size = att.cloud_size.flatten().and_then(|v| u64::try_from(v).ok());
-    if !crate::assets_sync::ensure_uploaded(transport, ctx, report, &cloud_name, &actual_hash, size,
-        &exp_hash, exp_size, zip, "application/octet-stream", pid, &aid, true)? { return Ok(()); }
+    let Some(cloud_name) = crate::assets_sync::ensure_uploaded(transport, ctx, report, &cloud_name,
+        &actual_hash, &exp_hash, &zip, "application/octet-stream", pid, &aid, true)? else { return Ok(()); };
     att.cloud_name = cloud_name.clone();
     att.cloud_hash = Some(actual_hash.clone());
     att.cloud_size = Some(Some(size as i64));
@@ -240,7 +242,7 @@ fn upload_snapshot_dir<T: crate::webdav::WebDavTransport>(
     Ok(())
 }
 
-/// 下载并校验快照 ZIP 后原子解压至 `.snapshot` 目录。
+/// 下载并校验快照 ZIP 后原子解压。
 fn download_snapshot_dir<T: crate::webdav::WebDavTransport>(
     transport: &mut T, pid: &str, att: &mut litboard_protocol::AttachmentSnapshot, cloud_name: &str,
     ctx: &mut crate::assets_sync::AssetSyncContext<'_>, report: &mut crate::assets_sync::AssetSyncReport,
@@ -248,23 +250,31 @@ fn download_snapshot_dir<T: crate::webdav::WebDavTransport>(
     let aid = att.id.as_str().to_owned();
     let target_dir = ctx.config_dir.join("synced-attachments/items")
         .join(crate::assets_sync::sanitize_seg(pid)).join(format!("{}.snapshot", crate::assets_sync::sanitize_seg(&aid)));
-    if target_dir.is_dir() && att.cloud_hash.as_deref().is_some_and(|h| !h.is_empty()) {
-        att.path = target_dir.to_string_lossy().into_owned();
-        report.verified_names.insert(cloud_name.to_owned());
-        report.verified += 1;
-        report.metadata_changed = true;
-        return Ok(());
-    }
     let (exp_hash, exp_size) = (att.cloud_hash.as_deref().unwrap_or(""), att.cloud_size.flatten().and_then(|v| u64::try_from(v).ok()));
-    let (zip, actual_hash) = match crate::assets_sync::download_and_verify(transport, ctx.opts, cloud_name, exp_hash, exp_size) {
+    if target_dir.is_dir() && !exp_hash.is_empty() && let Ok(zip) = pack_snapshot_dir(&target_dir)
+        && sha256_hex(&zip).eq_ignore_ascii_case(exp_hash) && exp_size.is_none_or(|size| size == zip.len() as u64) {
+        att.path = target_dir.to_string_lossy().into_owned();
+        report.metadata_changed = true;
+        return upload_snapshot_dir(transport, pid, att, ctx, report);
+    }
+    let legacy = crate::assets_sync::legacy_attachment(ctx, pid, &aid, cloud_name);
+    let downloaded = match crate::assets_sync::download_and_verify(transport, ctx.opts, cloud_name, exp_hash, exp_size, legacy) {
         Ok(v) => v, Err(e) => return crate::assets_sync::handle_asset_err(e, report, pid, &aid, true),
     };
-    if let Err(e) = unpack_snapshot_zip_atomic(&zip, &target_dir) { return crate::assets_sync::handle_asset_err(e, report, pid, &aid, true); }
+    install_downloaded_snapshot(ctx, report, pid, att, cloud_name, target_dir, downloaded)
+}
+
+/// 安全安装并登记已核验的快照目录。
+fn install_downloaded_snapshot(ctx: &mut crate::assets_sync::AssetSyncContext<'_>, report: &mut crate::assets_sync::AssetSyncReport,
+    pid: &str, att: &mut litboard_protocol::AttachmentSnapshot, cloud_name: &str, target_dir: PathBuf,
+    downloaded: crate::assets_sync::DownloadedObject) -> Result<(), SyncError> {
+    let target_dir = if target_dir.exists() { crate::assets_sync::new_cache_path(&target_dir, &downloaded.hash) } else { target_dir };
+    if let Err(e) = unpack_snapshot_zip_atomic(&downloaded.bytes, &target_dir) { return crate::assets_sync::handle_asset_err(e, report, pid, att.id.as_str(), true); }
     att.path = target_dir.to_string_lossy().into_owned();
-    att.cloud_hash = Some(actual_hash.clone());
-    att.cloud_size = Some(Some(zip.len() as i64));
+    att.cloud_hash = Some(downloaded.hash.clone());
+    att.cloud_size = Some(Some(downloaded.bytes.len() as i64));
     att.sync_signature.clear();
-    crate::ledger_store::record_ledger_object(ctx.ledger, &ctx.opts.folder_url, cloud_name, &actual_hash, zip.len() as u64, ctx.now_ms);
+    crate::assets_sync::record_verified(ctx, cloud_name, &downloaded.hash, downloaded.bytes.len() as u64, downloaded.etag.as_deref());
     report.verified_names.insert(cloud_name.to_owned());
     report.downloaded += 1;
     report.metadata_changed = true;

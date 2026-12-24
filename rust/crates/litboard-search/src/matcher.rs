@@ -22,6 +22,7 @@ pub struct FulltextMatcher {
     fts_match: Option<String>,
     probe: Option<char>,
     parts: Vec<String>,
+    literal_cjk: Option<String>,
     plain: Regex,
     wrapped: Regex,
 }
@@ -43,7 +44,8 @@ impl FulltextMatcher {
         let plain = compile_page_pattern(&parts, mode, false)?;
         let wrapped = compile_page_pattern(&parts, mode, true)?;
         let fts_match = candidate_match(&needle);
-        Some(Self { cjk, fts_match, probe, parts, plain, wrapped })
+        let literal_cjk = (mode == MatchMode::Substring && needle.chars().all(has_cjk_char)).then_some(needle);
+        Some(Self { cjk, fts_match, probe, parts, literal_cjk, plain, wrapped })
     }
 
     /// 返回查询是否含 CJK 字符。
@@ -62,6 +64,9 @@ impl FulltextMatcher {
             return false;
         }
         let text = fold_text(raw);
+        if let Some(literal) = &self.literal_cjk {
+            return text.contains(literal);
+        }
         let re = if text.contains('\n') { &self.wrapped } else { &self.plain };
         re.is_match(&text)
     }
@@ -72,6 +77,10 @@ impl FulltextMatcher {
             return None;
         }
         let text = fold_text(raw);
+        if let Some(literal) = &self.literal_cjk {
+            let start = text.find(literal)?;
+            return Some(render_snippet(&text, start, start + literal.len(), literal));
+        }
         let re = if text.contains('\n') { &self.wrapped } else { &self.plain };
         let caps = re.captures(&text)?;
         let (start, end) = inner_match_bounds(&caps)?;
@@ -174,17 +183,17 @@ fn snippet_around(
             cap_idx += 1;
         }
     }
-    let before_chars: Vec<char> = text[..match_start].chars().collect();
-    let after_chars: Vec<char> = text[match_end..].chars().collect();
-    let before: String = before_chars[before_chars.len().saturating_sub(40)..]
-        .iter()
-        .filter(|&&c| c != '\n')
-        .collect();
-    let after: String = after_chars[..after_chars.len().min(40)]
-        .iter()
-        .filter(|&&c| c != '\n')
-        .collect();
-    let lead = if before_chars.len() > 40 { "…" } else { "" };
-    let tail = if after_chars.len() > 40 { "…" } else { "" };
+    render_snippet(text, match_start, match_end, &marked)
+}
+
+/// 投影片段两侧各四十个字符。
+fn render_snippet(text: &str, start: usize, end: usize, marked: &str) -> String {
+    let before_start = text[..start].char_indices().rev().nth(39).map_or(0, |(i, _)| i);
+    let after = &text[end..];
+    let after_end = after.char_indices().nth(40).map_or(after.len(), |(i, _)| i);
+    let lead = if before_start > 0 { "…" } else { "" };
+    let tail = if after_end < after.len() { "…" } else { "" };
+    let before = text[before_start..start].replace('\n', "");
+    let after = after[..after_end].replace('\n', "");
     format!("{lead}{before}⟪{marked}⟫{after}{tail}")
 }

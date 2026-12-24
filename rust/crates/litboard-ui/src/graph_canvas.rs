@@ -208,14 +208,19 @@ fn draw_canvas_legend(p: &mut Painter<'_>, _w: f32, h: f32, min_yr: i32, max_yr:
     let bg = if is_dark { Color::hex(0x1E293B).alpha(0.88) } else { Color::hex(0xFFFFFF).alpha(0.92) };
     p.rounded(card, 8.0, bg);
     let f = Font::ui(9.5);
-    let title = if mode == GraphColorMode::ByYear { format!("年份色阶：{min_yr} → {max_yr}") } else { format!("引文社区：共 {communities} 个研究簇") };
+    let title = if mode == GraphColorMode::ByYear {
+        format!("{}{min_yr} → {max_yr}", palette.t("年份色阶：", "Year: "))
+    } else {
+        format!("{}{communities}{}", palette.t("引文社区：共 ", "Communities: "), palette.t(" 个研究簇", ""))
+    };
     p.text(f, (card.x + 10.0, card.y + 8.0), &title, p.theme().foreground);
     for i in 0..12 {
         let t = i as f32 / 11.0;
         let col = if mode == GraphColorMode::ByYear { interpolate_year_color(t, is_dark) } else { Color::hex(COMMUNITY_HEX[i % COMMUNITY_HEX.len()]) };
         p.rect(Rect::new(card.x + 10.0 + i as f32 * 15.5, card.y + 25.0, 15.5, 6.0), col);
     }
-    p.text(f, (card.x + 10.0, card.y + 38.0), "大小=被引(对数) · 蓝环=种子 · 金环=关键桥", palette.text_secondary);
+    let key = palette.t("大小=被引(对数) · 蓝环=种子 · 金环=关键桥", "Size: log cites · Blue: seed · Gold: bridge");
+    p.text(f, (card.x + 10.0, card.y + 38.0), key, palette.text_secondary);
 }
 
 /// 计算二次贝塞尔弧线的微弯控制点（避免直线交叉成团）。
@@ -226,7 +231,7 @@ fn bezier_ctrl(x1: f32, y1: f32, x2: f32, y2: f32) -> (f32, f32) {
 }
 
 /// 在有向弧线近终点处绘制精巧三角形箭头。
-fn draw_arrow_tip(p: &mut Painter<'_>, cx: f32, cy: f32, x2: f32, y2: f32, col: Color) {
+pub(crate) fn draw_arrow_tip(p: &mut Painter<'_>, cx: f32, cy: f32, x2: f32, y2: f32, col: Color) {
     let (dx, dy) = (x2 - cx, y2 - cy);
     let len = (dx * dx + dy * dy).sqrt().max(1.0);
     let (ux, uy) = (dx / len, dy / len);

@@ -2,7 +2,7 @@
 
 use super::{SharedWaker, wake_ui};
 use crate::actions_library::now_millis;
-use crate::reader_services::{primary_attachment, render_doc_raw_bitmap};
+use crate::reader_services::{primary_attachment, render_doc_raw_bitmap_dpr};
 use crate::state::{AppState, DispatchEffects};
 use crate::tools_bridge::LoadedReaderDoc;
 use litboard_ocr::{OcrAttachmentIdentity, OcrCancelToken, OcrEngine, run_ocr_batch};
@@ -19,7 +19,6 @@ struct ReaderOcrJob {
     source: Arc<[u8]>,
     path: Option<PathBuf>,
     pages: Vec<usize>,
-    zoom: u16,
     engine: Arc<dyn OcrEngine>,
     token: OcrCancelToken,
     store: Weak<SharedFulltextStore>,
@@ -39,7 +38,7 @@ impl ReaderOcrJob {
         let pdf = PdfDocument::open(&self.source).map_err(|e| e.to_string())?;
         let doc = LoadedReaderDoc::Pdf(pdf, None);
         let mut batch = run_ocr_batch(self.id.clone(), &self.pages, self.engine.as_ref(),
-            |i| render_doc_raw_bitmap(&doc, i, self.zoom),
+            |i| render_doc_raw_bitmap_dpr(&doc, i, 150, 100),
             |p| self.notify(Update::Progress(((p.done * 100 / p.total.max(1)).min(99)) as u8)),
             &self.token);
         if batch.cancelled { return Err("OCR 已取消".into()); }
@@ -72,7 +71,7 @@ impl AppState {
         let pages = if full { (0..tab.page_count).collect() } else { vec![tab.page_index] };
         let (tx, mailbox) = ReaderOcrMailbox::channel();
         let job = ReaderOcrJob {
-            id, primary, source: pdf.source_bytes(), path: path.clone(), pages, zoom: tab.zoom_pct,
+            id, primary, source: pdf.source_bytes(), path: path.clone(), pages,
             engine: self.ocr_engine.clone(), token: OcrCancelToken::new(), store, tx, waker: self.settings_rt.bg.waker.clone(),
         };
         if let Some(old) = self.ocr_cancel_token.replace(job.token.clone()) { old.cancel(); }
@@ -130,7 +129,27 @@ impl AppState {
             }
         }
         (t.ocr_running, t.ocr_mailbox, self.ocr_cancel_token) = (false, None, None);
-        Some(t.ocr_status.clone())
+        let completed = t.ocr_progress_pct == 100;
+        let status = t.ocr_status.clone();
+        if completed { self.rebuild_projection(); }
+        Some(status)
+    }
+
+    /// 已有同附件 OCR 索引时不再提示重复识别。
+    pub(crate) fn suppress_indexed_ocr_banner(&mut self, tab_id: &str) {
+        let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id && t.is_scanned_no_text) else { return };
+        let Some(LoadedReaderDoc::Pdf(pdf, _)) = self.open_docs.get(tab_id) else { return };
+        let (pid, att, fp) = (tab.paper_id.clone(), tab.attachment_id.clone(), pdf.fingerprint().to_owned());
+        let primary = self.workspace_ref().papers.iter().find(|p| p.id == pid).is_some_and(|p| primary_attachment(p) == att);
+        self.ensure_fulltext_loaded();
+        let indexed = self.fulltext.as_ref().is_some_and(|store| store.with_store(|s| {
+            let meta = s.entry_meta(pid.as_str(), &att).ok().flatten()
+                .or_else(|| primary.then(|| s.entry_meta(pid.as_str(), "").ok().flatten()).flatten());
+            meta.is_some_and(|m| m.method == "ocr" && m.has_pages && (m.fingerprint == fp || m.fingerprint.is_empty()))
+        }));
+        if indexed && let Some(tab) = self.view.reader_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.is_scanned_no_text = false;
+        }
     }
 
     /// 取消本标签识别并丢弃迟到的消息。

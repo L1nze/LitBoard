@@ -8,6 +8,10 @@ use litboard_model::{AnnotationSnapshot, NoteSnapshot, PaperSnapshot, normalize_
 use litboard_types::PaperId;
 use litboard_ui::UiAction;
 
+#[path = "reader_note_targets.rs"]
+mod targets;
+pub(crate) use targets::belongs_to_reader;
+
 impl AppState {
     /// 路由 P1 工作台/全文跳页动作，其余交由多附件分发器处理。
     pub(crate) fn dispatch_p1_or_attachment(&mut self, action: UiAction, fx: &mut DispatchEffects) {
@@ -30,33 +34,33 @@ impl AppState {
 
     /// 分发章节动作并保存位置变化。
     fn handle_epub_ui_action(&mut self, tab_id: &str, action: litboard_ui::epub_reader::EpubAction, fx: &mut DispatchEffects) {
-        let Some(mut view) = self.view.reader_workbench.epub_views.remove(tab_id) else { return };
-        let Some(doc) = self.open_docs.remove(tab_id) else {
-            self.view.reader_workbench.epub_views.insert(tab_id.to_owned(), view);
-            return;
-        };
-        let mut tts = std::mem::replace(
-            &mut self.epub_tts,
-            crate::epub_ops::EpubTtsController::new(std::sync::Arc::new(crate::epub_ops::WindowsSapiTtsBackend::new())),
-        );
-        let previous = (view.chapter_index, view.selected_cfi.clone());
-        let closed = matches!(action, litboard_ui::epub_reader::EpubAction::CloseTab);
-        if let crate::tools_bridge::LoadedReaderDoc::Epub(ref epub) = doc {
+        use litboard_ui::epub_reader::EpubAction;
+        if self.handle_epub_workbench(tab_id, &action, fx) { return; }
+        if matches!(action, EpubAction::TtsPlayPause) && self.view.active_tab_id.as_deref() != Some(tab_id) { return; }
+        let Some(doc) = self.open_docs.remove(tab_id) else { return };
+        if let crate::tools_bridge::LoadedReaderDoc::Epub(ref epub) = doc
+            && let Some(mut view) = self.view.reader_workbench.epub_views.remove(tab_id) {
+            let mut tts = std::mem::replace(
+                &mut self.epub_tts,
+                crate::epub_ops::EpubTtsController::new(std::sync::Arc::new(crate::epub_ops::WindowsSapiTtsBackend::new())),
+            );
+            let previous = (view.chapter_index, view.reading_cfi.clone(), view.prefs.clone());
             self.dispatch_epub_action(epub, &mut view, &mut tts, action, fx);
-        }
-        self.epub_tts = tts;
-        if !closed {
-            self.open_docs.insert(tab_id.to_owned(), doc);
-            let moved = previous.0 != view.chapter_index || previous.1 != view.selected_cfi;
+            self.epub_tts = tts;
+            let moved = previous != (view.chapter_index, view.reading_cfi.clone(), view.prefs.clone());
             self.view.reader_workbench.epub_views.insert(tab_id.to_owned(), view);
+            self.open_docs.insert(tab_id.to_owned(), doc);
             if moved { self.sync_epub_position(tab_id); self.persist_reader_position(tab_id); }
-        }
+        } else { self.open_docs.insert(tab_id.to_owned(), doc); }
     }
 
     /// 重建投影后逐标签隔离附件批注。
     pub(crate) fn sync_annotation_meta_maps(&mut self) {
         let tabs: Vec<_> = self.view.reader_tabs.iter().map(|t| (t.id.clone(), t.paper_id.clone())).collect();
         for (id, pid) in tabs { self.sync_reader_tab_annotations(&id, &pid); }
+        if self.view.active_tab_id.is_some() {
+            self.view.agent.notes_extra.synced = false;
+        }
         self.view.annotation_tags.clear();
         self.view.annotation_pages.clear();
         let ws = self.library.as_ref().map_or(&self.memory_ws, litboard_library::WorkspaceService::workspace);
@@ -82,7 +86,7 @@ impl AppState {
         }
         paper.updated_at = now_millis();
         normalize_paper(&mut paper);
-        self.upsert_paper_and_persist(paper);
+        if !self.persist_paper_action(paper, fx) { return; }
         self.sync_tabs_for_paper(pid);
         self.view.reader_workbench.selected_annotation_ids.remove(ann_id);
         fx.toast = Some("已删除批注（可撤销）".into());
@@ -97,7 +101,7 @@ impl AppState {
         ann.updated_at = now;
         paper.updated_at = now;
         normalize_paper(&mut paper);
-        self.upsert_paper_and_persist(paper);
+        if !self.persist_paper_action(paper, fx) { return; }
         self.sync_tabs_for_paper(pid);
         fx.toast = Some("批注评论已保存".into());
     }
@@ -114,7 +118,7 @@ impl AppState {
             ann.updated_at = now;
             paper.updated_at = now;
             normalize_paper(&mut paper);
-            self.upsert_paper_and_persist(paper);
+            if !self.persist_paper_action(paper, fx) { return; }
             self.sync_tabs_for_paper(pid);
             fx.toast = Some(format!("已添加批注标签 #{clean}"));
         }
@@ -131,42 +135,31 @@ impl AppState {
         ann.updated_at = now;
         paper.updated_at = now;
         normalize_paper(&mut paper);
-        self.upsert_paper_and_persist(paper);
+        if !self.persist_paper_action(paper, fx) { return; }
         self.sync_tabs_for_paper(pid);
         fx.toast = Some(format!("已移除批注标签 #{tag}"));
     }
 
-    /// 追加带来源锚点的批注摘录。
+    /// 仅追加当前附件的选中批注。
     fn handle_batch_annotations_to_note(
         &mut self, pid: &PaperId, ann_ids: &[String], target_note_id: Option<&str>, fx: &mut DispatchEffects,
     ) {
-        let Some(paper) = (!ann_ids.is_empty()).then(|| self.find_paper_clone(pid)).flatten() else { return };
-        let chosen: Vec<&AnnotationSnapshot> = paper.pdf_annotations.iter().filter(|a| ann_ids.iter().any(|id| id == &a.id)).collect();
-        if chosen.is_empty() { return; }
-        let (block, now) = (format_annotations_markdown(&paper, &chosen), now_millis());
-        let note = match find_target_note(self.workspace_ref(), pid, target_note_id) {
-            Some(mut old) => {
-                if !old.content.is_empty() && !old.content.ends_with('\n') { old.content.push('\n'); }
-                old.content.push('\n'); old.content.push_str(&block); old.updated_at = now; old
-            }
-            None => NoteSnapshot {
-                id: format!("note_batch_{now}_{}", self.next_seq()), paper_id: pid.as_str().to_owned(),
-                source_library_id: None, zotero_key: None, title: format!("{} · 精选批注", paper.title),
-                content: block, format: "markdown".into(), source_markdown: None, source_html: None,
-                source_meta: None, assets: None, created_at: now, updated_at: now, deleted_at: None,
-            },
-        };
-        let (nid, content) = (note.id.clone(), note.content.clone());
-        self.persist_note_with_undo(note);
-        (self.view.reader_workbench.active_note_id, self.view.reader_workbench.note_draft_content) = (Some(nid), content);
-        self.view.reader_workbench.selected_annotation_ids.clear();
-        fx.toast = Some(format!("已将 {} 条选中批注加入笔记", chosen.len()));
+        let Some(paper) = self.find_paper_clone(pid).filter(|p| p.deleted_at.is_none()) else { return };
+        let chosen = self.selected_marks(&paper, ann_ids);
+        let count = chosen.len();
+        if count == 0 { return; }
+        let block = format_annotations_markdown(&paper, &chosen);
+        let title = format!("{} · 精选批注", paper.title);
+        if self.append_reader_block(pid, target_note_id, block, title, false, fx) {
+            for id in ann_ids { self.view.reader_workbench.selected_annotation_ids.remove(id); }
+            fx.toast = Some(format!("已将 {count} 条选中批注加入笔记"));
+        }
     }
 
     /// 直接摘录优先关联当前页唯一的来源。
     pub(crate) fn reader_excerpt_block(&self, pid: &PaperId, text: &str, comment: &str) -> Option<String> {
-        let paper = self.workspace_ref().papers.iter().find(|p| &p.id == pid)?;
-        let tab = self.view.reader_tabs.iter().find(|t| &t.paper_id == pid && Some(&t.id) == self.view.active_tab_id.as_ref());
+        let paper = self.workspace_ref().papers.iter().find(|p| &p.id == pid && p.deleted_at.is_none())?;
+        let tab = self.workbench_tab(pid);
         let att = tab.map_or_else(|| primary_attachment(paper), |t| t.attachment_id.as_str());
         let epub = tab.and_then(|t| self.view.reader_workbench.epub_views.get(&t.id));
         let page = tab.filter(|t| t.kind == "PDF").map(|t| {
@@ -190,21 +183,27 @@ impl AppState {
         let Some(mut note) = self.workspace_ref().notes.iter()
             .find(|n| n.deleted_at.is_none() && n.id == note_id).cloned()
         else { return };
-        note.content = content.clone();
+        let active = self.view.reader_workbench.active_note_id.as_deref() == Some(note_id);
+        self.set_note_text(&mut note, &content);
+        let content = self.editor_text(&note);
+        if active { self.view.reader_workbench.note_draft_content = content.clone(); }
         note.updated_at = now_millis();
-        self.persist_note_with_undo(note);
-        if self.view.reader_workbench.active_note_id.as_deref() == Some(note_id) {
-            self.view.reader_workbench.note_draft_content = content;
+        let saved = self.persist_reader_note(note, fx);
+        if active {
+            let wb = &mut self.view.reader_workbench;
+            wb.active_note_id = Some(note_id.to_owned());
+            wb.note_draft_content = content.clone();
+            wb.note_draft_base = content;
+            wb.note_draft_failed = !saved;
         }
-        fx.toast = Some("笔记内容已保存".into());
+        if saved { fx.toast = Some("笔记内容已保存".into()); }
     }
 
     /// 写入单条笔记快照、压入撤销记录并重建界面投影。
-    fn persist_note_with_undo(&mut self, note: NoteSnapshot) {
+    pub(crate) fn persist_reader_note(&mut self, note: NoteSnapshot, fx: &mut DispatchEffects) -> bool {
         if let Some(svc) = &mut self.library {
             svc.upsert_note(note);
-            let _ = svc.save_incremental();
-            self.sync_undo_flags(true, false);
+            if !self.persist_action(fx) { return false; }
         } else {
             self.push_memory_undo();
             if let Some(slot) = self.memory_ws.notes.iter_mut().find(|n| n.id == note.id) {
@@ -216,6 +215,7 @@ impl AppState {
             self.mark_memory_dirty();
         }
         self.rebuild_projection();
+        true
     }
 
     /// 同步指定文献所有已打开阅读标签页的批注列表与页面高亮叠层。
@@ -226,18 +226,6 @@ impl AppState {
             self.sync_reader_tab_annotations(&tid, pid);
         }
     }
-}
-
-/// 按目标笔记 ID 或文献首条笔记查找待追加笔记。
-fn find_target_note(
-    ws: &litboard_model::WorkspaceSnapshot, pid: &PaperId, target_note_id: Option<&str>,
-) -> Option<NoteSnapshot> {
-    if let Some(nid) = target_note_id
-        && let Some(found) = ws.notes.iter().find(|n| n.deleted_at.is_none() && n.id == nid)
-    {
-        return Some(found.clone());
-    }
-    ws.notes.iter().find(|n| n.deleted_at.is_none() && n.paper_id == pid.as_str()).cloned()
 }
 
 /// 写出可由摘录同步器解析的来源块。

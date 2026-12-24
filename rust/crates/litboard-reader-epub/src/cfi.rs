@@ -5,6 +5,9 @@ use crate::xhtml::TextNode;
 use litboard_reader_core::TextAnchor;
 use std::cmp::Ordering;
 
+#[path = "cfi_legacy.rs"]
+mod legacy;
+
 /// textAnchor 跨章回退最大扫描章节数（对齐 `js/epub.js`）。
 const MAX_FALLBACK_CHAPTERS: usize = 300;
 
@@ -104,7 +107,18 @@ pub fn find_anchor_range(nodes: &[TextNode], anchor: &TextAnchor) -> Option<Anch
             return Some(to_anchor_range(&offsets, at, at + exact.len()));
         }
     }
-    None
+    relaxed_anchor(&full, &exact, &prefix, &suffix).map(|(start, end)| to_anchor_range(&offsets, start, end))
+}
+
+/// 兼容旧文本锚中的行内节点空白。
+fn relaxed_anchor(full: &[char], exact: &[char], prefix: &[char], suffix: &[char]) -> Option<(usize, usize)> {
+    if !exact.iter().any(|c| c.is_whitespace()) { return None; }
+    let trim = |text: &[char]| text.iter().copied().filter(|c| !c.is_whitespace()).collect::<Vec<_>>();
+    let (indices, text): (Vec<_>, Vec<_>) = full.iter().copied().enumerate().filter(|(_, c)| !c.is_whitespace()).unzip();
+    let (exact, prefix, suffix) = (trim(exact), trim(prefix), trim(suffix));
+    if exact.is_empty() { return None; }
+    let at = (0..=text.len().saturating_sub(exact.len())).find(|&at| matches_at(&text, at, &exact, &prefix, &suffix))?;
+    Some((indices[at], indices[at + exact.len() - 1] + 1))
 }
 
 /// 执行三层定位回退：CFI -> textAnchor（跨章上限 300）-> 章节/书首兜底。
@@ -114,113 +128,75 @@ pub fn resolve_location(
     text_anchor: Option<&TextAnchor>,
     fallback_chapter: Option<usize>,
 ) -> ResolvedLocation {
-    if let Some(cfi_str) = cfi.filter(|s| !s.trim().is_empty())
-        && let Some(loc) = try_resolve_cfi(chapters, cfi_str)
+    if let Some(cfi) = cfi.filter(|s| !s.trim().is_empty())
+        && let Some(location) = try_resolve_cfi(chapters, cfi, text_anchor)
     {
-        return loc;
+        return location;
     }
     if let Some(anchor) = text_anchor.filter(|a| !a.exact.is_empty()) {
-        for ch in chapters.iter().take(MAX_FALLBACK_CHAPTERS) {
+        for (chapter_index, ch) in chapters.iter().take(MAX_FALLBACK_CHAPTERS).enumerate() {
             if let Some(range) = find_anchor_range(&ch.text_nodes, anchor) {
-                return ResolvedLocation {
-                    chapter_index: ch.spine_index,
-                    range: Some(range),
-                    source: ResolutionSource::TextAnchor,
-                };
+                return ResolvedLocation { chapter_index, range: Some(range), source: ResolutionSource::TextAnchor };
             }
         }
     }
-    let chapter_index = fallback_chapter
-        .filter(|&idx| idx < chapters.len())
-        .unwrap_or(0);
     ResolvedLocation {
-        chapter_index,
+        chapter_index: fallback_chapter.filter(|&idx| idx < chapters.len()).unwrap_or(0),
         range: None,
         source: ResolutionSource::ChapterFallback,
     }
 }
 
-/// 尝试直接解析 CFI（支持 ID 断言匹配与 `/6/step` spine 步长回退，校验字符偏移合法）。
-fn try_resolve_cfi(chapters: &[EpubChapter], cfi: &str) -> Option<ResolvedLocation> {
-    let inner = cfi
-        .trim()
-        .strip_prefix("epubcfi(")?
-        .strip_suffix(')')?;
-    let (spine_part, local_part) = inner.split_once('!')?;
-    let chapter_index = resolve_spine_index(chapters, spine_part)?;
+/// 解析整章字符锚或旧版节点锚。
+fn try_resolve_cfi(chapters: &[EpubChapter], cfi: &str, anchor: Option<&TextAnchor>) -> Option<ResolvedLocation> {
+    let inner = cfi.trim().strip_prefix("epubcfi(")?.strip_suffix(')')?;
+    let (spine, local) = inner.split_once('!').unwrap_or((inner, ""));
+    let chapter_index = resolve_spine_index(chapters, spine)?;
     let ch = chapters.get(chapter_index)?;
-    let total_chars: usize = ch.text_nodes.iter().map(|n| n.data.chars().count()).sum();
-    let (start_off, end_off) = parse_local_offsets(local_part)?;
-    if start_off > total_chars || end_off > total_chars {
-        return None;
-    }
-    let offsets = node_char_offsets(&ch.text_nodes);
-    let range = if offsets.is_empty() {
+    let range = if local.is_empty() {
+        if inner.contains('!') || anchor.is_some_and(|a| !a.exact.is_empty()) { return None; }
         None
     } else {
-        Some(to_anchor_range(&offsets, start_off, end_off.max(start_off)))
+        let (start, end) = flat_offsets(local).filter(|&(s, _)| anchor_agrees(ch, anchor, s))
+            .or_else(|| legacy::offsets(ch, local).filter(|&(s, _)| anchor_agrees(ch, anchor, s)))?;
+        let total: usize = ch.text_nodes.iter().map(|n| n.data.chars().count()).sum();
+        if start > total || end > total { return None; }
+        let offsets = node_char_offsets(&ch.text_nodes);
+        (!offsets.is_empty()).then(|| to_anchor_range(&offsets, start, end))
     };
-    Some(ResolvedLocation {
-        chapter_index,
-        range,
-        source: ResolutionSource::Cfi,
-    })
+    Some(ResolvedLocation { chapter_index, range, source: ResolutionSource::Cfi })
 }
 
-/// 解析 `!` 之前的 spine 章节下标（优先匹配 `[id]` 断言，再按偶数步长定位；畸形括号直接判失效）。
+/// 检查 CFI 处仍存在对应引文。
+fn anchor_agrees(ch: &EpubChapter, anchor: Option<&TextAnchor>, start: usize) -> bool {
+    let Some(anchor) = anchor.filter(|a| !a.exact.is_empty()) else { return true };
+    let actual: String = ch.text_nodes.iter().flat_map(|n| n.data.chars())
+        .skip(start).take(anchor.exact.chars().count() * 2).collect();
+    let exact = anchor.exact.split_whitespace().collect::<Vec<_>>().join(" ");
+    actual.split_whitespace().collect::<Vec<_>>().join(" ").starts_with(&exact)
+}
+
+/// 优先解析章节断言，再用包目录步长。
 fn resolve_spine_index(chapters: &[EpubChapter], spine_part: &str) -> Option<usize> {
+    let steps = extract_slash_numbers(spine_part);
+    if steps.first() != Some(&6) { return None; }
     if spine_part.contains('[') || spine_part.contains(']') {
-        let (Some(l), Some(r)) = (spine_part.find('['), spine_part.find(']')) else {
-            return None;
-        };
-        if r <= l {
-            return None;
-        }
+        let (l, r) = (spine_part.find('[')?, spine_part.find(']')?);
+        if r <= l { return None; }
         let id = &spine_part[l + 1..r];
-        if let Some(pos) = chapters.iter().position(|c| c.id == id) {
-            return Some(pos);
-        }
-        let nums = extract_slash_numbers(spine_part);
-        let step = *nums.get(1)?;
-        if step >= 2 && step % 2 == 0 {
-            let idx = (step / 2) - 1;
-            if idx < chapters.len() {
-                return Some(idx);
-            }
-        }
-        return None;
+        if let Some(pos) = chapters.iter().position(|c| c.id == id) { return Some(pos); }
     }
-    let nums = extract_slash_numbers(spine_part);
-    let step = *nums.get(1)?;
-    if step >= 2 && step % 2 == 0 && (step / 2) - 1 < chapters.len() {
-        Some((step / 2) - 1)
-    } else {
-        None
-    }
+    let step = *steps.get(1)?;
+    if step < 2 || step % 2 != 0 { return None; }
+    chapters.iter().position(|c| c.spine_index == step / 2 - 1)
 }
 
-/// 解析 CFI `!` 之后的单点或范围字符偏移。
-fn parse_local_offsets(local: &str) -> Option<(usize, usize)> {
-    let parts: Vec<&str> = local.split(',').collect();
-    if parts.len() == 1 {
-        let off = parse_colon_offset(parts[0])?;
-        return Some((off, off));
-    }
-    let start = parse_colon_offset(parts[0]).or_else(|| parse_colon_offset(parts[1]))?;
-    let end = parse_colon_offset(parts[parts.len() - 1]).unwrap_or(start);
-    Some((start, end))
-}
-
-/// 提取路径段末尾 `:offset` 数字（无冒号时默认 0）。
-fn parse_colon_offset(seg: &str) -> Option<usize> {
-    if let Some((_, tail)) = seg.rsplit_once(':') {
-        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse().ok()
-    } else if seg.contains('/') {
-        Some(0)
-    } else {
-        None
-    }
+/// 解码当前版本的整章字符偏移。
+fn flat_offsets(local: &str) -> Option<(usize, usize)> {
+    let parse = |part: &str| part.strip_prefix("/4/2/1:")?.parse::<usize>().ok();
+    let (start, end) = local.split_once(',').unwrap_or((local, local));
+    let (start, end) = (parse(start)?, parse(end)?);
+    (end >= start).then_some((start, end))
 }
 
 /// 提取 `/N` 形式的全部数字步长。

@@ -27,7 +27,7 @@ impl AppState {
                 view.ai_test_status = res.unwrap_or_else(|e| format!("模型测试失败：{e}"));
                 fx.toast = Some(view.ai_test_status.clone());
             }
-            ReaderTranslateDone { tab_id, selection, provider_label, result } => self.finish_translation(&tab_id, selection, &provider_label, result, fx),
+            ReaderTranslateDone { tab_id, request, provider_label, result } => self.finish_reader_translation(&tab_id, request, &provider_label, result, fx),
             FulltextProgress(p) => self.on_fulltext_progress(p),
             FulltextDone(s) => self.on_fulltext_done(s, fx),
             Discovery(report, from, to, abstracts) => self.finish_discovery(report, from, to, abstracts),
@@ -37,28 +37,19 @@ impl AppState {
         }
     }
 
-    /// 忽略已切换选区或语种的旧译文。
-    fn finish_translation(&mut self, id: &str, selection: (String, String), label: &str,
-        result: Result<(String, String), String>, fx: &mut DispatchEffects) {
-        if self.view.reader_tabs.iter().any(|t| t.id == id && t.excerpt_text == selection.0 && t.translate_target_lang == selection.1) {
-            self.apply_reader_translate_result(id, label, result, fx);
-        }
-    }
-
-    /// 恢复更新控件并显示安装结果。
-    fn finish_installer(&mut self, msg: String, fx: &mut DispatchEffects) {
-        self.view.integrations.download_busy = false;
-        self.view.integrations.download_status = msg.clone();
-        fx.toast = Some(msg);
-    }
-
     /// 报告摘要回填统计。
     fn finish_backfill(&mut self, res: Result<BackfillReport, String>, fx: &mut DispatchEffects) {
         match res {
             Ok(rep) => {
-                self.view.settings.research_stats_text = research_stats_op(&self.settings_rt.config_dir);
-                let suffix = if rep.rate_limited { "（遇 429 限流已暂停）" } else if rep.cancelled { "（已取消）" } else { "" };
-                let msg = format!("摘要回填完成：扫描 {} 篇，补全 {} 篇{suffix}", rep.scanned, rep.updated);
+                self.view.settings.research_stats_text = research_stats_op(self.research_db.as_deref());
+                let mut notices = Vec::new();
+                if rep.rate_limited { notices.push("遇 429 限流已暂停"); }
+                if rep.cancelled { notices.push("已取消"); }
+                if rep.timed_out { notices.push("达到本批时限"); }
+                let suffix = if notices.is_empty() { String::new() } else { format!("（{}）", notices.join("，")) };
+                let remaining = rep.scanned.saturating_sub(rep.updated + rep.failed + rep.skipped);
+                let msg = format!("摘要回填完成：扫描 {} 篇，尝试 {} 篇，补全 {} 篇，失败 {} 篇，保留 {} 篇，未完成 {} 篇{suffix}",
+                    rep.scanned, rep.attempted, rep.updated, rep.failed, rep.skipped, remaining);
                 self.view.settings.research_status = msg.clone();
                 fx.toast = Some(msg);
             }

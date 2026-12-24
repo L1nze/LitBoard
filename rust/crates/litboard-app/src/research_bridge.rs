@@ -12,47 +12,28 @@ use litboard_ui::{
     GraphColorMode, GraphEdgeView, GraphNodeView, compute_graph_layout,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 /// 单张多模态图片最大允许大小（8 MiB，对齐发布版限制）。
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// 初始化线程安全调研库句柄（优先配置目录，合成模式用内存）。
-pub fn init_research_db(
-    config_dir: Option<&Path>,
-    library_dir: Option<&Path>,
-    ws: &WorkspaceSnapshot,
-) -> Option<Arc<SharedResearchDb>> {
-    let db = match resolve_research_dir(config_dir, library_dir) {
-        Some(dir) => SharedResearchDb::open(&dir).ok()?,
-        None => {
-            let mem = SharedResearchDb::open_in_memory().ok()?;
-            seed_research_works_from_workspace(&mem, ws);
-            mem
-        }
-    };
-    Some(Arc::new(db))
+/// 在主库旁打开调研库，旧副本保留在原处。
+pub(crate) fn open_catalog(config: &Path, library: &Path) -> Result<Arc<SharedResearchDb>, String> {
+    crate::research_storage::prepare(config, library)?;
+    SharedResearchDb::open(library).map(Arc::new).map_err(|e| e.to_string())
 }
 
-/// 解析调研库磁盘目录（优先配置目录，回退旧库目录）。
-fn resolve_research_dir(config_dir: Option<&Path>, library_dir: Option<&Path>) -> Option<PathBuf> {
-    match (config_dir, library_dir) {
-        (Some(cfg), Some(lib)) => {
-            let cfg_dir = cfg.join("research");
-            let lib_dir = lib.join("research");
-            if cfg_dir.join("research.db").is_file() {
-                Some(cfg_dir)
-            } else if lib_dir.join("research.db").is_file() {
-                Some(lib_dir)
-            } else {
-                Some(cfg_dir)
-            }
-        }
-        (Some(cfg), None) => Some(cfg.join("research")),
-        (None, Some(lib)) => Some(lib.join("research")),
-        (None, None) => None,
+/// 显式库目录唯一决定磁盘位置，演示用内存。
+pub fn init_research_db(
+    config_dir: Option<&Path>, library_dir: Option<&Path>, ws: &WorkspaceSnapshot,
+) -> Option<Arc<SharedResearchDb>> {
+    if let Some(dir) = library_dir {
+        return open_catalog(config_dir.unwrap_or(dir), dir).ok();
     }
+    let mem = SharedResearchDb::open_in_memory().ok()?;
+    seed_research_works_from_workspace(&mem, ws);
+    Some(Arc::new(mem))
 }
 
 /// 将工作区前 24 篇活跃文献投影为含 3 个研究簇与跨簇桥接边的 `ResearchWork` 种子。
@@ -175,12 +156,14 @@ pub fn project_plan_to_view(plan: &ResearchPlan) -> AgentPlanView {
                 PlanStepStatus::Blocked => "blocked",
             }.into(),
             evidence_ids: s.evidence_ids.clone(),
+            depends_on: s.depends_on.clone(),
+            artifacts: s.artifacts.iter().map(|a| litboard_agent::plan::artifact_label(a).to_owned()).collect(),
             note: s.note.clone(),
         }).collect(),
     }
 }
 
-/// 将本地图片文件编码为 Base64 `MessageMedia`（支持 PNG/JPG/WebP/GIF，上限 8 MiB）。
+/// 仅编码显式添加且大小受限的图片。
 pub fn encode_image_media(path: &Path) -> Option<MessageMedia> {
     let ext = path.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
     let mime = match ext.as_str() {
@@ -190,10 +173,7 @@ pub fn encode_image_media(path: &Path) -> Option<MessageMedia> {
         "gif" => "image/gif",
         _ => return None,
     };
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
+    let bytes = crate::tools_bridge::read_agent_attachment_bytes(path, MAX_IMAGE_BYTES as u64)?;
     let label = path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned();
     let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(MessageMedia { mime: mime.into(), data_base64, label })

@@ -1,4 +1,4 @@
-//! 线程安全的调研双库共享句柄（`research.db` + `vec.db`），供主界面与后台 Agent 线程安全访问。
+//! 共享调研数据库连接，供主界面和后台任务访问。
 
 use crate::db::ResearchDb;
 use crate::error::ResearchError;
@@ -11,12 +11,12 @@ pub struct SharedResearchDb {
 }
 
 impl SharedResearchDb {
-    /// 打开指定目录下的磁盘双库并包装为线程安全句柄。
+    /// 打开共享调研库。
     pub fn open(dir: &Path) -> Result<Self, ResearchError> {
         Ok(Self { inner: Mutex::new(ResearchDb::open(dir)?) })
     }
 
-    /// 打开内存隔离双库并包装为线程安全句柄（测试或临时合成库使用）。
+    /// 打开共享内存调研库。
     pub fn open_in_memory() -> Result<Self, ResearchError> {
         Ok(Self { inner: Mutex::new(ResearchDb::open_in_memory()?) })
     }

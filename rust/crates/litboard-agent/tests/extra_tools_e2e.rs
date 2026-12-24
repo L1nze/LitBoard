@@ -128,83 +128,118 @@ fn run_read(reg: &ToolRegistry, name: &str, args: Value, ctx: &mut ToolExecution
     }
 }
 
+/// 隔离的主库、调研库和会话参考附件。
+struct ExtraFixture {
+    dir: std::path::PathBuf,
+    store: SessionStore,
+    sid: String,
+    workspace: Arc<WorkspaceSnapshot>,
+    fulltext: Arc<SharedFulltextStore>,
+    db: Arc<SharedResearchDb>,
+}
+
+impl ExtraFixture {
+    /// 创建隔离调研工具测试环境。
+    fn open() -> Self {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("litboard-extra-tools-{stamp}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let pages = [SamplePageSpec::new(600.0, 800.0, &["Page 1 Content"]), SamplePageSpec::new(600.0, 800.0, &["Page 2 Content"])];
+        let pdf_bytes = build_sample_pdf("Test PDF", &pages, &[]);
+        let pdf_path = dir.join("sample.pdf");
+        std::fs::write(&pdf_path, &pdf_bytes).expect("write pdf");
+        let store = SessionStore::at_workspace_root(&dir);
+        let (entry, _) = store.create("补充工具测试", "gpt-4o").expect("session");
+        store.save_attachment(&entry.id, "upload.pdf", &pdf_bytes, "application/pdf", "PDF").expect("save pdf");
+        let (workspace, fulltext) = build_workspace_with_pdf(&pdf_path);
+        let db = Arc::new(SharedResearchDb::open_in_memory().expect("db"));
+        Self { dir, store, sid: entry.id, workspace, fulltext, db }
+    }
+
+    /// 注册测试所需的调研工具和模拟服务。
+    fn registry(&self, base: &str, cancel: &CancelToken, configured: bool) -> ToolRegistry {
+        let http: Arc<dyn litboard_net::HttpClient> = Arc::new(LiveHttpClient::for_llm());
+        let mut discovery = LiveDiscoveryClient::new(Arc::clone(&http))
+            .with_endpoints(base.into(), base.into(), base.into()).with_scopus(base.into(), String::new());
+        if configured {
+            discovery = discovery.with_endpoints(base.into(), base.into(), base.into())
+                .with_cn_endpoints(format!("{base}/pubscholar"), format!("{base}/cnki"), format!("{base}/wanfang"))
+                .with_scopus(base.into(), "els-test-key".into());
+        }
+        let mut registry = ToolRegistry::with_defaults();
+        register_research_tools(&mut registry, ResearchToolDeps {
+            workspace: Arc::clone(&self.workspace), fulltext: Some(Arc::clone(&self.fulltext)),
+            research_db: Arc::clone(&self.db), http, discovery, graph_slot: Arc::new(Mutex::new(None)),
+            session_store: Some(self.store.clone()), cancel: cancel.clone(),
+            web_search: WebSearchConfig { enabled: configured, api_key: if configured { "tf-key".into() } else { String::new() },
+                base_url: format!("{base}/tinyfish") },
+        });
+        registry
+    }
+}
+
+/// 验证六项扩展工具及中文多源检索的端到端流程。
 #[test]
 fn six_extra_tools_and_chinese_discovery_routing_work_end_to_end() {
     assert!(contains_cjk("图神经网络引文分析"));
     assert!(!contains_cjk("citation graph layout"));
-
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("litboard-extra-tools-{stamp}"));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let pdf_bytes = build_sample_pdf("Test PDF", &[SamplePageSpec::new(600.0, 800.0, &["Page 1 Content"]), SamplePageSpec::new(600.0, 800.0, &["Page 2 Content"])], &[]);
-    let pdf_path = dir.join("sample.pdf");
-    std::fs::write(&pdf_path, &pdf_bytes).expect("write pdf");
-
-    let store = SessionStore::at_workspace_root(&dir);
-    let (entry, _) = store.create("补充工具测试", "gpt-4o").expect("session");
-    store.save_attachment(&entry.id, "upload.pdf", &pdf_bytes, "application/pdf", "PDF").expect("save pdf");
-
+    let fixture = ExtraFixture::open();
     let (base, handle) = spawn_academic_mock_server(7);
-    let http: Arc<dyn litboard_net::HttpClient> = Arc::new(LiveHttpClient::for_llm());
-    let db = Arc::new(SharedResearchDb::open_in_memory().expect("db"));
-    let (ws, ft) = build_workspace_with_pdf(&pdf_path);
     let cancel = CancelToken::new();
-
-    // 1) 未配置 Scopus Key / 未启用 TinyFish 时返回清晰引导
-    let mut reg_unconf = ToolRegistry::with_defaults();
-    register_research_tools(&mut reg_unconf, ResearchToolDeps {
-        workspace: Arc::clone(&ws), fulltext: Some(Arc::clone(&ft)), research_db: Arc::clone(&db),
-        http: Arc::clone(&http), discovery: LiveDiscoveryClient::new(Arc::clone(&http)),
-        graph_slot: Arc::new(Mutex::new(None)), session_store: Some(store.clone()),
-        web_search: WebSearchConfig { enabled: false, api_key: String::new(), base_url: format!("{base}/tinyfish") },
-        cancel: cancel.clone(),
-    });
     let mut ledger = ApprovalLedger::default();
-    let mut ctx = ToolExecutionContext { session_id: &entry.id, turn_id: "t1", call_id: "c1", permission_mode: PermissionMode::Auto, approvals: &mut ledger, cancel: &cancel };
-    let scopus_unconf = run_read(&reg_unconf, "search_scopus", json!({ "query": "rust" }), &mut ctx);
-    assert_eq!(scopus_unconf["configured"], false);
-    let web_off = run_read(&reg_unconf, "web_search", json!({ "query": "rust" }), &mut ctx);
-    assert_eq!(web_off["enabled"], false);
+    let mut ctx = ToolExecutionContext {
+        session_id: &fixture.sid, turn_id: "t1", call_id: "c1", permission_mode: PermissionMode::Auto,
+        approvals: &mut ledger, cancel: &cancel,
+    };
+    assert_unconfigured(&fixture.registry(&base, &cancel, false), &mut ctx);
+    let registry = fixture.registry(&base, &cancel, true);
+    assert_academic_tools(&registry, &mut ctx);
+    assert_pdf_tools(&registry, &mut ctx);
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&fixture.dir);
+}
 
-    // 2) 全量配置：测试 summarize_paper + autocomplete_entity + search_scopus + web_search + PDF 渲染 + 中文源路由
-    let disc = LiveDiscoveryClient::new(Arc::clone(&http))
-        .with_endpoints(base.clone(), base.clone(), base.clone())
-        .with_cn_endpoints(format!("{base}/pubscholar"), format!("{base}/cnki"), format!("{base}/wanfang"))
-        .with_scopus(base.clone(), "els-test-key".into());
-    let mut reg = ToolRegistry::with_defaults();
-    register_research_tools(&mut reg, ResearchToolDeps {
-        workspace: ws, fulltext: Some(ft), research_db: Arc::clone(&db), http, discovery: disc,
-        graph_slot: Arc::new(Mutex::new(None)), session_store: Some(store.clone()),
-        web_search: WebSearchConfig { enabled: true, api_key: "tf-key".into(), base_url: format!("{base}/tinyfish") },
-        cancel: cancel.clone(),
-    });
+/// 未配置服务时给出引导，不能发送请求。
+fn assert_unconfigured(reg: &ToolRegistry, ctx: &mut ToolExecutionContext<'_>) {
+    let scopus = run_read(reg, "search_scopus", json!({ "query": "rust" }), ctx);
+    assert_eq!(scopus["configured"], false);
+    let web = run_read(reg, "web_search", json!({ "query": "rust" }), ctx);
+    assert_eq!(web["enabled"], false);
+}
 
-    let sum = run_read(&reg, "summarize_paper", json!({ "paperId": "p_sum_1", "maxChars": 500 }), &mut ctx);
-    assert_eq!(sum["truncated"], true);
+/// 仅调用本机桩已配置的渠道，默认路由另有内存测试。
+fn assert_academic_tools(reg: &ToolRegistry, ctx: &mut ToolExecutionContext<'_>) {
+    let sum = run_read(reg, "summarize_paper", json!({ "paperId": "p_sum_1", "maxChars": 500 }), ctx);
+    assert_eq!(sum["truncated"], false);
+    assert!(sum["fulltextExcerpt"].as_str().unwrap().contains("Page 1 Content"));
+    assert!(sum["fulltextExcerpt"].as_str().unwrap().contains("Page 2 Content"));
     assert_eq!(sum["annotations"].as_array().unwrap().len(), 1);
-
-    let ac = run_read(&reg, "autocomplete_entity", json!({ "entityType": "authors", "query": "Hinton" }), &mut ctx);
+    let ac = run_read(reg, "autocomplete_entity", json!({ "entityType": "authors", "query": "Hinton" }), ctx);
     assert_eq!(ac["results"][0]["id"], "A5023888391");
-
-    let scop = run_read(&reg, "search_scopus", json!({ "query": "rust", "yearFrom": 2024 }), &mut ctx);
+    let scop = run_read(reg, "search_scopus", json!({ "query": "rust", "yearFrom": 2024 }), ctx);
     assert_eq!(scop["configured"], true);
     assert_eq!(scop["count"], 1);
-
-    let web = run_read(&reg, "web_search", json!({ "query": "citation graph" }), &mut ctx);
+    let web = run_read(reg, "web_search", json!({ "query": "citation graph" }), ctx);
     assert_eq!(web["count"], 1);
     assert_eq!(web["filteredOut"], 1, "non-academic domain must be filtered out");
-
-    let cn = run_read(&reg, "find_literature", json!({ "query": "图神经网络引文分析" }), &mut ctx);
+    let cn = run_read(reg, "find_literature", json!({ "query": "图神经网络引文分析",
+        "sources": ["pubscholar", "cnki", "wanfang", "openalex"] }), ctx);
     assert_eq!(cn["count"], 2, "CNKI + PubScholar duplicate merged + Wanfang kept");
+}
 
-    let paper_png = run_read(&reg, "render_pdf_pages", json!({ "paperId": "p_sum_1", "pages": [1, 2], "scale": 1.2 }), &mut ctx);
+/// 验证主库和会话 PDF 页面渲染与穿越拒绝。
+fn assert_pdf_tools(reg: &ToolRegistry, ctx: &mut ToolExecutionContext<'_>) {
+    let previous_mode = ctx.permission_mode;
+    ctx.permission_mode = PermissionMode::Full;
+    let paper_png = run_read(reg, "render_pdf_pages", json!({ "paperId": "p_sum_1", "attachmentId": "att_pdf_1", "pages": [1, 2], "scale": 1.2 }), ctx);
     assert_eq!(paper_png["renderedCount"], 2);
-    assert!(paper_png["images"][0]["dataUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
-
-    let sess_png = run_read(&reg, "render_session_pdf_pages", json!({ "file": "upload.pdf", "pages": [1] }), &mut ctx);
+    assert_eq!(paper_png["attachmentId"], "att_pdf_1");
+    assert_eq!(paper_png["renderedPages"], json!([1, 2]));
+    assert_eq!(paper_png["images"][0]["mime"], "image/png");
+    assert!(paper_png["images"][0]["byteSize"].as_u64().unwrap() > 0);
+    assert!(paper_png["images"][0].get("dataUrl").is_none());
+    let sess_png = run_read(reg, "render_session_pdf_pages", json!({ "file": "upload.pdf", "pages": [1] }), ctx);
     assert_eq!(sess_png["renderedCount"], 1);
-    assert!(reg.execute("render_session_pdf_pages", &json!({ "file": "../escape.pdf", "pages": [1] }), &mut ctx).is_err());
-
-    let _ = handle.join();
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(reg.execute("render_session_pdf_pages", &json!({ "file": "../escape.pdf", "pages": [1] }), ctx).is_err());
+    ctx.permission_mode = previous_mode;
 }

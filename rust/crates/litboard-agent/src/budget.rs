@@ -44,6 +44,14 @@ impl Default for RequestBudget {
 }
 
 impl RequestBudget {
+    /// 从已保存的助手设置构造单轮预算。
+    pub fn from_limits(context_tokens: u32, max_output_tokens: u32) -> Self {
+        let mut budget = Self::default();
+        if context_tokens > 0 { budget.context_tokens = u64::from(context_tokens); }
+        if max_output_tokens > 0 { budget.max_output_tokens = max_output_tokens; }
+        budget
+    }
+
     /// 开启新一轮时清零单轮步数与重复签名窗口。
     pub fn reset_turn(&mut self) {
         self.steps = 0;
@@ -52,14 +60,20 @@ impl RequestBudget {
 
     /// 登记一次工具步骤并校验是否超过步数上限。
     pub fn record_step(&mut self, tool_name: &str, args_json: &str) -> Result<(), AgentError> {
-        self.steps += 1;
-        if self.steps > self.max_steps {
-            return Err(AgentError::BudgetExceeded(format!("已达单轮最大步数上限（{}）", self.max_steps)));
-        }
+        self.count_step()?;
         let sig = format!("{tool_name}#{args_json}");
         self.recent_signatures.push_back(sig);
         while self.recent_signatures.len() > 8 {
             self.recent_signatures.pop_front();
+        }
+        Ok(())
+    }
+
+    /// 计入单轮预算，不登记未执行的工具签名。
+    pub(crate) fn count_step(&mut self) -> Result<(), AgentError> {
+        self.steps += 1;
+        if self.steps > self.max_steps {
+            return Err(AgentError::BudgetExceeded(format!("已达单轮最大步数上限（{}）", self.max_steps)));
         }
         Ok(())
     }

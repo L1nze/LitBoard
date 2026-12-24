@@ -8,9 +8,15 @@ mod auto_backend;
 mod content;
 mod dict;
 mod parser;
+mod page_links;
+pub use page_links::{LinkTarget, PageLink, PageLinks, safe_web_url};
 mod pdfium_backend;
 mod pdfium_extract;
 mod raster;
+mod research_text;
+mod text_source;
+pub use text_source::PdfTextSource;
+pub use research_text::research_page_text;
 mod types;
 
 pub use auto_backend::{AutoPdfBackend, extract_pdf_plain_text_pages};
@@ -101,6 +107,12 @@ pub trait PdfBackend: Send + Sync {
 
     /// 读取指定 0 基页的物理边界与变换。
     fn page_info(&self, doc_id: u64, page_index: usize) -> Result<RawPageInfo, PdfSysError>;
+
+    /// 获取单页链接及原始边界。
+    fn page_links(&self, doc_id: u64, index: usize) -> Result<PageLinks, PdfSysError> {
+        let info = self.page_info(doc_id, index)?;
+        Ok(PageLinks { bounds: info.bounds, rotation: info.rotate, links: Vec::new() })
+    }
 
     /// 提取指定 0 基页的视觉行与逐字 quad。
     fn page_text_lines(
@@ -208,6 +220,13 @@ impl PdfBackend for BuiltinPdfBackend {
         Ok(page.info.clone())
     }
 
+    /// 从已解析页面读取本地链接。
+    fn page_links(&self, doc_id: u64, index: usize) -> Result<PageLinks, PdfSysError> {
+        let doc = self.get_doc(doc_id)?;
+        page_links::builtin(&doc, index).ok_or(PdfSysError::PageOutOfBounds { index, total: doc.pages.len() })
+    }
+
+    /// 提取当前页文字。
     fn page_text_lines(
         &self,
         doc_id: u64,

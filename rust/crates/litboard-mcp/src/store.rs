@@ -1,19 +1,25 @@
 //! MCP 只读存储抽象：支持直接读取 `WorkspaceSnapshot` 或 LitBoard SQLite（含 gzip `pdf_text`）。
 
+#[path = "store_fulltext.rs"]
+mod fulltext;
+
 use crate::McpError;
 use litboard_protocol::{
     FolderSnapshot, NoteSnapshot, PaperSnapshot, SavedSearchSnapshot, TagColorRecordSnapshot,
     WorkspaceSnapshot,
 };
+use litboard_search::{FulltextSearchResult, MatchMode};
 use miniz_oxide::inflate::decompress_to_vec_with_limit;
-use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
 /// 单个 `pdf_text.pages` 解压后体积上限（64 MiB）。
 const MAX_DECOMPRESSED_PAGES_BYTES: usize = 64 * 1024 * 1024;
+
+/// 文献、附件及逐页索引内容。
+pub type IndexedAttachment = (String, String, Vec<String>);
 
 /// 文献库只读存储接口。
 pub trait McpLibraryStore {
@@ -29,7 +35,25 @@ pub trait McpLibraryStore {
     ) -> Result<Option<Vec<String>>, McpError>;
 
     /// 列出所有已索引 `(paper_id, attachment_id, pages)` 供全文检索使用。
-    fn all_indexed_pages(&self) -> Result<Vec<(String, String, Vec<String>)>, McpError>;
+    fn all_indexed_pages(&self) -> Result<Vec<IndexedAttachment>, McpError>;
+
+    /// 逐个访问已索引附件。
+    fn visit_indexed_pages(&self, visit: &mut dyn FnMut(IndexedAttachment)) -> Result<(), McpError> {
+        self.all_indexed_pages()?.into_iter().for_each(visit);
+        Ok(())
+    }
+
+    /// 统计活文献的正文索引记录。
+    fn indexed_count(&self, active: &BTreeSet<&str>) -> Result<usize, McpError> {
+        let mut count = 0;
+        self.visit_indexed_pages(&mut |(paper_id, _, _)| count += usize::from(active.contains(paper_id.as_str())))?;
+        Ok(count)
+    }
+
+    /// 支持时使用 SQLite FTS 限定候选页。
+    fn fts_hits(&self, _query: &str, _mode: MatchMode) -> Result<Option<FulltextSearchResult>, McpError> {
+        Ok(None)
+    }
 }
 
 /// 基于内存 `WorkspaceSnapshot` 的只读存储（供嵌入调用与单元测试使用）。
@@ -79,12 +103,9 @@ impl McpLibraryStore for MemoryLibraryStore {
         Ok(None)
     }
 
-    fn all_indexed_pages(&self) -> Result<Vec<(String, String, Vec<String>)>, McpError> {
-        Ok(self
-            .pages
-            .iter()
-            .map(|((pid, aid), p)| (pid.clone(), aid.clone(), p.clone()))
-            .collect())
+    /// 列出内存存储的索引附件。
+    fn all_indexed_pages(&self) -> Result<Vec<IndexedAttachment>, McpError> {
+        Ok(self.pages.iter().map(|((pid, aid), p)| (pid.clone(), aid.clone(), p.clone())).collect())
     }
 }
 
@@ -193,69 +214,31 @@ impl McpLibraryStore for SqliteLibraryStore {
         })
     }
 
-    fn indexed_pages(
-        &self,
-        paper_id: &str,
-        attachment_id: &str,
-        legacy_fallback: bool,
-    ) -> Result<Option<Vec<String>>, McpError> {
-        if !self.has_table("pdf_text") {
-            return Ok(None);
-        }
-        if let Some(blob) = query_pdf_blob(&self.conn, paper_id, attachment_id)? {
-            return decode_pages_blob(&blob).map(Some);
-        }
-        if legacy_fallback
-            && let Some(blob) = query_pdf_blob(&self.conn, paper_id, "")?
-        {
-            return decode_pages_blob(&blob).map(Some);
-        }
-        Ok(None)
+    /// 读取精确附件索引和可选旧索引。
+    fn indexed_pages(&self, paper_id: &str, attachment_id: &str, legacy_fallback: bool) -> Result<Option<Vec<String>>, McpError> {
+        self.read_indexed(paper_id, attachment_id, legacy_fallback)
     }
 
-    fn all_indexed_pages(&self) -> Result<Vec<(String, String, Vec<String>)>, McpError> {
-        if !self.has_table("pdf_text") {
-            return Ok(Vec::new());
-        }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT paper_id, attachment_id, pages FROM pdf_text")
-            .map_err(|e| McpError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                let bytes = match r.get_ref(2)? {
-                    ValueRef::Blob(b) => b.to_vec(),
-                    ValueRef::Text(t) => t.to_vec(),
-                    _ => Vec::new(),
-                };
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, bytes))
-            })
-            .map_err(|e| McpError::Storage(e.to_string()))?;
+    /// 列出 SQLite 索引附件。
+    fn all_indexed_pages(&self) -> Result<Vec<IndexedAttachment>, McpError> {
         let mut out = Vec::new();
-        for row in rows {
-            let (pid, aid, blob) = row.map_err(|e| McpError::Storage(e.to_string()))?;
-            if let Ok(pages) = decode_pages_blob(&blob) {
-                out.push((pid, aid, pages));
-            }
-        }
+        self.visit_pages(&mut |entry| out.push(entry))?;
         Ok(out)
     }
-}
 
-/// 查询 `pdf_text` 表中的原始 `pages`（兼容 BLOB 压缩页与旧版 TEXT 明文 JSON）。
-fn query_pdf_blob(conn: &Connection, paper_id: &str, att_id: &str) -> Result<Option<Vec<u8>>, McpError> {
-    match conn.query_row(
-        "SELECT pages FROM pdf_text WHERE paper_id=?1 AND attachment_id=?2",
-        [paper_id, att_id],
-        |r| match r.get_ref(0)? {
-            ValueRef::Blob(b) => Ok(b.to_vec()),
-            ValueRef::Text(t) => Ok(t.to_vec()),
-            _ => Ok(Vec::new()),
-        },
-    ) {
-        Ok(blob) => Ok(Some(blob)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(McpError::Storage(e.to_string())),
+    /// 流式访问正文索引。
+    fn visit_indexed_pages(&self, visit: &mut dyn FnMut(IndexedAttachment)) -> Result<(), McpError> {
+        self.visit_pages(visit)
+    }
+
+    /// 无需解压即可统计可见索引。
+    fn indexed_count(&self, active: &BTreeSet<&str>) -> Result<usize, McpError> {
+        self.count_indexed_rows(active)
+    }
+
+    /// 查询 SQLite 候选索引及截断状态。
+    fn fts_hits(&self, query: &str, mode: MatchMode) -> Result<Option<FulltextSearchResult>, McpError> {
+        self.read_fts(query, mode)
     }
 }
 

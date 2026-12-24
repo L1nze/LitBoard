@@ -1,7 +1,6 @@
 //! 纯 UI 意图动作枚举（由 `litboard-ui` 产出、`litboard-app` 统一分发执行）。
 
-use crate::governance_types::GovAction;
-use crate::integration_state::IntegrationAction;
+use crate::{governance_types::GovAction, integration_state::IntegrationAction};
 use crate::reader_types::ReaderAction;
 use crate::settings_actions::SettingsAction;
 use crate::state_types::{
@@ -11,23 +10,18 @@ use crate::state_types::{
 use crate::theme::{ThemePreset, UiAppearance, UiLanguage};
 use litboard_types::PaperId;
 
-/// 文件夹拖放目标位置（严格对齐 Electron `folder-drag.js` 的前插/嵌套/后插/根级四种落点）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FolderDropMode {
-    /// 插在目标文件夹之前（同级排序）。
-    Before,
-    /// 放入目标文件夹内部作为子文件夹。
-    Inside,
-    /// 插在目标文件夹之后（同级排序）。
-    After,
-    /// 移至根目录末尾。
-    RootEnd,
-}
+#[path = "state_actions/folder_drop.rs"]
+mod folder_drop;
+pub use folder_drop::FolderDropMode;
+#[path = "state_actions/selection.rs"]
+mod selection;
+pub use selection::SelectionAction;
 
 /// 界面发出的纯意图动作，由 `litboard-app` 统一分发执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum UiAction {
+    #[doc = "工作区标签与窗口操作。"] Workspace(crate::WorkspaceAction),
     /// 调研工作区操作。
     Discovery(crate::research_view::Action),
     /// 切换顶层导航范围（全部/未分类/最近阅读/回收站）。
@@ -36,16 +30,21 @@ pub enum UiAction {
     SetStatusFilter(StatusFilter),
     /// 切换结果视图（文献/批注/笔记/附件）。
     SetResultView(ResultViewMode),
+    /// 打开实体命中的原始批注或笔记。
+    OpenSearchHit(Box<crate::EntityHitView>),
+    /// 回到实体命中所属的文献行。
+    ShowSearchPaper(PaperId),
     /// 选中目录树节点。
     SelectFolder(Option<String>),
+    /// 带修饰键的选择与批量拖动。
+    Selection(SelectionAction),
     /// 切换按标签筛选。
     ToggleTagFilter(String),
-    /// 切换按年份柱子筛选。
-    ToggleYearFilter(i64),
-    /// 清除所有激活筛选条件。
-    ClearAllFilters,
-    /// 切换全文检索模式。
-    ToggleFulltextSearch,
+    #[doc = "按全库统计切换年份。"] SelectChartYear(i64),
+    #[doc = "在活动文献中查找完整引用键。"] SearchBibkeys(Vec<String>),
+    #[doc = "组合现有年份和目录筛选。"] ToggleYearFilter(i64),
+    #[doc = "清除所有激活筛选条件。"] ClearAllFilters,
+    #[doc = "切换全文检索模式。"] ToggleFulltextSearch,
     /// 选中表格中的某篇文献。
     SelectPaper(Option<PaperId>),
     /// 切换右侧快速详情抽屉显隐。
@@ -62,6 +61,15 @@ pub enum UiAction {
     SetLanguage(UiLanguage),
     /// 请求打开原生导入文件对话框。
     RequestImportDialog,
+    /// 用户明确确认替换当前库并恢复 JSON 备份。
+    ConfirmJsonRestore,
+    /// 取消待确认的 JSON 备份恢复。
+    CancelJsonRestore,
+    /// 拖到文献行时附加文档，无目标时导入。
+    DropLibraryFiles {
+        #[doc = "落点文献 ID，空白处为 None。"] target: Option<PaperId>,
+        #[doc = "窗口接收的文件路径。"] paths: Vec<std::path::PathBuf>,
+    },
     /// 请求打开导入文件夹对话框。
     RequestImportFolderDialog,
     /// 触发一键补全元数据。
@@ -115,12 +123,7 @@ pub enum UiAction {
     /// 双击或点击附件打开阅读标签页。
     OpenPaperReader(PaperId),
     /// 打开指定文献阅读标签并直达指定 0 基页码（供全文命中页徽标点击直达）。
-    OpenPaperAtPage {
-        /// 文献标识。
-        paper_id: PaperId,
-        /// 目标 0 基页码索引。
-        page_index: usize,
-    },
+    OpenPaperAtPage { #[doc = "文献标识。"] paper_id: PaperId, #[doc = "0 基页码。"] page_index: usize },
     /// 按精确附件 ID 打开内置阅读器或外部默认程序。
     OpenAttachment {
         /// 文献标识。
@@ -177,8 +180,8 @@ pub enum UiAction {
     ReaderNextPage(String),
     /// 阅读标签页文内搜索。
     ReaderSearch(String, String),
-    /// 切换右侧常驻面板。
-    SetRightPanel(RightPanelTab),
+    #[doc = "切换右侧常驻面板。"] SetRightPanel(RightPanelTab),
+    #[doc = "切换论文详情指定分组的折叠状态。"] ToggleDetailSection(String),
     /// 收起或展开右侧栏。
     ToggleRightSidebar,
     /// 收起或展开左侧栏。
@@ -193,6 +196,9 @@ pub enum UiAction {
     AssignPaperToFolder(PaperId, String),
     /// 保存右侧行内编辑的文献元数据与笔记。
     SavePaperEdits(EditPaperDraft),
+    #[doc = "仅修改指定文献的标签。"] SetPaperTags(PaperId, Vec<String>),
+    #[doc = "提交正在编辑的笔记草稿。"] SaveNoteDrafts,
+    #[doc = "保存旧草稿后切换阅读器笔记。"] SelectWorkbenchNote(String),
     /// 为文献创建独立笔记。
     CreateNote {
         /// 关联文献标识。
@@ -211,10 +217,8 @@ pub enum UiAction {
     },
     /// 保存阅读器内嵌笔记面板正文修改（持久化至 SQLite 并支持撤销）。
     UpdateNoteContent {
-        /// 笔记标识。
-        note_id: String,
-        /// 更新后的 Markdown 正文。
-        content: String,
+        #[doc = "笔记标识。"] note_id: String,
+        #[doc = "更新后的 Markdown 正文。"] content: String,
     },
     /// 删除单条文献批注（持久化至 SQLite 并支持完整撤销）。
     DeletePaperAnnotation {

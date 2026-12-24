@@ -38,7 +38,7 @@ fn checked(path: &Path, len: u64, expected: &str) -> std::io::Result<fs::File> {
 /// 限量解压并校验并发写入的最终文件。
 fn unpack(path: &Path, data: &[u8], len: u64, hash: &str) -> std::io::Result<fs::File> {
     use std::io::Read;
-    if let Ok(file) = checked(path, len, hash) { return Ok(file); }
+    // 并发校验损坏文件的只读句柄会阻止 Windows 替换它。
     let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(dir)?;
     let lock = fs::File::options().write(true).create(true).truncate(false).open(path.with_extension("lock"))?;

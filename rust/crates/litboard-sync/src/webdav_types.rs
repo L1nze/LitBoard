@@ -95,6 +95,8 @@ pub struct WebDavOptions {
 /// 远端库读取状态。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteLibraryState {
+    /// 旧版未提供的集合不代表被删除。
+    pub omitted: Vec<String>,
     /// 远端文件是否存在。
     pub exists: bool,
     /// 路径冲突标记（409）。

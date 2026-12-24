@@ -4,6 +4,13 @@ use crate::PdfDocument;
 use litboard_pdf_sys::PdfBackend;
 use litboard_reader_core::{OutlineNode, PageBitmap, ReaderDocument, ReaderError, RenderOptions};
 
+impl<B: PdfBackend> PdfDocument<B> {
+    /// 查阅指定页的可点击区域。
+    pub fn page_links(&self, page: usize) -> Result<litboard_pdf_sys::PageLinks, ReaderError> {
+        self.backend.page_links(self.handle.id, page).map_err(crate::map_sys_err)
+    }
+}
+
 impl PdfDocument<litboard_pdf_sys::AutoPdfBackend> {
     /// 批量读取页面尺寸，失败时逐页回退。
     pub fn page_layout_bounds(&self) -> Vec<[f64; 4]> {

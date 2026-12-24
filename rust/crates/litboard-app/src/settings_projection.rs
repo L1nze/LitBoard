@@ -1,9 +1,12 @@
 //! `AppSettings` 与 `SettingsViewState` 双向同步及敏感凭据草稿安全冲刷。
 
-use crate::app_settings::{AiProviderConfig, AppSettings};
+use crate::app_settings::{AiProviderConfig, AppSettings, canonical_theme_id, save_settings_atomic};
+use crate::settings_webdav::{CredentialChanges, advance_version, extract_portable_config, normalize_active_model, remove_changed_provider_keys};
+use crate::settings_webdav::normalize_webdav_folder;
+use std::path::Path;
 use crate::cred_vault::{
     CRED_ELSEVIER, CRED_OPENALEX, CRED_RANK_EASYSCHOLAR, CRED_RANK_SCIGREAT, CRED_S2,
-    CRED_TINYFISH, CRED_WANFANG, CRED_WEBDAV_PASS, cred_ai_provider_key, cred_translator_key,
+    CRED_WANFANG, CRED_WEBDAV_PASS, cred_ai_provider_key, cred_translator_key,
     has_credential,
 };
 use litboard_platform::CredentialStore;
@@ -65,10 +68,13 @@ fn project_integrations_prefs(
 /// 映射界面和检索偏好。
 fn project_preferences(cfg: &AppSettings, v: &mut SettingsViewState) {
     v.openalex_email = cfg.openalex_email.clone();
-    v.web_search_enabled = cfg.web_search_enabled;
-    v.theme_id = cfg.theme_preset.clone();
+    v.theme_id = canonical_theme_id(&cfg.theme_preset).into();
     v.language_id = cfg.language.clone();
     v.font_scale_pct = litboard_ui::settings_state::font_scale(cfg.font_scale_pct);
+    v.new_library_tab_location = cfg.new_library_tab_location;
+    v.tab_title_format = cfg.tab_title_format;
+    v.open_reader_in_window = cfg.open_reader_in_window;
+    v.open_note_in_window = cfg.open_note_in_window;
     v.shortcut_pdf_only = cfg.shortcut_pdf_only.clone();
     v.shortcut_bibkey = cfg.shortcut_bibkey.clone();
 }
@@ -83,31 +89,46 @@ fn project_ai_providers(cfg: &AppSettings, creds: &dyn CredentialStore, v: &mut 
     }).collect();
 }
 
-/// 刷新视图中所有敏感凭据的「已加密保存」布尔标志。
+/// 仅把脱敏的凭据状态传入设置视图。
 pub fn refresh_cred_flags(v: &mut SettingsViewState, creds: &dyn CredentialStore) {
-    v.has_webdav_password = has_credential(creds, CRED_WEBDAV_PASS);
-    v.has_translator_key = has_credential(creds, &cred_translator_key(&v.translator_provider));
-    v.has_scigreat_key = has_credential(creds, CRED_RANK_SCIGREAT);
-    v.has_easyscholar_key = has_credential(creds, CRED_RANK_EASYSCHOLAR);
-    v.has_openalex_key = has_credential(creds, CRED_OPENALEX);
-    v.has_wanfang_key = has_credential(creds, CRED_WANFANG);
-    v.has_s2_key = has_credential(creds, CRED_S2);
-    v.has_elsevier_key = has_credential(creds, CRED_ELSEVIER);
-    v.has_tinyfish_key = has_credential(creds, CRED_TINYFISH);
-    for p in &mut v.providers {
-        p.has_api_key = has_credential(creds, &cred_ai_provider_key(&p.id));
-    }
+    crate::settings_dispatch::secrets::refresh(v,creds);
 }
 
-/// 将用户界面编辑后的字段同步回 `AppSettings`，并把非空密钥草稿写入 `CredentialStore`。
+/// 校验设置并暂存密钥草稿。
 pub fn sync_view_to_settings(
     cfg: &mut AppSettings,
     v: &mut SettingsViewState,
     creds: &dyn CredentialStore,
 ) -> Result<(), String> {
+    let folder = normalize_webdav_folder(&v.webdav_folder)?;
+    let shortcuts = litboard_ui::shortcuts_handler::validate_shortcuts(&v.shortcut_pdf_only, &v.shortcut_bibkey)?;
+    (v.shortcut_pdf_only, v.shortcut_bibkey) = shortcuts;
+    let previous = extract_portable_config(cfg, creds)?;
+    let old = cfg.clone();
+    v.webdav_folder = folder;
     sync_storage_cloud(cfg, v);
     sync_integrations_prefs(cfg, v);
-    flush_secret_drafts(v, creds)
+    v.theme_id.clone_from(&cfg.theme_preset);
+    normalize_active_model(cfg);
+    v.active_provider_id.clone_from(&cfg.active_provider_id);
+    v.active_model.clone_from(&cfg.active_model);
+    remove_changed_provider_keys(&old, cfg, creds)?;
+    flush_secret_drafts(v, creds)?;
+    advance_version(&previous, cfg, creds)
+}
+
+/// 保存设置与凭据草稿，失败保留原状态。
+pub(crate) fn save_view_settings(dir: &Path, cfg: &mut AppSettings, ui: &mut litboard_ui::UiViewState, creds: &dyn CredentialStore) -> Result<(), String> {
+    crate::app_settings::check_writable(dir, cfg)?;
+    let mut next = cfg.clone();
+    if ui.workspace_window_id == 0 { next.capture_layout(ui); }
+    let mut view = ui.settings.clone();
+    let staged = CredentialChanges::new(creds);
+    sync_view_to_settings(&mut next, &mut view, &staged)?;
+    staged.commit(|| if next == *cfg && dir.join("settings.json").is_file() { Ok(()) } else { save_settings_atomic(dir, &next) })?;
+    *cfg = next;
+    ui.settings = view;
+    Ok(())
 }
 
 /// 写回「数据管理」与「云同步」字段。
@@ -119,7 +140,7 @@ fn sync_storage_cloud(cfg: &mut AppSettings, v: &SettingsViewState) {
     cfg.zotero_webdav_folder = v.zotero_webdav_folder.trim().to_owned();
     cfg.webdav_url = v.webdav_url.trim().to_owned();
     cfg.webdav_user = v.webdav_user.trim().to_owned();
-    cfg.webdav_folder = v.webdav_folder.trim().to_owned();
+    cfg.webdav_folder.clone_from(&v.webdav_folder);
     cfg.webdav_pacing = v.webdav_pacing.clone();
     cfg.auto_sync = v.auto_sync;
 }
@@ -148,12 +169,15 @@ fn sync_integrations_prefs(cfg: &mut AppSettings, v: &SettingsViewState) {
 /// 保存界面和检索偏好。
 fn sync_preferences(cfg: &mut AppSettings, v: &SettingsViewState) {
     cfg.openalex_email = v.openalex_email.trim().to_owned();
-    cfg.web_search_enabled = v.web_search_enabled;
-    cfg.theme_preset = v.theme_id.clone();
+    cfg.set_theme_id(&v.theme_id);
     cfg.language = v.language_id.clone();
     cfg.font_scale_pct = litboard_ui::settings_state::font_scale(v.font_scale_pct);
-    if !v.shortcut_pdf_only.trim().is_empty() { cfg.shortcut_pdf_only = v.shortcut_pdf_only.trim().to_owned(); }
-    if !v.shortcut_bibkey.trim().is_empty() { cfg.shortcut_bibkey = v.shortcut_bibkey.trim().to_owned(); }
+    cfg.new_library_tab_location = v.new_library_tab_location;
+    cfg.tab_title_format = v.tab_title_format;
+    cfg.open_reader_in_window = v.open_reader_in_window;
+    cfg.open_note_in_window = v.open_note_in_window;
+    cfg.shortcut_pdf_only.clone_from(&v.shortcut_pdf_only);
+    cfg.shortcut_bibkey.clone_from(&v.shortcut_bibkey);
     cfg.providers = v.providers.iter().map(|p| AiProviderConfig {
         id: p.id.clone(), name: p.name.clone(), protocol: p.protocol.clone(),
         base_url: p.base_url.clone(), models: p.models.clone(),
@@ -164,15 +188,14 @@ fn sync_preferences(cfg: &mut AppSettings, v: &SettingsViewState) {
 fn flush_secret_drafts(v: &mut SettingsViewState, creds: &dyn CredentialStore) -> Result<(), String> {
     let rank_key = if v.rank_provider == "easyscholar" { CRED_RANK_EASYSCHOLAR } else { CRED_RANK_SCIGREAT };
     let tr_key = cred_translator_key(&v.translator_provider);
-    let pairs: [(&str, &mut String); 8] = [
+    let pairs = [
         (CRED_WEBDAV_PASS, &mut v.webdav_password_draft),
-        (&tr_key, &mut v.translator_key_draft),
+        (tr_key.as_str(), &mut v.translator_key_draft),
         (rank_key, &mut v.rank_key_draft),
         (CRED_OPENALEX, &mut v.openalex_key_draft),
         (CRED_WANFANG, &mut v.wanfang_key_draft),
         (CRED_S2, &mut v.s2_key_draft),
         (CRED_ELSEVIER, &mut v.elsevier_key_draft),
-        (CRED_TINYFISH, &mut v.tinyfish_key_draft),
     ];
     for (key, draft) in pairs {
         if !draft.trim().is_empty() {

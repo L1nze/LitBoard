@@ -16,8 +16,9 @@ pub fn file_tool_definitions() -> Vec<ToolDefinition> {
             "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
             "paperId": {"type": "string"}, "attachmentId": {"type": "string"}
         })),
-        definition("edit_file", "创建本地文本或精确替换一处已读片段。修改须带 read_file 返回的 revision 和唯一 oldText。桌面示例：桌面/报告.txt。成功后使用返回的 Markdown link。", json!({
+        definition("edit_file", "新建文本或精确替换已读片段。总结先完整展示并等明确保存请求。用户同意后可传已核验的 paperId 挂为文献附件，或省略目的地交由用户选目录。上一份答复可用 contentFrom。修改须带 revision 和唯一 oldText。成功后使用实际返回的 openLink。", json!({
             "path": {"type": "string"}, "useSessionFolder": {"type": "boolean"},
+            "paperId": {"type": "string"}, "operation": {"type":"string", "enum":["create","replace"]},
             "fileName": {"type": "string"}, "newText": {"type": "string"},
             "oldText": {"type": "string"}, "revision": {"type": "string"},
             "contentFrom": {"type": "string", "enum": ["previous_answer"]}

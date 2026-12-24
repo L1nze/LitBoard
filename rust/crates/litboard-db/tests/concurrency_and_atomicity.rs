@@ -143,3 +143,27 @@ fn failed_transaction_rolls_back_atomically_and_wal_checkpoint_truncates() {
     assert_eq!(LibraryDb::open(&dir).expect("reopen").load_state().expect("load").papers[0].title, "Clean Commit After Rollback");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 同步只读检查不能改库，过期缓存或过期版本均须拒绝。
+#[test]
+fn verify_sync_base_checks_cached_and_external_changes() {
+    let dir = iso_dir("sync-version");
+    let mut a = LibraryDb::open(&dir).unwrap();
+    let (_, base) = seed_two_papers(&mut a);
+    let revision = a.commit_revision();
+    let version = a.data_version().unwrap();
+    a.verify_sync_base(&base, version).unwrap();
+    assert_eq!(a.commit_revision(), revision);
+    let mut b = LibraryDb::open(&dir).unwrap();
+    let mut next = b.load_state().unwrap();
+    next.papers[0].title = "Another window".into();
+    let latest = b.replace_state(next).unwrap();
+    let fresh_version = a.data_version().unwrap();
+    assert_ne!(fresh_version, version);
+    assert!(a.verify_sync_base(&latest, version).is_err());
+    assert!(a.verify_sync_base(&base, fresh_version).is_err());
+    a.verify_sync_base(&latest, fresh_version).unwrap();
+    assert_eq!(a.commit_revision(), revision);
+    drop((a, b));
+    fs::remove_dir_all(dir).unwrap();
+}

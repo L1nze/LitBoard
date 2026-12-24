@@ -1,28 +1,28 @@
 //! 应用状态构造器、初始视图投影与合成模式撤销/持久化辅助函数。
 
+#[path = "state_attachment_flags.rs"]
+mod attachment_flags;
+
 #[path = "save_feedback.rs"]
 mod save_feedback;
 
+use crate::app_settings::{appearance_for_theme_id, preset_from_theme_id};
 use crate::governance_extra_ops::project_saved_searches;
 use crate::governance_scan::{project_all_active_refs, project_selected_related};
 use crate::projection::{
-    FilterParams, build_entity_hits, compute_stats, filter_and_sort_papers, project_folders,
+    FilterParams, compute_stats, project_results, project_folders,
     project_paper_notes, project_tags,
 };
 use crate::reader_services::project_annotations_for_paper;
 use crate::state::{AppState, DispatchEffects};
-use crate::tools_bridge::build_citation_previews;
 use litboard_library::WorkspaceService;
-use litboard_model::{PaperSnapshot, WorkspaceSnapshot, normalize_paper, normalize_workspace};
+use litboard_model::{WorkspaceSnapshot, normalize_paper};
 use litboard_platform::DeepLinkTarget;
-use litboard_search::FulltextSearchOptions;
+#[path = "projection_fulltext.rs"]
+mod fulltext;
 use litboard_types::PaperId;
-use litboard_ui::{
-    AddPaperDraft, EditPaperDraft, ExportFormat, GovernanceState, LibraryScope, LibraryStatsView,
-    ResultViewMode, RightPanelTab, SettingsViewState, StatusFilter, SyncDialogsState, ThemePreset,
-    UiAppearance, UiLanguage, UiViewState,
-};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use litboard_ui::{StatusFilter, ThemePreset, UiAppearance, UiViewState};
+use std::collections::{BTreeMap, HashMap};
 
 /// 构造空领域工作区快照。
 pub(crate) fn empty_workspace() -> WorkspaceSnapshot {
@@ -34,60 +34,44 @@ pub(crate) fn empty_workspace() -> WorkspaceSnapshot {
 
 /// 构造默认初始视图状态投影。
 pub(crate) fn default_view_state(credential_backend: &str) -> UiViewState {
-    let expanded_folders = ["f_root".to_owned(), "f_ui".to_owned()].into_iter().collect();
-    UiViewState {
-        scope: LibraryScope::All, status_filter: StatusFilter::All, result_view: ResultViewMode::Papers,
-        selected_folder: None, selected_tag: None, selected_year: None, fulltext_enabled: false, fulltext_status: String::new(),
-        expanded_folders, expanded_paper_ids: BTreeSet::new(), annotation_tags: BTreeMap::new(), annotation_pages: BTreeMap::new(),
-        reader_workbench: Default::default(), folders: Vec::new(), tags: Vec::new(), stats: LibraryStatsView::default(),
-        visible_papers: Vec::new(), entity_hits: Vec::new(), selected_paper_notes: Vec::new(), selected_row: None, table_sort: None,
-        search_query: String::new(), search_focused: false, left_sidebar_collapsed: false, left_sidebar_width: 228.0,
-        tags_collapsed: false, new_folder_open: false, new_folder_name: String::new(), stats_collapsed: false, chart_all_years: false,
-        right_sidebar_collapsed: false, right_sidebar_width: 336.0, right_panel: RightPanelTab::Detail,
-        detail_editing: false, notes_preview_mode: true, edit_draft: EditPaperDraft::default(),
-        new_note_title: String::new(), new_note_content: String::new(), reader_tabs: Vec::new(), active_tab_id: None,
-        agent: Default::default(), graph_view: Default::default(), can_undo: false, can_redo: false,
-        sync_status: "本地 WAL 就绪".into(), detail_drawer_open: false, settings_open: false, add_dialog_open: false,
-        add_draft: AddPaperDraft::default(), cite_dialog_open: false, citation_previews: Vec::new(), export_dialog_open: false,
-        export_format: ExportFormat::Bibtex, export_preview: String::new(), paste_dialog_open: false, paste_bibtex_text: String::new(),
-        search_help_open: false, bridge_dialog_open: false, close_confirm_open: false, theme_preset: ThemePreset::LinearLight,
-        appearance: UiAppearance::Light, language: UiLanguage::ZhCn, credential_backend: credential_backend.to_owned(),
+    let mut view = UiViewState {
+        left_sidebar_width: 228.0,
+        right_sidebar_width: 336.0,
+        notes_preview_mode: true,
+        sync_status: "本地 WAL 就绪".into(),
+        appearance: UiAppearance::Light,
+        theme_preset: ThemePreset::DEFAULT_LIGHT,
+        credential_backend: credential_backend.to_owned(),
         app_version: format!("v{}", crate::live_update::APP_CURRENT_VERSION),
-        update_status_text: format!("v{}", crate::live_update::APP_CURRENT_VERSION), status_banner: None, dirty: false,
-        settings: SettingsViewState::default(), sync_dialogs: SyncDialogsState::default(),
-        integrations: Default::default(), gov: GovernanceState::default(),
+        update_status_text: format!("v{}", crate::live_update::APP_CURRENT_VERSION),
+        ..Default::default()
+    };
+    let id = view.workspace.add_library();
+    view.mount_library(Some(id));
+    view.expanded_folders = ["f_root".to_owned(), "f_ui".to_owned()].into_iter().collect();
+    view
+}
+
+/// 生成去重并按大小写无关顺序排列的活动引用键。
+fn bibkey_choices(ws: &WorkspaceSnapshot) -> Vec<String> {
+    let mut keys = BTreeMap::new();
+    for paper in ws.papers.iter().filter(|paper| paper.deleted_at.is_none()) {
+        let key = paper.key.trim();
+        if !key.is_empty() { keys.entry(key.to_lowercase()).or_insert_with(|| key.to_owned()); }
     }
+    keys.into_values().collect()
 }
 
 impl AppState {
     /// 首帧复用设置中心的外观和语言应用逻辑。
     pub(crate) fn startup_effects(&self) -> DispatchEffects {
         let view = &self.view;
-        let auto = view.settings.theme_id == "auto";
-        DispatchEffects { theme_preset: (!auto).then_some(view.theme_preset), language: Some(view.language),
-            appearance: auto.then_some(UiAppearance::System), font_scale_pct: Some(view.settings.font_scale_pct), ..Default::default() }
+        let theme_id = &view.settings.theme_id;
+        let appearance = appearance_for_theme_id(theme_id);
+        let preset = (appearance != UiAppearance::System).then(|| preset_from_theme_id(theme_id));
+        DispatchEffects { theme_preset: preset, language: Some(view.language), appearance: Some(appearance),
+            font_scale_pct: Some(view.settings.font_scale_pct), ..Default::default() }
     }
-    /// 保存文献并向调用者报告提交状态。
-    pub(crate) fn upsert_paper_and_persist(&mut self, paper: PaperSnapshot) -> bool {
-        if let Some(svc) = &mut self.library {
-            svc.upsert_paper(paper);
-            let saved = self.retry_library_save().is_ok();
-            self.rebuild_projection();
-            return saved;
-        } else {
-            self.push_memory_undo();
-            if let Some(slot) = self.memory_ws.papers.iter_mut().find(|p| p.id == paper.id) {
-                *slot = paper;
-            } else {
-                self.memory_ws.papers.push(paper);
-            }
-            self.memory_ws = normalize_workspace(self.memory_ws.clone());
-            self.mark_memory_dirty();
-        }
-        self.rebuild_projection();
-        true
-    }
-
     /// 离线规范化并统计已成功保存的文献。
     pub(crate) fn enrich_missing_fields_offline(&mut self) -> usize {
         let list: Vec<_> = self.workspace_ref().papers.iter().filter(|p| p.deleted_at.is_none()).cloned().collect();
@@ -105,6 +89,7 @@ impl AppState {
 
     /// 合成模式压入撤销快照。
     pub(crate) fn push_memory_undo(&mut self) {
+        if self.memory_history_group { return; }
         self.memory_undo.push(self.memory_ws.clone());
         self.memory_redo.clear();
         self.sync_undo_flags(!self.memory_undo.is_empty(), false);
@@ -146,47 +131,49 @@ impl AppState {
         self.view.dirty = true;
     }
 
-    /// 应用收到的 `litboard://` 深链并选中对应文献。
+    /// 定位系统文献深链，文件需在应用内点击。
     pub fn apply_deep_link(&mut self, target: &DeepLinkTarget) {
+        let mut fx = DispatchEffects::default();
         match target {
-            DeepLinkTarget::Paper { paper_id, page, .. } => {
-                self.view.scope = LibraryScope::All;
-                self.clear_filters();
-                if let Some(pos) = self.view.visible_papers.iter().position(|p| &p.id == paper_id) {
-                    self.view.selected_row = Some(pos);
-                    self.view.detail_drawer_open = true;
-                    self.sync_selected_paper_extras();
-                }
-                self.view.status_banner = Some(format!("深链定位：{} (第 {} 页)", paper_id.as_str(), page));
-            }
-            DeepLinkTarget::AgentOutput { output_url } => {
-                self.view.status_banner = Some(format!("输出链接：{output_url}"));
+            DeepLinkTarget::Paper { .. } => self.open_source_link(target, &mut fx),
+            DeepLinkTarget::AgentOutput { .. } => {
+                fx.toast = Some("请在 LitBoard 内点击已登记的文件链接".into());
             }
         }
+        self.view.status_banner = fx.toast;
     }
 
     /// 清除所有激活筛选并刷新视图。
     pub(crate) fn clear_filters(&mut self) {
+        self.reset_filters();
+        self.rebuild_projection();
+    }
+
+    /// 清理查询和筛选条件，允许一次性设置新范围。
+    pub(crate) fn reset_filters(&mut self) {
         self.view.search_query.clear();
+        self.view.exact_bibkeys.clear();
+        self.view.search_sort_override = false;
         self.view.status_filter = StatusFilter::All;
-        self.view.selected_folder = None;
+        self.clear_folder_selection();
+        self.clear_paper_selection();
         self.view.selected_tag = None;
         self.view.selected_year = None;
         self.view.fulltext_enabled = false;
         self.view.fulltext_status.clear();
-        self.rebuild_projection();
     }
 
     /// 处理选中行变更并刷新右侧笔记、引文预览与当前行本机附件存在标记。
     pub(crate) fn handle_select_paper(&mut self, id: Option<PaperId>) {
+        self.view.folder_has_focus = false;
         self.record_command("ui:select-paper", &format!("{id:?}"));
-        let prev = self.view.selected_paper().map(|p| p.id.clone());
+        let prev = self.view.library_selected_paper().map(|p| p.id.clone());
         if let Some(pid) = id
             && let Some(pos) = self.view.visible_papers.iter().position(|p| p.id == pid)
         {
             self.view.selected_row = Some(pos);
         }
-        if self.view.selected_paper().map(|p| &p.id) != prev.as_ref() {
+        if self.view.library_selected_paper().map(|p| &p.id) != prev.as_ref() {
             self.view.detail_editing = false;
         }
         self.sync_selected_paper_extras();
@@ -195,34 +182,75 @@ impl AppState {
 
     /// 按全部筛选条件、全文检索、排序条件重建 UI 投影。
     pub fn rebuild_projection(&mut self) {
-        let selected_id = self.view.selected_paper().map(|p| p.id.clone());
+        self.projection_generation = self.projection_generation.wrapping_add(1);
+        self.refresh_projection_without_generation();
+    }
+
+    /// 刷新窗口投影，保持共享库版本。
+    pub(crate) fn refresh_projection_without_generation(&mut self) {
+        self.view.invalidate_other_libraries();
+        self.rebuild_library_rows();
+        let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
+        let (folders, tags, stats) = (project_folders(&ws.folders, &ws.papers), project_tags(ws), compute_stats(ws));
+        let (saved, refs, keys) = (project_saved_searches(ws), project_all_active_refs(ws), bibkey_choices(ws));
+        (self.view.folders, self.view.tags, self.view.stats) = (folders, tags, stats);
+        (self.view.gov.saved_searches, self.view.gov.all_active_refs, self.view.gov.bibkey_choices) = (saved, refs, keys);
+        self.refresh_projection_details();
+        self.refresh_workspace_notes();
+    }
+
+    /// 按当前库标签条件重建检索结果。
+    pub(crate) fn rebuild_library_rows(&mut self) {
+        self.reconcile_folder_selection();
+        let selected_id = self.view.library_selected_id.take()
+            .or_else(|| self.view.library_selected_paper().map(|p| p.id.clone()));
         let ft_pages = self.compute_fulltext_hits();
-        let (rows, folders, tags, stats, hits, saved, all_refs) = {
-            let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let params = FilterParams {
-                scope: self.view.scope, status: self.view.status_filter, folder: self.view.selected_folder.as_deref(),
-                tag: self.view.selected_tag.as_deref(), year: self.view.selected_year, query: &self.view.search_query,
-                fulltext_pages: ft_pages.as_ref(), sort: self.view.table_sort,
-            };
-            (
-                filter_and_sort_papers(ws, &params), project_folders(&ws.folders, &ws.papers), project_tags(ws), compute_stats(ws),
-                build_entity_hits(ws, self.view.result_view, &self.view.search_query), project_saved_searches(ws), project_all_active_refs(ws),
-            )
+        let ws = self.workspace_ref();
+        let folder_ids = crate::folder_ops::selected_folder_descendants(&ws.folders, &self.view.selected_folders);
+        let params = FilterParams {
+            scope: self.view.scope, status: self.view.status_filter, folder: self.view.selected_folder.as_deref(),
+            folder_ids: &folder_ids, tag: self.view.selected_tag.as_deref(), year: self.view.selected_year,
+            query: &self.view.search_query, exact_bibkeys: &self.view.exact_bibkeys, fulltext_pages: ft_pages.as_ref(),
+            sort: self.view.table_sort, search_sort_override: self.view.search_sort_override,
         };
-        (self.view.folders, self.view.tags, self.view.stats, self.view.entity_hits) = (folders, tags, stats, hits);
-        (self.view.gov.saved_searches, self.view.gov.all_active_refs) = (saved, all_refs);
-        self.view.selected_row = selected_id.and_then(|id| rows.iter().position(|p| p.id == id)).or_else(|| (!rows.is_empty()).then_some(0));
+        let (rows, hits, error) = project_results(ws, &params, self.view.result_view);
+        self.view.selected_row = selected_id.and_then(|id| rows.iter().position(|p| p.id == id))
+            .or_else(|| (!self.view.library_allow_empty_selection && !rows.is_empty()).then_some(0));
         self.view.visible_papers = rows;
+        self.view.entity_hits = hits;
+        self.view.search_error = error;
+        self.view.library_stale = false;
+        self.sync_search_relevance_order();
+        self.refresh_view_attachment_flags();
+    }
+
+    /// 更新当前库标签和选中文献详情。
+    pub(crate) fn rebuild_focused_library(&mut self) {
+        self.rebuild_library_rows();
+        self.sync_selected_paper_extras();
+    }
+
+    /// 同步表头当前是否显示排序方向。
+    fn sync_search_relevance_order(&mut self) {
+        let query = self.view.search_query.trim();
+        self.view.search_relevance_order = !self.view.search_sort_override && !query.is_empty()
+            && self.view.exact_bibkeys.is_empty()
+            && (self.view.fulltext_enabled || litboard_query::plain_terms(query).is_some());
+    }
+
+    /// 刷新阅读标签、详情和集成视图。
+    fn refresh_projection_details(&mut self) {
         let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
         for tab in &mut self.view.reader_tabs { tab.annotations = project_annotations_for_paper(ws, &tab.paper_id); }
         self.sync_annotation_meta_maps();
+        self.sync_reader_paper();
         self.sync_selected_paper_extras();
-        self.refresh_attachment_local_flags();
+        self.refresh_view_attachment_flags();
         self.sync_integrations_projection();
     }
 
     /// 全文检索开启时按需加载索引并查询每篇文献命中的 1 基页码集合。
-    pub(crate) fn compute_fulltext_hits(&mut self) -> Option<HashMap<String, Vec<usize>>> {
+    pub(crate) fn compute_fulltext_hits(&mut self) -> Option<HashMap<String, litboard_search::FulltextHit>> {
         if !self.view.fulltext_enabled { self.view.fulltext_status.clear(); return None; }
         if self.view.search_query.trim().is_empty() {
             self.view.fulltext_status = "请输入正文关键词".into();
@@ -233,69 +261,38 @@ impl AppState {
             self.view.fulltext_status = "全文索引未就绪".into();
             return Some(HashMap::new());
         };
-        let query = self.view.search_query.clone();
-        let (pages_map, status) = store.with_store(|s| match s.search(&query, FulltextSearchOptions::default()) {
-            Ok(res) => {
-                let mut map: HashMap<String, BTreeSet<usize>> = HashMap::new();
-                for hit in res.hits {
-                    let entry = map.entry(hit.paper_id).or_default();
-                    for p0 in hit.pages { entry.insert(p0 + 1); }
-                }
-                let out: HashMap<String, Vec<usize>> = map.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect();
-                let st = format!("全文命中 {} 篇", out.len());
-                (out, st)
-            }
-            Err(_) => (HashMap::new(), "全文索引未就绪".into()),
-        });
+        let (pages_map, status) = store.with_store(|s| fulltext::search(s, self.workspace_ref(), &self.view.search_query));
         self.view.fulltext_status = status;
         Some(pages_map)
     }
 
-    /// 刷新当前选中文献关联的独立笔记、相关文献互链与四类引文预览（O(1) 无全库扫描）。
+    /// 刷新选中文献的笔记、互链和引文预览。
     pub(crate) fn sync_selected_paper_extras(&mut self) {
         let selected_id = self.view.selected_paper().map(|p| p.id.clone());
-        let (notes, cites, related) = {
+        let focused_id = self.view.focused_paper().map(|p| p.id.clone());
+        let (notes, related) = {
             let ws = self.library.as_ref().map_or(&self.memory_ws, WorkspaceService::workspace);
-            let related = project_selected_related(ws, selected_id.as_ref());
-            let (notes, cites) = match selected_id.as_ref() {
-                Some(pid) => (
-                    project_paper_notes(ws, pid.as_str()),
-                    ws.papers.iter().find(|p| &p.id == pid).map(build_citation_previews).unwrap_or_default(),
-                ),
-                None => (Vec::new(), Vec::new()),
-            };
-            (notes, cites, related)
+            let notes = selected_id.as_ref().map_or_else(Vec::new, |id| project_paper_notes(ws, id.as_str()));
+            (notes, project_selected_related(ws, focused_id.as_ref()))
         };
-        (self.view.selected_paper_notes, self.view.citation_previews, self.view.gov.selected_related) = (notes, cites, related);
-    }
-
-    /// 仅探测当前选中文献的附件本机存在标记（O(1) 磁盘调用，消除点选行批量 stat 卡顿）。
-    pub(crate) fn refresh_attachment_local_flags(&mut self) {
-        if self.library.is_none() { return; }
-        if let Some(idx) = self.view.selected_row && let Some(row) = self.view.visible_papers.get_mut(idx) {
-            for att in &mut row.attachments {
-                att.is_local = !att.path.is_empty() && std::path::Path::new(&att.path).exists();
-            }
-        }
+        (self.view.selected_paper_notes, self.view.gov.selected_related) = (notes, related);
+        self.sync_focused_primary_note();
+        self.refresh_citation_preview();
+        self.refresh_note_editors();
     }
 
     /// 应用策展主题预设并同步外观标志。
     pub(crate) fn apply_theme_preset(&mut self, preset: ThemePreset, fx: &mut DispatchEffects) {
-        self.view.theme_preset = preset;
-        self.view.appearance = if preset.is_dark() { UiAppearance::Dark } else { UiAppearance::Light };
-        fx.theme_preset = Some(preset);
+        self.dispatch_integ_prefs_action(litboard_ui::SettingsAction::SelectThemeId(preset.theme_id().into()), fx);
     }
 
-    /// 应用亮暗外观并切换对应 Linear 浅白或 Cursor 曜石暗预设。
+    /// 按明暗外观切换主题。
     pub(crate) fn apply_appearance(&mut self, app: UiAppearance, fx: &mut DispatchEffects) {
-        self.view.appearance = app;
-        let preset = match app {
-            UiAppearance::Dark => ThemePreset::ObsidianDark,
-            UiAppearance::Light => ThemePreset::LinearLight,
-            UiAppearance::System => self.view.theme_preset,
+        let id = match app {
+            UiAppearance::Dark => ThemePreset::ObsidianDark.theme_id(),
+            UiAppearance::Light => ThemePreset::DEFAULT_LIGHT.theme_id(),
+            UiAppearance::System => "auto",
         };
-        self.view.theme_preset = preset;
-        fx.appearance = Some(app);
-        fx.theme_preset = Some(preset);
+        self.dispatch_integ_prefs_action(litboard_ui::SettingsAction::SelectThemeId(id.into()), fx);
     }
 }

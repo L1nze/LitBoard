@@ -65,6 +65,17 @@ impl<T> UndoStack<T> {
         }
     }
 
+    /// 遍历撤销和重做记录，不移动历史游标。
+    pub fn entries(&self) -> impl Iterator<Item = &UndoEntry<T>> {
+        self.undo.iter().chain(self.redo.iter())
+    }
+
+    /// 保留满足谓词的撤销和重做记录，维持原有顺序。
+    pub fn retain(&mut self, mut keep: impl FnMut(&UndoEntry<T>) -> bool) {
+        self.undo.retain(&mut keep);
+        self.redo.retain(keep);
+    }
+
     /// 判断当前是否可撤销。
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
 

@@ -6,10 +6,10 @@ use crate::runner::SharedWaker;
 use litboard_bridge::{
     BridgeAttachResponse, BridgeBackend, BridgeCheckRequest, BridgeCheckResponse,
     BridgeFolderItem, BridgeSaveRequest, BridgeSaveResponse, clean_doi, is_valid_pdf_bytes,
-    backend::find_duplicate,
+    backend::{find_duplicate, folder_is_active, matches_doi, merge_bookmark},
 };
 use litboard_model::{AttachmentSnapshot, FolderSnapshot, PaperSnapshot, normalize_paper};
-use litboard_types::{AttachmentId, PaperId};
+use crate::pdf_direct_import::{build_attachment_snap, sanitize_item_dir_name, sha256_hex, store_document_bytes};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ use std::sync::{Arc, RwLock, mpsc};
 #[derive(Debug, Default)]
 pub(crate) struct BridgeSnapshotCache {
     pub(crate) papers: Vec<PaperSnapshot>,
+    pub(crate) pending: HashSet<litboard_types::PaperId>,
     pub(crate) folders: Vec<FolderSnapshot>,
     pub(crate) current_folder_id: String,
 }
@@ -70,82 +71,136 @@ impl BridgeBackend for ChannelBridgeBackend {
         empty_check_resp()
     }
 
+    /// 查重并按顺序提交新条目或重复采集。
     fn save_paper(&self, req: &BridgeSaveRequest) -> Result<BridgeSaveResponse, String> {
         let doi = clean_doi(&req.doi);
-        let title = req.title.trim();
-        if doi.is_empty() && title.is_empty() { return Err("缺少标题或 DOI".into()); }
+        if doi.is_empty() && req.title.trim().is_empty() { return Err("缺少标题或 DOI".into()); }
         let mut guard = self.cache.write().map_err(|_| "桥接缓存锁异常".to_owned())?;
-        if let Some((i, _)) = find_duplicate(&guard.papers, &doi, title) {
-            let existing = &mut guard.papers[i];
-            let response = BridgeSaveResponse::duplicate(existing);
-            if req.merge_folder(existing) {
-                self.tx.send(BridgeEvent::AssignFolder(existing.id.clone(), req.folder_id.clone()))
-                    .map_err(|_| "无法提交文件夹归属".to_owned())?;
-                drop(guard);
-                self.wake_ui();
-            }
-            return Ok(response);
-        }
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let id_str = format!("p_bridge_{}_{}", now_millis(), seq);
-        let paper = build_paper_snapshot(&id_str, &doi, req)?;
-        let title_out = paper.title.clone();
-        guard.papers.push(paper.clone());
+        let mut req = req.clone();
+        if !folder_is_active(&guard.folders, &req.folder_id) { req.folder_id.clear(); }
+        let result = if let Some((i, _)) = find_duplicate(&guard.papers, &doi, &req.title) {
+            self.repeat_bookmark(&mut guard.papers[i], req)
+        } else {
+            self.new_bookmark(&mut guard, &doi, req)
+        };
         drop(guard);
-        let _ = self.tx.send(BridgeEvent::SavePaper(Box::new(paper)));
         self.wake_ui();
-        Ok(BridgeSaveResponse {
-            ok: true, id: id_str, title: title_out, duplicated: false,
-            pdf_attached: false, enrich_pending: !doi.is_empty() && req.authors.is_empty(),
-        })
+        result
     }
 
+    /// 扩展先核实目标，按指纹保存并交给主线程挂接。
     fn attach_pdf(&self, paper_id: &str, file_name: &str, bytes: &[u8]) -> BridgeAttachResponse {
-        if !is_valid_pdf_bytes(bytes) {
-            return BridgeAttachResponse { ok: false, attached: false, error: Some("PDF 字节无效".into()) };
-        }
-        let safe_name = if file_name.trim().is_empty() {
-            format!("litboard-{paper_id}.pdf")
-        } else {
-            file_name.trim().to_owned()
-        };
-        let _ = fs::create_dir_all(&self.pdf_dir);
-        let target = self.pdf_dir.join(format!("{paper_id}.pdf"));
-        if let Err(e) = fs::write(&target, bytes) {
-            return BridgeAttachResponse { ok: false, attached: false, error: Some(format!("写入 PDF 失败：{e}")) };
-        }
-        let path_str = target.to_string_lossy().into_owned();
-        if let Ok(mut guard) = self.cache.write()
-            && let Some(p) = guard.papers.iter_mut().find(|p| p.id.as_str() == paper_id && p.deleted_at.is_none())
-        {
-            apply_pdf_to_paper(p, &safe_name, &path_str);
-        }
-        let _ = self.tx.send(BridgeEvent::AttachPdf {
-            paper_id: paper_id.to_owned(), file_name: safe_name, path: path_str,
-        });
-        self.wake_ui();
-        BridgeAttachResponse { ok: true, attached: true, error: None }
+        let error = self.save_pdf(paper_id, file_name, bytes).err();
+        BridgeAttachResponse { ok: error.is_none(), attached: error.is_none(), error }
     }
 }
 
-/// 将已落盘 PDF 路径挂接到文献快照。
-pub(crate) fn apply_pdf_to_paper(paper: &mut PaperSnapshot, file_name: &str, path: &str) {
-    if let Ok(att_id) = AttachmentId::new(format!("at_bridge_{}_{}", paper.id.as_str(), now_millis())) {
-        paper.attachments.insert(0, AttachmentSnapshot {
-            id: att_id, kind: "pdf".into(), file_name: file_name.to_owned(), path: path.to_owned(),
-            fingerprint: String::new(), cloud_name: String::new(), sync_signature: String::new(),
-            source_library_id: String::new(), zotero_key: None, cloud_hash: None, cloud_size: None,
-            added_at: now_millis(),
-        });
+impl ChannelBridgeBackend {
+    /// 先登记入库事件，再发布缓存与补全请求。
+    fn new_bookmark(&self, cache: &mut BridgeSnapshotCache, doi: &str, req: BridgeSaveRequest)
+        -> Result<BridgeSaveResponse, String> {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = format!("p_bridge_{}_{}", now_millis(), seq);
+        let paper = build_paper_snapshot(&id, doi, &req)?;
+        let title = paper.title.clone();
+        self.tx.send(BridgeEvent::SavePaper(Box::new(paper.clone()))).map_err(|_| "无法提交文献")?;
+        let enrich_pending = needs_background(&paper, &req);
+        if enrich_pending { self.queue_supplement(&id, req)?; }
+        cache.pending.insert(paper.id.clone());
+        cache.papers.push(paper);
+        Ok(BridgeSaveResponse { ok: true, id, title, duplicated: false, pdf_attached: false, enrich_pending })
     }
-    paper.pdf_path = path.to_owned();
-    paper.pdf_file_name = file_name.to_owned();
-    paper.updated_at = now_millis();
+
+    /// 主线程重验当前身份与字段，再提交题录补缺。
+    fn repeat_bookmark(&self, paper: &mut PaperSnapshot, req: BridgeSaveRequest)
+        -> Result<BridgeSaveResponse, String> {
+        let mut candidate = paper.clone();
+        let changed = merge_bookmark(&mut candidate, &req) | req.merge_folder(&mut candidate);
+        let mut response = BridgeSaveResponse::duplicate(paper);
+        response.enrich_pending = needs_background(&candidate, &req);
+        if changed || response.enrich_pending { self.queue_supplement(&response.id, req)?; }
+        *paper = candidate;
+        Ok(response)
+    }
+
+    /// 提交操作数据，避免拿快照覆盖用户编辑。
+    fn queue_supplement(&self, id: &str, req: BridgeSaveRequest) -> Result<(), String> {
+        self.tx.send(BridgeEvent::Supplement { paper_id: id.into(), request: Box::new(req) })
+            .map_err(|_| "无法提交收藏补全".into())
+    }
+
+    /// 不让文件名参与磁盘路径拼接。
+    fn save_pdf(&self, paper_id: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if !is_valid_pdf_bytes(bytes) { return Err("PDF 字节无效".into()); }
+        let active = |p: &PaperSnapshot| p.id.as_str() == paper_id && p.deleted_at.is_none();
+        if !self.cache.read().map_err(|_| "桥接缓存不可用")?.papers.iter().any(active) {
+            return Err("目标文献不存在".into());
+        }
+        let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+        let file_name = if name.is_empty() { "document.pdf".to_owned() } else { name.to_owned() };
+        let dir = self.pdf_dir.join(sanitize_item_dir_name(paper_id));
+        fs::create_dir_all(&dir).map_err(|e| format!("创建附件目录失败：{e}"))?;
+        let fingerprint = sha256_hex(bytes);
+        let target = store_document_bytes(&dir, "pdf", &fingerprint, bytes)?;
+        let path = target.to_string_lossy().into_owned();
+        let mut guard = self.cache.write().map_err(|_| "桥接缓存不可用")?;
+        let paper = guard.papers.iter_mut().find(|p| active(p)).ok_or("目标文献不存在")?;
+        apply_pdf_to_paper(paper, &file_name, &path, &fingerprint);
+        self.tx.send(BridgeEvent::AttachPdf { paper_id: paper_id.to_owned(), file_name, path, fingerprint })
+            .map_err(|_| "无法提交 PDF 附件")?;
+        drop(guard);
+        self.wake_ui();
+        Ok(())
+    }
+}
+
+/// 同内容重传复用原附件，内容变更时保留原件。
+pub(crate) fn apply_pdf_to_paper(
+    paper: &mut PaperSnapshot, file_name: &str, path: &str, fingerprint: &str,
+) -> Option<AttachmentSnapshot> {
+    let now = now_millis();
+    let index = paper.attachments.iter().position(|a| reusable_pdf(a, path, fingerprint));
+    let att = if let Some(i) = index {
+        let old = &mut paper.attachments[i];
+        if old.fingerprint.eq_ignore_ascii_case(fingerprint) && std::path::Path::new(&old.path).is_file() {
+            return None;
+        }
+        old.fingerprint = fingerprint.to_owned();
+        old.path = path.to_owned();
+        old.file_name = file_name.to_owned();
+        old.clone()
+    } else {
+        let prefix = fingerprint.get(..16)?;
+        let id = format!("at_bridge_{now}_{prefix}_{}", paper.attachments.len());
+        let att = build_attachment_snap(id, "pdf".into(), file_name.into(), path.into(), fingerprint, now);
+        paper.attachments.insert(0, att.clone());
+        att
+    };
+    paper.updated_at = now;
+    normalize_paper(paper);
+    Some(att)
+}
+
+/// 仅复用同路径、缺失或实际内容相同的附件。
+fn reusable_pdf(att: &AttachmentSnapshot, path: &str, hash: &str) -> bool {
+    if att.kind != "pdf" { return false; }
+    if att.path == path { return true; }
+    if !att.fingerprint.eq_ignore_ascii_case(hash) { return false; }
+    let old = std::path::Path::new(&att.path);
+    !old.is_file() || litboard_assets::sha256_file(old).is_ok_and(|(actual, _)| actual.eq_ignore_ascii_case(hash))
 }
 
 /// 构造未命中查重的默认响应。
 fn empty_check_resp() -> BridgeCheckResponse {
     BridgeCheckResponse { ok: true, exists: false, paper_id: None, matched_by: None, pdf_attached: false }
+}
+
+/// 已有文档仍可补题录，链接仅用于缺文档时。
+pub(crate) fn needs_background(paper: &PaperSnapshot, req: &BridgeSaveRequest) -> bool {
+    if !clean_doi(&req.doi).is_empty() && !matches_doi(paper, &req.doi) { return false; }
+    let missing = matches_doi(paper, &req.doi) && crate::live_enrich::needs_metadata_enrich(paper);
+    let links = !req.pdf_url.is_empty() || !req.oa_url.is_empty() || !req.attachments.is_empty();
+    missing || (links && !has_pdf(paper))
 }
 
 /// 判断文献是否已挂接 PDF 附件。
@@ -173,17 +228,9 @@ fn walk_folders(
 
 /// 将浏览器扩展请求转换为规范化 `PaperSnapshot`。
 fn build_paper_snapshot(id_str: &str, doi: &str, req: &BridgeSaveRequest) -> Result<PaperSnapshot, String> {
-    let id = PaperId::new(id_str).map_err(|e| e.to_string())?;
-    let now = now_millis();
-    let title = if req.title.trim().is_empty() { doi } else { req.title.trim() };
-    let folder_ids: Vec<&str> = if req.folder_id.is_empty() { Vec::new() } else { vec![req.folder_id.as_str()] };
-    let mut paper: PaperSnapshot = serde_json::from_value(serde_json::json!({
-        "id": id, "key": id_str, "title": title, "authors": req.authors,
-        "date": req.year.map(|y| y.to_string()).unwrap_or_default(), "year": req.year,
-        "venue": req.venue, "doi": doi, "url": req.url, "abstract": req.abstract_text,
-        "folderIds": folder_ids, "tags": req.tags, "addedAt": now, "updatedAt": now
-    }))
-    .map_err(|e| e.to_string())?;
+    let mut paper = litboard_bridge::backend::build_saved_paper(id_str, doi, req)?;
+    paper.added_at = now_millis();
+    paper.updated_at = paper.added_at;
     normalize_paper(&mut paper);
     Ok(paper)
 }

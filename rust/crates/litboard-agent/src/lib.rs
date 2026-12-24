@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub mod catalog_tools;
+pub mod elsevier_tool;
 pub mod checkpoint;
 pub mod compact;
 pub mod convert;
@@ -55,7 +57,7 @@ pub use plan::{
     register_plan_tools, tool_alias_map, validate_plan_update,
 };
 pub use protocol::{
-    ApiDialect, HeaderInput, build_headers, detect_dialect, embeddings_endpoint_for, endpoint_for,
+    ApiDialect, HeaderInput, build_headers, detect_dialect, endpoint_for,
     is_opencode_host, models_endpoint_for, provider_label,
 };
 pub use research_tools::{

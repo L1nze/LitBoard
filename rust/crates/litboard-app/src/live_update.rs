@@ -6,7 +6,18 @@ pub(crate) mod guarded_http;
 mod update_download;
 #[path = "update_fallback.rs"]
 mod update_fallback;
-pub(crate) use update_download::{download_receipt, launch_verified_installer};
+#[path = "update_identity.rs"]
+mod identity;
+#[path = "update_cache.rs"]
+mod cache;
+#[path = "update_lifecycle.rs"]
+mod lifecycle;
+#[cfg(test)]
+#[path = "update_tests.rs"]
+mod tests;
+pub(crate) use cache::fetch as fetch_update;
+pub(crate) use identity::is_portable;
+const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 pub use update_download::{Receipt, ReleaseAsset, download_verified_update};
 use crate::live_enrich_http::EnrichHttpClient;
 use std::io::Read;
@@ -35,8 +46,11 @@ type ReleaseCheck = (UpdateStatus, Option<ReleaseAsset>, String);
 /// 真实非阻塞 GitHub Releases 更新检查协调器（支持测试注入 Mock HTTP 客户端）。
 pub struct LiveUpdateService {
     client: Option<Arc<dyn EnrichHttpClient>>,
-    tx: mpsc::Sender<ReleaseCheck>,
-    rx: mpsc::Receiver<ReleaseCheck>,
+    tx: mpsc::Sender<(ReleaseCheck, Option<Receipt>)>,
+    rx: mpsc::Receiver<(ReleaseCheck, Option<Receipt>)>,
+    pub(crate) next_check: Option<std::time::Instant>,
+    pub(crate) config: Option<std::path::PathBuf>,
+    pub(crate) portable: bool,
     pub(crate) verified: Option<Receipt>,
     pub(crate) pending: Option<ReleaseAsset>,
     pub(crate) latest_notes: String,
@@ -50,7 +64,8 @@ impl LiveUpdateService {
         let (tx, rx) = mpsc::channel();
         Self {
             client: None, tx, rx, waker, verified: None, pending: None,
-            latest_notes: String::new(), silent_check: false,
+            latest_notes: String::new(), silent_check: false, next_check: None,
+            config: None, portable: is_portable(),
         }
     }
 
@@ -74,34 +89,57 @@ impl LiveUpdateService {
         self.spawn_check(current_version.into(), delay_secs);
     }
 
+    /// 判断是否使用测试替身，避免外部请求。
+    pub(crate) fn mocked(&self) -> bool { self.client.is_some() }
+
     /// 启动后台线程执行版本请求并在完成后唤醒界面。
     fn spawn_check(&self, current: String, delay_secs: u64) {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let waker = Arc::clone(&self.waker);
+        let portable = self.portable;
+        let config = self.config.clone();
         thread::spawn(move || {
             if delay_secs > 0 {
                 thread::sleep(std::time::Duration::from_secs(delay_secs));
             }
-            let status = release_check(client.as_deref(), &current);
-            let _ = tx.send(status);
-            if let Ok(guard) = waker.lock()
-                && let Some(w) = guard.as_ref()
-            {
-                w.wake();
-            }
+            let cached = config.and_then(|path| cache::restore(&path, portable));
+            let status = release_check(client.as_deref(), &current, portable);
+            let _ = tx.send((status, cached));
+            crate::agent_commands::wake_cpui(&Some(waker));
         });
     }
 
     /// 非阻塞拉取后台更新检查结果。
     pub fn drain_statuses(&mut self) -> Vec<UpdateStatus> {
         let mut out = Vec::new();
-        while let Ok((st, pending, notes)) = self.rx.try_recv() {
+        while let Ok(((st, pending, notes), cached)) = self.rx.try_recv() {
+            self.next_check = Some(std::time::Instant::now() + CHECK_INTERVAL);
+            self.merge_cache(&st, pending.as_ref(), cached);
             self.pending = pending;
             self.latest_notes = notes;
             out.push(st);
         }
         out
+    }
+
+    /// 仅当官方摘要匹配时恢复可执行权限。
+    fn merge_cache(&mut self, status: &UpdateStatus, asset: Option<&ReleaseAsset>, cached: Option<Receipt>) {
+        let Some(mut receipt) = cached else { self.verified = None; return };
+        if let Some(asset) = asset && receipt.matches(asset) {
+            receipt.trusted = asset.digest.as_ref().is_some_and(|hash| {
+                hash.eq_ignore_ascii_case(&format!("sha256:{}", receipt.expected))
+                    && hash.starts_with("sha256:")
+            });
+            self.verified = Some(receipt);
+        } else if matches!(status, UpdateStatus::Error(_)) {
+            receipt.trusted = self.verified.as_ref().is_some_and(|old| {
+                old.trusted && old.path == receipt.path && old.expected == receipt.expected
+            });
+            self.verified = Some(receipt);
+        } else {
+            self.verified = None;
+        }
     }
 }
 
@@ -110,7 +148,7 @@ pub fn check_github_release_sync(
     client: &dyn EnrichHttpClient,
     current_version: &str,
 ) -> UpdateStatus {
-    release_check(Some(client), current_version).0
+    release_check(Some(client), current_version, is_portable()).0
 }
 
 /// 生产元数据请求仅访问固定 API，不允许跳转。
@@ -127,13 +165,13 @@ fn fetch_release(client: Option<&dyn EnrichHttpClient>) -> Result<(u16, String),
 }
 
 /// 从同一发布响应提取版本、可验证安装包与更新日志；生产环境 API 受限时自动回退到网页发布页。
-fn release_check(client: Option<&dyn EnrichHttpClient>, current: &str) -> ReleaseCheck {
+fn release_check(client: Option<&dyn EnrichHttpClient>, current: &str, portable: bool) -> ReleaseCheck {
     let api_err = match fetch_release(client) {
         Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
             Ok(val) => {
                 let status = parse_release_response(&val, current);
                 let avail = matches!(status, UpdateStatus::Available { .. });
-                let asset = if avail { update_download::select_asset(&val) } else { None };
+                let asset = if avail { update_download::select_for(&val, Some(portable)) } else { None };
                 let notes = if avail { extract_release_notes(&val) } else { String::new() };
                 return (status, asset, notes);
             }
@@ -143,7 +181,7 @@ fn release_check(client: Option<&dyn EnrichHttpClient>, current: &str) -> Releas
         Err(err) => err,
     };
     if client.is_none() {
-        match update_fallback::fetch_via_web_fallback(current) {
+        match update_fallback::fetch_via_web_fallback(current, portable) {
             Ok(ok) => return ok,
             Err(web_err) => return (UpdateStatus::Error(format!("{api_err}；备用发布页也失败：{web_err}")), None, String::new()),
         }

@@ -47,7 +47,7 @@ fn is_false(v: &bool) -> bool {
 }
 
 /// 随用户消息发送的多模态媒体块（如 Base64 编码的 PNG/JPEG/WebP 图片）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageMedia {
     /// MIME 类型（如 `image/png`、`image/jpeg`）。
@@ -57,6 +57,14 @@ pub struct MessageMedia {
     /// 展示标签或文件名。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+}
+
+/// 调试媒体时只显示类型和字节长度。
+impl std::fmt::Debug for MessageMedia {
+    /// 输出媒体类型与编码长度。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageMedia").field("mime", &self.mime).field("encoded_len", &self.data_base64.len()).finish()
+    }
 }
 
 /// 内部统一对话消息（兼容 `rust/fixtures/ai-session.json`）。
@@ -88,6 +96,15 @@ pub struct ChatMessage {
     /// 可选多模态图片附件块（用于发往支持视觉的 LLM 接口）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<MessageMedia>,
+}
+
+impl ChatMessage {
+    /// 复制检查点元数据，跳过请求中的媒体字节。
+    pub(crate) fn transcript_copy(&self) -> Self {
+        Self { role: self.role.clone(), content: self.content.clone(), reasoning: self.reasoning.clone(),
+            tool_calls: self.tool_calls.clone(), tool_call_id: self.tool_call_id.clone(), name: self.name.clone(),
+            turn_id: self.turn_id.clone(), usage: self.usage.clone(), media: Vec::new() }
+    }
 }
 
 /// 下发给模型的工具 Schema 定义。

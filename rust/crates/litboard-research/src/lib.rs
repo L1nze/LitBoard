@@ -1,24 +1,28 @@
-//! LitBoard 调研库、向量索引、多源文献去重发现、网页抓取结构化与引文图分析引擎。
+//! LitBoard 调研库、多源文献去重发现、网页抓取结构化与引文图分析引擎。
 
 #![forbid(unsafe_code)]
 
+pub mod acquisition;
 pub mod db;
+pub mod catalog_query;
+pub mod abstract_store;
 mod db_ops;
 mod db_write;
 pub mod discovery;
 mod discovery_cn;
+pub use discovery_cn::page as chinese_page;
 pub mod discovery_live;
 mod discovery_merge;
 pub mod error;
 pub mod favorite_index;
 pub mod graph;
 pub mod graph_metrics;
+pub mod graph_query;
 pub mod models;
 pub mod normalize;
+pub mod quality;
 pub mod schema;
 pub mod shared_db;
-mod vec_search;
-pub mod vec_store;
 pub mod webfetch;
 
 pub use db::ResearchDb;
@@ -36,12 +40,12 @@ pub use graph_metrics::{
     DegreeMaps, betweenness_bridges, degree_maps, detect_communities, page_rank,
 };
 pub use models::{
-    AuthorEntry, EvidenceProviders, ExtId, FulltextWindow, PendingEmbedding, QueryResult,
-    ResearchStats, ResearchWork, UpsertOutcome, VecCoverage, VecEntry, VecHit, VectorReadiness,
+    AuthorEntry, EvidenceProviders, ExtId, FulltextWindow, QueryResult,
+    ResearchStats, ResearchWork, UpsertOutcome,
     WorkQuery, WorkTextPatch,
 };
 pub use normalize::{
-    EMBED_RECIPE, abstract_from_inverted_index, content_hash, embedding_hash, embedding_text,
+    abstract_from_inverted_index,
     ext_ids_for_work, normalize_chinese_id, normalize_doi, normalize_title_key, openalex_work_id,
 };
 pub use webfetch::{

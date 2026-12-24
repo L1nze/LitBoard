@@ -73,7 +73,7 @@ pub fn read_json_with_backup<T: DeserializeOwned>(file: &Path) -> Result<T, Agen
 pub fn resolve_safe_attachment_path(session_dir: &Path, rel_path: &str) -> Result<PathBuf, AgentError> {
     let trimmed = rel_path.trim().replace('\\', "/");
     let file_part = trimmed.strip_prefix("附件/").unwrap_or(&trimmed);
-    if file_part.is_empty() || file_part.contains('/') || file_part.contains("..") {
+    if file_part.is_empty() || file_part.contains(['/', ':', '\0']) || file_part.contains("..") {
         return Err(AgentError::InvalidInput(format!("非法附件相对路径：{rel_path}")));
     }
     let candidate = Path::new(file_part);
@@ -82,7 +82,31 @@ pub fn resolve_safe_attachment_path(session_dir: &Path, rel_path: &str) -> Resul
     {
         return Err(AgentError::InvalidInput(format!("非法附件文件名：{rel_path}")));
     }
-    Ok(session_dir.join("附件").join(candidate))
+    let directory = session_dir.join("附件");
+    let target = directory.join(candidate);
+    reject_attachment_link(&directory)?;
+    reject_attachment_link(&target)?;
+    Ok(target)
+}
+
+/// 附件目录与文件均不允许重解析点或符号链接。
+fn reject_attachment_link(path: &Path) -> Result<(), AgentError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(AgentError::InvalidInput("附件路径含重解析点".into()));
+        }
+    }
+    if metadata.file_type().is_symlink() {
+        return Err(AgentError::InvalidInput("附件路径含符号链接".into()));
+    }
+    Ok(())
 }
 
 /// 拆分并消毒附件主干与合法扩展名。
@@ -113,7 +137,15 @@ pub(crate) fn reserve_unique_filename(att_dir: &Path, stem: &str, ext: &str) -> 
 }
 
 /// 拒绝越界、目录链接和错配的会话。
-fn checked_session_dir(root: &Path, entry: &crate::SessionIndexEntry) -> Result<PathBuf, AgentError> {
+pub(crate) fn checked_session_dir(root: &Path, entry: &crate::SessionIndexEntry) -> Result<PathBuf, AgentError> {
+    let path = checked_session_path(root, entry)?;
+    let doc: crate::SessionDocument = read_json_with_backup(&path.join("session.json"))?;
+    if doc.id != entry.id { return Err(AgentError::InvalidInput("会话目录与索引不符".into())); }
+    Ok(path)
+}
+
+/// 检查会话路径后由调用方验证内容。
+pub(crate) fn checked_session_path(root: &Path, entry: &crate::SessionIndexEntry) -> Result<PathBuf, AgentError> {
     let rel = Path::new(&entry.dir);
     let mut parts = rel.components();
     let invalid = || AgentError::InvalidInput("会话目录与索引不符".into());
@@ -125,8 +157,9 @@ fn checked_session_dir(root: &Path, entry: &crate::SessionIndexEntry) -> Result<
     if root.join(date).canonicalize()? != root.join(date) || path.canonicalize()? != path {
         return Err(invalid());
     }
-    let doc: crate::SessionDocument = read_json_with_backup(&path.join("session.json"))?;
-    if doc.id != entry.id { return Err(invalid()); }
+    let file = path.join("session.json");
+    reject_attachment_link(&file)?;
+    reject_attachment_link(&backup_path_for(&file))?;
     Ok(path)
 }
 

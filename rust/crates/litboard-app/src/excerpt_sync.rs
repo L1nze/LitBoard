@@ -1,6 +1,8 @@
 //! 笔记摘录元数据解析、过期来源检测（已更新 / 已删除）与回写同步，以及 `litboard://` 深链解析。
 
 use litboard_model::{AnnotationSnapshot, WorkspaceSnapshot};
+use litboard_platform::deep_link::encode_litboard_component;
+use litboard_platform::{DeepLinkTarget, parse_litboard_url};
 use serde::{Deserialize, Serialize};
 
 const EXCERPT_PREFIX: &str = "<!--lbex ";
@@ -101,41 +103,38 @@ pub struct StaleExcerptReport {
     pub current_updated_at: Option<i64>,
 }
 
-/// 生成标准 `litboard://paper/<id>?page=<N>&ann=<ann_id>` 回跳原文链接。
+/// 编码摘录的附件、批注与 CFI。
 pub fn build_excerpt_locate_url(meta: &ExcerptMeta) -> String {
     let mut params = Vec::new();
-    if let Some(p) = meta.page_index { params.push(format!("page={}", p + 1)); }
-    if !meta.annotation_id.is_empty() { params.push(format!("ann={}", meta.annotation_id)); }
-    if !meta.attachment_id.is_empty() { params.push(format!("attachment={}", meta.attachment_id)); }
-    if !meta.epubcfi.is_empty() { params.push(format!("epubcfi={}", meta.epubcfi)); }
-    if params.is_empty() {
-        format!("litboard://paper/{}", meta.paper_id)
-    } else {
-        format!("litboard://paper/{}?{}", meta.paper_id, params.join("&"))
+    if let Some(page) = meta.page_index.filter(|&p| p >= 0).and_then(|p| p.checked_add(1)) {
+        params.push(format!("page={page}"));
     }
+    for (key, value) in [("ann", &meta.annotation_id), ("attachment", &meta.attachment_id), ("epubcfi", &meta.epubcfi)] {
+        if !value.is_empty() { params.push(format!("{key}={}", encode_litboard_component(value))); }
+    }
+    let base = format!("litboard://paper/{}", encode_litboard_component(&meta.paper_id));
+    if params.is_empty() { base } else { format!("{base}?{}", params.join("&")) }
 }
 
-/// 解析 `litboard://paper/<id>?page=<N>&ann=<ann_id>` 与 `litboard://open/paper/<id>?...` 深链。
+/// 复用系统入口的文献链接解析。
 pub fn parse_litboard_link(raw_url: &str) -> Option<LitboardLinkTarget> {
-    let rest = raw_url.trim()
-        .strip_prefix("litboard://open/paper/")
-        .or_else(|| raw_url.trim().strip_prefix("litboard://paper/"))?;
-    let (id_part, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let paper_id = decode_uri_basic(id_part.trim_end_matches('/'));
-    if paper_id.is_empty() { return None; }
-    let mut target = LitboardLinkTarget { paper_id, page_1based: None, annotation_id: None, attachment_id: None, epubcfi: None };
-    for pair in query.split('&').filter(|s| !s.is_empty()) {
-        let Some((k, v)) = pair.split_once('=') else { continue };
-        let val = decode_uri_basic(v);
-        match k {
-            "page" => target.page_1based = val.parse::<usize>().ok().filter(|&p| p > 0),
-            "ann" | "annotation" if !val.is_empty() => target.annotation_id = Some(val),
-            "attachment" if !val.is_empty() => target.attachment_id = Some(val),
-            "epubcfi" if !val.is_empty() => target.epubcfi = Some(val),
-            _ => {}
-        }
-    }
-    Some(target)
+    let DeepLinkTarget::Paper { paper_id, attachment_id, annotation_id, page, epubcfi } =
+        parse_litboard_url(raw_url)? else { return None };
+    Some(LitboardLinkTarget {
+        paper_id: paper_id.as_str().into(),
+        page_1based: (page > 0).then_some(page as usize),
+        annotation_id: (!annotation_id.is_empty()).then_some(annotation_id),
+        attachment_id: (!attachment_id.is_empty()).then_some(attachment_id),
+        epubcfi: (!epubcfi.is_empty()).then_some(epubcfi),
+    })
+}
+
+/// 从旧摘录注释恢复完整的回链。
+pub(crate) fn legacy_excerpt_url(marker: &str) -> Option<String> {
+    let meta = parse_begin_marker(marker)?;
+    let url = build_excerpt_locate_url(&meta);
+    parse_litboard_url(&url)?;
+    Some(url)
 }
 
 /// 生成带元注释、`> ` 引文、评论与 `[↩ 定位原文](litboard://...)` 回链的标准 Markdown 摘录块。
@@ -182,7 +181,7 @@ pub fn detect_stale_excerpts(markdown: &str, ws: &WorkspaceSnapshot) -> Vec<Stal
     parse_excerpts(markdown).into_iter().filter_map(|ex| {
         if ex.meta.annotation_id.is_empty() { return None; }
         let locate_url = build_excerpt_locate_url(&ex.meta);
-        let Some(ann) = find_live_annotation(ws, &ex.meta.paper_id, &ex.meta.annotation_id) else {
+        let Some(ann) = find_live_annotation(ws, &ex.meta) else {
             return Some(StaleExcerptReport {
                 status: ExcerptStatus::Deleted, excerpt: ex, locate_url,
                 current_quote: None, current_comment: None, current_updated_at: None,
@@ -230,15 +229,18 @@ pub fn remove_excerpt_block(markdown: &str, annotation_id: &str) -> Option<Strin
     Some(cleaned)
 }
 
-/// 在工作区活跃文献中按 `(paper_id, annotation_id)` 查找实时批注。
-pub(crate) fn find_live_annotation<'a>(ws: &'a WorkspaceSnapshot, paper_id: &str, ann_id: &str) -> Option<&'a AnnotationSnapshot> {
-    if !paper_id.is_empty()
-        && let Some(p) = ws.papers.iter().find(|p| p.deleted_at.is_none() && p.id.as_str() == paper_id)
-        && let Some(a) = p.pdf_annotations.iter().find(|a| a.id == ann_id)
-    {
-        return Some(a);
-    }
-    ws.papers.iter().filter(|p| p.deleted_at.is_none()).find_map(|p| p.pdf_annotations.iter().find(|a| a.id == ann_id))
+/// 按来源文献和附件匹配旧摘录与现有批注。
+pub(crate) fn find_live_annotation<'a>(ws: &'a WorkspaceSnapshot, meta: &ExcerptMeta) -> Option<&'a AnnotationSnapshot> {
+    let mut matches = ws.papers.iter().filter(|p| p.deleted_at.is_none()
+        && (meta.paper_id.is_empty() || p.id.as_str() == meta.paper_id)).flat_map(|paper| {
+        paper.pdf_annotations.iter().filter(move |a| {
+            let att = if a.attachment_id.is_empty() { crate::reader_services::primary_attachment(paper) } else { &a.attachment_id };
+            a.id == meta.annotation_id && (meta.attachment_id.is_empty() || meta.attachment_id == att
+                || (a.attachment_id.is_empty() && paper.attachments.is_empty()))
+        })
+    });
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
 }
 
 /// 解析 `<!--lbex {...} -->` 起始行中的 JSON 元数据。
@@ -271,24 +273,4 @@ fn splice_range(src: &str, start: usize, end: usize, rep: &str) -> String {
     out.push_str(rep);
     out.push_str(&src[end.min(src.len())..]);
     out
-}
-
-/// 轻量解码 URL 中的常见百分号编码（空格与斜杠等）。
-fn decode_uri_basic(raw: &str) -> String {
-    let mut out = Vec::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

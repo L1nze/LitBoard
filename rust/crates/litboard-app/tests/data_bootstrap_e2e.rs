@@ -5,7 +5,7 @@
 use cpui::{App, Window};
 use litboard_app::app_settings::{AppSettings, save_settings_atomic};
 use litboard_app::cred_vault::{
-    CRED_OPENALEX, CRED_S2, CRED_TINYFISH, CRED_WEBDAV_PASS, cred_ai_provider_key,
+    CRED_OPENALEX, CRED_S2, CRED_WEBDAV_PASS, cred_ai_provider_key,
 };
 use litboard_app::data_bootstrap::{resolve_startup_data_paths, write_locator_file};
 use litboard_app::{AppState, LitBoardApp};
@@ -80,7 +80,7 @@ fn assert_pre_rust_and_research(state: &AppState, lib_dir: &Path) {
     assert_eq!(bak_count, 1);
     let works = state.research_db.as_ref().expect("research db")
         .with_db(|d| d.query_works(&WorkQuery { limit: 10, ..Default::default() })).expect("query works");
-    assert!(works.works.iter().any(|w| w.id == "W_CFG_REAL"), "must open configDir/research/research.db");
+    assert!(works.works.iter().any(|w| w.id == "W_CFG_REAL"), "must retain the previous research library");
 }
 
 /// 验证分离目录 `data-paths.json`、`configDir/research.db` 与 `.pre-rust.bak` 创建。
@@ -101,6 +101,9 @@ fn locator_separated_dirs_research_db_and_pre_rust_backup() {
     let state = AppState::open_library_with_bootstrap(&paths.config_dir, &paths.library_dir, Some(&paths.bootstrap_dir)).expect("open");
     assert_eq!(state.view.visible_papers[0].title, "Pre-Rust Formal Paper");
     assert_pre_rust_and_research(&state, &lib_dir);
+    assert!(lib_dir.join("research.db").is_file());
+    assert!(cfg_dir.join("research/research.db").is_file());
+    assert!(!cfg_dir.join("research.db").exists());
     drop(state);
     write_locator_file(&default_dir, &root.join("next-cfg"), &lib_dir).expect("write locator");
     let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(default_dir.join("data-paths.json")).expect("read")).expect("parse");
@@ -122,6 +125,11 @@ fn write_electron_fixture(default_dir: &Path, cfg_dir: &Path, lib_dir: &Path, ba
     fs::write(default_dir.join("data-paths.json"), json!({
         "version": 1, "configDir": cfg_dir, "libraryDir": lib_dir, "backupDir": bak_dir, "backupKeep": 11
     }).to_string()).expect("locator");
+    write_electron_integrations(cfg_dir);
+}
+
+/// 写入含受保护凭据的 Electron 集成配置。
+fn write_electron_integrations(cfg_dir: &Path) {
     let bib_out = cfg_dir.join("synced.bib");
     let integ = json!({
         "nutstoreUrl": "https://dav.example.com/dav/", "nutstoreUser": "alice@example.com",
@@ -134,7 +142,8 @@ fn write_electron_fixture(default_dir: &Path, cfg_dir: &Path, lib_dir: &Path, ba
         "rankProvider": "easyscholar", "openalexEmail": "alice@uni.edu",
         "openalexApiKey": dpapi_encrypt_b64("oa-live-key"),
         "semanticscholarApiKey": dpapi_encrypt_b64("s2-live-key"),
-        "tinyfishApiKey": "not-valid-dpapi-cipher",
+        "tinyfishApiKey": dpapi_encrypt_b64("retired-tinyfish-key"),
+        "embedApiKey": dpapi_encrypt_b64("retired-embed-key"),
         "agentActiveProviderId": "claude",
         "agentContextTokens": 128000, "agentMaxOutputTokens": 8192,
         "agentProviders": [
@@ -154,7 +163,8 @@ fn assert_migrated_credentials(state: &AppState) {
         assert_eq!(state.credentials.get(&cred_ai_provider_key("claude")).expect("cl").as_deref(), Some("sk-ant-456"));
         assert_eq!(state.credentials.get(CRED_OPENALEX).expect("oa").as_deref(), Some("oa-live-key"));
         assert_eq!(state.credentials.get(CRED_S2).expect("s2").as_deref(), Some("s2-live-key"));
-        assert!(state.credentials.get(CRED_TINYFISH).expect("tf").is_none());
+        assert!(state.credentials.get("research:tinyfish").expect("tf").is_none());
+        assert!(state.credentials.get("embed:api_key").expect("legacy").is_none());
     }
     #[cfg(not(windows))]
     let _ = state;

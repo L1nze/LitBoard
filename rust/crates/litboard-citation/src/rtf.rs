@@ -31,7 +31,7 @@ pub fn html_or_csl_to_rtf_fragment(input: &str) -> String {
     out.trim().to_owned()
 }
 
-/// 解析单个 HTML/CSL 标签并向输出缓冲追加对应 RTF 控制字。
+/// 将单个 HTML 标签映射到 RTF 控制字。
 fn apply_html_tag(raw_tag: &str, saw_left_margin: &mut bool, out: &mut String) {
     let tag = raw_tag.trim();
     let closing = tag.starts_with('/');
@@ -51,6 +51,8 @@ fn apply_html_tag(raw_tag: &str, saw_left_margin: &mut bool, out: &mut String) {
         ("i" | "em", true) => r"\i0 ",
         ("b" | "strong", false) => r"\b ",
         ("b" | "strong", true) => r"\b0 ",
+        ("u", false) => r"\ul ",
+        ("u", true) => r"\ulnone ",
         ("sc" | "smallcaps", false) => r"\scaps ",
         ("sc" | "smallcaps", true) => r"\scaps0 ",
         ("span", false) if body.to_ascii_lowercase().contains("small-caps") => r"\scaps ",

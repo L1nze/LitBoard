@@ -46,6 +46,7 @@ pub struct LiveHttpClient {
     throttle: HostThrottle,
     clock: Arc<dyn Clock>,
     config: SafeHttpConfig,
+    manual_redirects: bool,
 }
 
 impl LiveHttpClient {
@@ -64,6 +65,17 @@ impl LiveHttpClient {
         })
     }
 
+    /// 公网下载仅发一跳，由来源解析器决定下一步。
+    pub fn for_downloads() -> Self {
+        Self::new(SafeHttpConfig::default()).with_manual_redirects()
+    }
+
+    /// 将 3xx 和 Location 返回给调用方，不读取响应体。
+    pub fn with_manual_redirects(mut self) -> Self {
+        self.manual_redirects = true;
+        self
+    }
+
     /// 配置解析器、节流器与时钟。
     pub fn with_components(
         config: SafeHttpConfig,
@@ -80,7 +92,7 @@ impl LiveHttpClient {
             .timeout_write(Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS))
             .timeout_read(Duration::from_millis(read_ms))
             .build();
-        Self { agent, dns, throttle, clock, config }
+        Self { agent, dns, throttle, clock, config, manual_redirects: false }
     }
 
     /// 校验目标 URL、白名单与 DNS 公网地址，防范 SSRF 与 DNS rebinding。
@@ -126,7 +138,7 @@ impl LiveHttpClient {
             let resp = self.dispatch_once(&current, cancel, guard)?;
             let status = resp.status();
             let headers = collect_headers(&resp);
-            if (300..400).contains(&status) {
+            if !self.manual_redirects && (300..400).contains(&status) {
                 let Some(loc) = find_header(&headers, "location") else {
                     return Ok((resp, host_key, headers));
                 };
@@ -176,11 +188,21 @@ impl LiveHttpClient {
 }
 
 impl HttpClient for LiveHttpClient {
+    /// 发送单次HTTP请求并将重定向响应交给调用方。
+    fn send_once(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, NetError> {
+        self.clone().with_manual_redirects().send(req, cancel)
+    }
+
+    /// 在超时及大小限制下发送HTTP请求并读取响应。
     fn send(&self, req: &HttpRequest, cancel: &CancelToken) -> Result<HttpResponse, NetError> {
         let timeout = if req.timeout_ms > 0 { req.timeout_ms } else { self.config.default_timeout_ms };
         let guard = TimeoutGuard::start(self.clock.as_ref(), timeout);
         let (resp, host_key, headers) = self.open_response(req, cancel, &guard)?;
         let status = resp.status();
+        if self.manual_redirects && (300..400).contains(&status) {
+            cancel.check()?;
+            return Ok(HttpResponse { status, headers, body: Vec::new() });
+        }
         let reader = resp.into_reader();
         if !(200..300).contains(&status) {
             return Err(self.handle_error_status(&host_key, status, &headers, reader, cancel, &guard));

@@ -53,10 +53,14 @@ pub struct SyncDialogsState {
     pub title: String,
     /// 顶部摘要文案。
     pub summary: String,
+    /// 英文对照摘要，由同一份计划生成。
+    pub summary_en: String,
     /// 搜索过滤词。
     pub filter: String,
     /// 冲突条目列表。
     pub conflicts: Vec<SyncConflictItemView>,
+    /// 是否已暂停并等待同源额度恢复。
+    pub resume_pending: bool,
     /// 被用户显式选择「跳过」的冲突唯一键集合。
     pub skipped_ids: BTreeSet<String>,
     /// 按冲突唯一键索引的条目元数据（标题、更新时间与差异字段）。
@@ -73,6 +77,8 @@ pub struct SyncDialogsState {
     pub mirror_cleanup_supported: bool,
     /// 批量删除保护提示。
     pub bulk_delete_warning: Option<String>,
+    /// 云端有效文献减少数量及安全阈值。
+    pub bulk_delete_counts: Option<(usize, usize)>,
     /// 用户确认放行批量删除保护。
     pub allow_bulk_delete: bool,
     /// 对照弹窗操作状态。
@@ -85,11 +91,31 @@ pub struct SyncDialogsState {
     pub report_status: String,
 }
 
+/// 只传递凭据类型与服务商标识，动作不携带密钥。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SecretField {
+    #[doc = "AI 服务商。"] Ai(String),
+    #[doc = "翻译服务商。"] Translator(String),
+    #[doc = "云同步应用密码。"] WebDav,
+    #[doc = "SciGreat。"] SciGreat,
+    #[doc = "EasyScholar。"] EasyScholar,
+    #[doc = "OpenAlex。"] OpenAlex,
+    #[doc = "万方。"] Wanfang,
+    #[doc = "Semantic Scholar。"] SemanticScholar,
+    #[doc = "Elsevier。"] Elsevier,
+}
+
 /// 设置中心与云同步弹窗发出的纯意图动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     /// 即时落盘当前设置视图与非空凭据草稿。
     SaveNow,
+    /// 按标识复制已保存的本机凭据。
+    CopySecret(SecretField),
+    /// 先提交原服务商的凭据再切换翻译服务。
+    SelectTranslator(String),
+    /// 先提交原服务商的凭据再切换期刊服务。
+    SelectRankProvider(String),
     /// 请求打开目录或文件选择框（键名如 `config`/`library`/`agent`/`zotero`/`bib`）。
     PickPath(String),
     /// 校验并应用本地数据目录搬移。
@@ -112,6 +138,8 @@ pub enum SettingsAction {
     CancelZoteroPreview,
     /// 导入 Zotero 云端 PDF。
     MigrateZoteroCloud,
+    /// 从当前 Zotero 核对报告打开 JSON 保存对话框。
+    ExportZoteroReport,
     /// 更新全文索引统计。
     RefreshFulltextStats,
     /// 构建全文索引。

@@ -1,0 +1,13 @@
+[
+  {"id":"china-national-standard-gb-t-7714-2015-numeric","one":{"indent":384,"firstLineIndent":-384,"lineSpacing":1,"entrySpacing":0,"tabStops":[384]},"many":{"indent":504,"firstLineIndent":-504,"lineSpacing":1,"entrySpacing":0,"tabStops":[504]}},
+  {"id":"china-national-standard-gb-t-7714-2015-author-date","one":{"indent":720,"firstLineIndent":-720,"lineSpacing":1,"entrySpacing":0,"tabStops":[]},"many":{"indent":720,"firstLineIndent":-720,"lineSpacing":1,"entrySpacing":0,"tabStops":[]}},
+  {"id":"apa","one":{"indent":720,"firstLineIndent":-720,"lineSpacing":2,"entrySpacing":0,"tabStops":[]},"many":{"indent":720,"firstLineIndent":-720,"lineSpacing":2,"entrySpacing":0,"tabStops":[]}},
+  {"id":"elsevier-with-titles","one":{"indent":384,"firstLineIndent":-384,"lineSpacing":1,"entrySpacing":0,"tabStops":[384]},"many":{"indent":504,"firstLineIndent":-504,"lineSpacing":1,"entrySpacing":0,"tabStops":[504]}},
+  {"id":"elsevier-vancouver","one":{"indent":384,"firstLineIndent":-384,"lineSpacing":1,"entrySpacing":0,"tabStops":[384]},"many":{"indent":504,"firstLineIndent":-504,"lineSpacing":1,"entrySpacing":0,"tabStops":[504]}},
+  {"id":"modern-language-association","one":{"indent":720,"firstLineIndent":-720,"lineSpacing":2,"entrySpacing":0,"tabStops":[]},"many":{"indent":720,"firstLineIndent":-720,"lineSpacing":2,"entrySpacing":0,"tabStops":[]}},
+  {"id":"nature","one":{"indent":384,"firstLineIndent":-384,"lineSpacing":2,"entrySpacing":0,"tabStops":[384]},"many":{"indent":504,"firstLineIndent":-504,"lineSpacing":2,"entrySpacing":0,"tabStops":[504]}},
+  {"id":"ieee","one":{"indent":384,"firstLineIndent":-384,"lineSpacing":1,"entrySpacing":0,"tabStops":[384]},"many":{"indent":504,"firstLineIndent":-504,"lineSpacing":1,"entrySpacing":0,"tabStops":[504]}},
+  {"id":"vancouver","one":{"indent":384,"firstLineIndent":-384,"lineSpacing":1,"entrySpacing":0,"tabStops":[384]},"many":{"indent":504,"firstLineIndent":-504,"lineSpacing":1,"entrySpacing":0,"tabStops":[504]}},
+  {"id":"chicago-author-date","one":{"indent":720,"firstLineIndent":-720,"lineSpacing":1,"entrySpacing":240,"tabStops":[]},"many":{"indent":720,"firstLineIndent":-720,"lineSpacing":1,"entrySpacing":240,"tabStops":[]}},
+  {"id":"chicago-notes-bibliography","one":{"indent":720,"firstLineIndent":-720,"lineSpacing":1,"entrySpacing":240,"tabStops":[]},"many":{"indent":720,"firstLineIndent":-720,"lineSpacing":1,"entrySpacing":240,"tabStops":[]}}
+]

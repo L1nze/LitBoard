@@ -65,6 +65,7 @@ fn whitelist_enforces_exact_domain_boundaries() {
     assert!(!wl.is_allowed("example.com"));
 }
 
+/// 验证 DNS 重绑定、指向内网的重定向以及跨源认证头处理。
 #[test]
 fn dns_rebinding_and_redirect_ssrf_are_blocked() {
     let (client, mock, dns, _) = make_client(Some(HostWhitelist::academic_defaults()));
@@ -79,7 +80,15 @@ fn dns_rebinding_and_redirect_ssrf_are_blocked() {
     let req2 = HttpRequest::get("https://arxiv.org/pdf/1234.5678");
     assert!(matches!(client.execute(&req2, &cancel), Err(NetError::HostNotAllowed(_) | NetError::BlockedHost(_) | NetError::BlockedIp(_))));
 
-    // 跨源重定向必须剥离敏感认证头
+    assert_cross_origin_redirect_strips_sensitive_headers(&client, &mock, &cancel);
+}
+
+/// 验证跨源重定向剥离敏感认证头。
+fn assert_cross_origin_redirect_strips_sensitive_headers(
+    client: &SafeHttpClient<MockHttpClient, MockDnsResolver>,
+    mock: &MockHttpClient,
+    cancel: &CancelToken,
+) {
     let mut redir = HashMap::new();
     redir.insert("Location".to_string(), "https://api.openalex.org/works/W1".to_string());
     mock.push_response(Ok(HttpResponse { status: 302, headers: redir, body: Vec::new() }));
@@ -87,12 +96,29 @@ fn dns_rebinding_and_redirect_ssrf_are_blocked() {
     let mut auth_req = HttpRequest::get("https://arxiv.org/abs/1234.5678");
     auth_req.headers.insert("Authorization".to_string(), "Bearer secret".to_string());
     auth_req.headers.insert("Cookie".to_string(), "sid=1".to_string());
-    let resp = client.execute(&auth_req, &cancel).expect("cross-origin redirect ok");
+    auth_req.headers.insert("X-ELS-APIKey".into(), "simulated-elsevier".into());
+    auth_req.headers.insert("X-API-Key".into(), "simulated-api".into());
+    let resp = client.execute(&auth_req, cancel).expect("cross-origin redirect ok");
     assert_eq!(resp.text(), "ok");
     let recorded = mock.recorded_requests();
     let forwarded = recorded.last().expect("forwarded req");
     assert!(!forwarded.headers.contains_key("Authorization"));
     assert!(!forwarded.headers.contains_key("Cookie"));
+    assert!(!forwarded.headers.contains_key("X-ELS-APIKey"));
+    assert!(!forwarded.headers.contains_key("X-API-Key"));
+}
+
+/// 验证携带应用密钥时直接拒绝重定向。
+#[test]
+fn app_key_refuses_all_redirects_without_forwarding_request() {
+    for location in ["https://api.openalex.org/works", "/same-origin"] {
+        let (client, mock, _, _) = make_client(None);
+        mock.push_response(Ok(HttpResponse { status: 307, headers: HashMap::from([("Location".into(), location.into())]), body: Vec::new() }));
+        let mut req = HttpRequest::post_json("https://arxiv.org/start", "{}");
+        req.headers.insert("x-App-Key".into(), "simulated-app-key".into());
+        assert!(matches!(client.execute(&req, &CancelToken::new()), Err(NetError::HttpStatus { status: 307, .. })));
+        assert_eq!(mock.recorded_requests().len(), 1);
+    }
 }
 
 #[test]

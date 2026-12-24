@@ -1,29 +1,11 @@
 //! 文献库治理与批量操作纯视图状态投影定义（零 IO 依赖）。
 
-pub use crate::governance_actions::{GovAction, build_query_expression};
+pub use crate::governance_actions::GovAction;
+#[path = "governance_bulk_types.rs"]
+mod bulk_types;
+pub use bulk_types::{BulkEditDraft, BulkField, PaperBatchChange, PaperBatchReview, PaperFieldEdits, PdfRenameSource};
 use litboard_types::PaperId;
 use std::collections::BTreeSet;
-
-/// 批量字段编辑草稿。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BulkEditDraft {
-    /// 目标阅读状态（空串表示不修改，支持 `unread` / `reading`）。
-    pub status: String,
-    /// 目标年份字符串（空串且未勾选清空表示不修改）。
-    pub year: String,
-    /// 是否显式清空年份。
-    pub clear_year: bool,
-    /// 目标期刊或会议名（空串且未勾选清空表示不修改）。
-    pub venue: String,
-    /// 是否显式清空期刊。
-    pub clear_venue: bool,
-    /// 目标评分（`None` 表示不修改，`Some(0..=5)` 覆盖评分）。
-    pub rating: Option<u8>,
-    /// 批量追加的标签（逗号分隔）。
-    pub add_tags: String,
-    /// 批量移除的标签（逗号分隔）。
-    pub remove_tags: String,
-}
 
 /// 查重分组中的单篇候选文献投影。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +35,7 @@ pub struct DedupePaperItem {
 pub struct DedupeGroupView {
     /// 分组键。
     pub group_key: String,
-    /// 命中依据（`PDF 指纹` / `DOI` / `标题+年份`）。
+    /// 命中依据（`PDF 指纹` / `DOI`）。
     pub reason: String,
     /// 当前选中保留的主条目 ID。
     pub keep_id: PaperId,
@@ -83,60 +65,9 @@ pub struct AuthorGroupView {
     pub variants: Vec<AuthorVariantItem>,
 }
 
-/// 可视化查询构建器的条件逻辑关系。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QueryJoin {
-    /// 与前项取逻辑与。
-    #[default]
-    And,
-    /// 与前项取逻辑或。
-    Or,
-    /// 对本条件取逻辑非。
-    Not,
-}
-
-/// 可视化查询构建器的条件字段。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QueryField {
-    /// 标题。
-    #[default]
-    Title,
-    /// 作者。
-    Author,
-    /// 年份。
-    Year,
-    /// 期刊或会议。
-    Venue,
-    /// 标签。
-    Tag,
-    /// 阅读状态。
-    Status,
-    /// 缺失字段。
-    Missing,
-    /// PDF/EPUB 批注。
-    Annotation,
-    /// 独立笔记。
-    Note,
-}
-
-/// 查询构建器单行条件。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QueryCondRow {
-    /// 逻辑关系（AND / OR / NOT）。
-    pub join: QueryJoin,
-    /// 条件字段。
-    pub field: QueryField,
-    /// 数值比较符（年份字段生效：`=` / `>=` / `<=` / `>` / `<`）。
-    pub op: String,
-    /// 条件值文本。
-    pub value: String,
-}
-
-impl Default for QueryCondRow {
-    fn default() -> Self {
-        Self { join: QueryJoin::And, field: QueryField::Title, op: ">=".into(), value: String::new() }
-    }
-}
+#[path = "query_builder_types.rs"]
+mod query_builder_types;
+pub use query_builder_types::{QueryCondRow, QueryField, QueryJoin, build_query_expression};
 
 /// 相关文献轻量投影（用于详情互链列表与选择弹窗）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,15 +106,39 @@ pub struct SavedSearchItemView {
     pub query: String,
 }
 
+#[path = "folder_delete_review.rs"]
+mod folder_delete;
+pub use folder_delete::FolderDeleteReview;
+
 /// 治理与批量操作子状态集合（挂载于 `UiViewState.gov`）。
 #[derive(Debug, Clone)]
 pub struct GovernanceState {
     /// 当前多选勾选的文献 ID 集合。
     pub checked_ids: BTreeSet<PaperId>,
+    /// 新建文件夹的父目录（根级使用 None）。
+    pub new_folder_parent: Option<String>,
+    /// 文件夹重命名草稿（目录 ID、新名称）。
+    pub folder_rename: Option<(String, String)>,
+    /// 请求删除的目录预览，确认后才提交。
+    pub folder_delete: Option<FolderDeleteReview>,
+    /// 待确认文献删除（永久删除标志与目标集合）。
+    pub paper_delete: Option<(bool, Vec<PaperId>)>,
     /// 批量编辑弹窗开关与草稿。
     pub bulk_edit_open: bool,
-    /// 批量编辑字段草稿。
-    pub bulk_edit: BulkEditDraft,
+    /// 冻结的编辑表单文献 ID。
+    pub bulk_edit_ids: Vec<PaperId>,
+    /// 当前编辑的字段。
+    pub bulk_edit_field: BulkField,
+    /// 已修改的字段草稿。
+    pub bulk_fields: PaperFieldEdits,
+    /// 暂存确认前的操作与影响预览。
+    pub paper_batch_review: Option<PaperBatchReview>,
+    /// 待确认移除的文献、附件和名称。
+    pub attachment_remove: Option<(PaperId, String, String)>,
+    /// 待重命名的冻结主附件。
+    pub paper_pdf_rename: Vec<PdfRenameSource>,
+    /// 单篇主 PDF 的模板草稿。
+    pub paper_pdf_template: String,
     /// 库内查重与合并弹窗开关。
     pub dedupe_open: bool,
     /// 查重分组列表。
@@ -246,6 +201,8 @@ pub struct GovernanceState {
     pub bibkey_search_open: bool,
     /// 按 bibkey 检索输入草稿。
     pub bibkey_input: String,
+    /// 当前活动库的引用键建议。
+    pub bibkey_choices: Vec<String>,
     /// 清空全部数据二次确认弹窗开关。
     pub clear_all_open: bool,
     /// 清空全部数据二次确认输入框。
@@ -253,9 +210,13 @@ pub struct GovernanceState {
 }
 
 impl Default for GovernanceState {
+    /// 初始化文献治理弹窗、选择状态及默认编辑模板。
     fn default() -> Self {
         Self {
-            checked_ids: BTreeSet::new(), bulk_edit_open: false, bulk_edit: BulkEditDraft::default(),
+            checked_ids: BTreeSet::new(), bulk_edit_open: false,
+            bulk_edit_ids: Vec::new(), bulk_edit_field: BulkField::default(), bulk_fields: PaperFieldEdits::new(),
+            paper_batch_review: None, attachment_remove: None, paper_pdf_rename: Vec::new(), paper_pdf_template: String::new(),
+            new_folder_parent: None, folder_rename: None, folder_delete: None, paper_delete: None,
             dedupe_open: false, dedupe_groups: Vec::new(), author_merge_open: false,
             author_groups: Vec::new(), tag_manager_open: false, tag_rename_from: String::new(),
             tag_rename_to: String::new(), tag_merge_selected: BTreeSet::new(),
@@ -268,7 +229,7 @@ impl Default for GovernanceState {
             show_col_tags: false, show_col_added: false, show_col_updated: false,
             show_col_doi: false, bulk_rename_open: false,
             bulk_rename_template: "{author} - {year} - {title}".into(),
-            bibkey_search_open: false, bibkey_input: String::new(),
+            bibkey_search_open: false, bibkey_input: String::new(), bibkey_choices: Vec::new(),
             clear_all_open: false, clear_all_confirm_text: String::new(),
         }
     }
@@ -277,9 +238,11 @@ impl Default for GovernanceState {
 impl GovernanceState {
     /// 返回是否存在任意已打开的治理弹窗。
     pub fn any_dialog_open(&self) -> bool {
-        self.bulk_edit_open || self.dedupe_open || self.author_merge_open || self.tag_manager_open
+        self.bulk_edit_open || self.paper_batch_review.is_some() || self.attachment_remove.is_some()
+            || !self.paper_pdf_rename.is_empty() || self.dedupe_open || self.author_merge_open || self.tag_manager_open
             || self.query_builder_open || self.related_picker_open || self.shortcuts_open
             || self.issues_open || self.columns_open || self.bulk_rename_open
             || self.bibkey_search_open || self.clear_all_open
+            || self.folder_rename.is_some() || self.folder_delete.is_some() || self.paper_delete.is_some()
     }
 }

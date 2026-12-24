@@ -1,10 +1,9 @@
 //! 跨设备加密便携配置 `config/litboard-config.enc`（兼容 Electron scrypt + AES-256-GCM）。
 
 use crate::SyncError;
-use crate::webdav::{
-    WebDavMethod, WebDavOptions, WebDavRequest, WebDavTransport, check_rate_limit,
-    ensure_remote_folder_chain, join_url,
-};
+#[path = "config_transfer.rs"]
+mod transfer;
+pub use transfer::sync_portable_config;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
@@ -12,7 +11,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use scrypt::{Params as ScryptParams, scrypt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const SCRYPT_LOG_N: u8 = 14;
 const SCRYPT_R: u32 = 8;
@@ -49,8 +48,31 @@ pub struct PortableAgentProvider {
     /// 解密后的 API Key（同步文件整体 AES-GCM 加密）。
     pub api_key: String,
     /// 保留未知字段以兼容 Electron 扩展属性。
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "read_extra", serialize_with = "write_extra")]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl PortableAgentProvider {
+    /// 兼容旧服务商协议字段。
+    pub fn effective_protocol(&self) -> &str {
+        match self.protocol.as_str() {
+            "openai_chat" | "openai_responses" | "anthropic" => &self.protocol,
+            "chat" => "openai_chat", "responses" => "openai_responses", "messages" => "anthropic",
+            _ => match self.extra.get("dialect").and_then(Value::as_str) {
+                Some("responses") => "openai_responses",
+                Some("messages") => "anthropic",
+                Some("chat") => "openai_chat",
+                _ if self.base_url.to_ascii_lowercase().contains("anthropic") => "anthropic",
+                _ => "openai_chat",
+            },
+        }
+    }
+
+    /// 核对服务商身份和密钥绑定地址。
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        self.id == other.id && self.base_url.trim().trim_end_matches('/') == other.base_url.trim().trim_end_matches('/')
+            && self.effective_protocol() == other.effective_protocol()
+    }
 }
 
 /// 跨设备加密同步的便携设置载荷。
@@ -77,23 +99,14 @@ pub struct PortableConfigPayload {
     /// AI 服务商列表。
     pub agent_providers: Vec<PortableAgentProvider>,
     /// 当前激活 AI 服务商 ID。
+    #[serde(alias = "activeProvider", alias = "activeId")]
     pub agent_active_provider_id: String,
-    /// 向量嵌入服务商。
-    pub embed_provider: String,
-    /// 向量嵌入基址。
-    pub embed_base_url: String,
-    /// 向量嵌入模型。
-    pub embed_model: String,
-    /// 向量嵌入 API Key。
-    pub embed_api_key: String,
     /// OpenAlex 联系邮箱。
     pub openalex_email: String,
     /// OpenAlex API Key。
     pub openalex_api_key: String,
     /// Elsevier API Key。
     pub elsevier_api_key: String,
-    /// TinyFish API Key。
-    pub tinyfish_api_key: String,
     /// Semantic Scholar API Key。
     pub semanticscholar_api_key: String,
     /// 期刊分区服务商。
@@ -102,9 +115,42 @@ pub struct PortableConfigPayload {
     pub zotero_web_dav_folder: String,
     /// PDF 重命名模板。
     pub rename_template: String,
-    /// 保留 Electron 其余便携字段。
-    #[serde(flatten)]
+    /// 保留未知配置，排除已停用的嵌入服务。
+    #[serde(flatten, deserialize_with = "read_extra", serialize_with = "write_extra")]
     pub extra: BTreeMap<String, Value>,
+    /// 首次拉取优先采用云端已配置的便携选择。
+    #[serde(skip)]
+    pub prefer_remote_on_first_pull: bool,
+    /// 返回同步结果时记录发起任务的本机版本。
+    #[serde(skip)]
+    pub source_revision: Option<i64>,
+}
+
+impl PortableConfigPayload {
+    /// 排除已停用的扩展配置。
+    pub fn retain_supported_extensions(&mut self) {
+        self.extra.retain(|key, _| supported_extra(key));
+        for p in &mut self.agent_providers { p.extra.retain(|key, _| supported_extra(key)); }
+    }
+}
+
+/// 忽略旧版嵌入模型和凭据字段。
+fn supported_extra(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('_', "");
+    !key.starts_with("embedding") && !key.starts_with("tinyfish")
+        && !matches!(key.as_str(), "websearchenabled" | "embedapikey" | "embedbaseurl" | "embedprovider" | "embedmodel" | "embedapikeyhint" | "embedusagetotals")
+}
+
+/// 防止扁平化扩展字段重新引入旧配置。
+fn read_extra<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap<String, Value>, D::Error> {
+    let mut fields = BTreeMap::<String, Value>::deserialize(input)?;
+    fields.retain(|key, _| supported_extra(key));
+    Ok(fields)
+}
+
+/// 写入云端配置时再次过滤扩展字段。
+fn write_extra<S: serde::Serializer>(fields: &BTreeMap<String, Value>, output: S) -> Result<S::Ok, S::Error> {
+    output.collect_map(fields.iter().filter(|(key, _)| supported_extra(key)))
 }
 
 /// 便携设置非破坏合并结果。
@@ -157,92 +203,10 @@ pub fn decrypt_portable_config(raw_json: &str, password: &str) -> Result<Portabl
     serde_json::from_slice(&plain).map_err(|e| SyncError::InvalidPayload(format!("配置内容无效：{e}")))
 }
 
-/// 非破坏合并本机与远端便携配置：远端非空密钥覆盖本机，远端空密钥绝不抹除本机密钥。
-pub fn merge_portable_configs(
-    local: &PortableConfigPayload,
-    remote: &PortableConfigPayload,
-) -> PortableConfigMerge {
-    let prefer_remote = remote.updated_at >= local.updated_at;
-    let mut merged = if prefer_remote { remote.clone() } else { local.clone() };
-    if !remote.translator_api_key.is_empty() && local.translator_api_key.is_empty() {
-        merged.translator_provider = remote.translator_provider.clone();
-        merged.translator_model = remote.translator_model.clone();
-        merged.translator_target = remote.translator_target.clone();
-    }
-    merged.translator_api_key = merge_secret(&local.translator_api_key, &remote.translator_api_key);
-    merged.scigreat_api_key = merge_secret(&local.scigreat_api_key, &remote.scigreat_api_key);
-    merged.easyscholar_api_key = merge_secret(&local.easyscholar_api_key, &remote.easyscholar_api_key);
-    merged.embed_api_key = merge_secret(&local.embed_api_key, &remote.embed_api_key);
-    merged.openalex_api_key = merge_secret(&local.openalex_api_key, &remote.openalex_api_key);
-    merged.elsevier_api_key = merge_secret(&local.elsevier_api_key, &remote.elsevier_api_key);
-    merged.tinyfish_api_key = merge_secret(&local.tinyfish_api_key, &remote.tinyfish_api_key);
-    merged.semanticscholar_api_key = merge_secret(&local.semanticscholar_api_key, &remote.semanticscholar_api_key);
-    merged.agent_providers = merge_agent_providers(&local.agent_providers, &remote.agent_providers, prefer_remote);
-    let local_changed = !same_config_body(&merged, local);
-    let remote_differs = !same_config_body(&merged, remote);
-    if remote_differs {
-        merged.updated_at = local.updated_at.max(remote.updated_at).saturating_add(1);
-    }
-    PortableConfigMerge { merged, should_upload_remote: remote_differs, local_changed }
-}
+#[path = "portable_merge.rs"]
+mod merge;
+pub use merge::merge_portable_configs;
 
-/// 经 WebDAV 读取、非破坏合并并在需要时加密回写 `config/litboard-config.enc`。
-pub fn sync_portable_config<T: WebDavTransport>(
-    transport: &mut T,
-    opts: &WebDavOptions,
-    password: &str,
-    local: &PortableConfigPayload,
-    created_dirs: &mut BTreeSet<String>,
-) -> Result<Option<PortableConfigPayload>, SyncError> {
-    if password.is_empty() {
-        return Ok(None);
-    }
-    let config_url = join_url(&opts.folder_url, "config/litboard-config.enc");
-    let resp = transport.execute(WebDavRequest {
-        method: WebDavMethod::Get, url: config_url.clone(), headers: opts.headers.clone(), body: Vec::new(),
-    })?;
-    check_rate_limit(&resp, None, 0)?;
-    if resp.status == 404 || resp.status == 409 {
-        upload_encrypted_config(transport, opts, &config_url, local, password, created_dirs)?;
-        return Ok(None);
-    }
-    if !resp.is_success() {
-        return Err(SyncError::Transport(format!("读取云端加密配置失败（HTTP {}）", resp.status)));
-    }
-    let remote = decrypt_portable_config(resp.text()?, password)?;
-    let outcome = merge_portable_configs(local, &remote);
-    if outcome.should_upload_remote {
-        upload_encrypted_config(transport, opts, &config_url, &outcome.merged, password, created_dirs)?;
-    }
-    Ok(outcome.local_changed.then_some(outcome.merged))
-}
-
-/// 确保 `config/` 目录存在并加密上传 `litboard-config.enc`。
-fn upload_encrypted_config<T: WebDavTransport>(
-    transport: &mut T,
-    opts: &WebDavOptions,
-    config_url: &str,
-    payload: &PortableConfigPayload,
-    password: &str,
-    created_dirs: &mut BTreeSet<String>,
-) -> Result<(), SyncError> {
-    ensure_remote_folder_chain(transport, &opts.folder_url, "config", &opts.headers, created_dirs)?;
-    let mut to_upload = payload.clone();
-    if to_upload.updated_at <= 0 {
-        to_upload.updated_at = crate::pacer::unix_now_ms() as i64;
-    }
-    let encrypted = encrypt_portable_config(&to_upload, password, 1)?;
-    let mut headers = opts.headers.clone();
-    headers.insert("Content-Type".into(), "application/json; charset=utf-8".into());
-    let put = transport.execute(WebDavRequest {
-        method: WebDavMethod::Put, url: config_url.to_owned(), headers, body: encrypted.into_bytes(),
-    })?;
-    check_rate_limit(&put, None, 0)?;
-    if !put.is_success() {
-        return Err(SyncError::Transport(format!("写入云端加密配置失败（HTTP {}）", put.status)));
-    }
-    Ok(())
-}
 
 /// 按 Node `crypto.scrypt` 默认参数派生 32 字节 AES-256 密钥。
 fn derive_scrypt_key(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN], SyncError> {
@@ -252,38 +216,6 @@ fn derive_scrypt_key(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN], SyncE
     scrypt(password.as_bytes(), salt, &params, &mut key)
         .map_err(|e| SyncError::InvalidPayload(format!("scrypt 派生密钥失败：{e}")))?;
     Ok(key)
-}
-
-/// 密钥字段合并规则：远端非空时采用远端，远端为空时保留本机。
-fn merge_secret(local: &str, remote: &str) -> String {
-    if !remote.is_empty() { remote.to_owned() } else { local.to_owned() }
-}
-
-/// 合并 AI 服务商列表并对各服务商保留非空 API Key。
-fn merge_agent_providers(
-    local: &[PortableAgentProvider],
-    remote: &[PortableAgentProvider],
-    prefer_remote: bool,
-) -> Vec<PortableAgentProvider> {
-    let primary = if prefer_remote && !remote.is_empty() { remote } else { local };
-    let local_keys: BTreeMap<&str, &str> = local.iter().map(|p| (p.id.as_str(), p.api_key.as_str())).collect();
-    let remote_keys: BTreeMap<&str, &str> = remote.iter().map(|p| (p.id.as_str(), p.api_key.as_str())).collect();
-    primary.iter().map(|p| {
-        let mut next = p.clone();
-        let l = local_keys.get(p.id.as_str()).copied().unwrap_or("");
-        let r = remote_keys.get(p.id.as_str()).copied().unwrap_or("");
-        next.api_key = merge_secret(l, r);
-        next
-    }).collect()
-}
-
-/// 忽略 `updated_at` 比较两份便携配置正文是否一致。
-fn same_config_body(a: &PortableConfigPayload, b: &PortableConfigPayload) -> bool {
-    let mut x = a.clone();
-    let mut y = b.clone();
-    x.updated_at = 0;
-    y.updated_at = 0;
-    x == y
 }
 
 /// 默认 KDF 算法名。

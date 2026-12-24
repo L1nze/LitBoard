@@ -3,11 +3,12 @@
 use crate::actions_library::now_millis;
 use crate::state::{AppState, DispatchEffects};
 use crate::state_init::empty_workspace;
-use litboard_model::{PaperSnapshot, SavedSearchSnapshot, WorkspaceSnapshot, normalize_paper};
+use litboard_model::{SavedSearchSnapshot, WorkspaceSnapshot};
 use litboard_query::parse_query;
 use litboard_types::PaperId;
 use litboard_ui::SavedSearchItemView;
-use std::path::{Path, PathBuf};
+#[path = "governance_pdf_rename.rs"]
+mod pdf_rename;
 
 /// 投影当前工作区全部未删除的已保存智能检索条目。
 pub(crate) fn project_saved_searches(ws: &WorkspaceSnapshot) -> Vec<SavedSearchItemView> {
@@ -31,10 +32,12 @@ impl AppState {
             return;
         }
         let now = now_millis();
-        let ast_json = parse_query(clean_query)
-            .ok()
-            .and_then(|ast| serde_json::to_string(&ast).ok())
-            .unwrap_or_default();
+        let ast_json = match parse_query(clean_query).map_err(|e| e.to_string())
+            .and_then(|ast| serde_json::to_string(&ast).map_err(|e| e.to_string()))
+        {
+            Ok(text) => text,
+            Err(e) => { fx.toast = Some(format!("检索语法有误：{e}")); return; }
+        };
         let snap = SavedSearchSnapshot {
             id: format!("ss_{now}_{}", self.next_seq()),
             name: clean_name.to_owned(),
@@ -45,7 +48,7 @@ impl AppState {
             deleted_at: None,
         };
         self.upsert_saved_search_quiet(snap);
-        self.flush_and_rebuild();
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some(format!("已保存智能检索「{clean_name}」"));
     }
 
@@ -58,25 +61,16 @@ impl AppState {
         existing.deleted_at = Some(now);
         existing.updated_at = now;
         self.upsert_saved_search_quiet(existing);
-        self.flush_and_rebuild();
+        if !self.commit_governance(fx) { return; }
         fx.toast = Some("已删除已保存检索".into());
     }
 
-    /// 按安全模板批量重命名选中含本地 PDF 文献的磁盘文件并同步 SQLite 附件路径。
-    pub(crate) fn handle_bulk_rename_pdfs(&mut self, template: &str, fx: &mut DispatchEffects) {
-        let tpl = if template.trim().is_empty() { "{author} - {year} - {title}" } else { template.trim() };
-        let ids: Vec<PaperId> = self.view.gov.checked_ids.iter().cloned().collect();
-        let now = now_millis();
-        let mut renamed = 0usize;
-        for pid in ids {
-            let Some(mut paper) = self.find_paper_clone(&pid) else { continue };
-            if rename_paper_local_pdf(&mut paper, tpl, now) {
-                self.upsert_paper_quiet(paper);
-                renamed += 1;
-            }
-        }
-        self.flush_and_rebuild();
-        fx.toast = Some(format!("批量重命名 PDF 完成：更新 {renamed} 篇"));
+    /// 确认前冻结附件和显示名称。
+    pub(crate) fn request_attachment_remove(&mut self, paper_id: PaperId, attachment_id: String) {
+        let Some(paper) = self.find_paper_clone(&paper_id) else { return };
+        let Some(attachment) = paper.attachments.iter().find(|att| att.id.as_str() == attachment_id) else { return };
+        let name = if attachment.file_name.is_empty() { "附件".into() } else { attachment.file_name.clone() };
+        self.view.gov.attachment_remove = Some((paper_id, attachment_id, name));
     }
 
     /// 二次确认后清空整个 SQLite 文献库数据并重置阅读器与选择态。
@@ -94,12 +88,20 @@ impl AppState {
             self.memory_redo.clear();
             self.sync_undo_flags(false, false);
         }
-        self.open_docs.clear();
-        self.view.reader_tabs.clear();
-        self.view.active_tab_id = None;
+        self.clear_workspace_readers();
         self.view.gov.checked_ids.clear();
         self.clear_filters();
         fx.toast = Some("已清空全部文献库数据".into());
+    }
+
+    /// 清库后释放所有窗口共享的阅读器。
+    fn clear_workspace_readers(&mut self) {
+        let ids: Vec<_> = self.view.reader_tabs.iter().map(|tab| tab.id.clone()).collect();
+        for id in ids {
+            self.release_reader_tab(&id);
+            self.view.workspace.close(&litboard_ui::WorkspaceTab::Reader(id));
+        }
+        self.sync_workspace_focus();
     }
 
     /// 静默写入单条已保存检索记录（由调用方统一刷盘）。
@@ -113,71 +115,4 @@ impl AppState {
             self.mark_memory_dirty();
         }
     }
-}
-
-/// 对单篇文献的本地 PDF 文件执行模板重命名并同步更新 `attachments` 与遗留 `pdf_path`。
-fn rename_paper_local_pdf(paper: &mut PaperSnapshot, template: &str, now: i64) -> bool {
-    let old_path_str = paper
-        .attachments.iter().find(|a| a.kind == "pdf" && !a.path.is_empty()).map(|a| a.path.clone())
-        .or_else(|| (!paper.pdf_path.is_empty()).then(|| paper.pdf_path.clone()));
-    let Some(raw_old) = old_path_str else { return false };
-    let old_path = PathBuf::from(&raw_old);
-    if !old_path.is_file() {
-        return false;
-    }
-    let Some(parent) = old_path.parent() else { return false };
-    let stem = render_safe_pdf_stem(paper, template);
-    let target = resolve_unique_pdf_path(parent, &stem, &old_path);
-    if target == old_path {
-        return false;
-    }
-    if std::fs::rename(&old_path, &target).is_err() {
-        return false;
-    }
-    let new_path_str = target.to_string_lossy().into_owned();
-    let new_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("paper.pdf").to_owned();
-    for att in &mut paper.attachments {
-        if att.kind == "pdf" && att.path == raw_old {
-            att.path = new_path_str.clone();
-            att.file_name = new_name.clone();
-        }
-    }
-    paper.pdf_path = new_path_str;
-    paper.pdf_file_name = new_name;
-    paper.updated_at = now;
-    normalize_paper(paper);
-    true
-}
-
-/// 渲染 `{author} - {year} - {title}` 模板并做跨平台文件名安全消毒。
-fn render_safe_pdf_stem(paper: &PaperSnapshot, template: &str) -> String {
-    let author = paper.authors.first().map(String::as_str).unwrap_or("Unknown");
-    let year = paper.year.map(|y| y.to_string()).unwrap_or_else(|| "nd".into());
-    let raw = template
-        .replace("{author}", author)
-        .replace("{year}", &year)
-        .replace("{title}", &paper.title);
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
-        .collect();
-    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim_matches([' ', '.']);
-    let capped: String = trimmed.chars().take(120).collect();
-    if capped.is_empty() { format!("paper_{}", paper.id.as_str()) } else { capped }
-}
-
-/// 在目标目录下避免同名冲突，生成唯一 `.pdf` 目标路径。
-fn resolve_unique_pdf_path(dir: &Path, stem: &str, current: &Path) -> PathBuf {
-    let first = dir.join(format!("{stem}.pdf"));
-    if first == current || !first.exists() {
-        return first;
-    }
-    for idx in 2..=999 {
-        let cand = dir.join(format!("{stem} ({idx}).pdf"));
-        if cand == current || !cand.exists() {
-            return cand;
-        }
-    }
-    dir.join(format!("{stem}_renamed.pdf"))
 }

@@ -84,6 +84,20 @@ pub fn model_tail(model: &str) -> String {
     lower.rsplit_once('/').map(|(_, tail)| tail).unwrap_or(&lower).to_string()
 }
 
+/// 根据已知模型系列判定是否可发送图片。
+pub fn supports_vision(model: &str) -> bool {
+    let model = model_tail(model);
+    if ["-realtime", "-audio", "-transcribe", "-tts", "-embedding", "-search", "-image", "-computer-use"]
+        .iter().any(|part| model.contains(part)) { return false; }
+    let families = ["gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-5", "gpt5", "gpt-6", "o4-mini",
+        "claude-3", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4", "gemini-2", "gemini-3",
+        "kimi-k2.5", "kimi-k2.6", "glm-4v", "glm-4.5v", "glm-4.6v"];
+    families.iter().any(|prefix| model.starts_with(prefix))
+        || (model == "o1" || model.starts_with("o1-20") || model.starts_with("o1-pro"))
+        || (model == "o3" || model.starts_with("o3-20") || model.starts_with("o3-pro"))
+        || model.split(['-', '_', '.']).any(|tag| matches!(tag, "vision" | "vl" | "omni" | "qvq"))
+}
+
 /// 按显式指定 -> URL 尾段 -> Anthropic 官方域名 -> OpenCode 模型系列 -> Chat 顺序判定协议形态。
 pub fn detect_dialect(base_url: &str, explicit: Option<ApiDialect>, model: &str) -> ApiDialect {
     if let Some(d) = explicit {
@@ -168,18 +182,6 @@ pub fn models_endpoint_for(base_url: &str, dialect: ApiDialect) -> String {
     } else {
         format!("{base}/models")
     }
-}
-
-/// 拼装 OpenAI 兼容嵌入端点 `{prefix}/embeddings`。
-pub fn embeddings_endpoint_for(base_url: &str) -> String {
-    let mut base = base_url.trim().trim_end_matches('/').to_string();
-    for suffix in ["/chat/completions", "/responses", "/messages"] {
-        if let Some(prefix) = strip_suffix_ci(&base, suffix) {
-            base = prefix.to_string();
-            break;
-        }
-    }
-    format!("{base}/embeddings")
 }
 
 /// 按协议形态生成鉴权与路由请求头（OpenCode 自动注入 `x-opencode-session`）。

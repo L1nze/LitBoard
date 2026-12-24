@@ -1,11 +1,8 @@
-//! 调研库纯函数规范化：DOI、OpenAlex/中文原生号、标题键、倒排摘要与嵌入指纹。
+//! 调研库纯函数规范化：DOI、OpenAlex/中文原生号、标题键与倒排摘要。
 
 use crate::models::{ExtId, ResearchWork};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// 当前嵌入配方版本（title + Abstract + Concepts + Keywords）。
-pub const EMBED_RECIPE: i32 = 2;
 
 static LOCAL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -98,11 +95,11 @@ fn normalize_cnki_id(bare: &str) -> String {
 
 /// 规范化万方记录号（保留类型小写及大小写敏感标识）。
 fn normalize_wanfang_id(bare: &str) -> String {
-    let Some((kind_raw, token)) = bare.split_once('_') else { return String::new() };
+    let Some((kind_raw, token)) = bare.split_once(['_', '.']) else { return String::new() };
     let kind = kind_raw.to_ascii_lowercase();
     let allowed = matches!(
         kind.as_str(),
-        "periodical" | "thesis" | "conference" | "patent" | "standard" | "nstr" | "cstad" | "claw"
+        "periodical" | "thesis" | "conference" | "patent" | "standard" | "nstr" | "cstad" | "claw" | "nstlqk" | "nstlhy"
     );
     let clean = normalize_opaque_token(token);
     if allowed && !clean.is_empty() { format!("{kind}_{clean}") } else { String::new() }
@@ -119,16 +116,27 @@ fn normalize_cqvip_id(bare: &str) -> String {
     }
 }
 
-/// 校验单段不透明编号，禁止路径穿越和空白。
+/// 规范原生号中的百分号编码，避免将原生号解释成文件路径。
 fn normalize_opaque_token(token: &str) -> String {
-    if token.is_empty() || token.len() > 500 || token.contains('/') || token.contains("..") {
-        return String::new();
+    if token.is_empty() || token.len() > 500 { return String::new(); }
+    let mut bytes = Vec::with_capacity(token.len());
+    let mut iter = token.bytes();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            let Some(a) = iter.next().and_then(|b| (b as char).to_digit(16)) else { return String::new() };
+            let Some(b) = iter.next().and_then(|b| (b as char).to_digit(16)) else { return String::new() };
+            bytes.push((a * 16 + b) as u8);
+        } else { bytes.push(b); }
     }
-    if token.chars().all(|c| c.is_ascii_alphanumeric() || "._~+=-".contains(c)) {
-        token.to_string()
-    } else {
-        String::new()
+    let Ok(decoded) = String::from_utf8(bytes) else { return String::new() };
+    if decoded.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        || decoded.split('/').any(|part| part.is_empty() || matches!(part, "." | "..")) { return String::new(); }
+    let mut out = String::new();
+    for b in decoded.bytes() {
+        if b.is_ascii_alphanumeric() || b"._~+=-".contains(&b) { out.push(b as char); }
+        else { out.push_str(&format!("%{b:02X}")); }
     }
+    if out.len() <= 500 { out } else { String::new() }
 }
 
 /// 生成规范化标题去重键：小写，非字母数字折叠为空格，去首尾空白。
@@ -187,40 +195,6 @@ pub fn strip_jats_html(raw: &str) -> String {
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 按统一配方生成文献嵌入文本（摘要截 2200 字，总长截 3000 字）。
-pub fn embedding_text(work: &ResearchWork) -> String {
-    let mut parts = vec![work.title.trim().to_string()];
-    let abs = work.abstract_text.trim();
-    if !abs.is_empty() {
-        let abs_cut: String = abs.chars().take(2200).collect();
-        parts.push(format!("Abstract: {abs_cut}"));
-    }
-    if !work.concepts.is_empty() {
-        parts.push(format!("Concepts: {}", work.concepts.join(", ")));
-    }
-    if !work.keywords.is_empty() {
-        parts.push(format!("Keywords: {}", work.keywords.join(", ")));
-    }
-    parts.join("\n").chars().take(3000).collect()
-}
-
-/// 计算 64 位双路 FNV-1a 内容哈希（用于判定嵌入文本是否变化）。
-pub fn content_hash(text: &str) -> String {
-    let mut h1: u32 = 0x811c_9dc5;
-    let mut h2: u32 = 0x0100_0193;
-    for unit in text.encode_utf16() {
-        let c = u32::from(unit);
-        h1 = (h1 ^ c).wrapping_mul(0x0100_0193);
-        h2 = (h2 ^ ((c << 1) & 0xffff)).wrapping_mul(0x85eb_ca6b);
-    }
-    format!("{h1:08x}{h2:08x}")
-}
-
-/// 计算单篇文献的稳定嵌入内容指纹。
-pub fn embedding_hash(work: &ResearchWork) -> String {
-    content_hash(&embedding_text(work))
-}
-
 /// 提取文献记录应写入 `ext_ids` 的规范化外部标识集合。
 pub fn ext_ids_for_work(work: &ResearchWork) -> Vec<ExtId> {
     let mut out = Vec::new();
@@ -253,6 +227,12 @@ pub fn normalize_ext_value(kind: &str, value: &str) -> String {
     match kind {
         "doi" => normalize_doi(value),
         "openalex" => openalex_work_id(value),
+        "pmcid" => {
+            let id = value.trim().to_ascii_uppercase();
+            if id.strip_prefix("PMC").is_some_and(|number| !number.is_empty() && number.len() <= 12
+                && number.bytes().all(|b| b.is_ascii_digit()) && number.bytes().any(|b| b != b'0')) { id }
+            else { String::new() }
+        }
         "cnki" | "wanfang" | "cqvip" | "pubscholar" => normalize_chinese_id(kind, value),
         _ => value.trim().to_string(),
     }

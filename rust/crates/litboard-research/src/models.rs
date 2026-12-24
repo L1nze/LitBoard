@@ -1,4 +1,4 @@
-//! 调研库领域模型：文献行、外部标识、查询参数、向量条目与统计信息。
+//! 调研库领域模型：文献行、外部标识、查询参数与统计信息。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -62,6 +62,12 @@ pub struct ResearchWork {
     /// 期刊或会议名称。
     #[serde(default)]
     pub source_name: String,
+    /// 期刊纸本、电子及关联 ISSN。
+    #[serde(default)]
+    pub issns: Vec<String>,
+    /// 该题录最近一次已匹配的期刊等级。
+    #[serde(default)]
+    pub rank_badge: String,
     /// 真实摘要正文（不与网页片段混淆）。
     #[serde(default)]
     pub abstract_text: String,
@@ -142,8 +148,6 @@ pub struct UpsertOutcome {
     pub redirects: HashMap<String, String>,
     /// 本批被实际重建 `works_fts` 的文献 ID 列表。
     pub fts_rebuilt_ids: Vec<String>,
-    /// 本批因内容变化而失效向量的文献 ID 列表。
-    pub invalidated_vec_ids: Vec<String>,
 }
 
 /// 文本回填补丁（空字段不覆盖已有值）。
@@ -169,7 +173,7 @@ pub struct FulltextWindow {
     pub text: String,
 }
 
-/// 调研库与向量库统计摘要。
+/// 调研库统计摘要。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResearchStats {
@@ -185,61 +189,4 @@ pub struct ResearchStats {
     pub max_year: Option<i32>,
     /// 检索历史条数。
     pub searches: usize,
-    /// 向量条目数。
-    pub vectors: usize,
-}
-
-/// 写入 `vec.db` 的单条向量记录。
-#[derive(Debug, Clone)]
-pub struct VecEntry {
-    /// 文献 ID。
-    pub work_id: String,
-    /// 嵌入模型名。
-    pub model: String,
-    /// 嵌入配方版本号。
-    pub recipe: i32,
-    /// 嵌入内容指纹。
-    pub content_hash: String,
-    /// 浮点向量数据。
-    pub vector: Vec<f32>,
-}
-
-/// 待嵌入队列项。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingEmbedding {
-    /// 文献 ID。
-    pub work_id: String,
-    /// 待嵌入配方文本。
-    pub text: String,
-    /// 内容指纹。
-    pub content_hash: String,
-}
-
-/// 向量空间覆盖度。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VecCoverage {
-    /// 向量表总行数。
-    pub total: usize,
-    /// 匹配当前 model + recipe 的向量行数。
-    pub matched: usize,
-}
-
-/// 语义检索就绪状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorReadiness {
-    /// 当前模型与配方已有可用向量。
-    Ready,
-    /// 未配置模型或尚无向量。
-    Unconfigured,
-    /// 仅存旧模型/旧配方向量，当前空间尚未构建。
-    StaleModel,
-}
-
-/// 余弦相似度命中结果。
-#[derive(Debug, Clone, PartialEq)]
-pub struct VecHit {
-    /// 命中的文献 ID。
-    pub work_id: String,
-    /// 余弦相似度得分（-1.0..=1.0）。
-    pub score: f32,
 }

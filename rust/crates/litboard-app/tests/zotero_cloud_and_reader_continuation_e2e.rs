@@ -1,6 +1,7 @@
 //! 端到端测试：Zotero 云端 WebDAV PDF 迁移、阅读续读/最近阅读、扫描件 OCR 横幅、工具栏与笔记导出 Word。
 
 #![forbid(unsafe_code)]
+#[path = "zotero_cloud_and_reader_continuation_e2e/races.rs"] mod races;
 
 use cpui::{Context, Offscreen};
 use litboard_app::reader_services::apply_paper_theme_rgba;

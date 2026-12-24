@@ -1,12 +1,13 @@
-//! 纯 Rust CSL 1.0 `.csl` XML 解析与引文/参考文献格式化引擎（零 `unsafe`）。
-//! 解析 `<info>`、`<citation>` 与 `<bibliography>` 规则，输出 HTML 富文本与 Word RTF 引文。
+//! 编译 CSL 样式并保留旧接口需要的兼容摘要。
 
 #![forbid(unsafe_code)]
 
-use crate::rtf::{html_or_csl_to_rtf, html_or_csl_to_rtf_fragment};
-use litboard_model::PaperSnapshot;
+use hayagriva::citationberg::{IndependentStyle, SecondFieldAlign};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
+use std::sync::Arc;
+
+pub use crate::csl_legacy::{format_csl_bibliography, format_csl_bibliography_rtf, format_csl_citation, format_csl_citation_rtf};
 
 /// CSL 样式的引文编排制式（顺序编码制 vs 著者-出版年制）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,6 +18,11 @@ pub enum CslCitationFormat {
     /// 著者-出版年制（APA 7th、Chicago Author-Date、GB/T 7714 author-date）。
     AuthorDate,
 }
+
+/// 编译后的安全规则，供样式克隆和更新语法保留。
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CslRules(Result<Arc<IndependentStyle>, String>);
 
 /// 从真实 CSL 1.0 `.csl` XML 文件解析得到的样式规则摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,9 +40,67 @@ pub struct CslStyle {
     #[doc = "`et al.` 是否斜体。"] pub italic_et_al: bool,
     #[doc = "参考文献是否按作者字母序排序。"] pub sort_by_author: bool,
     #[doc = "数字制参考文献是否使用制表位对齐。"] pub second_field_align: bool,
+    #[doc(hidden)] pub compiled: CslRules,
+}
+
+/// 用于 Word 书目段落的 CSL 排版参数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CslBibliographyLayout {
+    /// 正文左缩进，单位 twips。
+    pub left_twips: u32,
+    /// 首行相对左缩进的偏移，负值为悬挂，单位 twips。
+    pub first_line_twips: i32,
+    /// 编号后制表位，单位 twips，相对页边距。
+    pub tab_twips: Option<u32>,
+    /// 段后距，单位 twips。
+    pub after_twips: u32,
+    /// 自动行距单位，240 表示单倍。
+    pub line_twips: u32,
+}
+
+impl CslStyle {
+    /// 按实际书目标签计算段落参数。
+    pub fn bibliography_layout(&self, entries: &[String]) -> Result<CslBibliographyLayout, String> {
+        let Some(bib) = &self.rules()?.bibliography else { return Ok(CslBibliographyLayout::default()) };
+        let mut layout = CslBibliographyLayout {
+            after_twips: bib.entry_spacing.max(0) as u32 * 240,
+            line_twips: bib.line_spacing.get().max(1) as u32 * 240,
+            ..Default::default()
+        };
+        if bib.hanging_indent {
+            layout.left_twips = 720;
+            layout.first_line_twips = -720;
+        } else if let Some(align) = bib.second_field_align {
+            let max_chars = entries.iter().filter_map(|entry| label_width(entry)).max().unwrap_or(0);
+            let offset = 24 + max_chars.min(263) as i32 * 120;
+            layout.first_line_twips = -offset;
+            if align == SecondFieldAlign::Flush {
+                layout.left_twips = offset as u32;
+            }
+            layout.tab_twips = Some(layout.left_twips);
+        }
+        Ok(layout)
+    }
+
+    /// 取得已编译规则或样式加载错误。
+    pub(crate) fn rules(&self) -> Result<&IndependentStyle, String> {
+        self.compiled.0.as_deref().map_err(Clone::clone)
+    }
+}
+
+/// 统计书目标签的可见字符，保留标点和留白。
+fn label_width(entry: &str) -> Option<usize> {
+    let label = entry.strip_prefix(r#"<div class="csl-left-margin">"#)?.split_once("</div>")?.0;
+    let mut chunks = label.split('<');
+    let first = quick_xml::escape::unescape(chunks.next()?).ok()?.chars().count();
+    Some(first + chunks.filter_map(|chunk| {
+        let (_, text) = chunk.split_once('>')?;
+        Some(quick_xml::escape::unescape(text).ok()?.chars().count())
+    }).sum::<usize>())
 }
 
 impl Default for CslStyle {
+    /// 默认值保留旧摘要，完整渲染须指定样式。
     fn default() -> Self {
         Self {
             id: String::new(), title: String::new(), format: CslCitationFormat::Numeric,
@@ -44,6 +108,7 @@ impl Default for CslStyle {
             citation_delimiter: ", ".into(), citation_superscript: false,
             et_al_min: 4, et_al_use_first: 3, italic_container: true,
             italic_et_al: false, sort_by_author: false, second_field_align: false,
+            compiled: CslRules(Err("未指定可渲染的 CSL 样式".into())),
         }
     }
 }
@@ -51,31 +116,52 @@ impl Default for CslStyle {
 /// XML 扫描状态机（隔离 `<info>`、`<citation>` 与 `<bibliography>` 区块属性）。
 #[derive(Default)]
 struct ParseState {
-    style: CslStyle, saw_style_root: bool, has_explicit_format: bool,
-    in_info: bool, in_title: bool, in_id: bool, in_citation: bool,
+    style: CslStyle, has_explicit_format: bool,
+    in_info: bool, in_citation: bool,
     in_bibliography: bool, in_bib_sort: bool, saw_citation_delim: bool, saw_sort_key: bool,
 }
 
-/// 使用 `quick-xml` 解析标准 CSL 1.0 `.csl` XML 文档。
+/// 解析独立 CSL 样式并缓存完整规则。
 pub fn parse_csl_xml(xml: &str) -> Result<CslStyle, String> {
+    super::csl_presets::by_xml(xml).unwrap_or_else(|| parse(xml, false))
+}
+
+/// 编译已确认与本地内嵌字节相同的资源。
+pub(crate) fn parse_resource(xml: &str) -> Result<CslStyle, String> {
+    parse(xml, true)
+}
+
+/// 同步完整样式与旧版兼容摘要。
+fn parse(xml: &str, resource: bool) -> Result<CslStyle, String> {
+    let compiled = super::csl_compile::compile(xml, resource)?;
+    let mut style = read_summary(xml)?;
+    style.id = compiled.info.id.trim().into();
+    style.title = compiled.info.title.value.trim().into();
+    style.compiled = CslRules(Ok(Arc::new(compiled)));
+    Ok(style)
+}
+
+/// 接受原版完整 ID 与旧短别名。
+pub fn preset_csl_style(kind: &str) -> CslStyle {
+    super::csl_presets::preset(kind).unwrap_or_else(|error| CslStyle {
+        id: kind.into(), compiled: CslRules(Err(error)), ..CslStyle::default()
+    })
+}
+
+/// 从已验证 XML 提取旧格式器需要的属性。
+fn read_summary(xml: &str) -> Result<CslStyle, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut st = ParseState::default();
-    let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => handle_tag_open(&e, false, &mut st),
             Ok(Event::Empty(e)) => handle_tag_open(&e, true, &mut st),
             Ok(Event::End(e)) => handle_tag_close(e.local_name().as_ref(), &mut st),
-            Ok(Event::Text(e)) => handle_text(e.as_ref(), &mut st),
             Ok(Event::Eof) => break,
             Err(e) => return Err(format!("CSL XML 解析失败：{e}")),
             _ => {}
         }
-        buf.clear();
-    }
-    if !st.saw_style_root {
-        return Err("不是有效的 CSL 1.0 样式文件（缺少 <style> 根节点）".into());
     }
     finalize_style_defaults(&mut st);
     Ok(st.style)
@@ -84,10 +170,7 @@ pub fn parse_csl_xml(xml: &str) -> Result<CslStyle, String> {
 /// 处理单个起始或自闭合 XML 标签并抽取 CSL 规则属性。
 fn handle_tag_open(e: &BytesStart<'_>, empty: bool, st: &mut ParseState) {
     match e.local_name().as_ref() {
-        "style" => st.saw_style_root = true,
         "info" if !empty => st.in_info = true,
-        "title" if st.in_info && !empty => st.in_title = true,
-        "id" if st.in_info && !empty => st.in_id = true,
         "category" if st.in_info => apply_category_attrs(e, st),
         "citation" => { if !empty { st.in_citation = true; } apply_et_al_attrs(e, st); }
         "bibliography" => { if !empty { st.in_bibliography = true; } apply_bib_attrs(e, st); }
@@ -104,21 +187,10 @@ fn handle_tag_open(e: &BytesStart<'_>, empty: bool, st: &mut ParseState) {
 fn handle_tag_close(name: &str, st: &mut ParseState) {
     match name {
         "info" => st.in_info = false,
-        "title" => st.in_title = false,
-        "id" => st.in_id = false,
         "citation" => st.in_citation = false,
         "bibliography" => { st.in_bibliography = false; st.in_bib_sort = false; }
         "sort" => st.in_bib_sort = false,
         _ => {}
-    }
-}
-
-/// 捕获 `<info><title>` 与 `<info><id>` 文本节点内容。
-fn handle_text(text: &str, st: &mut ParseState) {
-    if st.in_title && st.style.title.is_empty() {
-        st.style.title = text.trim().to_owned();
-    } else if st.in_id && st.style.id.is_empty() {
-        st.style.id = text.trim().to_owned();
     }
 }
 
@@ -181,129 +253,6 @@ fn finalize_style_defaults(st: &mut ParseState) {
         if !st.saw_sort_key { s.sort_by_author = true; }
     } else if !st.saw_citation_delim {
         s.citation_delimiter = ",".into();
-    }
-}
-
-/// 按 CSL 样式渲染文内引文簇 HTML 富文本（如 `<sup>[1,2]</sup>` 或 `(Smith, 2025; Chen, 2024)`）。
-pub fn format_csl_citation(style: &CslStyle, papers: &[&PaperSnapshot], numbers: &[usize]) -> String {
-    let joined = match style.format {
-        CslCitationFormat::Numeric => papers.iter().enumerate()
-            .map(|(i, _)| numbers.get(i).copied().unwrap_or(i + 1).to_string())
-            .collect::<Vec<_>>().join(&style.citation_delimiter),
-        CslCitationFormat::AuthorDate => papers.iter()
-            .map(|p| format_author_year_item(p))
-            .collect::<Vec<_>>().join(&style.citation_delimiter),
-    };
-    let core = format!("{}{joined}{}", style.citation_prefix, style.citation_suffix);
-    if style.citation_superscript { format!("<sup>{core}</sup>") } else { core }
-}
-
-/// 按 CSL 样式渲染文内引文簇为 Word 兼容 RTF 文档（`{\rtf1\ansi ...}`）。
-pub fn format_csl_citation_rtf(style: &CslStyle, papers: &[&PaperSnapshot], numbers: &[usize]) -> String {
-    html_or_csl_to_rtf(&format_csl_citation(style, papers, numbers))
-}
-
-/// 按 CSL 样式渲染参考文献列表 HTML 富文本（含斜体期刊名、`et al.`/`等` 与排序）。
-pub fn format_csl_bibliography(style: &CslStyle, papers: &[&PaperSnapshot]) -> Vec<String> {
-    let mut ordered: Vec<&PaperSnapshot> = papers.to_vec();
-    if style.sort_by_author && style.format == CslCitationFormat::AuthorDate {
-        ordered.sort_by_key(|p| {
-            let a = p.authors.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            (a, p.year.unwrap_or(0), p.title.to_ascii_lowercase())
-        });
-    }
-    ordered.iter().enumerate().map(|(i, p)| format_single_bib_entry(style, p, i + 1)).collect()
-}
-
-/// 按 CSL 样式渲染参考文献列表为 Word 兼容 RTF 片段数组。
-pub fn format_csl_bibliography_rtf(style: &CslStyle, papers: &[&PaperSnapshot]) -> Vec<String> {
-    format_csl_bibliography(style, papers).iter().map(|h| html_or_csl_to_rtf_fragment(h)).collect()
-}
-
-/// 渲染单条参考文献 HTML（含数字编号、作者截断、斜体期刊与卷期页码）。
-fn format_single_bib_entry(style: &CslStyle, p: &PaperSnapshot, num: usize) -> String {
-    let authors = format_bib_authors(style, p);
-    let year = p.year.map_or_else(|| "n.d.".into(), |y| y.to_string());
-    let venue = format_venue_html(style, &p.venue);
-    let pages = if p.pages.is_empty() { String::new() } else { format!(", {}", p.pages) };
-    let body = match style.format {
-        CslCitationFormat::Numeric => {
-            let v_part = if venue.is_empty() { String::new() } else { format!(" {venue}") };
-            format!("{authors}. {}.{v_part} ({year}){pages}.", p.title)
-        }
-        CslCitationFormat::AuthorDate => {
-            let v_part = if venue.is_empty() { String::new() } else { format!(" {venue}.") };
-            format!("{authors} ({year}). {}.{v_part}{pages}", p.title)
-        }
-    };
-    if style.format == CslCitationFormat::Numeric {
-        if style.second_field_align {
-            format!(r#"<div class="csl-left-margin">[{num}]</div><div class="csl-right-inline">{body}</div>"#)
-        } else {
-            format!("[{num}] {body}")
-        }
-    } else {
-        body
-    }
-}
-
-/// 格式化单条著者-出版年文内引文（如 `Smith, 2025`）。
-fn format_author_year_item(p: &PaperSnapshot) -> String {
-    let lead = p.authors.first().map_or("Anon", |a| a.split(',').next().unwrap_or(a).trim());
-    let author = if p.authors.len() > 2 {
-        let et_al = if contains_cjk(&p.title) || contains_cjk(lead) { " 等" } else { " et al." };
-        format!("{lead}{et_al}")
-    } else if p.authors.len() == 2 {
-        let second = p.authors[1].split(',').next().unwrap_or(&p.authors[1]).trim();
-        format!("{lead} & {second}")
-    } else {
-        lead.to_owned()
-    };
-    let year = p.year.map_or_else(|| "n.d.".into(), |y| y.to_string());
-    format!("{author}, {year}")
-}
-
-/// 按 `et-al-min` / `et-al-use-first` 与中英文习惯格式化参考文献作者串。
-fn format_bib_authors(style: &CslStyle, p: &PaperSnapshot) -> String {
-    if p.authors.is_empty() { return "Anonymous".into(); }
-    if p.authors.len() >= style.et_al_min {
-        let kept = p.authors.iter().take(style.et_al_use_first).cloned().collect::<Vec<_>>().join(", ");
-        let is_cjk = contains_cjk(&p.title) || p.authors.iter().any(|a| contains_cjk(a));
-        let suffix = if is_cjk { "等" } else if style.italic_et_al { "<i>et al.</i>" } else { "et al." };
-        return format!("{kept}, {suffix}");
-    }
-    p.authors.join(", ")
-}
-
-/// 按样式决定是否用 `<i>...</i>` 包裹期刊/会议名称。
-fn format_venue_html(style: &CslStyle, venue: &str) -> String {
-    let v = venue.trim();
-    if v.is_empty() { String::new() } else if style.italic_container { format!("<i>{v}</i>") } else { v.to_owned() }
-}
-
-/// 判断字符串是否包含 CJK 汉字或假名字符。
-fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF))
-}
-
-/// 返回内置常用学术样式的预设 `CslStyle`（`gbt7714` / `ieee` / `apa` / `mla`）。
-pub fn preset_csl_style(kind: &str) -> CslStyle {
-    match kind {
-        "gbt7714" => CslStyle {
-            id: "gbt7714".into(), title: "GB/T 7714-2015".into(), format: CslCitationFormat::Numeric,
-            citation_prefix: "[".into(), citation_suffix: "]".into(), citation_delimiter: ",".into(),
-            citation_superscript: true, italic_container: false, ..Default::default()
-        },
-        "ieee" => CslStyle {
-            id: "ieee".into(), title: "IEEE".into(), format: CslCitationFormat::Numeric,
-            citation_prefix: "[".into(), citation_suffix: "]".into(), citation_delimiter: ", ".into(),
-            citation_superscript: false, italic_container: true, ..Default::default()
-        },
-        _ => CslStyle {
-            id: "apa".into(), title: "APA 7th".into(), format: CslCitationFormat::AuthorDate,
-            citation_prefix: "(".into(), citation_suffix: ")".into(), citation_delimiter: "; ".into(),
-            citation_superscript: false, italic_container: true, sort_by_author: true, ..Default::default()
-        },
     }
 }
 

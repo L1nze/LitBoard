@@ -2,12 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "integrations_live/word.rs"]
+mod word;
+
 use cpui::{Context, Offscreen};
 use litboard_app::live_enrich::{EnrichHttpClient, JournalRankConfig, query_journal_rank_with_cooldown};
 use litboard_app::live_word::{MockWordTransport, WordDocInfo};
 use litboard_app::{AppState, LitBoardApp};
 use litboard_integrations::JournalRankProvider;
-use litboard_ui::{IntegrationAction, UiAction, WordStyleOption, install_translations, litboard_light_theme};
+use litboard_ui::{IntegrationAction, UiAction, install_translations, litboard_light_theme};
 use png::{BitDepth, ColorType, Encoder};
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -71,63 +74,6 @@ fn live_bridge_http_post_persists_paper_and_pdf_to_sqlite() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// ② 验证 Word 写作协议往返：检测文档、只读拒绝、插入引文、刷新参考文献、Zotero 转换与解除关联。
-#[test]
-fn live_word_protocol_roundtrip_and_readonly_protection() {
-    let dir = temp_dir("word");
-    let mut state = AppState::open_library(&dir, &dir).expect("open");
-    state.dispatch(UiAction::SubmitPasteBibtex(
-        r#"@article{smith2025, title={Rust Citation Engine}, author={Smith, Alice}, year={2025}, journal={Science}, doi={10.1126/sci.1}}"#.into(),
-    ));
-    let mock = MockWordTransport {
-        docs: vec![
-            WordDocInfo { id: "ro.docx".into(), name: "ro.docx".into(), read_only: true },
-            WordDocInfo { id: "thesis.docx".into(), name: "thesis.docx".into(), read_only: false },
-        ],
-        ..Default::default()
-    };
-    state.set_word_transport(Box::new(mock));
-    state.dispatch(UiAction::Integration(IntegrationAction::DetectWordDocs));
-    assert_eq!(state.view.integrations.word.docs.len(), 2);
-
-    state.dispatch(UiAction::Integration(IntegrationAction::SelectWordDoc("ro.docx".into())));
-    state.dispatch(UiAction::Integration(IntegrationAction::WordInsertCitation));
-    assert!(state.view.integrations.word.is_error);
-    assert!(state.view.integrations.word.status_text.contains("只读"));
-
-    state.dispatch(UiAction::Integration(IntegrationAction::SelectWordDoc("thesis.docx".into())));
-    state.dispatch(UiAction::Integration(IntegrationAction::SelectWordStyle(WordStyleOption::Apa7)));
-    state.dispatch(UiAction::Integration(IntegrationAction::WordInsertCitation));
-    assert!(!state.view.integrations.word.is_error);
-    assert!(state.view.integrations.word.status_text.contains("Smith"));
-
-    state.dispatch(UiAction::Integration(IntegrationAction::WordRefreshCitations));
-    assert!(state.view.integrations.word.status_text.contains("更新 1 处引文"));
-    state.dispatch(UiAction::Integration(IntegrationAction::WordInsertBibliography));
-    assert!(state.view.integrations.word.status_text.contains("共 1 条"));
-    state.dispatch(UiAction::Integration(IntegrationAction::WordUnlinkCopy));
-    assert!(state.view.integrations.word.status_text.contains("thesis.docx_unlinked.docx"));
-    verify_zotero_conversion_roundtrip(&dir);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// 验证 Zotero `ADDIN ZOTERO_ITEM CSL_CITATION` 域转换为 LitBoard 引文域并刷新。
-fn verify_zotero_conversion_roundtrip(dir: &Path) {
-    let mut state = AppState::open_library(dir, dir).expect("reopen");
-    let pid = state.view.visible_papers[0].id.clone();
-    state.dispatch(UiAction::SelectPaper(Some(pid)));
-    let mut mock = MockWordTransport {
-        docs: vec![WordDocInfo { id: "z.docx".into(), name: "z.docx".into(), read_only: false }],
-        ..Default::default()
-    };
-    let zcode = r#" ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":"ZK1","uris":["http://zotero.org/users/1/items/ZK1"]}]} "#;
-    mock.fields_by_doc.insert("z.docx".into(), vec![(zcode.into(), "(Old)".into())]);
-    state.set_word_transport(Box::new(mock));
-    state.dispatch(UiAction::Integration(IntegrationAction::DetectWordDocs));
-    state.dispatch(UiAction::Integration(IntegrationAction::WordConvertZotero));
-    assert!(state.view.integrations.word.status_text.contains("已转换 1 处 Zotero 引文域"));
-}
-
 /// 离线模拟学术元数据与期刊分区 HTTP 客户端。
 struct MockEnrichClient {
     calls: AtomicUsize,
@@ -135,6 +81,7 @@ struct MockEnrichClient {
 }
 
 impl EnrichHttpClient for MockEnrichClient {
+    /// 返回离线题录和期刊查询数据。
     fn get_text(&self, url: &str, _headers: &[(&str, &str)]) -> Result<(u16, String), String> {
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.delay_ms > 0 && idx > 0 {
@@ -145,7 +92,8 @@ impl EnrichHttpClient for MockEnrichClient {
             return Ok((200, body.into()));
         }
         if url.contains("api.crossref.org/works?query.title=") {
-            let body = format!(r#"{{"message":{{"items":[{{"DOI":"10.1000/batch-{idx}","title":["Batch Enriched {idx}"],"issued":{{"date-parts":[[2025]]}},"container-title":["ICML"],"abstract":"Abstract #{idx}"}}]}}}}"#);
+            let title = url.split("query.title=").nth(1).unwrap().split('&').next().unwrap().replace("%20", " ");
+            let body = format!(r#"{{"message":{{"items":[{{"DOI":"10.1000/batch-{idx}","title":["{title}"],"issued":{{"date-parts":[[2025]]}},"container-title":["ICML"],"abstract":"Abstract #{idx}"}}]}}}}"#);
             return Ok((200, body));
         }
         if url.contains("easyscholar.cc") {

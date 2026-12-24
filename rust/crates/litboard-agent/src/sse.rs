@@ -49,7 +49,17 @@ pub(crate) struct ToolSlot {
     pub id: String,
     pub name: String,
     pub args: String,
+    pub initial_args: Option<String>,
+    pub block_stopped: bool,
     pub announced: bool,
+}
+
+impl ToolSlot {
+    /// 合并参数碎片并保留非法字段的拒绝状态。
+    pub(crate) fn push_arguments(&mut self, fragment: &Value) {
+        self.initial_args = None;
+        self.args.push_str(fragment.as_str().unwrap_or("\0"));
+    }
 }
 
 /// 面向三种模型协议的统一 SSE 累加器。
@@ -121,7 +131,7 @@ impl StreamAccumulator {
                 kind: "function".to_string(),
                 function: ToolFunctionCall {
                     name: s.name.clone(),
-                    arguments: if s.args.is_empty() { "{}".to_string() } else { s.args.clone() },
+                    arguments: self.snapshot_arguments(s),
                 },
             })
             .collect();
@@ -132,6 +142,16 @@ impl StreamAccumulator {
             tool_calls,
             ..ChatMessage::default()
         }
+    }
+
+    /// 只从已收尾的块接收初始参数对象。
+    fn snapshot_arguments(&self, slot: &ToolSlot) -> String {
+        if let Some(args) = &slot.initial_args
+            && (slot.block_stopped || (self.saw_closed && self.finish_reason == "tool_calls"))
+        {
+            return args.clone();
+        }
+        slot.args.clone()
     }
 
     /// 在 EOF 时收敛最终状态，检测缺失 `[DONE]` 或输出达到长度上限。
