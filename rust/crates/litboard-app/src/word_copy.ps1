@@ -172,11 +172,25 @@ function Open-WordStageRead([string]$stage) {
   [IO.File]::Open($stage, 'Open', 'Read', $share)
 }
 
+# 用 .NET SHA256 计算文件或流摘要，不依赖外部 PSModulePath 中的 Get-FileHash。
+function Get-WordFileHash([string]$LiteralPath, $InputStream) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    if ($LiteralPath) {
+      $stream = [IO.File]::OpenRead($LiteralPath)
+      try { $bytes = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+    } else {
+      $bytes = $sha.ComputeHash($InputStream)
+    }
+    [BitConverter]::ToString($bytes).Replace('-', '')
+  } finally { $sha.Dispose() }
+}
+
 # 复读保存产物并校验内容与元数据。
 function Assert-WordStageStable([string]$stage, $initial, [string]$digest) {
   $verify = Open-WordStageRead $stage
   try {
-    if ((Get-FileHash -InputStream $verify).Hash -ne $digest) { throw 'COPY_SAVE_FAILED' }
+    if ((Get-WordFileHash -InputStream $verify) -ne $digest) { throw 'COPY_SAVE_FAILED' }
   } finally { $verify.Dispose() }
   $latest = Get-Item -LiteralPath $stage
   if ($initial.Length -ne $latest.Length -or $initial.LastWriteTimeUtc -ne $latest.LastWriteTimeUtc) {
@@ -191,7 +205,7 @@ function Copy-StableWordStage([string]$stage, [string]$before, $outputFile) {
   $inputFile = Open-WordStageRead $stage
   try {
     if (!$inputFile.Length -or $inputFile.Length -ne $initial.Length) { throw 'COPY_SAVE_FAILED' }
-    $digest = (Get-FileHash -InputStream $inputFile).Hash
+    $digest = Get-WordFileHash -InputStream $inputFile
     if ($digest -eq $before) { throw 'COPY_SAVE_FAILED' }
     $inputFile.Position = 0
     $outputFile.Position = 0
@@ -199,7 +213,7 @@ function Copy-StableWordStage([string]$stage, [string]$before, $outputFile) {
     $inputFile.CopyTo($outputFile)
     $outputFile.Flush()
     $outputFile.Position = 0
-    if ($outputFile.Length -ne $initial.Length -or (Get-FileHash -InputStream $outputFile).Hash -ne $digest) {
+    if ($outputFile.Length -ne $initial.Length -or (Get-WordFileHash -InputStream $outputFile) -ne $digest) {
       throw 'COPY_SAVE_FAILED'
     }
     Assert-WordStageStable $stage $initial $digest
@@ -228,7 +242,7 @@ function Assert-WordSnapshotClosed($word, [string]$snapshot, [string]$stage) {
 # 仅打开并关闭属于本次操作的副本。
 function Edit-WordSnapshot($word, $source, [string]$folder, [string]$extension, $created) {
   $snapshot = New-WordSnapshot $source $folder $extension $created
-  $before = (Get-FileHash -LiteralPath $snapshot).Hash
+  $before = Get-WordFileHash -LiteralPath $snapshot
   $copy = Open-WordSnapshot $word $snapshot
   try {
     Assert-WordWritable $copy

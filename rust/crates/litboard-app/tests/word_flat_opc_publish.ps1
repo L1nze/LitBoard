@@ -76,10 +76,10 @@ function Test-FlatCopyTwice {
   try {
     $second = Join-Path $root 'second.docx'
     Assert-Equal (Unlink-CitationCopy $null $original $second) $second 'publish after saving'
-    $digest = (Get-FileHash -LiteralPath $second).Hash
+    $digest = Get-WordFileHash -LiteralPath $second
     try { $null = Unlink-CitationCopy $null $original $second; throw 'overwrote existing copy' }
     catch { if ($_ -notmatch 'COPY_EXISTS') { throw } }
-    Assert-Equal ((Get-FileHash -LiteralPath $second).Hash) $digest 'existing copy preserved'
+    Assert-Equal (Get-WordFileHash -LiteralPath $second) $digest 'existing copy preserved'
   } finally { $lock.Dispose() }
   Assert-Equal ([IO.File]::ReadAllText($original.FullName)) 'original source bytes' 'original preserved'
   Assert-Equal $original.Saved $true 'original saved status'

@@ -33,17 +33,23 @@ function Start-Sleep([int]$Milliseconds) {
   else { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds }
 }
 
-# 使用原生命令取散列并模拟复制中写入。
-function Get-FileHash([string]$LiteralPath, $InputStream) {
-  if ($LiteralPath) { return Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath }
-  $result = Microsoft.PowerShell.Utility\Get-FileHash -InputStream $InputStream
-  if ($script:mode -eq 'mutating' -and $script:held -and $InputStream.Name -eq $script:savedPath) {
-    $script:held.WriteByte(88)
-    $script:held.Flush()
-    $script:held.Dispose()
-    $script:held = $null
-  }
-  $result
+# 使用 .NET SHA256 取散列并模拟复制中写入。
+function Get-WordFileHash([string]$LiteralPath, $InputStream) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    if ($LiteralPath) {
+      $stream = [IO.File]::OpenRead($LiteralPath)
+      try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') } finally { $stream.Dispose() }
+    }
+    $result = [BitConverter]::ToString($sha.ComputeHash($InputStream)).Replace('-', '')
+    if ($script:mode -eq 'mutating' -and $script:held -and $InputStream.Name -eq $script:savedPath) {
+      $script:held.WriteByte(88)
+      $script:held.Flush()
+      $script:held.Dispose()
+      $script:held = $null
+    }
+    $result
+  } finally { $sha.Dispose() }
 }
 
 # 模拟保存、字段解除和后台句柄。

@@ -96,11 +96,21 @@ function Assert-ReleasePath([string]$path) {
   }
 }
 
-# 为两个产物生成无 BOM 的 LF 清单并逐项复核。
+# 用 .NET SHA256 计算文件十六进制摘要，避免受外部 PSModulePath 影响。
+function Get-Sha256Hex([string]$path) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($path)
+    try { return ([BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')).ToLowerInvariant() }
+    finally { $stream.Dispose() }
+  } finally { $sha.Dispose() }
+}
+
+# 为产物生成无 BOM 的 LF 清单并逐项复核。
 function Write-ReleaseSums([string[]]$packages, [string]$path, [string]$version) {
   $lines = foreach ($package in $packages) {
     Assert-ReleasePath $package
-    $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-Sha256Hex $package
     "$hash  $([IO.Path]::GetFileName($package))"
   }
   $utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture)
@@ -121,7 +131,7 @@ function Write-ReleaseSums([string[]]$packages, [string]$path, [string]$version)
   if ($saved -cne $text) { throw "校验文件回读失败：$path" }
   foreach ($package in $packages) {
     Assert-ReleasePath $package
-    $hash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-Sha256Hex $package
     if (($saved -split "`n") -cnotcontains "$hash  $([IO.Path]::GetFileName($package))") {
       throw "产物校验失败：$package"
     }

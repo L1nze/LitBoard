@@ -24,6 +24,7 @@ fn word_bridge_offline_contract() {
     fs::write(&mock, mock_script).unwrap();
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", "& ([scriptblock]::Create([IO.File]::ReadAllText($env:LB_WORD_CONTRACT)))"])
+        .env_remove("PSModulePath")
         .env("LB_WORD_CONTRACT", mock)
         .env("LB_WORD_SCRIPT", bridge)
         .env("LB_WORD_MOCK", dir.path())

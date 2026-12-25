@@ -28,6 +28,7 @@ pub(super) fn invoke(payload: &str) -> Result<WordWireResponse, IntegrationError
     fs::write(&args, payload).map_err(io_error)?;
     let result = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", BOOTSTRAP])
+        .env_remove("PSModulePath")
         .env("LITBOARD_WORD_SCRIPT", script)
         .env("LITBOARD_WORD_JSON", args)
         .env("LITBOARD_WORD_TEMP", dir.path())
