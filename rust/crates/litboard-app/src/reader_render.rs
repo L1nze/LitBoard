@@ -200,7 +200,7 @@ fn reset_page(tab: &mut ReaderTabView) {
     let index = tab.page_index;
     tab.page_bitmap = tab.page_bitmaps.get(&index).cloned();
     tab.second_page_bitmap = tab.spread_two_page.then(|| tab.page_bitmaps.get(&(index + 1)).cloned()).flatten();
-    tab.page_bounds = tab.page_bounds_list[index];
+    tab.page_bounds = tab.page_bounds_list.get(index).copied().unwrap_or(tab.page_bounds);
     tab.page_ann_overlays = tab.page_ann_overlays_map.get(&index).cloned().unwrap_or_default();
     tab.selection_rects.clear();
     tab.search_hit_rects.clear();

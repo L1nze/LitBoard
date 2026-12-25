@@ -70,7 +70,7 @@ fn render_compact_history_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette:
 
 /// 绘制品牌标题、版本号标签及带红点高亮的检查更新入口。
 fn render_brand_version_and_update(ui: &mut Ui<'_>, state: &mut UiViewState, compact: bool, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let ver = if state.app_version.is_empty() { "v2.0.1" } else { state.app_version.as_str() };
+    let ver = if state.app_version.is_empty() { "v2.0.2" } else { state.app_version.as_str() };
     ui.text("LitBoard").text_sm().font_semibold().text_color(palette.text_secondary);
     ui.row().px(5).py(1).rounded(5).bg(palette.surface_2).children(|ui| {
         ui.text(ver).text_size(10.5).text_color(palette.text_secondary).tabular_nums(true);

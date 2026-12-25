@@ -92,34 +92,74 @@ fn run_mcp_server(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("MCP stdio 循环异常：{e}"))
 }
 
-/// 程序主入口：优先分发 `--mcp`、`--screenshot`、`--smoke`，否则启动桌面 GUI。
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-    if is_mcp_mode(&args) {
-        return match run_mcp_server(&args) {
+/// 注册全局 panic 钩子，将线程名与位置写入本机诊断日志便于事后排障。
+fn install_panic_log_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+        let loc = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown".into());
+        let msg = info.payload().downcast_ref::<&str>().copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        litboard_pdf_sys::append_crash_log("panic", &format!("thread={thread} at={loc} msg={msg}"));
+        prev(info);
+    }));
+}
+
+/// 处理非桌面命令行子模式，若应启动桌面窗口则返回 `None`。
+fn dispatch_cli_mode(args: &[String]) -> Option<ExitCode> {
+    if args.get(1).is_some_and(|a| a == "--pdf-worker") {
+        return Some(match litboard_pdf_sys::run_pdf_worker_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => { eprintln!("litboard-app --pdf-worker error: {err}"); ExitCode::FAILURE }
+        });
+    }
+    install_panic_log_hook();
+    if is_mcp_mode(args) {
+        return Some(match run_mcp_server(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => { eprintln!("litboard-app --mcp error: {err}"); ExitCode::FAILURE }
-        };
+        });
     }
-    let screenshot = match startup_paths::value(&args, "--screenshot") {
-        Ok(value) => value,
-        Err(err) => { eprintln!("{err}"); return ExitCode::FAILURE; }
-    };
-    if let Some(dir) = screenshot {
-        return match export_visual_screenshots(Path::new(&dir)) {
+    if let Some(code) = dispatch_screenshot_or_smoke(args) {
+        return Some(code);
+    }
+    None
+}
+
+/// 分发 `--screenshot` 与 `--smoke` 离线验证子模式。
+fn dispatch_screenshot_or_smoke(args: &[String]) -> Option<ExitCode> {
+    match startup_paths::value(args, "--screenshot") {
+        Ok(Some(dir)) => return Some(match export_visual_screenshots(Path::new(&dir)) {
             Ok(paths) => { paths.iter().for_each(|p| println!("{}", p.display())); ExitCode::SUCCESS }
             Err(err) => { eprintln!("screenshot failed: {err}"); ExitCode::FAILURE }
-        };
+        }),
+        Ok(None) => {}
+        Err(err) => { eprintln!("{err}"); return Some(ExitCode::FAILURE); }
     }
     if args.iter().any(|a| a == "--smoke") {
-        return match run_headless_smoke() {
+        return Some(match run_headless_smoke() {
             Ok(rep) => { println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default()); ExitCode::SUCCESS }
             Err(err) => { eprintln!("smoke failed: {err}"); ExitCode::FAILURE }
-        };
+        });
     }
+    None
+}
+
+/// 程序主入口：优先分发命令行子模式，否则启用 PDFium 隔离并启动桌面 GUI。
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    if let Some(code) = dispatch_cli_mode(&args) {
+        return code;
+    }
+    litboard_pdf_sys::enable_isolated_pdfium_worker();
     match run_desktop(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => { eprintln!("litboard-app error: {err}"); ExitCode::FAILURE }
+        Err(err) => {
+            litboard_pdf_sys::append_crash_log("startup-error", &err);
+            eprintln!("litboard-app error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 

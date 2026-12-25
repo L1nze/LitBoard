@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-从 Cargo 读取版本，验证 Rust 主程序，生成安装包、便携版及 SHA256SUMS.txt。
+从 Cargo 读取版本，验证 Rust 主程序，生成安装包及 SHA256SUMS.txt。
 #>
 param(
   [switch]$SkipBuild,
@@ -31,7 +31,6 @@ function Get-AppVersion([string]$path) {
 
 $version = Get-AppVersion (Join-Path $root "rust\crates\litboard-app\Cargo.toml")
 $setupOut = Join-Path $distDir "LitBoard-Setup-$version-x64.exe"
-$portableOut = Join-Path $distDir "LitBoard-Portable-$version-x64.exe"
 $sumsOut = Join-Path $distDir "SHA256SUMS.txt"
 
 # 查找系统或缓存里的 NSIS 编译器。
@@ -148,7 +147,7 @@ if ($productVersion -notin @($version, "$version.0")) {
 $smokeJson = "skipped"
 if (-not $SkipSmoke) { $smokeJson = Invoke-ReleaseSmoke $exePath }
 
-foreach ($package in @($setupOut, $portableOut, $sumsOut)) { Assert-ReleasePath $package }
+foreach ($package in @($setupOut, $sumsOut)) { Assert-ReleasePath $package }
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 Assert-ReleasePath $setupOut
 $makensis = Find-MakeNsis
@@ -157,10 +156,8 @@ Write-Output ("Using makensis: {0}" -f $makensis)
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not (Test-Path $setupOut)) { throw "未生成安装包：$setupOut" }
 
-Assert-ReleasePath $portableOut
-[IO.File]::Copy($exePath, $portableOut, $true)
 $setupInfo = Get-Item -LiteralPath $setupOut
-$hash = Write-ReleaseSums @($setupOut, $portableOut) $sumsOut $version
+$hash = Write-ReleaseSums @($setupOut) $sumsOut $version
 $pruneScript = Join-Path $PSScriptRoot "rust-prune-target.ps1"
 & $pruneScript -FailIfOverLimit
 Write-Output "=== LitBoard Rust Windows Installer Ready ==="
@@ -168,7 +165,6 @@ Write-Output "Version   : $version"
 Write-Output ("Installer : {0}" -f $setupInfo.FullName)
 Write-Output ("Size      : {0:F2} MB ({1:N0} bytes)" -f ($setupInfo.Length / 1MB), $setupInfo.Length)
 Write-Output "Checksums : $sumsOut"
-Write-Output "Portable  : $portableOut"
 Write-Output "SHA-256   : $hash"
 Write-Output ("Payload   : LitBoard.exe {0:F2} MB (PE_SUBSYSTEM={1})" -f ($exeInfo.Length / 1MB), $subsystem)
 Write-Output "Smoke     : $smokeJson"

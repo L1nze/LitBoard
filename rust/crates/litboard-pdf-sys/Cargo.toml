@@ -13,6 +13,7 @@ sha2.workspace = true
 flate2.workspace = true
 pdfium-render.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 tempfile.workspace = true

@@ -34,16 +34,16 @@ fn pdfium_lib_name() -> &'static str {
 }
 
 /// 探测并初始化全局 PDFium 动态库（环境变量 → 可执行目录 → `rust/vendor/pdfium` → 系统库）。
-pub fn init_pdfium() -> Result<(&'static Pdfium, &'static Path), String> {
-    let res = PDFIUM_GLOBAL.get_or_init(load_pdfium_once);
-    match res {
+pub(crate) fn init_pdfium() -> Result<(&'static Pdfium, &'static Path), String> {
+    match PDFIUM_GLOBAL.get_or_init(load_pdfium_once) {
         Ok((pdfium, path)) => Ok((pdfium, path.as_path())),
         Err(msg) => Err(msg.clone()),
     }
 }
 
-/// 查询当前 PDFium 动态库加载路径（若缺失返回明确中文提示）。
+/// 查询当前 PDFium 动态库加载路径（隔离模式查子进程，缺失返回中文提示）。
 pub fn pdfium_status() -> Result<PathBuf, String> {
+    if let Some(status) = crate::worker_client::isolated_pdfium_status() { return status; }
     init_pdfium().map(|(_, p)| p.to_path_buf())
 }
 
@@ -197,18 +197,12 @@ impl PdfBackend for PdfiumBackend {
         self.docs.lock().unwrap_or_else(|e| e.into_inner()).items.remove(&doc_id);
         Ok(())
     }
-
-    fn page_count(&self, doc_id: u64) -> Result<usize, PdfSysError> {
-        Ok(self.entry(doc_id)?.page_count)
-    }
-
-    fn metadata(&self, doc_id: u64) -> Result<PdfMetadata, PdfSysError> {
-        Ok(self.entry(doc_id)?.metadata.clone())
-    }
-
-    fn outline(&self, doc_id: u64) -> Result<Vec<RawOutlineItem>, PdfSysError> {
-        Ok(self.entry(doc_id)?.outline.clone())
-    }
+    /// 返回文档总页数。
+    fn page_count(&self, doc_id: u64) -> Result<usize, PdfSysError> { Ok(self.entry(doc_id)?.page_count) }
+    /// 返回文档元数据。
+    fn metadata(&self, doc_id: u64) -> Result<PdfMetadata, PdfSysError> { Ok(self.entry(doc_id)?.metadata.clone()) }
+    /// 返回文档目录大纲。
+    fn outline(&self, doc_id: u64) -> Result<Vec<RawOutlineItem>, PdfSysError> { Ok(self.entry(doc_id)?.outline.clone()) }
 
     /// 读取页面裁剪边界及旋转角度。
     fn page_info(&self, doc_id: u64, page_index: usize) -> Result<RawPageInfo, PdfSysError> {
@@ -275,7 +269,7 @@ impl PdfBackend for PdfiumBackend {
 }
 
 /// 计算显示方向的目标像素尺寸。
-fn render_config(page: &PdfPage<'_>, scale: f64, rotation: u16) -> PdfRenderConfig {
+pub(crate) fn render_config(page: &PdfPage<'_>, scale: f64, rotation: u16) -> PdfRenderConfig {
     let zoom = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let turn = (rotation / 90 * 90) % 360;
     let (bw, bh) = (f64::from(page.width().value).max(1.0), f64::from(page.height().value).max(1.0));
@@ -292,7 +286,7 @@ fn render_config(page: &PdfPage<'_>, scale: f64, rotation: u16) -> PdfRenderConf
 }
 
 /// 校验并转换 0 基页索引为 `PdfPageIndex`。
-fn checked_page_idx(index: usize, total: usize) -> Result<PdfPageIndex, PdfSysError> {
+pub(crate) fn checked_page_idx(index: usize, total: usize) -> Result<PdfPageIndex, PdfSysError> {
     if index >= total {
         return Err(PdfSysError::PageOutOfBounds { index, total });
     }

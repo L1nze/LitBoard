@@ -18,9 +18,18 @@ mod text_source;
 pub use text_source::PdfTextSource;
 pub use research_text::research_page_text;
 mod types;
+mod worker_backend;
+mod worker_client;
+mod worker_proto;
+mod worker_server;
 
 pub use auto_backend::{AutoPdfBackend, extract_pdf_plain_text_pages};
-pub use pdfium_backend::{PdfiumBackend, init_pdfium, pdfium_status};
+pub use pdfium_backend::{PdfiumBackend, pdfium_status};
+pub use worker_backend::WorkerPdfBackend;
+pub use worker_client::{
+    PdfWorkerClient, append_crash_log, crash_log_path, enable_isolated_pdfium_worker,
+};
+pub use worker_server::run_pdf_worker_stdio;
 pub use raster::{SamplePageSpec, build_sample_pdf};
 pub use types::{
     BackendInfo, PdfMetadata, RawOutlineItem, RawPageInfo, RawPdfAnnotation,
@@ -83,28 +92,25 @@ pub enum PdfSysError {
     /// 写入或压缩编码失败。
     #[error("pdf write error: {0}")]
     WriteFailed(String),
+    /// 隔离 PDFium 子进程异常退出，已触发自动恢复。
+    #[error("pdf worker crashed: {0}")]
+    WorkerCrashed(String),
 }
 
 /// 唯一 PDF 底层后端 trait（纯 Rust 内置实现与未来 MuPDF C ABI 均实现此接口）。
 pub trait PdfBackend: Send + Sync {
     /// 返回当前后端元信息。
     fn backend_info(&self) -> BackendInfo;
-
     /// 打开内存中的 PDF 字节并返回句柄 ID。
     fn open_document(&self, bytes: &[u8]) -> Result<u64, PdfSysError>;
-
     /// 关闭指定句柄。
     fn close_document(&self, doc_id: u64) -> Result<(), PdfSysError>;
-
     /// 返回文档总页数。
     fn page_count(&self, doc_id: u64) -> Result<usize, PdfSysError>;
-
     /// 返回文档元数据。
     fn metadata(&self, doc_id: u64) -> Result<PdfMetadata, PdfSysError>;
-
     /// 读取文档目录大纲。
     fn outline(&self, doc_id: u64) -> Result<Vec<RawOutlineItem>, PdfSysError>;
-
     /// 读取指定 0 基页的物理边界与变换。
     fn page_info(&self, doc_id: u64, page_index: usize) -> Result<RawPageInfo, PdfSysError>;
 

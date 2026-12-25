@@ -47,7 +47,7 @@ impl LitBoardApp {
         if ui.window() != Window::MAIN { return; }
         let active = self.windows.session.activate.take();
         for id in std::mem::take(&mut self.windows.session.pending_native) {
-            let entry = &self.windows.entries[&id];
+            let Some(entry) = self.windows.entries.get(&id) else { continue };
             let english = self.state.view.language == litboard_ui::UiLanguage::EnUs;
             let config = WindowConfig { title: super::window_name(id, english), ..WindowConfig::default() };
             let mut options = Self::window_options_for_theme(&config, &self.state.view.settings.theme_id).focused(active == Some(id));

@@ -76,7 +76,7 @@ impl PdfLookups {
     fn drain(&mut self) -> Vec<Completion> {
         let completed: Vec<_> = self.rx.try_iter().collect();
         for (job, _) in &completed { self.pending_ids.remove(job.id.as_str()); }
-        self.active -= completed.len();
+        self.active = self.active.saturating_sub(completed.len());
         self.start_pending();
         completed
     }

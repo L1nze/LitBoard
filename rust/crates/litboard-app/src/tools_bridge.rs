@@ -105,7 +105,7 @@ fn build_reader_tab(paper: &PaperSnapshot, doc: &LoadedReaderDoc, tab_id: String
     let mut tab = empty_reader_tab(paper, tab_id, title, kind, path);
     tab.page_count = doc.page_count().max(1);
     tab.page_bounds_list = doc.all_page_bounds();
-    tab.page_bounds = tab.page_bounds_list[0];
+    tab.page_bounds = tab.page_bounds_list.first().copied().unwrap_or(tab.page_bounds);
     tab.page_text = doc.page_text(0);
     tab.outline = doc.outline_titles();
     tab.pdfium_notice = doc.missing_pdfium_notice();

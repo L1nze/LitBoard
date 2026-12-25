@@ -7,6 +7,11 @@ use litboard_ui::{UiAction, WorkspaceTab};
 use std::time::Instant;
 
 impl LitBoardApp {
+    /// 启动取消或整应用退出时安全提交全部工作区窗口。
+    pub fn close_all_workspaces(&mut self) -> bool {
+        self.request_workspace_quit().should_quit
+    }
+
     /// 退出整个应用时沿用逐窗和全局保护。
     pub(super) fn request_workspace_quit(&mut self) -> DispatchEffects {
         self.windows.session.quit_all = true;

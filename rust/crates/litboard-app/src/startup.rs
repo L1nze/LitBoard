@@ -86,9 +86,10 @@ impl App for Startup {
         else if control.windows().is_empty() { control.quit(); }
     }
 
-    /// 避免退出时中断数据库恢复和旧库迁移。
+    /// 避免退出时中断数据库恢复和旧库迁移；加载期取消时按整应用退出保留全部工作区。
     fn close_requested(&mut self, window: Window) -> bool {
         match &mut self.ready {
+            Some(Ok(app)) if self.closing => app.close_all_workspaces(),
             Some(Ok(app)) => app.close_requested(window),
             Some(Err(_)) => true,
             None => {

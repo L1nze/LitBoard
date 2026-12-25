@@ -3,11 +3,12 @@
 use crate::dict::{extract_array, extract_box, extract_pdf_string, find_dict_value, parse_refs};
 use crate::parser::{ParsedPdf, PdfObject};
 use pdfium_render::prelude::*;
+use serde::{Deserialize, Serialize};
 
 const MAX_LINKS: usize = 4096;
 
 /// 当前页的原始边界、固有旋转和链接区域。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageLinks {
     /// 未旋转的 PDF 坐标边界。
     pub bounds: [f64; 4],
@@ -18,7 +19,7 @@ pub struct PageLinks {
 }
 
 /// PDF 链接与目标。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageLink {
     /// 原始页面上的矩形。
     pub rect: [f64; 4],
@@ -27,7 +28,7 @@ pub struct PageLink {
 }
 
 /// 链接处理只返回数据。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LinkTarget {
     /// 零基页码和可选的页内坐标。
     Page(usize, [Option<f64>; 2]),

@@ -56,7 +56,6 @@ jobs:
           name: LitBoard-windows-x64
           path: |
             dist/LitBoard-Setup-*-x64.exe
-            dist/LitBoard-Portable-*-x64.exe
             dist/SHA256SUMS.txt
             dist/LitBoard-Extension-*.zip
           if-no-files-found: error

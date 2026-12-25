@@ -89,7 +89,7 @@ strip = "symbols"
 opt-level = "s"
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 
 # 保留排版和软件渲染热路径的速度优化。
 [profile.release.package.cpui]

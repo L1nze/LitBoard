@@ -195,8 +195,13 @@ impl AppState {
         n
     }
 
-    /// 记录协议命令信封。
+    /// 记录协议命令信封，超出容量时裁剪最旧记录防止内存无限增长。
     pub(crate) fn record_command(&mut self, channel: &str, payload: &str) {
+        const MAX_COMMAND_LOG: usize = 1024;
+        if self.command_log.len() >= MAX_COMMAND_LOG {
+            let drop_count = self.command_log.len() - (MAX_COMMAND_LOG / 2) + 1;
+            self.command_log.drain(..drop_count);
+        }
         let seq = self.next_seq();
         let req_id = RequestId::new(format!("req_{seq}")).expect("req id");
         self.command_log.push(CommandEnvelope::new(req_id, channel, JsonPayload::new(payload)));
