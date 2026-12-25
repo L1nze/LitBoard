@@ -110,7 +110,7 @@ impl AppState {
     }
 
     /// 清空同步计时并确认当前库版本。
-    pub(super) fn clear_sync_timers(&mut self) -> bool {
+    pub(crate) fn clear_sync_timers(&mut self) -> bool {
         self.acknowledge_sync_edits();
         let bg = &mut self.settings_rt.bg;
         let paused = bg.sync_resume.take().is_some() | bg.sync_edit.take().is_some();
@@ -151,10 +151,12 @@ impl AppState {
         }
     }
 
-    /// 避免未落库或后台在途时调度。
+    /// 避免未落库、更新安装或后台在途时调度。
     fn sync_timer_blocked(&self) -> bool {
         let bg = &self.settings_rt.bg;
-        self.view.sync_dialogs.remote_plan_open || bg.sync_revision.is_some() || bg.webdav_read_busy || self.has_unsaved_library_changes()
+        self.housekeeping.pending_install_after_sync || self.housekeeping.installing_update
+            || self.view.sync_dialogs.remote_plan_open || bg.sync_revision.is_some()
+            || bg.webdav_read_busy || self.has_unsaved_library_changes()
     }
 
     /// 计算下次唤醒，限流优先于编辑。
@@ -167,5 +169,64 @@ impl AppState {
             return Some(Duration::from_millis(at.saturating_sub(unix_now_ms())).max(edit.unwrap_or_default()));
         }
         edit.or_else(|| self.settings.auto_sync.then(|| bg.auto_sync_interval.saturating_sub(bg.last_auto_sync.elapsed())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 构造开启自动同步的内存测试状态。
+    fn test_state(interval: Duration) -> AppState {
+        let mut app = AppState::with_synthetic_count(0);
+        app.settings.auto_sync = true;
+        app.settings.webdav_url = "https://dav.example.com/dav".into();
+        app.settings.webdav_user = "mock".into();
+        app.settings_rt.bg.auto_sync_interval = interval;
+        app
+    }
+
+    /// 模拟长耗时同步结束后重置为完整间隔。
+    #[test]
+    fn completed_sync_resets_fixed_delay_interval() {
+        let interval = Duration::from_secs(15 * 60);
+        let mut app = test_state(interval);
+        let cases = [
+            BgJobResult::RunSyncDone { silent: true, result: Err("offline".into()) },
+            BgJobResult::ApplySyncDone(Err("simulated".into())),
+            BgJobResult::MirrorPlanReady(Err("cancelled".into())),
+        ];
+        for msg in cases {
+            app.settings_rt.bg.last_auto_sync = Instant::now() - Duration::from_secs(20 * 60);
+            assert_eq!(app.next_auto_sync_delay(), Some(Duration::ZERO));
+            let mut fx = DispatchEffects::default();
+            let _ = app.accept_sync_result(&msg, &mut fx);
+            let delay = app.next_auto_sync_delay().expect("delay after completion");
+            assert!(delay > interval - Duration::from_secs(5), "too short: {delay:?}");
+        }
+    }
+
+    /// 非同步后台任务完成时不得重置计时器。
+    #[test]
+    fn non_sync_job_keeps_existing_auto_sync_timer() {
+        let mut app = test_state(Duration::from_secs(15 * 60));
+        app.settings_rt.bg.last_auto_sync = Instant::now() - Duration::from_secs(20 * 60);
+        let mut fx = DispatchEffects::default();
+        assert!(app.accept_sync_result(&BgJobResult::PdfExported("ok".into()), &mut fx));
+        assert_eq!(app.next_auto_sync_delay(), Some(Duration::ZERO));
+    }
+
+    /// 并发编辑防抖和限流续传仍优先于固定间隔。
+    #[test]
+    fn edit_and_resume_keep_precedence_after_reset() {
+        let mut app = test_state(Duration::from_secs(15 * 60));
+        app.settings_rt.bg.last_auto_sync = Instant::now() - Duration::from_secs(20 * 60);
+        let mut fx = DispatchEffects::default();
+        let msg = BgJobResult::RunSyncDone { silent: true, result: Err("offline".into()) };
+        let _ = app.accept_sync_result(&msg, &mut fx);
+        app.settings_rt.bg.sync_edit = Some(("k".into(), Instant::now() + Duration::from_secs(2), true, false));
+        assert!(app.next_auto_sync_delay().unwrap() <= Duration::from_secs(2));
+        app.settings_rt.bg.sync_resume = Some(("k".into(), unix_now_ms() + 60_000, true, false));
+        assert!(app.next_auto_sync_delay().unwrap() >= Duration::from_secs(55));
     }
 }

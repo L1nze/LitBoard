@@ -72,6 +72,7 @@ impl AppState {
         if !matches!(msg, RunSyncDone { .. } | SyncPlanReady { .. } | MirrorPlanReady(_) | ApplySyncDone(_) | ApplyMirrorDone(_)) {
             return true;
         }
+        self.settings_rt.bg.last_auto_sync = std::time::Instant::now();
         let expected = self.settings_rt.bg.sync_revision.take();
         if let Ok(mut slot) = self.settings_rt.sync_progress.lock() { *slot = None; }
         let cancelled = self.settings_rt.bg.sync_cancel.take().is_some_and(|c| c.is_cancelled());
@@ -83,6 +84,10 @@ impl AppState {
     /// 拒绝过期回执并按条件重新排队。
     fn reject_sync_result(&mut self, msg: &BgJobResult, expected: Option<Revision>, cancelled: bool, stale: bool, fx: &mut DispatchEffects) -> bool {
         use BgJobResult::*;
+        if cancelled && self.housekeeping.pending_install_after_sync {
+            self.clear_sync_for_install();
+            return false;
+        }
         let rejection = if cancelled {
             "同步已取消，请重新同步".into()
         } else if !self.sync_target_current() {
@@ -105,6 +110,17 @@ impl AppState {
         self.sync_error(rejection);
         fx.toast = Some(self.view.sync_status.clone());
         false
+    }
+
+    /// 为安装更新安全收尾已中止的同步状态，不记作错误通知。
+    fn clear_sync_for_install(&mut self) {
+        self.settings_rt.active_sync_plan = None;
+        self.settings_rt.active_mirror_plan = None;
+        self.view.settings.sync_running = false;
+        self.view.sync_dialogs.remote_plan_open = false;
+        let msg = "云同步已停止，正在准备安装更新…".to_owned();
+        self.view.settings.remote_status = msg.clone();
+        self.view.sync_status = msg;
     }
 
     /// 同步失败时清除过期计划并提示用户。

@@ -66,7 +66,7 @@ fn local_workspace(root: &Path) -> WorkspaceSnapshot {
 /// 构造隔离WebDAV同步提交参数。
 fn params<'a>(opts: &'a WebDavOptions, root: &'a Path, now: u64) -> FullSyncCommitParams<'a> {
     FullSyncCommitParams { opts, base_url: "https://dav.example.test/dav", relative_folder: "LitBoard",
-        config_dir: root, password: "", portable_local: None, sleep_enabled: false, now_ms: now }
+        config_dir: root, password: "", portable_local: None, sleep_enabled: false, now_ms: now, skip_unchanged_assets: false }
 }
 
 /// 读取模拟远端库、生成并应用计划后执行同步提交。

@@ -164,7 +164,7 @@ impl AppState {
             let report = |msg: String| { if let Ok(mut s) = progress.lock() { *s = Some(msg); } crate::agent_commands::wake_cpui(&waker); };
             let res = build_sync_plan_for_run(reader, &env, state, local, SyncMode::Sync, now_millis(), !silent).and_then(|plan| {
                 if plan.requires_resolution { return Ok(RunSyncOutcome::NeedsResolution(Box::new(plan))); }
-                apply_resolved_sync_plan_with_progress(writer, &env, &plan, &BTreeMap::new(), false, Some(&report)).map(|a| RunSyncOutcome::Applied(Box::new(a)))
+                apply_resolved_sync_plan_with_progress(writer, &env, &plan, &BTreeMap::new(), false, silent, Some(&report)).map(|a| RunSyncOutcome::Applied(Box::new(a)))
             });
             BgJobResult::RunSyncDone { silent, result: res }
         });
@@ -236,7 +236,7 @@ impl AppState {
         self.settings_rt.bg.spawn(move |cancel| {
             let transport = BgTransport::new(override_tr, cancel).with_stale(&stale);
             let report = |msg: String| { if let Ok(mut s) = progress.lock() { *s = Some(msg); } crate::agent_commands::wake_cpui(&waker); };
-            BgJobResult::ApplySyncDone(apply_resolved_sync_plan_with_progress(transport, &env, &plan, &choices, allow_bulk, Some(&report)).map(Box::new))
+            BgJobResult::ApplySyncDone(apply_resolved_sync_plan_with_progress(transport, &env, &plan, &choices, allow_bulk, false, Some(&report)).map(Box::new))
         });
     }
 

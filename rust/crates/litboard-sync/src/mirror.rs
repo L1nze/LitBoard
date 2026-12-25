@@ -14,10 +14,9 @@ use litboard_protocol::WorkspaceSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// 判断规范的非空强 ETag。
+/// 判断规范的非空强 ETag（兼容无引号强版本）。
 pub fn is_strong_etag(etag: Option<&str>) -> bool {
-    etag.is_some_and(|v| v.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b == 0x21 || (0x23..=0x7e).contains(&b) || b >= 0x80)))
+    etag.and_then(crate::assets_sync::normalize_strong_etag).is_some()
 }
 
 /// 生成只读整理预览并绑定远端身份。
@@ -93,7 +92,7 @@ fn sync_mirror_assets<T: WebDavTransport>(transport: &mut T, opts: &WebDavOption
     let remote_workspace = plan.baseline.envelope.to_workspace();
     let mut created = BTreeSet::new();
     let mut ctx = AssetSyncContext {
-        opts, config_dir, known_remote: inventory, remote_workspace: Some(&remote_workspace),
+        opts, config_dir, known_remote: inventory, known_sizes: None, remote_workspace: Some(&remote_workspace),
         ledger, created_dirs: &mut created, now_ms: now_ms.max(0) as u64,
         ledger_dirty: 0, pacer_state: None, on_progress: None,
     };

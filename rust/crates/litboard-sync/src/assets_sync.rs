@@ -3,7 +3,10 @@
 use crate::SyncError;
 #[path = "asset_transfer.rs"]
 mod asset_transfer;
-pub(crate) use asset_transfer::{DownloadedObject, download_and_verify, ensure_uploaded, record_verified, version_proven};
+pub(crate) use asset_transfer::{
+    DownloadedObject, download_and_verify, ensure_uploaded, normalize_strong_etag, record_verified,
+    version_proven,
+};
 #[path = "asset_identity.rs"]
 mod asset_identity;
 pub(crate) use asset_identity::{legacy_attachment, verify_pinned_assets};
@@ -47,8 +50,10 @@ pub struct AssetSyncReport {
     pub uploaded: usize,
     /// 本轮下载对象数。
     pub downloaded: usize,
-    /// 命中本地缓存或签名免传核实数。
+    /// 本轮复用与远端核验通过总数。
     pub verified: usize,
+    /// 命中本地签名或强版本缓存的免读复用数。
+    pub reused: usize,
     /// 单项失败明细（不含限流与取消）。
     pub failures: Vec<AssetSyncFailure>,
     /// 本轮已核实的云端对象名集合（供 `sanitize_cloud_assets` 放行）。
@@ -65,6 +70,8 @@ pub struct AssetSyncContext<'a> {
     pub config_dir: &'a Path,
     /// 远端对象名与本轮观察到的 ETag。
     pub known_remote: &'a mut BTreeMap<String, String>,
+    /// 远端对象名与本轮观察到的字节长度。
+    pub known_sizes: Option<&'a mut BTreeMap<String, u64>>,
     /// 同步前核对的云端题录（旧版无摘要来源）。
     pub remote_workspace: Option<&'a WorkspaceSnapshot>,
     /// 持久化附件台账（更新上传/下载证明）。
@@ -112,7 +119,9 @@ pub fn sync_workspace_assets<T: WebDavTransport>(
         sync_paper_assets(transport, paper, ctx, &mut report)?;
         done_papers += 1;
         if let Some(cb) = ctx.on_progress && (done_papers == total_papers || done_papers.is_multiple_of(5)) {
-            cb(format!("正在同步附件（{done_papers}/{total_papers}，上传 {} / 核验 {}）…", report.uploaded, report.verified));
+            let remote_verified = report.verified.saturating_sub(report.reused);
+            cb(format!("正在同步附件（{done_papers}/{total_papers}，上传 {} / 复用 {} / 核验 {}）…",
+                report.uploaded, report.reused, remote_verified));
         }
     }
     for note in workspace.notes.iter_mut().filter(|n| n.deleted_at.is_none()) {
@@ -205,7 +214,7 @@ fn upload_local_file<T: WebDavTransport>(
     if let (Some(name), Some(sig)) = (&existing, f.sync_signature.as_deref())
         && exp_size == Some(meta.len()) && sig == &make_file_sig(&meta, &exp_hash)
         && version_proven(ctx, name, &exp_hash, exp_size)
-    { report.verified_names.insert(name.clone()); report.verified += 1; return Ok(()); }
+    { report.verified_names.insert(name.clone()); report.verified += 1; report.reused += 1; return Ok(()); }
     let bytes = fs::read(f.local_path.as_str()).map_err(|e| SyncError::Storage(e.to_string()))?;
     let Some(cloud_name) = existing.or_else(|| safe_cloud_name(&f.default_cloud)) else {
         push_failure(report, f.paper_id, f.asset_id, f.is_snapshot, "云端对象名非法");
@@ -267,7 +276,7 @@ pub(crate) fn push_failure(report: &mut AssetSyncReport, pid: &str, aid: &str, i
     report.failures.push(AssetSyncFailure { paper_id: pid.to_owned(), asset_id: aid.to_owned(), is_snapshot, message: msg.to_owned() });
 }
 /// 生成本机文件快速同步签名。
-fn make_file_sig(meta: &fs::Metadata, hash: &str) -> String {
+pub(crate) fn make_file_sig(meta: &fs::Metadata, hash: &str) -> String {
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis());
     format!("{}:{mtime}:{}", meta.len(), hash.to_ascii_lowercase())
 }

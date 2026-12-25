@@ -5,12 +5,13 @@ use std::path::Path;
 use std::time::Instant;
 
 impl AppState {
-    /// 阻止更新打断任务、审批与表单编辑。
-    fn update_blocked(&self) -> bool {
+    /// 判断除云同步外是否仍有阻止更新的任务或编辑。
+    fn non_sync_update_blocked(&self) -> bool {
         let view = &self.view;
         let agent = &view.agent;
         let reader = &view.reader_workbench;
-        self.settings_rt.bg.in_flight > 0 || self.zotero_cloud.in_flight
+        let sync_in_flight = usize::from(self.settings_rt.bg.sync_revision.is_some());
+        self.settings_rt.bg.in_flight > sync_in_flight || self.zotero_cloud.in_flight
             || self.agent_bridge.is_running() || agent.pending_approval.is_some()
             || agent.message_actions.edit.is_some() || !agent.draft_input.is_empty()
             || self.pending_json_restore.is_some() || self.pending_folder_import_target.is_some()
@@ -18,10 +19,45 @@ impl AppState {
             || self.ocr_cancel_token.is_some() || view.integrations.enrich.pdf_fetching_id.is_some()
             || !self.pending_pdf_lookup_ids().is_empty() || view.integrations.enrich.running
             || view.integrations.enrich.add_lookup_busy || view.integrations.folder_import_running
-            || view.settings.sync_running || view.settings.pdf_index_running
+            || view.settings.pdf_index_running
             || view.detail_editing || view.add_dialog_open || view.new_folder_open || view.paste_dialog_open
             || view.close_confirm_open || reader.note_new_open || reader.editing_comment_id.is_some()
             || reader.tag_input_id.is_some() || !view.settings.data_dir_draft.is_empty()
+    }
+
+    /// 阻止更新打断任务、审批与表单编辑。
+    fn update_blocked(&self) -> bool {
+        self.non_sync_update_blocked() || self.view.settings.sync_running || self.settings_rt.bg.in_flight > 0
+    }
+
+    /// 仅云同步在途时先安全中止，待退出后自动续装。
+    pub(crate) fn defer_install_until_sync_stops(&mut self, fx: &mut DispatchEffects) -> bool {
+        let sync_active = self.settings_rt.bg.sync_revision.is_some() || self.view.settings.sync_running;
+        if !sync_active || self.non_sync_update_blocked() { return false; }
+        self.clear_sync_timers();
+        if let Some(cancel) = &self.settings_rt.bg.sync_cancel { cancel.cancel(); }
+        self.housekeeping.pending_install_after_sync = true;
+        let msg = "正在停止云同步，随后安装更新…".to_owned();
+        self.view.integrations.download_status = msg.clone();
+        self.view.settings.remote_status = msg.clone();
+        self.view.sync_status = msg.clone();
+        fx.toast = Some(msg);
+        true
+    }
+
+    /// 同步安全退出后自动继续触发已请求的更新安装。
+    pub(crate) fn resume_install_after_sync(&mut self, fx: &mut DispatchEffects) {
+        if !self.housekeeping.pending_install_after_sync
+            || self.settings_rt.bg.sync_revision.is_some() || self.view.settings.sync_running
+        {
+            return;
+        }
+        self.housekeeping.pending_install_after_sync = false;
+        if self.view.sync_dialogs.remote_plan_open || self.settings_rt.active_sync_plan.is_some() {
+            self.view.integrations.download_status.clear();
+            return;
+        }
+        self.start_installer(fx);
     }
 
     /// 保存设置、阅读位置和笔记并复核关闭条件。
@@ -42,6 +78,7 @@ impl AppState {
 
     /// 保持复核句柄直到启动或定位操作完成。
     pub(crate) fn finish_installer(&mut self, result: Result<std::fs::File, String>, fx: &mut DispatchEffects) {
+        self.housekeeping.installing_update = false;
         let outcome = result.and_then(|_guard| self.apply_verified_update(fx, |path| {
             std::process::Command::new(path).spawn().map(|_| ()).map_err(|e| e.to_string())
         }));

@@ -164,7 +164,7 @@ fn assert_second_sync_backup_and_fast_path(
     let applied = apply_sync_plan(&plan, &BTreeMap::new(), false).expect("apply a2");
     let params = FullSyncCommitParams {
         opts, base_url: "http://127.0.0.1:9/dav", relative_folder: "Research/LitBoard-Rust-Test",
-        config_dir: dir_a, password: "pass", portable_local: None, sleep_enabled: false, now_ms: 2000,
+        config_dir: dir_a, password: "pass", portable_local: None, sleep_enabled: false, now_ms: 2000, skip_unchanged_assets: false,
     };
     let res = commit_full_sync_to_webdav(&mut *dav, &params, applied, remote_mid.etag.as_deref()).expect("commit a2");
     assert!(res.backup_created && res.assets.uploaded == 0 && res.assets.verified == 3);
@@ -185,7 +185,7 @@ fn assert_device_b_restore(
     let applied_b = apply_sync_plan(&plan_b, &BTreeMap::new(), false).expect("apply b");
     let params = FullSyncCommitParams {
         opts, base_url: "http://127.0.0.1:9/dav", relative_folder: "Research/LitBoard-Rust-Test",
-        config_dir: dir_b, password: "pass", portable_local: None, sleep_enabled: false, now_ms: 3000,
+        config_dir: dir_b, password: "pass", portable_local: None, sleep_enabled: false, now_ms: 3000, skip_unchanged_assets: false,
     };
     let res_b = commit_full_sync_to_webdav(&mut *dav, &params, applied_b, remote_b.etag.as_deref()).expect("commit b");
     assert_eq!(res_b.assets.downloaded, 3);
@@ -209,7 +209,7 @@ fn jianguoyun_mkcol_backup_assets_snapshot_and_nocache_verify() {
     let applied_a = apply_sync_plan(&plan_a, &BTreeMap::new(), false).expect("apply a");
     let params_a = FullSyncCommitParams {
         opts: &opts, base_url: "http://127.0.0.1:9/dav", relative_folder: "Research/LitBoard-Rust-Test",
-        config_dir: dir_a.path(), password: "pass", portable_local: None, sleep_enabled: false, now_ms: 1000,
+        config_dir: dir_a.path(), password: "pass", portable_local: None, sleep_enabled: false, now_ms: 1000, skip_unchanged_assets: false,
     };
     let res_a = commit_full_sync_to_webdav(&mut dav, &params_a, applied_a, None).expect("commit a");
     assert!(res_a.assets.uploaded == 3 && dav.no_cache_gets >= 1 && dav.dirs.contains("/dav/Research/LitBoard-Rust-Test"));
@@ -228,7 +228,7 @@ fn object_first_invariant_and_zip_traversal_guard() {
     let (mut ws, opts) = (ws_with_papers(papers), StrictJianguoyunMock::nested_opts());
     let (mut ledger, mut created) = (load_asset_ledger(dir.path()), BTreeSet::new());
     let mut versions = BTreeMap::new();
-    let mut ctx = AssetSyncContext { opts: &opts, config_dir: dir.path(), known_remote: &mut versions, remote_workspace: None, ledger: &mut ledger, created_dirs: &mut created, now_ms: 100, ledger_dirty: 0, pacer_state: None, on_progress: None };
+    let mut ctx = AssetSyncContext { opts: &opts, config_dir: dir.path(), known_remote: &mut versions, known_sizes: None, remote_workspace: None, ledger: &mut ledger, created_dirs: &mut created, now_ms: 100, ledger_dirty: 0, pacer_state: None, on_progress: None };
     let rep = sync_workspace_assets(&mut dav, &mut ws, &mut ctx).expect("partial ok");
     assert!(rep.failures.len() == 1 && rep.uploaded == 2 && ws.papers[0].attachments[0].cloud_name.is_empty());
     assert!(sanitize_cloud_assets(&ws, &rep.verified_names, Some(&BTreeSet::new()), None).workspace.papers[0].attachments[0].cloud_name.is_empty());

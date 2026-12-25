@@ -96,6 +96,8 @@ pub struct FullSyncCommitParams<'a> {
     pub sleep_enabled: bool,
     /// 当前 Unix 毫秒时间戳。
     pub now_ms: u64,
+    /// 稳态无变化自动同步时是否跳过云端附件核验。
+    pub skip_unchanged_assets: bool,
 }
 
 /// 完整云同步写入管线的执行结果。

@@ -162,21 +162,22 @@ pub fn apply_resolved_sync_plan<T: WebDavTransport>(
     transport: T, env: &WebDavSyncEnv, plan: &SyncPlan,
     choices: &BTreeMap<String, ConflictChoice>, allow_bulk_delete: bool,
 ) -> Result<FullSyncCommitResult, String> {
-    apply_resolved_sync_plan_with_progress(transport, env, plan, choices, allow_bulk_delete, None)
+    apply_resolved_sync_plan_with_progress(transport, env, plan, choices, allow_bulk_delete, false, None)
 }
 
 /// 应用决议并执行完整云端条件提交，支持向界面推送实时同步进度。
 pub fn apply_resolved_sync_plan_with_progress<T: WebDavTransport>(
     transport: T, env: &WebDavSyncEnv, plan: &SyncPlan,
     choices: &BTreeMap<String, ConflictChoice>, allow_bulk_delete: bool,
-    on_progress: Option<&dyn Fn(String)>,
+    skip_unchanged_assets: bool, on_progress: Option<&dyn Fn(String)>,
 ) -> Result<FullSyncCommitResult, String> {
     let reset_plan = review::resolve_reset(plan, choices)?;
     let applied = apply_sync_plan(reset_plan.as_ref().unwrap_or(plan), choices, allow_bulk_delete).map_err(|e| e.to_string())?;
     let params = FullSyncCommitParams {
         opts: &env.opts, base_url: &env.base_url, relative_folder: &env.relative_folder,
         config_dir: &env.config_dir, password: &env.password,
-        portable_local: Some(&env.portable_local), sleep_enabled: env.sleep_enabled, now_ms: unix_now_ms(),
+        portable_local: Some(&env.portable_local), sleep_enabled: env.sleep_enabled,
+        now_ms: unix_now_ms(), skip_unchanged_assets,
     };
     commit_full_sync_to_webdav_with_progress(transport, &params, applied, plan.remote_etag.as_deref(), on_progress).map_err(|e| e.to_string())
 }

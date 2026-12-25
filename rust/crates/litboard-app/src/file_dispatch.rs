@@ -164,14 +164,20 @@ impl AppState {
     }
 
     /// 在后台复核文件并保留失败重试回执。
-    pub(super) fn start_installer(&mut self, fx: &mut DispatchEffects) {
-        let view = &mut self.view.integrations;
-        if view.download_busy || matches!(self.update_status, litboard_platform::UpdateStatus::Checking) { return; }
+    pub(crate) fn start_installer(&mut self, fx: &mut DispatchEffects) {
+        let view = &self.view.integrations;
+        if view.download_busy || self.housekeeping.pending_install_after_sync
+            || matches!(self.update_status, litboard_platform::UpdateStatus::Checking)
+        {
+            return;
+        }
         let Some(receipt) = self.integrations.updater.verified.clone() else {
             fx.toast = Some("尚未验证安装包".into());
             return;
         };
-        view.download_busy = true;
+        if !receipt.portable() && self.defer_install_until_sync_stops(fx) { return; }
+        self.housekeeping.installing_update = !receipt.portable();
+        self.view.integrations.download_busy = true;
         self.settings_rt.bg.spawn(move |cancel| {
             let result = cancel.check().map_err(|e| e.to_string()).and_then(|_| receipt.prepare());
             BgJobResult::InstallerFinished(result)

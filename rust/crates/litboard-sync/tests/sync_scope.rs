@@ -50,7 +50,7 @@ fn commit(mut dav: &mut ScopeDav, opts: &WebDavOptions, root: &Path, ws: Workspa
         remote_etag: remote.etag.clone(), pins: BTreeMap::new() });
     let applied = apply_sync_plan(&plan, &BTreeMap::new(), false)?;
     let p = FullSyncCommitParams { opts, base_url: "https://dav.example.test/dav", relative_folder: "LitBoard",
-        config_dir: root, password: "", portable_local: None, sleep_enabled: false, now_ms: 40 };
+        config_dir: root, password: "", portable_local: None, sleep_enabled: false, now_ms: 40, skip_unchanged_assets: false };
     commit_full_sync_to_webdav(dav, &p, applied, remote.etag.as_deref())
 }
 

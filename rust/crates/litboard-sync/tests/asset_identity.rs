@@ -38,7 +38,7 @@ fn commit<T: WebDavTransport>(mut dav: T, root: &Path, folder: &str, opts: &WebD
         mode: SyncMode::Sync, now: 10, remote_etag: remote.etag.clone(), pins: BTreeMap::new() });
     let applied = apply_sync_plan(&plan, &BTreeMap::new(), true)?;
     let params = FullSyncCommitParams { opts, base_url: "https://dav.example.test/dav", relative_folder: folder,
-        config_dir: root, password: "", portable_local: None, sleep_enabled: false, now_ms: 10 };
+        config_dir: root, password: "", portable_local: None, sleep_enabled: false, now_ms: 10, skip_unchanged_assets: false };
     commit_full_sync_to_webdav(dav, &params, applied, remote.etag.as_deref())
 }
 
@@ -138,7 +138,7 @@ fn same_etag_and_url_across_accounts() {
 /// 服务器无可信版本时每轮完整核对内容。
 #[test]
 fn missing_weak_and_malformed_etags_recheck_each_round() {
-    for version in ["", "\"\"", "W/\"weak\"", "unquoted"] {
+    for version in ["", "\"\"", "W/\"weak\"", "w/\"weak\"", "W/weak", "\"unmatched", "has space"] {
         let root = tempfile::tempdir().unwrap();
         let mut dav = CountedDav { unreliable: Some(version), ..Default::default() };
         let opts = options("A");

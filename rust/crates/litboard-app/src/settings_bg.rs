@@ -172,12 +172,12 @@ impl AppState {
         let mut fx = DispatchEffects::default();
         while let Some(msg) = self.settings_rt.bg.try_recv() {
             self.apply_bg_result(msg, &mut fx);
+            self.resume_install_after_sync(&mut fx);
             if fx.should_quit { break; }
             self.invalidate_reader_translations();
         }
         fx
     }
-
     /// 阻塞等待所有在途后台任务完成（供集成测试验证异步完成态）。
     pub fn wait_for_background_jobs(&mut self, timeout: Duration) -> DispatchEffects {
         let deadline = Instant::now() + timeout;

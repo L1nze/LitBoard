@@ -29,6 +29,10 @@ pub(crate) struct HousekeepingState {
     bib: auto_bib::AutoBib,
     /// 用户已在退出确认弹窗确认退出。
     pub force_quit_confirmed: bool,
+    /// 安装更新前正等待在途云同步停止。
+    pub(crate) pending_install_after_sync: bool,
+    /// 更新安装器校验与启动进行中。
+    pub(crate) installing_update: bool,
 }
 
 impl AppState {

@@ -229,16 +229,16 @@ impl AppState {
         }
     }
 
-    /// 有云同步配置时启动同步，否则提示本地同步状态。
+    /// 有云同步配置时切换启停同步，否则提示本地同步状态。
     fn trigger_sync_check(&mut self, fx: &mut DispatchEffects) {
-        if crate::settings_webdav::build_webdav_options(&self.settings, self.credentials.as_ref()).is_ok() {
-            if !self.view.settings.sync_running {
-                self.spawn_run_sync(false);
-                fx.toast = Some("已启动后台云同步…".into());
-            }
-        } else {
+        if crate::settings_webdav::build_webdav_options(&self.settings, self.credentials.as_ref()).is_err() {
             self.view.sync_status = "本地 SQLite WAL 已同步".into();
             fx.toast = Some(self.view.sync_status.clone());
+        } else if self.view.settings.sync_running {
+            self.dispatch_cloud_settings_action(litboard_ui::SettingsAction::StopSync, fx);
+        } else {
+            self.spawn_run_sync(false);
+            fx.toast = Some("已启动后台云同步…".into());
         }
     }
 

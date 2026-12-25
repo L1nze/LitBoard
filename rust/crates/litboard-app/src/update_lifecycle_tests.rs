@@ -54,3 +54,46 @@ fn update_portable_reveals_without_exit() {
     assert_eq!(*locator.0.lock().unwrap(), Some(dir.path().join(name)));
     assert!(!fx.should_quit);
 }
+
+/// 仅云同步在途时安装更新会自动中止同步，待退出后自动续装。
+#[test]
+fn install_update_cancels_active_sync_and_resumes_after_stop() {
+    let (mut state, _dir) = ready("LitBoard-Setup-2.0.3-x64.exe");
+    let cancel = litboard_net::CancelToken::new();
+    let rev = state.workspace_revision().unwrap();
+    state.settings.auto_sync = true;
+    state.settings_rt.bg.sync_revision = Some(rev);
+    state.settings_rt.bg.sync_cancel = Some(cancel.clone());
+    state.settings_rt.bg.in_flight = 1;
+    state.view.settings.sync_running = true;
+    let mut fx = DispatchEffects::default();
+    state.start_installer(&mut fx);
+    assert!(cancel.is_cancelled());
+    assert!(state.housekeeping.pending_install_after_sync);
+    assert!(state.next_auto_sync_delay().is_none());
+    state.settings_rt.bg.in_flight = 0;
+    let msg = crate::settings_bg::BgJobResult::RunSyncDone { silent: true, result: Err("cancelled".into()) };
+    assert!(!state.accept_sync_result(&msg, &mut fx));
+    assert!(state.view.gov.issues.is_empty());
+    state.resume_install_after_sync(&mut fx);
+    assert!(!state.housekeeping.pending_install_after_sync);
+    assert!(state.housekeeping.installing_update);
+    assert!(state.view.integrations.download_busy);
+}
+
+/// 存在编辑态等其他阻塞项时，不提前中止云同步。
+#[test]
+fn install_update_keeps_sync_when_other_blocker_present() {
+    let (mut state, _dir) = ready("LitBoard-Setup-2.0.3-x64.exe");
+    let cancel = litboard_net::CancelToken::new();
+    let rev = state.workspace_revision().unwrap();
+    state.settings_rt.bg.sync_revision = Some(rev);
+    state.settings_rt.bg.sync_cancel = Some(cancel.clone());
+    state.settings_rt.bg.in_flight = 1;
+    state.view.settings.sync_running = true;
+    state.view.detail_editing = true;
+    let mut fx = DispatchEffects::default();
+    assert!(!state.defer_install_until_sync_stops(&mut fx));
+    assert!(!cancel.is_cancelled());
+    assert!(!state.housekeeping.pending_install_after_sync);
+}

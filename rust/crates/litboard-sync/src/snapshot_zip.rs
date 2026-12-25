@@ -227,7 +227,7 @@ fn upload_snapshot_dir<T: crate::webdav::WebDavTransport>(
     let exp_size = att.cloud_size.flatten().and_then(|v| u64::try_from(v).ok());
     if !exp_hash.is_empty() && att.sync_signature == format!("{list_sig}:{exp_hash}")
         && crate::assets_sync::version_proven(ctx, &cloud_name, &exp_hash, exp_size)
-    { report.verified_names.insert(cloud_name); report.verified += 1; return Ok(()); }
+    { report.verified_names.insert(cloud_name); report.verified += 1; report.reused += 1; return Ok(()); }
     let zip = match pack_snapshot_dir(Path::new(&att.path)) {
         Ok(b) => b, Err(e) => return crate::assets_sync::handle_asset_err(e, report, pid, &aid, true),
     };
@@ -273,7 +273,8 @@ fn install_downloaded_snapshot(ctx: &mut crate::assets_sync::AssetSyncContext<'_
     att.path = target_dir.to_string_lossy().into_owned();
     att.cloud_hash = Some(downloaded.hash.clone());
     att.cloud_size = Some(Some(downloaded.bytes.len() as i64));
-    att.sync_signature.clear();
+    att.sync_signature = snapshot_dir_listing_signature(&target_dir)
+        .map_or_else(|_| String::new(), |sig| format!("{sig}:{}", downloaded.hash.to_ascii_lowercase()));
     crate::assets_sync::record_verified(ctx, cloud_name, &downloaded.hash, downloaded.bytes.len() as u64, downloaded.etag.as_deref());
     report.verified_names.insert(cloud_name.to_owned());
     report.downloaded += 1;

@@ -1,4 +1,6 @@
 //! 顶栏品牌、标签和工作区快捷操作。
+#[path = "topbar_sync_btn.rs"]
+mod sync_button;
 #[path = "topbar_window.rs"]
 mod window_controls;
 
@@ -70,7 +72,7 @@ fn render_compact_history_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette:
 
 /// 绘制品牌标题、版本号标签及带红点高亮的检查更新入口。
 fn render_brand_version_and_update(ui: &mut Ui<'_>, state: &mut UiViewState, compact: bool, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let ver = if state.app_version.is_empty() { "v2.0.2" } else { state.app_version.as_str() };
+    let ver = if state.app_version.is_empty() { "v2.0.3" } else { state.app_version.as_str() };
     ui.text("LitBoard").text_sm().font_semibold().text_color(palette.text_secondary);
     ui.row().px(5).py(1).rounded(5).bg(palette.surface_2).children(|ui| {
         ui.text(ver).text_size(10.5).text_color(palette.text_secondary).tabular_nums(true);
@@ -187,7 +189,7 @@ fn render_top_right_quick_tools(
         if bar_icon_btn(ui, t(state.language, "重做", "Redo"), IconName::Redo, palette.t("前进 / 重做 (Ctrl+Y)", "Redo (Ctrl+Y)"), false, !state.can_redo, palette) { actions.push(UiAction::Redo); }
         if bar_icon_btn(ui, t(state.language, "导入", "Import"), IconName::FolderOpen, palette.t("导入 .bib / .ris / .pdf / .json 文件", "Import .bib, .ris, .pdf, or .json files"), false, false, palette) { actions.push(UiAction::RequestImportDialog); }
         ui.row().w(1).h(14).mx(2).bg(border);
-        if bar_icon_btn(ui, t(state.language, "同步", "Sync"), IconName::Sync, &state.sync_status, state.settings.sync_running, false, palette) {
+        if sync_button::render(ui, state, palette) {
             actions.push(UiAction::TriggerSyncCheck);
         }
         if bar_icon_btn(ui, t(state.language, "通知", "Alerts"), IconName::Bell, &bell_tip, issue_n > 0, false, palette) {

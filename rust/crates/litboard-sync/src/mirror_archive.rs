@@ -43,7 +43,9 @@ fn verify_live_assets<T: WebDavTransport>(transport: &mut T, opts: &WebDavOption
     ledger: &AssetLedgerStore, verified: &BTreeMap<String, String>, live: &BTreeMap<String, String>) -> Result<(), SyncError> {
     for name in collect_registered_cloud_names(workspace) {
         let version = live.get(&name).ok_or_else(|| SyncError::RemoteChanged(format!("活动附件已消失：{name}")))?;
-        if is_strong_etag(Some(version)) && verified.get(&name) == Some(version) { continue; }
+        if let Some(norm) = crate::assets_sync::normalize_strong_etag(version)
+            && verified.get(&name).and_then(|v| crate::assets_sync::normalize_strong_etag(v)) == Some(norm)
+        { continue; }
         let proof = ledger.folders.get(opts.folder_url.trim().trim_end_matches('/'))
             .and_then(|bucket| bucket.objects.get(&name))
             .ok_or_else(|| SyncError::GuardBlocked(format!("活动附件缺少内容凭证：{name}")))?;

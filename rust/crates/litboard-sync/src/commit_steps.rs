@@ -1,6 +1,8 @@
 //! 云同步提交的远端核验、对象同步与无变化快速路径。
 
 use super::{AssetLedgerStore, FullSyncCommitParams};
+#[path = "commit_fast_path.rs"]
+mod fast_path;
 #[path = "commit_scope.rs"]
 mod scope;
 use scope::{active_scope, pending_parents};
@@ -29,17 +31,9 @@ pub(super) fn run_commit_steps<T: WebDavTransport>(
         return Err(SyncError::RemoteChanged("云端库已变化，请重新生成同步计划".into()));
     }
     let mut created = BTreeSet::new();
-    if !baseline.exists { ensure_remote_folder_chain(paced, p.base_url, p.relative_folder, &p.opts.headers, &mut created)?; }
-    let remote_workspace = baseline.envelope.to_workspace();
-    let pacer_state = Some(paced.shared_pacer_state());
-    let mut scoped = verified_remote_versions(paced, p.opts, applied, on_progress)?;
-    let assets = {
-        let mut ctx = AssetSyncContext {
-            opts: p.opts, config_dir: p.config_dir, known_remote: &mut scoped.files,
-            remote_workspace: Some(&remote_workspace), ledger, created_dirs: &mut created,
-            now_ms: p.now_ms, ledger_dirty: 0, pacer_state, on_progress,
-        };
-        sync_verified_assets(paced, applied, &mut ctx)?
+    let assets = match fast_path::try_skip_unchanged_assets(p, applied, &baseline, ledger, same_envelope) {
+        Some(fast) => fast,
+        None => run_full_asset_sync(paced, p, applied, &baseline, ledger, &mut created, on_progress)?,
     };
     if let Some(cb) = on_progress { cb("正在写入云端文献库…".into()); }
     let backed = write_verified_envelope(paced, p, applied, &assets.verified_names, &baseline)?;
@@ -48,6 +42,26 @@ pub(super) fn run_commit_steps<T: WebDavTransport>(
         _ => None,
     };
     Ok((assets, portable, backed))
+}
+
+/// 完整执行目录补建、远端版本收集与附件双向核验。
+fn run_full_asset_sync<T: WebDavTransport>(
+    paced: &mut PacedTransport<T>, p: &FullSyncCommitParams<'_>, applied: &mut AppliedSyncPlan,
+    baseline: &RemoteLibraryState, ledger: &mut AssetLedgerStore,
+    created: &mut BTreeSet<String>, on_progress: Option<&dyn Fn(String)>,
+) -> Result<AssetSyncReport, SyncError> {
+    if !baseline.exists {
+        ensure_remote_folder_chain(paced, p.base_url, p.relative_folder, &p.opts.headers, created)?;
+    }
+    let remote_workspace = baseline.envelope.to_workspace();
+    let pacer_state = Some(paced.shared_pacer_state());
+    let mut scoped = verified_remote_versions(paced, p.opts, applied, on_progress)?;
+    let mut ctx = AssetSyncContext {
+        opts: p.opts, config_dir: p.config_dir, known_remote: &mut scoped.files,
+        known_sizes: Some(&mut scoped.sizes), remote_workspace: Some(&remote_workspace),
+        ledger, created_dirs: created, now_ms: p.now_ms, ledger_dirty: 0, pacer_state, on_progress,
+    };
+    sync_verified_assets(paced, applied, &mut ctx)
 }
 
 /// 发现未核实附件时保留旧库与本机登记。
