@@ -64,3 +64,18 @@ fn update_periodic_check_uses_six_hours() {
     state.update_status = UpdateStatus::Checking;
     assert_eq!(state.next_update_delay(now), None);
 }
+
+/// 验证静默检查期间手动点击会转为显式提示，并去重相同双端错误。
+#[test]
+fn manual_check_promotes_in_flight_silent_check_and_dedups_errors() {
+    let mut state = crate::AppState::with_synthetic_count(0);
+    state.update_status = UpdateStatus::Checking;
+    state.integrations.updater.silent_check = true;
+    let mut fx = crate::state::DispatchEffects::default();
+    state.start_live_update_check(&mut fx);
+    assert!(!state.integrations.updater.silent_check);
+    assert!(state.view.integrations.update_open);
+    assert!(state.view.integrations.update_checking);
+    assert_eq!(merge_check_errors("超时", "超时"), "超时（主接口与备用发布页均不可达）");
+    assert_eq!(merge_check_errors("A", "B"), "A；备用发布页也失败：B");
+}

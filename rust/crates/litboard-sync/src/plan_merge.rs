@@ -58,14 +58,12 @@ fn resolve_single_field(
     conflicts: &mut Vec<SyncConflict>,
 ) {
     if plan.collection == EntityCollection::Papers {
-        if arrays::is_set_field(field) {
-            merged.insert(field.to_owned(), arrays::merge_set([b, l, r]));
-            return;
-        }
+        if arrays::is_set_field(field) { merged.insert(field.to_owned(), arrays::merge_set([b, l, r])); return; }
         if arrays::is_id_field(field) {
             merged.insert(field.to_owned(), arrays::merge_items(plan, field, [b, l, r], mode, conflicts));
             return;
         }
+        if field == "sourceMeta" && merge_source_meta([b, l, r], merged) { return; }
     }
     if l == r || (field == "deletedAt" && resolve_tombstone_field(plan, l, r, merged)) {
         return;
@@ -137,5 +135,64 @@ pub(crate) fn propagate_times(target: &mut Value, base: Option<&Value>, local: &
         if let Some(best) = [local, remote].into_iter().filter_map(|v| v.get("lastReadAt").and_then(Value::as_i64)).max() {
             obj.insert("lastReadAt".into(), Value::from(best));
         }
+    }
+}
+
+/// 按键三方合并 `sourceMeta`，单调传播内部 `litboard.trashHiddenAt` 避免回收站隐藏标记误报冲突。
+fn merge_source_meta([b, l, r]: [Option<&Value>; 3], merged: &mut Map<String, Value>) -> bool {
+    let empty = Map::new();
+    let (Some(bo), Some(lo), Some(ro)) = (
+        b.map_or(Some(&empty), Value::as_object),
+        l.map_or(Some(&empty), Value::as_object),
+        r.map_or(Some(&empty), Value::as_object),
+    ) else { return false };
+    let keys: BTreeSet<_> = bo.keys().chain(lo.keys()).chain(ro.keys()).collect();
+    let mut out = Map::new();
+    for key in keys {
+        let (bv, lv, rv) = (bo.get(key), lo.get(key), ro.get(key));
+        if key == "litboard.trashHiddenAt"
+            && let (Some(a), Some(b)) = (lv.and_then(Value::as_i64), rv.and_then(Value::as_i64))
+        {
+            out.insert(key.clone(), Value::from(a.max(b)));
+            continue;
+        }
+        if lv == rv { if let Some(v) = lv { out.insert(key.clone(), v.clone()); } }
+        else if lv == bv { if let Some(v) = rv { out.insert(key.clone(), v.clone()); } }
+        else if rv == bv { if let Some(v) = lv { out.insert(key.clone(), v.clone()); } }
+        else { return false; }
+    }
+    if out.is_empty() && l.is_none() && r.is_none() { merged.remove("sourceMeta"); }
+    else { merged.insert("sourceMeta".into(), Value::Object(out)); }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 回收站永久隐藏标记单侧新增时应自动合并，不产生同步冲突。
+    #[test]
+    fn trash_hidden_source_meta_merges_without_conflict() {
+        let plan = EntityPlan {
+            collection: EntityCollection::Papers, id: "p1".into(), status: crate::plan_types::EntityStatus::Conflict,
+            base: None, local: None, cloud_local: None, cloud_remote: None, merged: None, conflicts: Vec::new(),
+        };
+        let local = json!({"id":"p1","deletedAt":100,"updatedAt":200,"sourceMeta":{"litboard.trashHiddenAt":100}});
+        let remote = json!({"id":"p1","deletedAt":100,"updatedAt":150,"sourceMeta":{}});
+        let (merged, conflicts) = merge_fields_three_way(&plan, None, &local, &remote, SyncMode::Sync, 300);
+        assert!(conflicts.is_empty());
+        assert_eq!(merged["sourceMeta"]["litboard.trashHiddenAt"], json!(100));
+        let other = json!({"id":"p1","updatedAt":150,"sourceMeta":{"custom":"b"}});
+        let local2 = json!({"id":"p1","updatedAt":200,"sourceMeta":{"custom":"a"}});
+        let (_, conflicts2) = merge_fields_three_way(&plan, None, &local2, &other, SyncMode::Sync, 300);
+        assert_eq!(conflicts2.len(), 1);
+        let base_hidden = json!({"id":"p1","deletedAt":100,"updatedAt":150,"sourceMeta":{"litboard.trashHiddenAt":100}});
+        let restored = json!({"id":"p1","deletedAt":null,"updatedAt":220,"sourceMeta":{}});
+        let (merged_restored, c3) = merge_fields_three_way(&plan, Some(&base_hidden), &restored, &base_hidden, SyncMode::Sync, 300);
+        assert!(c3.is_empty() && merged_restored["sourceMeta"].get("litboard.trashHiddenAt").is_none());
+        let bad_a = json!({"id":"p1","updatedAt":200,"sourceMeta":{"litboard.trashHiddenAt":"x"}});
+        let bad_b = json!({"id":"p1","updatedAt":200,"sourceMeta":{"litboard.trashHiddenAt":"y"}});
+        assert_eq!(merge_fields_three_way(&plan, None, &bad_a, &bad_b, SyncMode::Sync, 300).1.len(), 1);
     }
 }

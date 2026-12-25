@@ -33,6 +33,7 @@ pub use envelope::{
 pub use ledger_store::{
     AssetLedgerStore, FolderAssetLedger, FullSyncCommitParams, FullSyncCommitResult, LedgerObject,
     assert_not_rate_limited, atomic_write_with_bak, commit_full_sync_to_webdav,
+    commit_full_sync_to_webdav_with_progress,
     get_folder_pacer_state, has_ledger_proof, load_asset_ledger, load_sync_base, load_sync_pins,
     persist_rate_limit_pause, record_ledger_object, save_asset_ledger, save_sync_base,
     save_sync_pins, set_folder_pacer_state,

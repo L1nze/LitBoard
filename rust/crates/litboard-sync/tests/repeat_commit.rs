@@ -273,3 +273,23 @@ fn unchanged_baseline_preserves_last_distinct_backup() {
     assert_eq!(fs::read(backup).unwrap(), old);
     assert_eq!(fs::read(path).unwrap(), next);
 }
+
+/// 验证增量台账落盘与实时进度回调正常触发。
+#[test]
+fn incremental_ledger_and_sync_progress_callback_work() {
+    let root = tempfile::tempdir().unwrap();
+    let mut dav = CountingDav::default();
+    let opts = MockWebDav::default_options();
+    let local = local_workspace(root.path());
+    let remote = read_remote_library(&mut &mut dav, &opts).unwrap();
+    let plan = create_sync_plan(&SyncPlanInput { base: None, local, remote: remote.envelope.to_workspace(),
+        mode: SyncMode::Sync, now: 10, remote_etag: remote.etag.clone(), pins: BTreeMap::new() });
+    let applied = apply_sync_plan(&plan, &BTreeMap::new(), false).unwrap();
+    let messages = std::sync::Mutex::new(Vec::new());
+    let cb = |msg: String| { messages.lock().unwrap().push(msg); };
+    let res = litboard_sync::commit_full_sync_to_webdav_with_progress(
+        &mut dav, &params(&opts, root.path(), 10), applied, remote.etag.as_deref(), Some(&cb),
+    ).unwrap();
+    assert_eq!(res.assets.uploaded, 1);
+    assert!(!messages.lock().unwrap().is_empty());
+}

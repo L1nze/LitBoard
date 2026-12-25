@@ -95,6 +95,7 @@ impl AppState {
         service.cancel_batch();
         if let Some(cancel) = service.oa_cancel.take() { cancel.cancel(); }
         service.reset_checkpoint();
+        service.clear_auto_rank_state();
         service.bookmarks = None;
         (service.tx, service.rx) = mpsc::channel();
         let view = &mut self.view.integrations.enrich;
@@ -112,16 +113,68 @@ impl AppState {
     }
 
     /// 只为已保存的新 PDF 建立异步查询。
+    #[cfg(test)]
     pub(crate) fn enqueue_pdf_lookup(&mut self, id: &PaperId, fingerprint: &str, doi: &str, title: Option<&str>, issn: &str) {
+        self.enqueue_pdf_lookup_with_arxiv(id, fingerprint, doi, "", title, issn);
+    }
+
+    /// 携带 DOI、arXiv、可信题名和 ISSN 建立 PDF 异步题录查询。
+    pub(crate) fn enqueue_pdf_lookup_with_arxiv(
+        &mut self, id: &PaperId, fingerprint: &str, doi: &str, arxiv: &str, title: Option<&str>, issn: &str,
+    ) {
         if self.integrations.enrich.pdf.is_none() { return; }
-        let query = Query::new(doi, title.unwrap_or_default(), issn);
-        if query.doi.is_empty() && query.title.is_empty() && query.issn.is_empty() { return; }
+        let query = Query::new_with_arxiv(doi, arxiv, title.unwrap_or_default(), issn);
+        if query.doi.is_empty() && query.arxiv.is_empty() && query.title.is_empty() && query.issn.is_empty() { return; }
         let Some(entry) = self.workspace_ref().papers.iter().find(|p| &p.id == id) else { return };
         let baseline = litboard_core::entity_sha1_hash(entry);
         let Some(pool) = &mut self.integrations.enrich.pdf else { return };
         pool.pending_ids.insert(id.as_str().to_owned());
         pool.queue.push_back(Job { id: id.clone(), fingerprint: fingerprint.to_owned(), baseline, query });
         pool.start_pending();
+    }
+
+    /// 对齐旧版，在导入或补齐期刊名后静默补查导入项与当前视图缺失的期刊分区。
+    pub(crate) fn maybe_auto_refresh_visible_ranks(&mut self) {
+        if self.library.is_none() { return; }
+        let creds = self.integrations.enrich.credentials().clone();
+        if creds.journal_api_key.trim().is_empty() {
+            self.integrations.enrich.pending_auto_rank_refresh = false;
+            let _ = self.integrations.enrich.take_pending_rank_papers();
+            return;
+        }
+        if self.view.integrations.enrich.running || self.settings_rt.bg.sync_revision.is_some()
+            || self.view.sync_dialogs.remote_plan_open
+        {
+            self.integrations.enrich.pending_auto_rank_refresh = true;
+            return;
+        }
+        self.integrations.enrich.pending_auto_rank_refresh = false;
+        let selected = self.collect_auto_rank_targets();
+        let total = self.integrations.enrich.start_rank_batch(selected, creds);
+        if total == 0 { return; }
+        let e = &mut self.view.integrations.enrich;
+        (e.ranks_only, e.running, e.paused, e.done, e.total, e.updated) = (true, true, false, 0, total, 0);
+        e.status_text = format!("正在自动补查期刊分区，共 {total} 篇文献");
+    }
+
+    /// 汇总待查文献并按期刊名去重，防止无分区期刊反复触发。
+    fn collect_auto_rank_targets(&mut self) -> Vec<PaperSnapshot> {
+        let mut ids: HashSet<PaperId> = self.view.visible_papers.iter().map(|p| p.id.clone()).collect();
+        ids.extend(self.integrations.enrich.take_pending_rank_papers());
+        let candidates: Vec<_> = self.workspace_ref().papers.iter()
+            .filter(|p| p.deleted_at.is_none() && ids.contains(&p.id)
+                && !p.venue.trim().is_empty() && !p.venue.eq_ignore_ascii_case("arxiv")
+                && p.journal_rank.as_ref().is_none_or(|r| !litboard_integrations::has_journal_rank_data(r)))
+            .cloned().collect();
+        let (mut selected, mut batch_venues) = (Vec::new(), HashSet::new());
+        for paper in candidates {
+            let key = paper.venue.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            if batch_venues.contains(&key) || self.integrations.enrich.mark_auto_rank_venue(key.clone()) {
+                batch_venues.insert(key);
+                selected.push(paper);
+            }
+        }
+        selected
     }
 
     /// 自动归并完成前，避免登记随即被移除的临时条目。
@@ -144,36 +197,46 @@ impl AppState {
         }
     }
 
-    /// 仅精确 DOI 可纠正刚建条的本地识别结果。
+    /// 仅精确 DOI 或 arXiv 可纠正刚建条的本地识别结果。
     fn apply_pdf_lookup(&mut self, job: Job, mut meta: EnrichedMetadata, exact: bool) -> Result<(), String> {
-        let papers = &self.workspace_ref().papers;
-        let Some(entry) = papers.iter().find(|p| p.id == job.id && p.deleted_at.is_none()) else { return Ok(()) };
-        if self.view.detail_editing || self.view.restore_json_prompt.is_some() || self.has_unsaved_library_changes()
-            || !entry.attachments.iter().any(|a| a.kind == "pdf" && a.fingerprint == job.fingerprint)
-        {
-            return Ok(());
-        }
-        if litboard_core::entity_sha1_hash(entry) != job.baseline { return Ok(()); }
+        let Some(entry) = self.eligible_lookup_entry(&job) else { return Ok(()) };
         meta.doi = normalize_doi(&meta.doi);
         if !meta.doi.is_empty() && entry.doi.is_empty() {
-            let mut hits = papers.iter().filter(|p| p.id != job.id && p.deleted_at.is_none()
+            let mut hits = self.workspace_ref().papers.iter().filter(|p| p.id != job.id && p.deleted_at.is_none()
                 && normalize_doi(&p.doi).eq_ignore_ascii_case(&meta.doi));
-            if let Some(target) = hits.next() {
+            if let Some(target) = hits.next().cloned() {
                 if hits.next().is_some() { return Ok(()); }
-                return self.merge_lookup_hit(entry.clone(), target.clone(), &meta);
+                return self.merge_lookup_hit(entry, target, &meta);
             }
         }
         let mut paper = entry.clone();
-        if exact && self.library.as_ref().is_some_and(|lib| lib.is_fresh_pdf_source(entry)) {
+        if exact && self.library.as_ref().is_some_and(|lib| lib.is_fresh_pdf_source(&entry)) {
             correct_pdf_metadata(&mut paper, &meta);
         }
         merge_enriched_into_paper(&mut paper, &meta);
-        if &paper != entry {
+        if paper != entry {
+            let need_rank = !paper.venue.trim().is_empty()
+                && paper.journal_rank.as_ref().is_none_or(|r| !litboard_integrations::has_journal_rank_data(r));
+            let paper_id = paper.id.clone();
             paper.updated_at = now_millis();
             normalize_paper(&mut paper);
             self.persist_paper(paper)?;
+            if need_rank && !self.integrations.enrich.credentials().journal_api_key.trim().is_empty() {
+                self.integrations.enrich.queue_auto_rank_paper(paper_id);
+                self.maybe_auto_refresh_visible_ranks();
+            }
         }
         Ok(())
+    }
+
+    /// 核对条目未被用户编辑且仍持有原 PDF 指纹。
+    fn eligible_lookup_entry(&self, job: &Job) -> Option<PaperSnapshot> {
+        if self.view.detail_editing || self.view.restore_json_prompt.is_some() || self.has_unsaved_library_changes() {
+            return None;
+        }
+        let entry = self.workspace_ref().papers.iter().find(|p| p.id == job.id && p.deleted_at.is_none())?;
+        let same_att = entry.attachments.iter().any(|a| a.kind == "pdf" && a.fingerprint == job.fingerprint);
+        (same_att && litboard_core::entity_sha1_hash(entry) == job.baseline).then(|| entry.clone())
     }
 
     /// 仅归并未编辑的新条目，保留旧题录身份。

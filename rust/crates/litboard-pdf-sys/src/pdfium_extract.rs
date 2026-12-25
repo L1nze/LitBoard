@@ -16,18 +16,16 @@ pub(crate) fn map_pdfium_err(err: PdfiumError) -> PdfSysError {
     }
 }
 
-/// 提取 PDF 文档元数据标题与作者。
+/// 提取 PDF 文档元数据标题、作者、主题与关键词。
 pub(crate) fn extract_metadata(doc: &PdfDocument<'_>) -> PdfMetadata {
     let meta = doc.metadata();
-    let title = meta
-        .get(PdfDocumentMetadataTagType::Title)
-        .map(|t| t.value().to_owned())
-        .unwrap_or_default();
-    let author = meta
-        .get(PdfDocumentMetadataTagType::Author)
-        .map(|t| t.value().to_owned())
-        .unwrap_or_default();
-    PdfMetadata { title, author }
+    let tag = |kind| meta.get(kind).map(|t| t.value().to_owned()).unwrap_or_default();
+    PdfMetadata {
+        title: tag(PdfDocumentMetadataTagType::Title),
+        author: tag(PdfDocumentMetadataTagType::Author),
+        subject: tag(PdfDocumentMetadataTagType::Subject),
+        keywords: tag(PdfDocumentMetadataTagType::Keywords),
+    }
 }
 
 /// 递归提取 PDF 目录书签树。
@@ -77,8 +75,8 @@ pub(crate) fn extract_page_text_lines(page: &PdfPage<'_>) -> Result<Vec<RawTextL
             continue;
         }
         let rect = ch.loose_bounds().or_else(|_| ch.tight_bounds()).unwrap_or(PdfRect::ZERO);
-        let size = f64::from(ch.unscaled_font_size().value).max(6.0);
         let bbox = char_bbox(rect, left, top, page_h);
+        let size = effective_char_size(&ch, bbox);
         append_char_to_lines(&mut lines, &mut cur_y, c, bbox, size, ch.font_name());
     }
     for line in &mut lines {
@@ -86,6 +84,15 @@ pub(crate) fn extract_page_text_lines(page: &PdfPage<'_>) -> Result<Vec<RawTextL
     }
     lines.retain(|l| !l.text.trim().is_empty());
     Ok(lines)
+}
+
+/// 计算考虑变换矩阵缩放后的字符有效渲染字号。
+fn effective_char_size(ch: &PdfPageTextChar<'_>, bbox: [f64; 4]) -> f64 {
+    let scaled = f64::from(ch.scaled_font_size().value.abs());
+    if scaled.is_finite() && scaled >= 1.0 { return scaled.max(6.0); }
+    let unscaled = f64::from(ch.unscaled_font_size().value.abs());
+    let box_h = (bbox[3] - bbox[1]).abs();
+    if unscaled.is_finite() && unscaled >= 1.0 { unscaled.max(6.0) } else { box_h.max(6.0) }
 }
 
 /// 将字符框转换为裁剪区左上坐标。

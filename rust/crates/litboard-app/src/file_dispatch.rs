@@ -122,7 +122,13 @@ impl AppState {
     /// 检查版本并显示手动和校验下载选项。
     pub(crate) fn start_live_update_check(&mut self, fx: &mut DispatchEffects) {
         self.view.integrations.update_open = true;
-        if self.view.integrations.download_busy || matches!(self.update_status, litboard_platform::UpdateStatus::Checking) { return; }
+        if self.view.integrations.download_busy { return; }
+        if matches!(self.update_status, litboard_platform::UpdateStatus::Checking) {
+            self.integrations.updater.silent_check = false;
+            self.view.integrations.update_checking = true;
+            self.view.update_status_text = "正在检查更新…".into();
+            return;
+        }
         self.integrations.updater.silent_check = false;
         self.integrations.updater.config = self.config_dir.clone();
         self.view.integrations.portable_update = self.integrations.updater.portable;

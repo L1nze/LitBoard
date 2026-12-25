@@ -15,7 +15,7 @@ mod mirror_dispatch;
 mod transport;
 use transport::BgTransport;
 use crate::settings_webdav::{
-    WebDavClient, apply_resolved_sync_plan,
+    WebDavClient, apply_resolved_sync_plan_with_progress,
     build_sync_plan_for_run, build_sync_plan_from_remote, build_webdav_options,
     build_webdav_sync_env, export_conflicts_json, inspect_remote_summary,
     test_webdav_login,
@@ -155,14 +155,16 @@ impl AppState {
         self.view.sync_status = "正在后台同步云端…".into();
         if !silent { self.view.settings.remote_status = "正在后台双向同步，可继续使用软件…".into(); }
         let (local, state) = (self.workspace_ref().clone(), self.settings_rt.sync_state.clone());
-        let override_tr = self.settings_rt.webdav_override.clone();
+        let (override_tr, progress, waker) = (self.settings_rt.webdav_override.clone(), Arc::clone(&self.settings_rt.sync_progress), self.settings_rt.bg.waker.clone());
+        if let Ok(mut slot) = progress.lock() { *slot = None; }
         let stale = self.guard_sync_snapshot();
         self.settings_rt.bg.spawn(move |cancel| {
             let reader = BgTransport::new(override_tr.clone(), cancel.clone()).with_stale(&stale);
             let writer = BgTransport::new(override_tr, cancel).with_stale(&stale);
+            let report = |msg: String| { if let Ok(mut s) = progress.lock() { *s = Some(msg); } crate::agent_commands::wake_cpui(&waker); };
             let res = build_sync_plan_for_run(reader, &env, state, local, SyncMode::Sync, now_millis(), !silent).and_then(|plan| {
                 if plan.requires_resolution { return Ok(RunSyncOutcome::NeedsResolution(Box::new(plan))); }
-                apply_resolved_sync_plan(writer, &env, &plan, &BTreeMap::new(), false).map(|a| RunSyncOutcome::Applied(Box::new(a)))
+                apply_resolved_sync_plan_with_progress(writer, &env, &plan, &BTreeMap::new(), false, Some(&report)).map(|a| RunSyncOutcome::Applied(Box::new(a)))
             });
             BgJobResult::RunSyncDone { silent, result: res }
         });
@@ -228,10 +230,13 @@ impl AppState {
         self.clear_sync_timers();
         self.show_sync_apply_started(fx);
         let (allow_bulk, override_tr) = (self.view.sync_dialogs.allow_bulk_delete, self.settings_rt.webdav_override.clone());
+        let (progress, waker) = (Arc::clone(&self.settings_rt.sync_progress), self.settings_rt.bg.waker.clone());
+        if let Ok(mut slot) = progress.lock() { *slot = None; }
         let stale = self.guard_sync_snapshot();
         self.settings_rt.bg.spawn(move |cancel| {
             let transport = BgTransport::new(override_tr, cancel).with_stale(&stale);
-            BgJobResult::ApplySyncDone(apply_resolved_sync_plan(transport, &env, &plan, &choices, allow_bulk).map(Box::new))
+            let report = |msg: String| { if let Ok(mut s) = progress.lock() { *s = Some(msg); } crate::agent_commands::wake_cpui(&waker); };
+            BgJobResult::ApplySyncDone(apply_resolved_sync_plan_with_progress(transport, &env, &plan, &choices, allow_bulk, Some(&report)).map(Box::new))
         });
     }
 

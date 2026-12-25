@@ -36,6 +36,8 @@ pub struct SettingsRuntime {
     pub webdav_override: Option<Arc<Mutex<Box<dyn WebDavTransport + Send>>>>,
     /// 非阻塞后台同步与探测调度器。
     pub bg: BgRuntime,
+    /// 后台云同步实时进度文本槽位。
+    pub sync_progress: Arc<Mutex<Option<String>>>,
     /// 外部学术与集成服务基址配置（测试可指向 `127.0.0.1` 桩）。
     pub endpoints: ServiceEndpoints,
 }
@@ -47,7 +49,7 @@ impl SettingsRuntime {
         Self {
             config_dir, library_dir, active_sync_plan: None, active_mirror_plan: None,
             sync_state, webdav_override: None,
-            bg: BgRuntime::new(), endpoints: ServiceEndpoints::default(),
+            bg: BgRuntime::new(), sync_progress: Arc::new(Mutex::new(None)), endpoints: ServiceEndpoints::default(),
         }
     }
 }

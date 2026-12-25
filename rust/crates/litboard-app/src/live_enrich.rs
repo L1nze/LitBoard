@@ -23,6 +23,8 @@ use litboard_research::acquisition::PdfAccess;
 use crate::runner::SharedWaker;
 use litboard_model::{JournalRankSnapshot, PaperSnapshot};
 use litboard_net::{CancelToken, UrlPolicy};
+use litboard_types::PaperId;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -88,6 +90,10 @@ pub struct LiveEnrichService {
     tx: mpsc::Sender<EnrichEvent>,
     rx: mpsc::Receiver<EnrichEvent>,
     waker: SharedWaker,
+    pub(crate) pending_auto_rank_refresh: bool,
+    pending_rank_papers: HashSet<PaperId>,
+    auto_rank_attempted_venues: HashSet<String>,
+    deferred_events: VecDeque<EnrichEvent>,
 }
 
 impl LiveEnrichService {
@@ -104,14 +110,52 @@ impl LiveEnrichService {
             oa_url_policy: UrlPolicy::PublicHttpsOnly, oa_cancel: None,
             cancel: None, paused: Arc::default(), attempted: ledger::Ledger::default(),
             add_lookup_baseline: None, tx, rx, waker,
+            pending_auto_rank_refresh: false,
+            pending_rank_papers: HashSet::new(),
+            auto_rank_attempted_venues: HashSet::new(),
+            deferred_events: VecDeque::new(),
         }
     }
 
     /// 替换底层 HTTP 客户端（供测试注入离线模拟 API）。
     pub fn set_client(&mut self, client: Arc<dyn EnrichHttpClient>) { self.client = client; }
 
-    /// 更新在线检索与期刊分区凭据（OpenAlex 邮箱/Key、S2 Key、期刊分区服务商与 Key）。
-    pub fn set_credentials(&mut self, creds: EnrichCredentials) { self.credentials = creds; }
+    /// 更新在线检索与期刊分区凭据（变更分区密钥时清空本轮跳过表并触发补查）。
+    pub fn set_credentials(&mut self, creds: EnrichCredentials) {
+        let rank_changed = creds.journal_provider != self.credentials.journal_provider
+            || creds.journal_api_key != self.credentials.journal_api_key;
+        self.credentials = creds;
+        if rank_changed {
+            self.auto_rank_attempted_venues.clear();
+            if !self.credentials.journal_api_key.trim().is_empty() {
+                self.pending_auto_rank_refresh = true;
+            }
+        }
+    }
+
+    /// 登记刚导入或刚补齐期刊名的文献，待分区自动补查处理。
+    pub(crate) fn queue_auto_rank_paper(&mut self, id: PaperId) {
+        self.pending_rank_papers.insert(id);
+        self.pending_auto_rank_refresh = true;
+    }
+
+    /// 取出待自动补查分区的文献集合。
+    pub(crate) fn take_pending_rank_papers(&mut self) -> HashSet<PaperId> {
+        std::mem::take(&mut self.pending_rank_papers)
+    }
+
+    /// 判断并登记本轮已自动尝试查询的期刊名（防止会议或无分区期刊死循环）。
+    pub(crate) fn mark_auto_rank_venue(&mut self, venue_key: String) -> bool {
+        self.auto_rank_attempted_venues.insert(venue_key)
+    }
+
+    /// 切库时重置自动分区补查队列、跳过表与暂存事件。
+    pub(crate) fn clear_auto_rank_state(&mut self) {
+        self.pending_auto_rank_refresh = false;
+        self.pending_rank_papers.clear();
+        self.auto_rank_attempted_venues.clear();
+        self.deferred_events.clear();
+    }
 
     /// 读取当前生效凭据引用。
     pub fn credentials(&self) -> &EnrichCredentials { &self.credentials }
@@ -201,6 +245,17 @@ impl LiveEnrichService {
         jcfg: &JournalRankConfig,
     ) -> Result<Option<JournalRankSnapshot>, String> {
         query_journal_rank_with_cooldown(self.client.as_ref(), paper, jcfg, now_millis())
+    }
+
+    /// 同步在途时仅暂存写库类补全事件，不阻塞单篇查词与状态更新。
+    pub(crate) fn drain_ready_events(&mut self, defer_db_writes: bool) -> Vec<EnrichEvent> {
+        let mut out = if defer_db_writes { Vec::new() } else { self.deferred_events.drain(..).collect() };
+        while let Ok(ev) = self.rx.try_recv() {
+            let db_write = matches!(ev, EnrichEvent::PaperPatched { .. }
+                | EnrichEvent::Bookmark { .. } | EnrichEvent::OaPdfFetched { result: Ok(_), .. });
+            if defer_db_writes && db_write { self.deferred_events.push_back(ev); } else { out.push(ev); }
+        }
+        out
     }
 
     /// 非阻塞拉取后台补全与 OA PDF 下载事件。

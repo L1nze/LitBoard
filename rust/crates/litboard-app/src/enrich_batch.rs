@@ -21,6 +21,7 @@ fn valid_ranks(papers: &[PaperSnapshot], now: i64) -> Ranks {
     let mut cached = Ranks::new();
     for p in papers.iter().filter(|p| p.deleted_at.is_none() && !p.venue.trim().is_empty()) {
         let (Some(rank), Some(at)) = (&p.journal_rank, p.journal_rank_checked_at) else { continue };
+        if !litboard_integrations::has_journal_rank_data(rank) { continue; }
         if !(0..JOURNAL_RANK_SKIP_MS).contains(&now.saturating_sub(at)) { continue; }
         let current = cached.entry(key(p)).or_default();
         if current.as_ref().is_none_or(|(_, prev)| at > *prev) { *current = Some((rank.clone(), at)); }
@@ -48,7 +49,8 @@ impl LiveEnrichService {
         let ranks = valid_ranks(&papers, now);
         let targets: Vec<_> = papers.into_iter().filter(|p| p.deleted_at.is_none()).filter(|p| {
             if ranks_only {
-                return !p.venue.trim().is_empty() && (p.journal_rank.is_none()
+                let missing_rank = p.journal_rank.as_ref().is_none_or(|r| !litboard_integrations::has_journal_rank_data(r));
+                return !p.venue.trim().is_empty() && (missing_rank
                     || p.journal_rank_checked_at.is_none_or(|at| !(0..JOURNAL_RANK_SKIP_MS).contains(&now.saturating_sub(at))));
             }
             force || (super::needs_metadata_enrich(p) && !self.attempted.recent(p, now))
@@ -57,8 +59,11 @@ impl LiveEnrichService {
         if total == 0 { return 0; }
         self.credentials = creds.clone();
         self.paused = Arc::default();
+        let interval = if ranks_only && creds.journal_provider == litboard_integrations::JournalRankProvider::EasyScholar {
+            550
+        } else { 80 };
         let batch = Batch {
-            throttle: HostThrottle::new(HostThrottlePolicy { concurrency: 1, min_interval_ms: 80 }),
+            throttle: HostThrottle::new(HostThrottlePolicy { concurrency: 1, min_interval_ms: interval }),
             client: self.client.clone(), credentials: creds, cancel: CancelToken::new(),
             paused: self.paused.clone(), tx: self.tx.clone(), waker: self.waker.clone(), ranks, ranks_only,
         };
@@ -92,7 +97,8 @@ impl Batch {
         if paper.venue.trim().is_empty() || cfg.api_key.trim().is_empty() { return None; }
         let name = key(paper);
         if let Some(cached) = self.ranks.get(&name) {
-            return cached.clone().filter(|(_, at)| paper.journal_rank.is_none() || Some(*at) > paper.journal_rank_checked_at);
+            let missing = paper.journal_rank.as_ref().is_none_or(|r| !litboard_integrations::has_journal_rank_data(r));
+            return cached.clone().filter(|(_, at)| missing || Some(*at) > paper.journal_rank_checked_at);
         }
         if !self.ready() || self.throttle.acquire("journal", &SystemClock, &self.cancel).is_err() { return None; }
         let now = now_millis();

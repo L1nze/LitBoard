@@ -193,15 +193,26 @@ pub fn persist_rate_limit_pause(config_dir: &Path, folder_url: &str, pause: &Rat
 pub fn commit_full_sync_to_webdav<T: WebDavTransport>(
     transport: T,
     params: &FullSyncCommitParams<'_>,
+    applied: AppliedSyncPlan,
+    expected_etag: Option<&str>,
+) -> Result<FullSyncCommitResult, SyncError> {
+    commit_full_sync_to_webdav_with_progress(transport, params, applied, expected_etag, None)
+}
+
+/// 同源限流、对象同步、备份与核验提交，支持实时推送进度文本。
+pub fn commit_full_sync_to_webdav_with_progress<T: WebDavTransport>(
+    transport: T,
+    params: &FullSyncCommitParams<'_>,
     mut applied: AppliedSyncPlan,
     expected_etag: Option<&str>,
+    on_progress: Option<&dyn Fn(String)>,
 ) -> Result<FullSyncCommitResult, SyncError> {
     assert_remote_not_rate_limited(params.config_dir, params.opts, params.now_ms)?;
     let mut ledger = load_remote_ledger(params.config_dir, params.opts);
     let pacer_state = get_folder_pacer_state(&ledger, &params.opts.folder_url);
     let mut paced = PacedTransport::new(transport, WebDavPacer::new(params.opts.pacing, pacer_state))
         .with_sleep_enabled(params.sleep_enabled);
-    let res = run_commit_steps(&mut paced, params, &mut applied, expected_etag, &mut ledger);
+    let res = run_commit_steps(&mut paced, params, &mut applied, expected_etag, &mut ledger, on_progress);
     set_folder_pacer_state(&mut ledger, &params.opts.folder_url, paced.pacer_state());
     let _ = save_asset_ledger(params.config_dir, &ledger);
     if let Err(SyncError::RateLimited(ref pause)) = res {

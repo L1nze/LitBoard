@@ -97,6 +97,18 @@ impl<'a> PdfTextSource<'a> {
             }
         }
     }
+
+    /// 读取指定页面的外部超链接 URI（供 DOI / arXiv 识别复用）。
+    pub fn page_link_uris(&self, index: usize) -> Vec<String> {
+        if index >= self.count { return Vec::new(); }
+        let Engine::Native(doc) = &self.engine else { return Vec::new(); };
+        let Ok(i) = PdfPageIndex::try_from(index) else { return Vec::new(); };
+        let Ok(page) = doc.pages().get(i) else { return Vec::new(); };
+        crate::page_links::native(&page, self.count).links.into_iter().filter_map(|link| match link.target {
+            crate::LinkTarget::Web(uri) => Some(uri),
+            crate::LinkTarget::Page(_, _) => None,
+        }).collect()
+    }
 }
 
 /// 正文提取与元数据版面推断分开，版面异常时保留可用正文。

@@ -13,7 +13,7 @@ pub(crate) fn render_update_banner(ui: &mut Ui<'_>, state: &mut UiViewState, pal
     let view = &mut state.integrations;
     let Some(ver) = view.update_available_version.clone() else { return };
     if view.update_banner_dismissed { return; }
-    let cur = if state.app_version.is_empty() { "v2.0.0" } else { state.app_version.as_str() };
+    let cur = if state.app_version.is_empty() { "v2.0.1" } else { state.app_version.as_str() };
     let msg = if view.install_ready && view.portable_update {
         format!("{ver} {}", t(state.language, "便携版已校验，关闭应用后可替换原文件", "Portable update verified. Close the app before replacing it."))
     } else if view.install_ready {
@@ -60,7 +60,7 @@ fn render_banner_actions(ui: &mut Ui<'_>, lang: crate::UiLanguage, ver: &str, vi
 
 /// 展示版本对比、更新日志、校验下载与跳过选项的应用更新弹窗。
 pub(super) fn render_update(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let (lang, cur) = (state.language, if state.app_version.is_empty() { "v2.0.0".to_owned() } else { state.app_version.clone() });
+    let (lang, cur) = (state.language, if state.app_version.is_empty() { "v2.0.1".to_owned() } else { state.app_version.clone() });
     ui.key("overlay-update", |ui| {
         let view = &mut state.integrations;
         sync_dialog_flag(ui, "update", view.update_open);
@@ -80,6 +80,13 @@ pub(super) fn render_update(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &
 fn render_update_version_header(ui: &mut Ui<'_>, lang: crate::UiLanguage, cur: &str, status: &str, view: &crate::integration_state::IntegrationViewState, palette: &UiPalette) {
     let Some(ver) = &view.update_available_version else {
         ui.text(status).font_semibold();
+        if status.starts_with("检查失败") {
+            ui.text(t(
+                lang,
+                "请检查网络连接或系统代理；也可点击下方「GitHub 发布页」手动下载安装包并核对同页 SHA256SUMS.txt。",
+                "Check your network or system proxy, or open GitHub Releases below to download manually and verify SHA256SUMS.txt.",
+            )).text_sm().muted();
+        }
         return;
     };
     ui.row().w_fill().p(10).gap(8).items_center().rounded(8).bg(palette.amber_soft).border(1, palette.amber_text.alpha(0.35)).children(|ui| {

@@ -256,6 +256,8 @@ impl AppState {
                 UiLanguage::ZhCn => "。导入结果仅在本次演示会话有效。",
                 UiLanguage::EnUs => " Demo imports are available for this session only.",
             });
+        } else {
+            self.maybe_auto_refresh_visible_ranks();
         }
         self.view.integrations.folder_import_running = false;
         self.view.status_banner = Some(message.clone());

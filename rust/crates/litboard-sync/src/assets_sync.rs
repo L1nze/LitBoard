@@ -73,6 +73,12 @@ pub struct AssetSyncContext<'a> {
     pub created_dirs: &'a mut BTreeSet<String>,
     /// 当前毫秒时间戳。
     pub now_ms: u64,
+    /// 尚未落盘的新增核验计数（达到阈值触发增量持久化）。
+    pub ledger_dirty: usize,
+    /// 实时节流状态句柄（增量落盘台账前同步最新请求记录与限流恢复时刻）。
+    pub pacer_state: Option<std::sync::Arc<std::sync::Mutex<crate::pacer::PacerState>>>,
+    /// 可选进度回调（用于向界面推送实时同步进度文本）。
+    pub on_progress: Option<&'a dyn Fn(String)>,
 }
 
 /// 单文件/截图附件的共享可变引用包。
@@ -100,7 +106,15 @@ pub fn sync_workspace_assets<T: WebDavTransport>(
         *ctx.ledger = AssetLedgerStore { version: 2, remote_key: Some(key), ..Default::default() };
     }
     let mut report = AssetSyncReport::default();
-    for paper in workspace.papers.iter_mut().filter(|p| p.deleted_at.is_none()) { sync_paper_assets(transport, paper, ctx, &mut report)?; }
+    let total_papers = workspace.papers.iter().filter(|p| p.deleted_at.is_none()).count();
+    let mut done_papers = 0usize;
+    for paper in workspace.papers.iter_mut().filter(|p| p.deleted_at.is_none()) {
+        sync_paper_assets(transport, paper, ctx, &mut report)?;
+        done_papers += 1;
+        if let Some(cb) = ctx.on_progress && (done_papers == total_papers || done_papers.is_multiple_of(5)) {
+            cb(format!("正在同步附件（{done_papers}/{total_papers}，上传 {} / 核验 {}）…", report.uploaded, report.verified));
+        }
+    }
     for note in workspace.notes.iter_mut().filter(|n| n.deleted_at.is_none()) {
         note_assets::sync_note_assets(transport, note, ctx, &mut report)?;
     }

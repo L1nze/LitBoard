@@ -73,6 +73,7 @@ impl AppState {
             return true;
         }
         let expected = self.settings_rt.bg.sync_revision.take();
+        if let Ok(mut slot) = self.settings_rt.sync_progress.lock() { *slot = None; }
         let cancelled = self.settings_rt.bg.sync_cancel.take().is_some_and(|c| c.is_cancelled());
         let mirror_written = matches!(msg, ApplyMirrorDone(Ok(_)));
         let stale = self.settings_rt.bg.sync_stale.take().is_some_and(|token| token.is_cancelled());

@@ -29,7 +29,7 @@ pub(crate) fn version_proven(ctx: &AssetSyncContext<'_>, name: &str, hash: &str,
             && obj.etag.as_deref() == Some(etag) && obj.object_url.as_deref() == Some(&join_url(&ctx.opts.attachments_url, name)))
 }
 
-/// 保存实际核实内容及响应版本。
+/// 保存实际核实内容及响应版本，每累积 3 项同步最新节流状态后增量落盘台账。
 pub(crate) fn record_verified(ctx: &mut AssetSyncContext<'_>, name: &str, hash: &str, size: u64, etag: Option<&str>) {
     let etag = etag.and_then(strong_etag).map(str::to_owned);
     ctx.known_remote.insert(name.to_owned(), etag.clone().unwrap_or_default());
@@ -37,6 +37,17 @@ pub(crate) fn record_verified(ctx: &mut AssetSyncContext<'_>, name: &str, hash: 
     let bucket = ctx.ledger.folders.entry(ctx.opts.folder_url.trim().trim_end_matches('/').to_owned()).or_default();
     bucket.objects.insert(name.to_owned(), LedgerObject { hash: hash.to_ascii_lowercase(), size,
         updated_at: ctx.now_ms, etag, object_url: Some(join_url(&ctx.opts.attachments_url, name)) });
+    ctx.ledger_dirty += 1;
+    if ctx.ledger_dirty >= 3 {
+        ctx.ledger_dirty = 0;
+        if let Some(handle) = &ctx.pacer_state && let Ok(mut state) = handle.lock().map(|g| g.clone()) {
+            let disk = crate::ledger_store::load_remote_ledger(ctx.config_dir, ctx.opts);
+            let disk_resume = crate::ledger_store::get_folder_pacer_state(&disk, &ctx.opts.folder_url).resume_at;
+            state.resume_at = state.resume_at.max(disk_resume);
+            crate::ledger_store::set_folder_pacer_state(ctx.ledger, &ctx.opts.folder_url, state);
+        }
+        let _ = crate::ledger_store::save_asset_ledger(ctx.config_dir, ctx.ledger);
+    }
 }
 
 /// 上传或核验对象，冲突时分配独立名称。
@@ -80,7 +91,7 @@ fn verify_or_create<T: WebDavTransport>(transport: &mut T, ctx: &mut AssetSyncCo
     if version_proven(ctx, name, hash, Some(size)) { return Ok(Some(false)); }
     if ctx.known_remote.contains_key(name) { return verify_existing(transport, ctx, name, hash, size); }
     let head = head_asset(transport, ctx.opts, name)?;
-    if let AssetHead::Present(etag) = &head {
+    if let AssetHead::Present(etag, _) = &head {
         ctx.known_remote.insert(name.to_owned(), etag.clone());
         if version_proven(ctx, name, hash, Some(size)) { return Ok(Some(false)); }
     }

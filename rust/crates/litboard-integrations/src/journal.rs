@@ -32,6 +32,12 @@ pub struct JournalQuery {
     pub now_ms: i64,
 }
 
+/// 判断分区快照是否包含至少一项有效等级或影响因子数据。
+pub fn has_journal_rank_data(r: &JournalRankSnapshot) -> bool {
+    [&r.jcr, &r.cas, &r.cas_top, &r.xr, &r.xr_top, &r.beihe].iter().any(|s| !s.trim().is_empty())
+        || r.imf.is_some_and(|v| v.is_finite() && v > 0.0) || r.jci.is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
 /// 期刊分区查询服务。
 #[derive(Debug, Default)]
 pub struct JournalRankService;
@@ -83,32 +89,29 @@ fn query_scigreat<T: HttpTransport>(
     parse_scigreat_rank(resp.text()?, query.now_ms)
 }
 
-/// 解析 SciGreat JSON 为 `JournalRankSnapshot`。
+/// 解析 SciGreat JSON（兼容 `/results/0/data` 嵌套与直接对象）为 `JournalRankSnapshot`。
 fn parse_scigreat_rank(body: &str, now_ms: i64) -> Result<JournalRankSnapshot, IntegrationError> {
     let val: Value = serde_json::from_str(body)
         .map_err(|e| IntegrationError::Decode(format!("SciGreat 返回无效 JSON：{e}")))?;
-    if let Some(code) = val.get("code").and_then(Value::as_i64)
-        && code != 200
-    {
+    if let Some(code) = val.get("code").and_then(Value::as_i64) && code != 200 {
         let msg = val.get("message").and_then(Value::as_str).unwrap_or("查询失败");
         return Err(IntegrationError::Http(format!("SciGreat 错误（{code}）：{msg}")));
     }
-    let first = val
-        .pointer("/results/0")
-        .or_else(|| val.pointer("/data/0"))
+    let first = val.pointer("/results/0/data").filter(|v| v.is_object())
+        .or_else(|| val.pointer("/results/0").filter(|v| v.is_object()))
+        .or_else(|| val.pointer("/data/0").filter(|v| v.is_object()))
         .ok_or_else(|| IntegrationError::Decode("SciGreat 未返回期刊记录".into()))?;
-    Ok(JournalRankSnapshot {
-        abbr: str_field(first, "abbr"),
-        jcr: str_field(first, "jcr"),
-        cas: str_field(first, "cas"),
-        cas_top: str_field(first, "casTop"),
-        xr: str_field(first, "xr"),
-        xr_top: str_field(first, "xrTop"),
-        beihe: str_field(first, "beihe"),
-        imf: first.get("imf").and_then(Value::as_f64),
-        jci: first.get("jci").and_then(Value::as_f64),
-        updated_at: Some(now_ms),
-    })
+    let rank = JournalRankSnapshot {
+        abbr: str_fields(first, &["abbr"]), jcr: str_fields(first, &["jcr", "sci"]),
+        cas: str_fields(first, &["cas", "sciUp", "sciBase"]),
+        cas_top: str_fields(first, &["cas_top", "casTop", "sciUpTop"]),
+        xr: str_fields(first, &["xr", "ccf"]), xr_top: str_fields(first, &["xr_top", "xrTop"]),
+        beihe: str_fields(first, &["pku", "pku_core", "beihe", "beida_core", "core"]),
+        imf: first.get("imf").or_else(|| first.get("sciif")).and_then(as_f64_loose),
+        jci: first.get("jci").and_then(as_f64_loose), updated_at: Some(now_ms),
+    };
+    if !has_journal_rank_data(&rank) { return Err(IntegrationError::Decode("未找到该期刊的分区信息".into())); }
+    Ok(rank)
 }
 
 /// 调用 EasyScholar 开放接口并解析官方分级。
@@ -145,27 +148,32 @@ fn parse_easyscholar_rank(body: &str, now_ms: i64) -> Result<JournalRankSnapshot
         let msg = val.get("msg").and_then(Value::as_str).unwrap_or("查询失败");
         return Err(IntegrationError::Http(format!("EasyScholar 错误：{msg}")));
     }
-    let official = val
-        .pointer("/data/officialRank/all")
-        .or_else(|| val.pointer("/data/officialRank/select"))
+    let official = val.pointer("/data/officialRank/all").filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        .or_else(|| val.pointer("/data/officialRank/select").filter(|v| v.as_object().is_some_and(|m| !m.is_empty())))
         .ok_or_else(|| IntegrationError::Decode("EasyScholar 缺少 officialRank 字段".into()))?;
-    Ok(JournalRankSnapshot {
-        abbr: String::new(),
-        jcr: str_field(official, "sci"),
-        cas: str_field(official, "sciUp"),
-        cas_top: str_field(official, "sciUpTop"),
-        xr: str_field(official, "ccf"),
-        xr_top: String::new(),
-        beihe: str_field(official, "pku"),
-        imf: official.get("sciif").and_then(as_f64_loose),
+    let rank = JournalRankSnapshot {
+        abbr: str_fields(official, &["abbr"]),
+        jcr: str_fields(official, &["sci", "jcr"]),
+        cas: str_fields(official, &["sciUp", "sciBase", "cas"]),
+        cas_top: str_fields(official, &["sciUpTop", "cas_top", "casTop"]),
+        xr: str_fields(official, &["xr", "ccf"]),
+        xr_top: str_fields(official, &["xrTop", "xr_top"]),
+        beihe: str_fields(official, &["pku", "pku_core", "beihe"]),
+        imf: official.get("sciif").or_else(|| official.get("imf")).and_then(as_f64_loose),
         jci: official.get("jci").and_then(as_f64_loose),
         updated_at: Some(now_ms),
-    })
+    };
+    if !has_journal_rank_data(&rank) {
+        return Err(IntegrationError::Decode("未找到该期刊的分区信息".into()));
+    }
+    Ok(rank)
 }
 
-/// 读取字符串字段，缺失时返回空串。
-fn str_field(val: &Value, key: &str) -> String {
-    val.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
+/// 按候选键顺序读取首个非空字符串字段。
+fn str_fields(val: &Value, keys: &[&str]) -> String {
+    keys.iter().find_map(|key| {
+        val.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    }).unwrap_or("").to_owned()
 }
 
 /// 兼容数字或数字字符串解析为 `f64`。
@@ -184,4 +192,22 @@ fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 校验 SciGreat 真实嵌套 data 结构和蛇形字段解析。
+    #[test]
+    fn parses_nested_scigreat_and_easyscholar_rank_fields() {
+        let sg = r#"{"results":[{"data":{"abbr":"TCST","jcr":"Q1","cas":"1区","cas_top":"是","xr":"A","xr_top":"是","pku":"北大核心","imf":"5.4","jci":1.8}}]}"#;
+        let rank = parse_scigreat_rank(sg, 42).unwrap();
+        assert_eq!((rank.abbr.as_str(), rank.jcr.as_str(), rank.cas.as_str(), rank.cas_top.as_str()), ("TCST", "Q1", "1区", "是"));
+        assert_eq!((rank.xr.as_str(), rank.xr_top.as_str(), rank.beihe.as_str(), rank.imf), ("A", "是", "北大核心", Some(5.4)));
+        let es = r#"{"code":200,"data":{"officialRank":{"all":{"sci":"Q1","sciBase":"2区","xr":"A","xrTop":"Top","pku":"北核","sciif":"4.2"}}}}"#;
+        let rank = parse_easyscholar_rank(es, 99).unwrap();
+        assert_eq!((rank.jcr.as_str(), rank.cas.as_str(), rank.xr.as_str(), rank.xr_top.as_str(), rank.beihe.as_str()), ("Q1", "2区", "A", "Top", "北核"));
+        assert!(parse_scigreat_rank(r#"{"results":[{"data":{}}]}"#, 42).is_err());
+    }
 }

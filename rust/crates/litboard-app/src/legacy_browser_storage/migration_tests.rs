@@ -176,6 +176,35 @@ fn pdf_find_preferences_survive_first_upgrade_and_reopen() {
     assert_eq!(app.settings.language, "en");
 }
 
+/// 分离目录含空写入批次时一次性迁移设置与回收站标记。
+#[cfg(windows)]
+#[test]
+fn separated_dirs_migrate_settings_and_trash_with_empty_batches() {
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, lib) = (root.path().join("config"), root.path().join("library"));
+    fs::create_dir_all(&cfg).unwrap();
+    seed_library(&cfg, &lib, now_millis());
+    write_locator_file(root.path(), &cfg, &lib).unwrap();
+    let source = seed_browser(&cfg, r#"["purged"]"#);
+    let log_path = fs::read_dir(&source).unwrap().map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "log")).unwrap();
+    let mut bytes = fs::read(&log_path).unwrap();
+    append_log_record(&mut bytes, &empty_batch(6));
+    append_log_record(&mut bytes, &empty_batch(6));
+    append_log_record(&mut bytes, &put_batch(6, b"_file://\0\x01litboard.theme", b"\x01dark-dracula"));
+    append_log_record(&mut bytes, &empty_batch(7));
+    fs::write(&log_path, bytes).unwrap();
+    let before = hashes(&source);
+    let app = open(&cfg, &lib, root.path());
+    assert_eq!(app.view.status_banner, None);
+    assert_eq!(app.settings.write_block, None);
+    assert_eq!(app.settings.theme_preset, "dark-dracula");
+    assert!(cfg.join("settings.json").is_file());
+    assert!(lib.join(COMPLETE).is_file());
+    assert_marks(&app, &["purged"]);
+    assert_eq!(hashes(&source), before);
+}
+
 /// 初始化四条同龄的合成记录和旧版镜像语言。
 fn seed_library(config: &Path, library: &Path, at: i64) {
     fs::create_dir_all(library).unwrap();

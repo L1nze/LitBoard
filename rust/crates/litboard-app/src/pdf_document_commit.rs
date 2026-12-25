@@ -22,6 +22,7 @@ struct PreparedDocument<'a> {
     fingerprint: String,
     inspection: InspectedDocument,
     doi: String,
+    arxiv: String,
     file_name: String,
     kind: &'static str,
     ext: String,
@@ -34,11 +35,11 @@ impl<'a> PreparedDocument<'a> {
         if !supported_document(path) { return Err("不支持的文档格式".into()); }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let inspection = InspectedDocument::default();
-        let doi = String::new();
+        let (doi, arxiv) = (String::new(), String::new());
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("document").to_owned();
         let kind = attachment_kind_for_file(&file_name);
         let fingerprint = sha256_hex(&bytes);
-        Ok(Self { path, canonical: fs::canonicalize(path).ok(), bytes, fingerprint, inspection, doi, file_name, kind, ext })
+        Ok(Self { path, canonical: fs::canonicalize(path).ok(), bytes, fingerprint, inspection, doi, arxiv, file_name, kind, ext })
     }
 
     /// 仅在已有相同指纹且正文有效时略过全文提取。
@@ -47,7 +48,8 @@ impl<'a> PreparedDocument<'a> {
         self.inspection=if self.ext=="pdf" && already_indexed {
             super::metadata::inspect_pdf(&self.bytes,false)?
         } else { inspect_document(&self.ext, &self.bytes)? };
-        self.doi=self.inspection.doi(&self.ext);
+        self.doi = self.inspection.doi(&self.ext);
+        self.arxiv = self.inspection.arxiv_id(&self.ext);
         Ok(())
     }
 
@@ -185,9 +187,14 @@ impl AppState {
             let issn = if paper.venue.is_empty() { paper.issn.clone() } else { String::new() };
             (doc.inspection.lookup_title(), issn)
         });
+        let need_rank = !paper.venue.trim().is_empty()
+            && paper.journal_rank.as_ref().is_none_or(|r| !litboard_integrations::has_journal_rank_data(r));
         self.persist_paper(paper)?;
+        if need_rank && !self.integrations.enrich.credentials().journal_api_key.trim().is_empty() {
+            self.integrations.enrich.queue_auto_rank_paper(id.clone());
+        }
         if let Some((title, issn)) = lookup {
-            self.enqueue_pdf_lookup(&id, &doc.fingerprint, &doc.doi, title.as_deref(), &issn);
+            self.enqueue_pdf_lookup_with_arxiv(&id, &doc.fingerprint, &doc.doi, &doc.arxiv, title.as_deref(), &issn);
         }
         self.ensure_fulltext_loaded();
         let indexed = index_attachment_pages(self.fulltext.as_ref(), id.as_str(), &indexed_att, Some(doc.inspection.pages), now);

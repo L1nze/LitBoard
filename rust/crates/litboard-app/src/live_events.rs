@@ -15,12 +15,22 @@ impl AppState {
         for ev in self.integrations.bridge.drain_events() {
             self.apply_bridge_event(ev, &mut toasts);
         }
-        self.poll_pdf_lookups(&mut toasts);
-        for ev in self.integrations.enrich.drain_events() {
+        let sync_busy = self.settings_rt.bg.sync_revision.is_some() || self.view.sync_dialogs.remote_plan_open;
+        if !sync_busy { self.poll_pdf_lookups(&mut toasts); }
+        for ev in self.integrations.enrich.drain_ready_events(sync_busy) {
             self.apply_enrich_event(ev, &mut toasts);
+        }
+        if !sync_busy && self.integrations.enrich.pending_auto_rank_refresh && !self.view.integrations.enrich.running {
+            self.maybe_auto_refresh_visible_ranks();
         }
         for st in self.integrations.updater.drain_statuses() {
             self.apply_update_status(st, &mut toasts);
+        }
+        if self.view.settings.sync_running && let Ok(mut slot) = self.settings_rt.sync_progress.lock()
+            && let Some(msg) = slot.take()
+        {
+            self.view.sync_status = msg.clone();
+            self.view.settings.remote_status = msg;
         }
         self.view.integrations.bridge = self.integrations.bridge.to_view_state();
         toasts

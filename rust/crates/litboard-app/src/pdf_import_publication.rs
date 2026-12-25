@@ -10,7 +10,11 @@ pub(super) fn fill_publication(paper: &mut PaperSnapshot, pages: &[Vec<LayoutLin
     let reference_page = lines.iter().position(|page| page.iter().any(|line| reference_heading(line)));
     let headers = &pages[..reference_page.map_or(pages.len(), |i| i + 1).min(pages.len())];
     paper.venue = labeled_value(&front, &["journal", "venue", "conference", "期刊", "杂志", "会议"])
-        .or_else(|| (!venue.is_empty()).then_some(venue)).unwrap_or_else(|| layout::repeated_venue(headers, &paper.title, &paper.authors));
+        .or_else(|| (!venue.is_empty()).then_some(venue))
+        .unwrap_or_else(|| {
+            let repeated = layout::repeated_venue(headers, &paper.title, &paper.authors);
+            if repeated.is_empty() { layout::front_page_venue(headers, &paper.title, &paper.authors) } else { repeated }
+        });
     paper.year = labeled_value(&front, &["year", "publicationdate", "date", "年份", "出版日期", "网络首发日期", "网络首发时间"])
         .as_deref().and_then(parse_year)
         .or_else(|| date_label_year(&front, &["网络首发日期", "网络首发时间"]))
@@ -36,8 +40,24 @@ fn fill_edge_publication(paper: &mut PaperSnapshot, pages: &[Vec<LayoutLine>], f
         }
     }
     if paper.year.is_none() {
-        paper.year = date_label_year(front, &["收稿日期"]).or_else(|| date_label_year(&edges, &["收稿日期"]));
+        paper.year = date_label_year(front, &["收稿日期"])
+            .or_else(|| date_label_year(&edges, &["收稿日期"]))
+            .or_else(|| first_header_year(front));
     }
+}
+
+/// 从首页正文前的顶部刊头提取四位出版年份（如 MARCH 2026 / Jun. 15 2023）。
+fn first_header_year(front: &[Vec<&str>]) -> Option<i64> {
+    const MONTHS: &[&str] = &[
+        "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may", "jun", "june",
+        "jul", "july", "aug", "august", "sep", "sept", "september", "oct", "october", "nov", "november", "dec", "december",
+    ];
+    front.first()?.iter().take(3).find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("latex class files") { return None; }
+        let has_month = lower.split(|c: char| !c.is_ascii_alphabetic()).any(|w| MONTHS.contains(&w));
+        (has_month || lower.contains("vol.") || lower.contains("automatica")).then(|| parse_year(line)).flatten()
+    })
 }
 
 /// 正文章节及参考文献不参与题录回退。

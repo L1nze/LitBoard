@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod builtin;
-pub use builtin::builtin_request;
+mod builtin_doh;
+pub use builtin::{builtin_request, builtin_request_direct, builtin_uses_proxy, is_builtin_url};
 pub mod cancel;
 pub mod client;
 pub mod error;

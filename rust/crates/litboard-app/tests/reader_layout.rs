@@ -133,7 +133,8 @@ fn library_and_settings() {
     app.state.view.stats.missing_abstract_count = 12;
     shot(&mut app, &mut ctx, &mut target, "library");
     let nodes = ctx.accessibility().nodes;
-    assert!(nodes.iter().any(|(_, n)| n.label() == Some("v2.0.0") || n.value() == Some("v2.0.0")));
+    let cur = concat!("v", env!("CARGO_PKG_VERSION"));
+    assert!(nodes.iter().any(|(_, n)| n.label() == Some(cur) || n.value() == Some(cur)));
     assert!(nodes.iter().any(|(_, n)| n.label() == Some("检查更新")));
     app.state.view.settings_open = true;
     app.state.view.settings.active_tab = SettingsTab::Prefs;

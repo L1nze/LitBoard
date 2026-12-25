@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 保留已存在目录，先检查计划版本再执行可能写入云端的步骤。
 pub(super) fn run_commit_steps<T: WebDavTransport>(
     paced: &mut PacedTransport<T>, p: &FullSyncCommitParams<'_>, applied: &mut AppliedSyncPlan,
-    expected_etag: Option<&str>, ledger: &mut AssetLedgerStore,
+    expected_etag: Option<&str>, ledger: &mut AssetLedgerStore, on_progress: Option<&dyn Fn(String)>,
 ) -> Result<(AssetSyncReport, Option<PortableConfigPayload>, bool), SyncError> {
     let baseline = read_remote_library(paced, p.opts)?;
     if applied.remote_hash.is_empty() || applied.remote_hash != baseline.remote_hash
@@ -29,16 +29,19 @@ pub(super) fn run_commit_steps<T: WebDavTransport>(
         return Err(SyncError::RemoteChanged("云端库已变化，请重新生成同步计划".into()));
     }
     let mut created = BTreeSet::new();
-    if !baseline.exists {
-        ensure_remote_folder_chain(paced, p.base_url, p.relative_folder, &p.opts.headers, &mut created)?;
-    }
-    let mut versions = verified_remote_versions(paced, p.opts, applied)?;
+    if !baseline.exists { ensure_remote_folder_chain(paced, p.base_url, p.relative_folder, &p.opts.headers, &mut created)?; }
     let remote_workspace = baseline.envelope.to_workspace();
-    let mut ctx = AssetSyncContext {
-        opts: p.opts, config_dir: p.config_dir, known_remote: &mut versions,
-        remote_workspace: Some(&remote_workspace), ledger, created_dirs: &mut created, now_ms: p.now_ms,
+    let pacer_state = Some(paced.shared_pacer_state());
+    let mut scoped = verified_remote_versions(paced, p.opts, applied, on_progress)?;
+    let assets = {
+        let mut ctx = AssetSyncContext {
+            opts: p.opts, config_dir: p.config_dir, known_remote: &mut scoped.files,
+            remote_workspace: Some(&remote_workspace), ledger, created_dirs: &mut created,
+            now_ms: p.now_ms, ledger_dirty: 0, pacer_state, on_progress,
+        };
+        sync_verified_assets(paced, applied, &mut ctx)?
     };
-    let assets = sync_verified_assets(paced, applied, &mut ctx)?;
+    if let Some(cb) = on_progress { cb("正在写入云端文献库…".into()); }
     let backed = write_verified_envelope(paced, p, applied, &assets.verified_names, &baseline)?;
     let portable = match p.portable_local {
         Some(local) if !p.password.is_empty() => sync_portable_config(paced, p.opts, p.password, local, &mut created)?,
@@ -63,12 +66,19 @@ fn sync_verified_assets<T: WebDavTransport>(transport: &mut T, applied: &mut App
     Ok(assets)
 }
 
-/// 获取有效登记和待补目标的本轮版本。
-fn verified_remote_versions<T: WebDavTransport>(transport: &mut T, opts: &WebDavOptions,
-    applied: &AppliedSyncPlan) -> Result<BTreeMap<String, String>, SyncError> {
+/// 获取有效登记和待补目标的本轮版本并上报目录核验进度。
+fn verified_remote_versions<T: WebDavTransport>(
+    transport: &mut T, opts: &WebDavOptions, applied: &AppliedSyncPlan,
+    on_progress: Option<&dyn Fn(String)>,
+) -> Result<crate::webdav::ScopedVersions, SyncError> {
     let mut candidates = collect_registered_cloud_names(&applied.local_workspace);
     candidates.extend(collect_registered_cloud_names(&applied.cloud_workspace));
-    scoped_asset_versions(transport, opts, &candidates, &pending_parents(&applied.local_workspace))
+    let dir_progress = |done: usize, total: usize| {
+        if let Some(cb) = on_progress && total > 1 {
+            cb(format!("正在核验云端附件目录（{done}/{total}）…"));
+        }
+    };
+    scoped_asset_versions(transport, opts, &candidates, &pending_parents(&applied.local_workspace), Some(&dir_progress))
 }
 
 /// 仅内容实际变化时备份和写入，稳态仍执行无缓存核读。

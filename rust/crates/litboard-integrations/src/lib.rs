@@ -15,7 +15,7 @@ pub mod zotero_merge;
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use journal::{JournalQuery, JournalRankProvider, JournalRankService};
+pub use journal::{JournalQuery, JournalRankProvider, JournalRankService, has_journal_rank_data};
 pub use translation::{
     TargetLang, TranslationProvider, TranslationRequest, TranslationResult, TranslationService,
     normalize_text_for_translation, split_translation_chunks,

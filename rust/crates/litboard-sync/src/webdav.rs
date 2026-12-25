@@ -17,7 +17,7 @@ pub use propfind_xml::{PROPFIND_BODY, PropfindListing, parse_propfind_entries};
 #[path = "webdav_scope.rs"]
 mod scope;
 pub use scope::probe_or_list_assets;
-pub(crate) use scope::{AssetHead, head_asset, scoped_asset_versions};
+pub(crate) use scope::{AssetHead, ScopedVersions, head_asset, scoped_asset_versions};
 
 const PROPFIND_PAGE_SIZE: usize = 750;
 const PROPFIND_MAX_DEPTH: usize = 8;
@@ -216,6 +216,7 @@ fn merge_listing_page(target: &mut PropfindListing, folder_set: &mut BTreeSet<St
     for (k, v) in &page.files {
         if target.files.insert(k.clone(), v.clone()).is_none() { fresh += 1; }
     }
+    target.sizes.extend(page.sizes.iter().map(|(k, v)| (k.clone(), *v)));
     for folder in &page.folders {
         if folder_set.insert(folder.clone()) {
             target.folders.push(folder.clone());

@@ -20,6 +20,12 @@ pub struct PdfMetadata {
     pub title: String,
     /// 文档作者。
     pub author: String,
+    /// 文档主题（部分出版商在此嵌入期刊与 DOI）。
+    #[serde(default)]
+    pub subject: String,
+    /// 文档关键词。
+    #[serde(default)]
+    pub keywords: String,
 }
 
 /// 原始目录条目。

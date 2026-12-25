@@ -29,7 +29,7 @@ use litboard_sync::{
     MirrorApplyOptions, MirrorApplyResult, PacingProfile,
     PortableConfigPayload, SyncConflict, SyncError, SyncMode, SyncPlan,
     SyncPlanInput, WebDavOptions, WebDavTransport, apply_mirror_plan, apply_sync_plan,
-    commit_full_sync_to_webdav, create_mirror_plan, create_sync_plan, probe_base_url,
+    commit_full_sync_to_webdav_with_progress, create_mirror_plan, create_sync_plan, probe_base_url,
     read_remote_library, unix_now_ms,
 };
 use litboard_sync::ledger_store::{SyncState, assert_remote_not_rate_limited, remote_key};
@@ -162,6 +162,15 @@ pub fn apply_resolved_sync_plan<T: WebDavTransport>(
     transport: T, env: &WebDavSyncEnv, plan: &SyncPlan,
     choices: &BTreeMap<String, ConflictChoice>, allow_bulk_delete: bool,
 ) -> Result<FullSyncCommitResult, String> {
+    apply_resolved_sync_plan_with_progress(transport, env, plan, choices, allow_bulk_delete, None)
+}
+
+/// 应用决议并执行完整云端条件提交，支持向界面推送实时同步进度。
+pub fn apply_resolved_sync_plan_with_progress<T: WebDavTransport>(
+    transport: T, env: &WebDavSyncEnv, plan: &SyncPlan,
+    choices: &BTreeMap<String, ConflictChoice>, allow_bulk_delete: bool,
+    on_progress: Option<&dyn Fn(String)>,
+) -> Result<FullSyncCommitResult, String> {
     let reset_plan = review::resolve_reset(plan, choices)?;
     let applied = apply_sync_plan(reset_plan.as_ref().unwrap_or(plan), choices, allow_bulk_delete).map_err(|e| e.to_string())?;
     let params = FullSyncCommitParams {
@@ -169,7 +178,7 @@ pub fn apply_resolved_sync_plan<T: WebDavTransport>(
         config_dir: &env.config_dir, password: &env.password,
         portable_local: Some(&env.portable_local), sleep_enabled: env.sleep_enabled, now_ms: unix_now_ms(),
     };
-    commit_full_sync_to_webdav(transport, &params, applied, plan.remote_etag.as_deref()).map_err(|e| e.to_string())
+    commit_full_sync_to_webdav_with_progress(transport, &params, applied, plan.remote_etag.as_deref(), on_progress).map_err(|e| e.to_string())
 }
 
 /// 生成云端整理预览计划。

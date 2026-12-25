@@ -143,7 +143,7 @@ fn electron_1x_to_rust_2x_bootstrap_and_config_migration() {
     let state = AppState::open_library_with_bootstrap(&config, &library, Some(&bootstrap)).unwrap();
     assert_eq!(state.view.visible_papers.len(), 1);
     assert_eq!(state.view.visible_papers[0].title, "Electron Paper");
-    assert_eq!(state.view.app_version, "v2.0.0");
+    assert_eq!(state.view.app_version, concat!("v", env!("CARGO_PKG_VERSION")));
     assert_eq!(state.settings.theme_preset, "dark-nord");
     assert_eq!(state.settings.language, "en");
     assert_eq!(state.settings.font_scale_pct, 100);

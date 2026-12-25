@@ -6,12 +6,15 @@ mod authors;
 mod layout;
 #[path = "pdf_import_publication.rs"]
 mod publication;
+#[path = "pdf_import_rules.rs"]
+mod rules;
 #[cfg(test)]
 #[path = "pdf_import_metadata_tests.rs"]
 mod tests;
 
 use super::{derive_clean_title, extract_doi_from_text};
 use authors::split_authors;
+use rules::reference_heading;
 use litboard_model::PaperSnapshot;
 use litboard_pdf_sys::PdfTextSource;
 use litboard_reader_core::ReaderDocument;
@@ -24,6 +27,8 @@ pub(super) struct InspectedDocument {
     title: String,
     author: String,
     language: String,
+    arxiv: String,
+    link_doi: String,
     layout: Vec<Vec<layout::LayoutLine>>,
 }
 
@@ -37,25 +42,38 @@ pub(super) fn inspect_document(ext: &str, bytes: &[u8]) -> Result<InspectedDocum
 }
 
 /// 只打开一次 PDF，前五页保留题录分析所需的原始版面。
-pub(super) fn inspect_pdf(bytes: &[u8], body:bool) -> Result<InspectedDocument, String> {
-    let doc = PdfTextSource::open(bytes).map_err(|e|format!("解析 PDF 失败：{e}"))?;
-    let metadata = doc.metadata().unwrap_or_default();
+pub(super) fn inspect_pdf(bytes: &[u8], body: bool) -> Result<InspectedDocument, String> {
+    let doc = PdfTextSource::open(bytes).map_err(|e| format!("解析 PDF 失败：{e}"))?;
+    let meta = doc.metadata().unwrap_or_default();
     let count = doc.page_count();
     if count == 0 { return Err("解析 PDF 失败：文档没有页面".into()); }
-    let mut layout = Vec::new();
-    let limit = if body { count } else { count.min(5) };
+    let (mut layout, limit) = (Vec::new(), if body { count } else { count.min(5) });
+    let mut link_doi = extract_doi_from_text(&meta.subject).or_else(|| extract_doi_from_text(&meta.keywords)).unwrap_or_default();
+    let mut arxiv = rules::extract_arxiv_id(&meta.subject).or_else(|| rules::extract_arxiv_id(&meta.keywords)).unwrap_or_default();
     let mut pages = Vec::with_capacity(limit.min(400));
+    let mut in_refs = false;
     for idx in 0..limit {
-        if !body {
-            let lines = doc.layout_only(idx).unwrap_or_default();
+        let (text, lines) = if body { doc.read(idx, idx < 5).unwrap_or_default() } else { (String::new(), doc.layout_only(idx).unwrap_or_default()) };
+        if idx < 5 {
+            let page_refs = lines.iter().any(|l| reference_heading(&l.text));
+            if !in_refs {
+                if arxiv.is_empty() { arxiv = raw_arxiv(&lines); }
+                if !page_refs && (arxiv.is_empty() || link_doi.is_empty()) {
+                    rules::scan_page_links(&doc.page_link_uris(idx), &mut link_doi, &mut arxiv);
+                }
+            }
+            in_refs |= page_refs;
             layout.push(layout::visual_lines(&lines));
-            continue;
         }
-        let (text, lines) = doc.read(idx, idx < 5).unwrap_or_default();
-        if idx < 5 { layout.push(layout::visual_lines(&lines)); }
-        pages.push(text);
+        if body { pages.push(text); }
     }
-    Ok(InspectedDocument { pages, layout, title: metadata.title, author: metadata.author, language: String::new() })
+    Ok(InspectedDocument { pages, layout, title: meta.title, author: meta.author, language: String::new(), arxiv, link_doi })
+}
+
+/// 在参考文献章节之前从原始视觉行提取 arXiv 编号。
+fn raw_arxiv(lines: &[litboard_pdf_sys::RawTextLine]) -> String {
+    lines.iter().take_while(|l| !reference_heading(&l.text))
+        .find_map(|l| rules::extract_arxiv_id(&l.text)).unwrap_or_default()
 }
 
 /// 读取 EPUB 语义正文和原始书目。
@@ -65,7 +83,7 @@ fn inspect_epub(bytes: &[u8]) -> Result<InspectedDocument, String> {
     if pages.is_empty() { return Err("解析 EPUB 失败：文档没有章节".into()); }
     Ok(InspectedDocument {
         pages, layout: Vec::new(), title: doc.title().trim().to_owned(), author: doc.creator().trim().to_owned(),
-        language: doc.language().trim().to_owned(),
+        language: doc.language().trim().to_owned(), arxiv: String::new(), link_doi: String::new(),
     })
 }
 
@@ -73,22 +91,19 @@ impl InspectedDocument {
     /// PDF 优先保留版面标题及明确标注的出版信息，文档属性用于补缺。
     pub(super) fn fill_new_paper(&self, paper: &mut PaperSnapshot, path: &Path, ext: &str) {
         let first = if ext == "epub" { self.pages.first().map(String::as_str).unwrap_or("") } else { "" };
-        let title = if ext == "pdf" && layout::front_matter(&self.title) { "" } else { &self.title };
-        paper.title = derive_clean_title(title, first, path);
+        let clean_meta = if ext == "pdf" { rules::clean_title(&self.title) } else { self.title.clone() };
+        let meta_title = if ext == "pdf" && !rules::usable_lookup_title(&clean_meta) { "" } else { clean_meta.as_str() };
+        paper.title = derive_clean_title(meta_title, first, path);
         paper.authors = split_authors(&self.author);
         paper.language.clone_from(&self.language);
         if ext != "pdf" { return; }
         let lines = self.layout_lines();
         let candidate = layout::guess_title(&self.layout);
-        let labeled_title = explicit_title(&lines);
-        if let Some(title) = labeled_title.or_else(|| candidate.as_ref().map(|c| c.text.clone())) { paper.title = title; }
+        if let Some(title) = explicit_title(&lines).or_else(|| candidate.as_ref().map(|c| c.text.clone())) { paper.title = title; }
         let labeled_authors = block_value(&lines, &["作者", "authors", "author"], 400).map(|value| split_authors(&value)).unwrap_or_default();
         let visual_authors = candidate.as_ref().map(|c| layout::authors_from_layout(&self.layout, c)).unwrap_or_default();
-        if !labeled_authors.is_empty() {
-            paper.authors = labeled_authors;
-        } else if !visual_authors.is_empty() {
-            paper.authors = visual_authors;
-        }
+        if !labeled_authors.is_empty() { paper.authors = labeled_authors; }
+        else if !visual_authors.is_empty() { paper.authors = visual_authors; }
         paper.abstract_text = block_value(&lines, &["abstract", "summary", "摘要"], 5000).unwrap_or_default();
         publication::fill_publication(paper, &self.layout, &lines);
     }
@@ -96,12 +111,9 @@ impl InspectedDocument {
     /// 自动查询仅使用明确标题标签、可靠标题版面或可信文档属性。
     pub(super) fn lookup_title(&self) -> Option<String> {
         labeled_value(&self.layout_lines(), &["题目", "标题", "题名", "title"])
-            .map(|title| layout::clean_title(&title)).filter(|title| usable_lookup_title(title))
-            .or_else(|| layout::guess_title(&self.layout).filter(|c| c.reliable && usable_lookup_title(&c.text)).map(|c| c.text))
-            .or_else(|| {
-                let title = layout::clean_title(&self.title);
-                usable_lookup_title(&title).then_some(title)
-            })
+            .map(|title| rules::clean_title(&title)).filter(|title| rules::usable_lookup_title(title))
+            .or_else(|| layout::guess_title(&self.layout).filter(|c| c.reliable && rules::usable_lookup_title(&c.text)).map(|c| c.text))
+            .or_else(|| { let title = rules::clean_title(&self.title); rules::usable_lookup_title(&title).then_some(title) })
     }
 
     /// 将各页视觉文本行拆分为独立元数据字段行。
@@ -109,30 +121,29 @@ impl InspectedDocument {
         self.layout.iter().map(|page| page.iter().flat_map(|line| metadata_segments(&line.text)).collect()).collect()
     }
 
-    /// 前五页优先显式 DOI，参考文献章节的 DOI 不参与文献身份匹配。
+    /// 前五页优先显式 DOI 及超链接 DOI，参考文献章节的 DOI 不参与身份匹配。
     pub(super) fn doi(&self, ext: &str) -> String {
         let pages = if ext == "pdf" { self.layout_lines() } else {
             self.pages.iter().take(5).map(|page| page.lines().collect()).collect()
         };
-        doi_from_front(&pages).unwrap_or_default()
+        doi_from_front(&pages)
+            .or_else(|| (!self.link_doi.is_empty()).then(|| self.link_doi.clone()))
+            .unwrap_or_default()
+    }
+
+    /// 前五页提取标准 arXiv 编号（排除参考文献区与非 PDF 文档）。
+    pub(super) fn arxiv_id(&self, ext: &str) -> String {
+        if ext != "pdf" { return String::new(); }
+        if !self.arxiv.is_empty() { return self.arxiv.clone(); }
+        let from_body: Vec<Vec<&str>> = self.pages.iter().take(5).map(|p| p.lines().collect()).collect();
+        rules::arxiv_from_front(&self.layout_lines()).or_else(|| rules::arxiv_from_front(&from_body)).unwrap_or_default()
     }
 }
 
 /// 提取明确标题标签对应的有效文献题名。
 fn explicit_title(lines: &[Vec<&str>]) -> Option<String> {
-    block_value(lines, &["题目", "标题", "题名", "title"], 350).map(|title| layout::clean_title(&title))
-        .filter(|title| (4..=350).contains(&title.chars().count()) && !layout::front_matter(title))
-}
-
-/// 验证可用于自动检索的题名，过滤占位及路径。
-fn usable_lookup_title(title: &str) -> bool {
-    let lower = title.to_ascii_lowercase();
-    (4..=350).contains(&title.chars().count()) && title.chars().any(char::is_alphabetic)
-        && !layout::front_matter(title) && !is_metadata_line(title)
-        && !["untitled", "document", "unknown", "pdf", "title"].contains(&lower.as_str())
-        && !lower.starts_with("microsoft word") && !lower.starts_with("adobe acrobat")
-        && !title.starts_with('/') && !title.contains('\\') && !title.contains("://")
-        && ![".pdf", ".doc", ".docx", ".epub", ".odt", ".rtf"].iter().any(|suffix| lower.ends_with(suffix))
+    block_value(lines, &["题目", "标题", "题名", "title"], 350).map(|title| rules::clean_title(&title))
+        .filter(|title| (4..=350).contains(&title.chars().count()) && !rules::front_matter(title))
 }
 
 /// 从文档前部提取DOI，遇参考文献章节停止。
@@ -140,30 +151,16 @@ fn doi_from_front(pages: &[Vec<&str>]) -> Option<String> {
     let mut fallback = None;
     for page in pages {
         for (idx, line) in page.iter().enumerate() {
-            if reference_heading(line) { return fallback; }
+            if rules::reference_heading(line) { return fallback; }
             if let Some(value) = label_value(line, &["doi"]) {
                 let value = if value.is_empty() { page.get(idx + 1).copied().unwrap_or("") } else { value };
                 if let Some(doi) = extract_doi_from_text(value) { return Some(doi); }
             }
-            if fallback.is_none() && doi_identifier_line(line) { fallback = extract_doi_from_text(line); }
+            if let Some(doi) = rules::extract_inline_doi(line) { return Some(doi); }
+            if fallback.is_none() && rules::doi_identifier_line(line) { fallback = extract_doi_from_text(line); }
         }
     }
     fallback
-}
-
-/// 识别以DOI编号或标识链接开头的文本行。
-fn doi_identifier_line(line: &str) -> bool {
-    let lower = line.trim().to_ascii_lowercase();
-    ["10.", "doi ", "doi.org/", "https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/"]
-        .iter().any(|prefix| lower.starts_with(prefix))
-}
-
-/// 识别中英文参考文献章节标题。
-fn reference_heading(line: &str) -> bool {
-    let compact = line.split_whitespace().collect::<String>().to_ascii_lowercase();
-    let heading = compact.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '、' | '．'));
-    matches!(heading.trim_end_matches([':', '：']), "references" | "bibliography" | "参考文献" | "参考资料")
-        || ["references:", "references：", "参考文献：", "参考文献:", "references[", "参考文献["].iter().any(|prefix| heading.starts_with(prefix))
 }
 
 /// 中文汉字间的分散空白来自文本层，英文单词和中英混排间的空白保留。

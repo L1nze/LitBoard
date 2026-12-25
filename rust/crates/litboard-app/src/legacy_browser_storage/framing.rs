@@ -122,8 +122,8 @@ fn records(bytes: &[u8], mut read: impl FnMut(&[u8]) -> Result<(), String>) -> R
 fn batch(mut data: &[u8], last: &mut u64) -> Result<(), String> {
     let start = u64::from_le_bytes(take(&mut data, 8)?.try_into().map_err(|_| BAD)?);
     let count = u32::from_le_bytes(take(&mut data, 4)?.try_into().map_err(|_| BAD)?);
-    let end = start.checked_add(u64::from(count)).filter(|end| *end <= 1 << 56).ok_or(BAD)?;
-    if start <= *last || count == 0 { return Err(BAD.into()); }
+    let end = start.checked_add(u64::from(count)).filter(|end| start < (1 << 56) && *end <= 1 << 56).ok_or(BAD)?;
+    if start <= *last { return Err(BAD.into()); }
     for _ in 0..count {
         let operation = take(&mut data, 1)?[0];
         field(&mut data)?;
@@ -185,6 +185,11 @@ pub(super) fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], Stri
 
 /// 计算 LevelDB 存储的掩码 CRC32C。
 pub(super) fn checksum(data: &[u8], encoded: &[u8]) -> bool {
+    masked_crc(data) == encoded
+}
+
+/// 生成 LevelDB 记录使用的掩码 CRC32C 字节。
+pub(super) fn masked_crc(data: &[u8]) -> [u8; 4] {
     const CRC: [u32; 16] = crc_nibbles();
     let mut crc = u32::MAX;
     for &byte in data {
@@ -192,7 +197,7 @@ pub(super) fn checksum(data: &[u8], encoded: &[u8]) -> bool {
         crc = (crc >> 4) ^ CRC[(crc & 15) as usize];
         crc = (crc >> 4) ^ CRC[(crc & 15) as usize];
     }
-    (!crc).rotate_right(15).wrapping_add(0xa282_ead8).to_le_bytes() == encoded
+    (!crc).rotate_right(15).wrapping_add(0xa282_ead8).to_le_bytes()
 }
 
 /// 生成 CRC32C 半字节校验表。

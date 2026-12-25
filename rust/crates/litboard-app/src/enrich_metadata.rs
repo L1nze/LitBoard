@@ -30,14 +30,59 @@ fn publisher(raw: &Value) -> String {
     else { String::new() }
 }
 
+/// 过滤被误填进期刊字段的出版商名与模板占位符。
+pub(crate) fn sanitize_venue(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['.', '。']).trim();
+    if trimmed.is_empty() { return String::new(); }
+    let lower = trimmed.to_ascii_lowercase();
+    const BLOCKED: &[&str] = &[
+        "elsevier", "elsevier sci ltd", "elsevier science bv", "elsevier b.v.", "elsevier ltd",
+        "springer", "springer berlin heidelberg", "springer international publishing", "springer nature",
+        "wiley", "wiley blackwell", "wiley-vch", "john wiley & sons", "taylor & francis", "mdpi",
+        "ieee", "ieee computer society", "academic press", "nature publishing group",
+        "oxford university press", "cambridge university press", "sage", "sage publications",
+        "frontiers", "plos", "iop publishing", "aip publishing", "journal of latex class files",
+    ];
+    if BLOCKED.contains(&lower.as_str())
+        || (lower.len() <= 22 && ["elsevier", "springer", "wiley", "taylor & francis", "mdpi"].iter().any(|p| lower.starts_with(p)))
+    {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+/// 剥离远端题录中的 JATS/HTML 内联格式标签并规整换行空白。
+pub(crate) fn clean_remote_title(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('<') {
+        stripped.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else { stripped.push_str(&rest[open..]); rest = ""; break; };
+        let tag = after[..close].trim().trim_start_matches('/').to_ascii_lowercase();
+        let tail = &after[close + 1..];
+        if matches!(tag.as_str(), "i" | "b" | "em" | "strong" | "sup" | "sub" | "italic" | "bold" | "scp" | "monospace") {
+            let trimmed = tail.trim_start();
+            let ws = &tail[..tail.len() - trimmed.len()];
+            rest = if ws.contains('\n') && trimmed.starts_with(['-', ',', '.', ';', ':', ')']) { trimmed } else { tail };
+        } else {
+            stripped.push_str(&rest[open..open + close + 2]);
+            rest = tail;
+        }
+    }
+    stripped.push_str(rest);
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 复用调研库解析结果，附加出版信息。
 pub(super) fn from_work(w: ResearchWork, raw: &Value, source: &str) -> EnrichedMetadata {
     let url = field(raw, &["/URL", "/url", "/primary_location/landing_page_url"]);
     let oa_url = field(raw, &["/open_access/oa_url", "/best_oa_location/pdf_url", "/openAccessPdf/url"]);
+    let raw_title = if w.title.is_empty() { field(raw, &["/display_name"]) } else { w.title };
     EnrichedMetadata {
-        title: if w.title.is_empty() { field(raw, &["/display_name"]) } else { w.title },
+        title: clean_remote_title(&raw_title),
         authors: w.authors.into_iter().map(|a| a.name).collect(),
-        year: w.year.map(i64::from), venue: w.source_name, doi: w.doi,
+        year: w.year.map(i64::from), venue: sanitize_venue(&w.source_name), doi: w.doi,
         abstract_text: w.abstract_text,
         url: if url.is_empty() { w.page_url } else { url },
         citations: ["/is-referenced-by-count", "/cited_by_count", "/citationCount"].iter()

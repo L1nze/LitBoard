@@ -110,16 +110,22 @@ fn complete(paper: Option<&PaperSnapshot>, meta: &EnrichedMetadata) -> bool {
     !crate::live_enrich::needs_metadata_enrich(&trial)
 }
 
-/// arXiv 查询拒绝不一致编号。
-pub(super) fn lookup_by_arxiv(client: &dyn EnrichHttpClient, arxiv: &str, creds: &EnrichCredentials) -> Result<EnrichedMetadata,String> {
+/// arXiv 查询优先走 OpenAlex 映射（可直达已发表期刊版）与 Semantic Scholar。
+pub(crate) fn lookup_by_arxiv(client: &dyn EnrichHttpClient, arxiv: &str, creds: &EnrichCredentials) -> Result<EnrichedMetadata,String> {
     let enc = percent_encode(arxiv);
-    let url = format!("https://api.semanticscholar.org/graph/v1/paper/ARXIV:{enc}?fields={S2_FIELDS}");
-    if let Some(raw) = get(client,&url,&creds.s2_headers())
-        && raw.pointer("/externalIds/ArXiv").and_then(Value::as_str).is_some_and(|id| id == arxiv) {
-        let meta = from_work(normalize_s2_work(&raw),&raw,"Semantic Scholar (arXiv)");
+    let oa_url = creds.append_openalex_params(&format!("https://api.openalex.org/works/https://doi.org/10.48550/arxiv.{enc}"));
+    if let Some(raw) = get(client, &oa_url, &[]) {
+        let meta = from_work(normalize_openalex_work(&raw), &raw, "OpenAlex (arXiv)");
         if !meta.title.is_empty() { return Ok(meta); }
     }
-    lookup_by_doi(client,&format!("10.48550/arxiv.{arxiv}"),creds)
+    let s2_url = format!("https://api.semanticscholar.org/graph/v1/paper/ARXIV:{enc}?fields={S2_FIELDS}");
+    if let Some(raw) = get(client, &s2_url, &creds.s2_headers())
+        && raw.pointer("/externalIds/ArXiv").and_then(Value::as_str).is_some_and(|id| id == arxiv)
+    {
+        let meta = from_work(normalize_s2_work(&raw), &raw, "Semantic Scholar (arXiv)");
+        if !meta.title.is_empty() { return Ok(meta); }
+    }
+    lookup_by_doi(client, &format!("10.48550/arxiv.{arxiv}"), creds)
 }
 
 /// 识别 ISBN-10 和 ISBN-13。

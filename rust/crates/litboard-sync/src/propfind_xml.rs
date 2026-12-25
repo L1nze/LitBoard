@@ -5,14 +5,16 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::collections::BTreeMap;
 
-/// 请求目录类型与对象版本。
-pub const PROPFIND_BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>";
+/// 请求目录类型、对象版本与字节长度。
+pub const PROPFIND_BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getetag/><d:getcontentlength/></d:prop></d:propfind>";
 
 /// 单层 PROPFIND 解析结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PropfindListing {
     /// 对象相对路径及成功属性返回的版本。
     pub files: BTreeMap<String, String>,
+    /// 对象相对路径及成功属性返回的字节长度。
+    pub sizes: BTreeMap<String, u64>,
     /// 子目录相对路径。
     pub folders: Vec<String>,
     /// 本页原始响应数。
@@ -22,6 +24,7 @@ pub struct PropfindListing {
 #[derive(Default)]
 struct Properties {
     etag: String,
+    size: String,
     collection: Option<bool>,
     status: String,
 }
@@ -78,6 +81,7 @@ fn successful_properties(response: &ResponseState, strict: bool) -> Option<Prope
             return None;
         }
         if !prop.etag.is_empty() { merged.etag = prop.etag.clone(); }
+        if !prop.size.is_empty() { merged.size = prop.size.clone(); }
         if prop.collection.is_some() { merged.collection = prop.collection; }
     }
     if strict && merged.collection.is_none() { return None; }
@@ -96,6 +100,7 @@ fn insert_entry(listing: &mut PropfindListing, path: &str, relative: &str, prop:
         listing.folders.push(name);
     } else {
         if strict && path.ends_with('/') { return false; }
+        if let Ok(len) = prop.size.trim().parse::<u64>() { listing.sizes.insert(name.clone(), len); }
         listing.files.insert(name, prop.etag.trim().to_owned());
     }
     true
@@ -170,6 +175,7 @@ fn add_text(current: &mut ResponseState, stack: &[String], text: &str) -> Option
         (Some("response"), Some("href")) => current.href.push_str(text),
         (Some("response"), Some("status")) => current.status.push_str(text),
         (Some("prop"), Some("getetag")) => if let Some(prop) = current.properties.last_mut() { prop.etag.push_str(text); },
+        (Some("prop"), Some("getcontentlength")) => if let Some(prop) = current.properties.last_mut() { prop.size.push_str(text); },
         (Some("propstat"), Some("status")) => if let Some(prop) = current.properties.last_mut() { prop.status.push_str(text); },
         _ => {}
     }

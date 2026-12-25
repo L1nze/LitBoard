@@ -17,7 +17,7 @@ pub(crate) use detail_layout::DetailSection;
 use crate::right_panels_extra::{render_ai_panel, render_annotations_notes_panel};
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::RightPanelTab;
-use crate::theme::UiPalette;
+use crate::theme::{UiPalette, rank_chip_colors};
 use crate::workspace_layout::RAIL_WIDTH;
 use cpui::{Color, IconName, Ui};
 
@@ -179,7 +179,7 @@ fn render_detail_readonly(
         if open {
             render_paper_metadata(ui, paper, palette, actions);
             detail_links::render_publication_tools(ui, state, paper, palette, actions);
-            render_assessment(ui, paper, palette, actions);
+            render_assessment(ui, paper, palette, state.theme_preset.is_dark(), actions);
         }
     });
     render_attachments_block(ui, state, paper, palette, actions);
@@ -189,15 +189,17 @@ fn render_detail_readonly(
     render_inline_abstract_and_notes(ui, state, paper, palette, actions);
 }
 
-/// 分开显示期刊分区与个人评分。
-fn render_assessment(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+/// 分开显示期刊分区（与主表一致的分级配色）与个人评分。
+fn render_assessment(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, is_dark: bool, actions: &mut Vec<UiAction>) {
     if !paper.journal_rank.trim().is_empty() {
+        let (text_tone, tone_mix) = if is_dark { (Color::hex(0xffffff), 0.12) } else { (Color::hex(0x000000), 0.24) };
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text(palette.t("期刊分区", "Journal rank")).text_sm().text_color(palette.text_secondary);
             ui.flow().w_fill().gap(4).children(|ui| {
                 for chip in paper.journal_rank.split(" | ").map(str::trim).filter(|s| !s.is_empty()) {
-                    ui.row().px(6).py(2).rounded(4).bg(palette.surface_2).children(|ui| {
-                        ui.text(chip).text_size(11).text_color(palette.text_secondary).font_semibold();
+                    let (bg, border, fg) = rank_chip_colors(chip, is_dark);
+                    ui.row().px(6).py(2).rounded(4).bg(bg.alpha(bg.a * 0.75)).border(1, border).children(|ui| {
+                        ui.text(chip).text_size(11).text_color(fg.mix(text_tone, tone_mix)).font_semibold();
                     });
                 }
             });

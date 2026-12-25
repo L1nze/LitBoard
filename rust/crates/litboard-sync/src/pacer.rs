@@ -232,6 +232,7 @@ pub fn is_jianguoyun_rate_limit_503(resp: &crate::webdav_types::WebDavResponse) 
 pub struct PacedTransport<T> {
     inner: T,
     pacer: WebDavPacer,
+    shared_state: std::sync::Arc<std::sync::Mutex<PacerState>>,
     enforce_localhost_sleep: bool,
     sleep_enabled: bool,
 }
@@ -239,7 +240,13 @@ pub struct PacedTransport<T> {
 impl<T> PacedTransport<T> {
     /// 使用指定节流器包装底层 WebDAV 传输。
     pub fn new(inner: T, pacer: WebDavPacer) -> Self {
-        Self { inner, pacer, enforce_localhost_sleep: false, sleep_enabled: true }
+        let shared_state = std::sync::Arc::new(std::sync::Mutex::new(pacer.state()));
+        Self { inner, pacer, shared_state, enforce_localhost_sleep: false, sleep_enabled: true }
+    }
+
+    /// 返回随请求实时更新的共享限流状态句柄（供增量落盘台账同步）。
+    pub fn shared_pacer_state(&self) -> std::sync::Arc<std::sync::Mutex<PacerState>> {
+        std::sync::Arc::clone(&self.shared_state)
     }
 
     /// 测试开关：是否对本机回环 URL 也执行真实间隔休眠。
@@ -270,9 +277,8 @@ impl<T> PacedTransport<T> {
     }
 }
 
-impl<T: crate::webdav_types::WebDavTransport> crate::webdav_types::WebDavTransport
-    for PacedTransport<T>
-{
+impl<T: crate::webdav_types::WebDavTransport> crate::webdav_types::WebDavTransport for PacedTransport<T> {
+    /// 执行带节流与限流状态同步的单次 WebDAV 请求。
     fn execute(
         &mut self,
         request: crate::webdav_types::WebDavRequest,
@@ -280,11 +286,14 @@ impl<T: crate::webdav_types::WebDavTransport> crate::webdav_types::WebDavTranspo
         let now_ms = unix_now_ms();
         let local = is_localhost_url(&request.url);
         let wait_ms = self.pacer.acquire(now_ms).map_err(crate::SyncError::RateLimited)?;
+        if let Ok(mut s) = self.shared_state.lock() { *s = self.pacer.state(); }
         if self.sleep_enabled && wait_ms > 0 && (!local || self.enforce_localhost_sleep) {
             std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         }
         let resp = self.inner.execute(request)?;
-        crate::webdav::check_rate_limit(&resp, Some(&mut self.pacer), unix_now_ms())?;
+        let checked = crate::webdav::check_rate_limit(&resp, Some(&mut self.pacer), unix_now_ms());
+        if let Ok(mut s) = self.shared_state.lock() { *s = self.pacer.state(); }
+        checked?;
         Ok(resp)
     }
 }

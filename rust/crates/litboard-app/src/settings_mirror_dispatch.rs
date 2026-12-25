@@ -26,6 +26,7 @@ impl AppState {
         let (local, archive, override_tr) = (self.workspace_ref().clone(), self.view.sync_dialogs.mirror_cleanup, self.settings_rt.webdav_override.clone());
         self.settings_rt.active_mirror_plan = None;
         self.settings_rt.bg.sync_resume = None;
+        if let Ok(mut slot) = self.settings_rt.sync_progress.lock() { *slot = None; }
         self.view.settings.sync_running = true;
         self.view.sync_dialogs.remote_plan_open = false;
         self.view.sync_dialogs.plan_status = "已转入后台整理云端…".into();

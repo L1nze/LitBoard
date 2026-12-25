@@ -6,7 +6,7 @@ SetCompressor /SOLID lzma
 !include "StrFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "2.0.0"
+  !define APP_VERSION "2.0.1"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\..\dist\LitBoard-Setup-${APP_VERSION}-x64.exe"

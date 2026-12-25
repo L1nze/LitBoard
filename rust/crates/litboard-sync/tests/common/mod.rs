@@ -104,18 +104,19 @@ impl MockWebDav {
         empty_resp(201)
     }
 
+    /// 生成单层目录的模拟 PROPFIND XML 响应。
     fn handle_propfind(&self, dir_path: &str) -> WebDavResponse {
         let prefix = format!("{}/", dir_path.trim_end_matches('/'));
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">");
-        xml.push_str(&prop_entry(dir_path, true, ""));
+        xml.push_str(&prop_entry(dir_path, true, "", None));
         for dir in &self.dirs {
             if let Some(rest) = dir.strip_prefix(&prefix) && !rest.is_empty() && !rest.contains('/') {
-                xml.push_str(&prop_entry(dir, true, ""));
+                xml.push_str(&prop_entry(dir, true, "", None));
             }
         }
         for (path, obj) in &self.files {
             if let Some(rest) = path.strip_prefix(&prefix) && !rest.is_empty() && !rest.contains('/') {
-                xml.push_str(&prop_entry(path, false, &obj.etag));
+                xml.push_str(&prop_entry(path, false, &obj.etag, Some(obj.body.len())));
             }
         }
         xml.push_str("</d:multistatus>");
@@ -124,12 +125,17 @@ impl MockWebDav {
 }
 
 impl WebDavTransport for MockWebDav {
+    /// 执行单次模拟 WebDAV 请求并返回响应。
     fn execute(&mut self, req: WebDavRequest) -> Result<WebDavResponse, SyncError> {
         let path = normalize_path(&req.url);
         let resp = match req.method {
             WebDavMethod::Get => self.files.get(&path).map_or_else(|| empty_resp(404), |o| ok_resp(200, o.body.clone(), Some(&o.etag))),
             WebDavMethod::Head => self.head_override_status.map_or_else(
-                || self.files.get(&path).map_or_else(|| empty_resp(404), |o| ok_resp(200, Vec::new(), Some(&o.etag))),
+                || self.files.get(&path).map_or_else(|| empty_resp(404), |o| {
+                    let mut r = ok_resp(200, Vec::new(), Some(&o.etag));
+                    r.headers.insert("content-length".into(), o.body.len().to_string());
+                    r
+                }),
                 empty_resp,
             ),
             WebDavMethod::Put => self.handle_put(&path, &req),
@@ -191,9 +197,11 @@ pub fn ws_with_papers(papers: Vec<PaperSnapshot>) -> WorkspaceSnapshot {
     }
 }
 
-fn prop_entry(href: &str, is_dir: bool, etag: &str) -> String {
+/// 构造单条模拟 PROPFIND 节点。
+fn prop_entry(href: &str, is_dir: bool, etag: &str, size: Option<usize>) -> String {
     let rt = if is_dir { "<d:collection/>" } else { "" };
-    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype><d:getetag>{etag}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+    let len = size.map(|n| format!("<d:getcontentlength>{n}</d:getcontentlength>")).unwrap_or_default();
+    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{rt}</d:resourcetype><d:getetag>{etag}</d:getetag>{len}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
 }
 
 fn normalize_path(url: &str) -> String {

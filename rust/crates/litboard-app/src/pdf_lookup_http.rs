@@ -1,7 +1,7 @@
 //! PDF 专用查询只发送 DOI、已识别的题名或 ISSN；所有回退共用一个截止时间。
 
 use crate::live_enrich::{EnrichCredentials, EnrichHttpClient, EnrichedMetadata};
-use crate::live_enrich_http::{lookup_by_doi, lookup_by_title_matching};
+use crate::live_enrich_http::{lookup_by_arxiv, lookup_by_doi, lookup_by_title_matching};
 use crate::live_update::guarded_http;
 use litboard_model::normalize_doi;
 use serde_json::Value;
@@ -14,8 +14,24 @@ pub(super) const BUDGET: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug, Default)]
 pub(super) struct Query {
     pub(super) doi: String,
+    pub(super) arxiv: String,
     pub(super) title: String,
     pub(super) issn: String,
+}
+
+/// 规范化现代 arXiv 编号并拒绝非法版本号或字符。
+fn clean_arxiv(value: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    let s = lower.strip_prefix("arxiv:").unwrap_or(&lower).trim().trim_end_matches('.');
+    let base = match s.split_once('v') {
+        Some((b, v)) if !v.is_empty() && v.bytes().all(|x| x.is_ascii_digit()) => b,
+        Some(_) => return String::new(),
+        None => s,
+    };
+    let Some((yymm, seq)) = base.split_once('.') else { return String::new(); };
+    if yymm.len() == 4 && (4..=5).contains(&seq.len()) && yymm.bytes().chain(seq.bytes()).all(|b| b.is_ascii_digit()) {
+        base.to_owned()
+    } else { String::new() }
 }
 
 /// 发行标识不含任意后缀、分隔符或文件路径。
@@ -36,8 +52,13 @@ fn safe_title(s: &str) -> bool {
 
 /// 校验本地抽取的检索字段，不用文件名代替题名。
 impl Query {
-    /// 规范化并校验PDF自动题录查询的三个检索字段。
+    /// 规范化并校验 PDF 自动题录查询的检索字段。
     pub(super) fn new(doi: &str, title: &str, issn: &str) -> Self {
+        Self::new_with_arxiv(doi, "", title, issn)
+    }
+
+    /// 规范化并校验包含 arXiv 编号在内的检索字段。
+    pub(super) fn new_with_arxiv(doi: &str, arxiv: &str, title: &str, issn: &str) -> Self {
         let mut doi = normalize_doi(doi);
         let valid = doi.strip_prefix("10.").and_then(|v| v.split_once('/')).is_some_and(|(n, suffix)| {
             (4..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) && !suffix.is_empty()
@@ -46,17 +67,24 @@ impl Query {
         });
         if !valid || doi.len() > 255 { doi.clear(); }
         let title = if safe_title(title) { title.trim().to_owned() } else { String::new() };
-        Self { doi, title, issn: issn_key(issn) }
+        Self { doi, arxiv: clean_arxiv(arxiv), title, issn: issn_key(issn) }
     }
 
-    /// 依次查 DOI、题名和期刊，超时丢弃结果。
+    /// 依次查 DOI、arXiv、题名和期刊，超时丢弃结果。
     pub(super) fn lookup(&self, http: &dyn EnrichHttpClient, end: Instant) -> Option<(EnrichedMetadata, bool)> {
         let anonymous = EnrichCredentials::default();
         let mut meta = None;
         if !self.doi.is_empty() && Instant::now() < end {
             meta = lookup_by_doi(http, &self.doi, &anonymous).ok().filter(|m| self.accepts(m, true));
         }
-        let exact_doi = meta.as_ref().is_some_and(|m| self.doi.eq_ignore_ascii_case(&normalize_doi(&m.doi)));
+        let mut exact = meta.as_ref().is_some_and(|m| self.doi.eq_ignore_ascii_case(&normalize_doi(&m.doi)));
+        if meta.is_none() && !self.arxiv.is_empty() && Instant::now() < end
+            && let Ok(found) = lookup_by_arxiv(http, &self.arxiv, &anonymous)
+            && self.accepts(&found, false)
+        {
+            exact = true;
+            meta = Some(found);
+        }
         if meta.is_none() && !self.title.is_empty() && Instant::now() < end {
             meta = lookup_by_title_matching(http, &self.title, &anonymous, |m| self.accepts(m, false)).ok();
         }
@@ -65,7 +93,7 @@ impl Query {
         {
             meta.get_or_insert_with(EnrichedMetadata::default).venue = venue;
         }
-        meta.filter(|_| Instant::now() < end).map(|m| (m, exact_doi))
+        meta.filter(|_| Instant::now() < end).map(|m| (m, exact))
     }
 
     /// 拒绝冲突 DOI 或不相关的题名匹配。
@@ -108,8 +136,19 @@ impl EnrichHttpClient for TimedHttp<'_> {
         let remaining = self.end.saturating_duration_since(Instant::now());
         if remaining.is_zero() { return Err("题录查询超时".into()); }
         if let Some(mock) = self.transport { return mock.get_text(url, &[]); }
-        let response = guarded_http::client(false, BUDGET.as_secs()).get(url)
-            .timeout(remaining).call().map_err(|_| "未取得题录")?;
+        let secs = remaining.as_secs().max(1);
+        let req = litboard_net::builtin_request("GET", url, secs)?;
+        let res = req.timeout(remaining).call();
+        let response = match res {
+            Ok(r) => r,
+            Err(ureq::Error::Transport(_)) if litboard_net::builtin_uses_proxy(url) => {
+                let left = self.end.saturating_duration_since(Instant::now());
+                if left.is_zero() { return Err("题录查询超时".into()); }
+                litboard_net::builtin_request_direct("GET", url, left.as_secs().max(1))?
+                    .timeout(left).call().map_err(|_| "未取得题录")?
+            }
+            Err(_) => return Err("未取得题录".into()),
+        };
         let mut body = String::new();
         response.into_reader().take(2_097_153).read_to_string(&mut body).map_err(|_| "题录读取失败")?;
         if body.len() > 2_097_152 { return Err("题录响应过大".into()); }

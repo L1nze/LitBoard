@@ -1,5 +1,6 @@
 //! PDF 前几页的版面标题、作者和重复页眉识别。
 
+use super::rules::{clean_title, eligible_title, front_matter, is_chinese_journal_masthead};
 use super::{clean_cjk_whitespace, is_metadata_line, label_value, reference_heading, split_authors};
 use litboard_pdf_sys::RawTextLine;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,55 +10,71 @@ pub(super) struct LayoutLine {
     size: f32,
     top: f64,
     left: f64,
+    right: f64,
+    weight: usize,
 }
 
-/// 按页面视觉顺序聚合同一行的文字片段，保留字体大小。
+/// 取非空白字符字号的中位数，避免首字下沉或单个大符号拉高整行字号。
+fn line_representative_size(text: &str, sizes: &[f32]) -> (f32, usize) {
+    let mut vals: Vec<f32> = text.chars().zip(sizes.iter().copied())
+        .filter(|(c, s)| !c.is_whitespace() && s.is_finite() && *s > 0.0)
+        .map(|(_, s)| s).collect();
+    if vals.is_empty() {
+        vals = sizes.iter().copied().filter(|s| s.is_finite() && *s > 0.0).collect();
+    }
+    if vals.is_empty() { return (0.0, 0); }
+    vals.sort_by(f32::total_cmp);
+    (vals[vals.len() / 2], vals.len())
+}
+
+/// 识别旋转竖排页边戳（如 arXiv 左侧竖排编号）。
+fn is_vertical_margin_stamp(line: &RawTextLine) -> bool {
+    let w = (line.bbox[2] - line.bbox[0]).abs();
+    let h = (line.bbox[3] - line.bbox[1]).abs();
+    let chars = line.text.chars().filter(|c| !c.is_whitespace()).count();
+    chars >= 2 && h > w * 2.5 && w < 30.0
+}
+
+/// 按页面视觉顺序聚合同一栏同一行的文字片段，保留代表字号。
 pub(super) fn visual_lines(raw: &[RawTextLine]) -> Vec<LayoutLine> {
-    let mut fragments: Vec<_> = raw.iter().filter(|line| !line.text.trim().is_empty()).map(|line| LayoutLine {
-        text: line.text.clone(), size: line.sizes.iter().copied().fold(0.0, f32::max),
-        top: line.bbox[1], left: line.bbox[0],
+    let mut fragments: Vec<_> = raw.iter().filter(|l| !l.text.trim().is_empty() && !is_vertical_margin_stamp(l)).map(|l| {
+        let (size, weight) = line_representative_size(&l.text, &l.sizes);
+        LayoutLine { text: l.text.clone(), size, top: l.bbox[1], left: l.bbox[0], right: l.bbox[2], weight }
     }).collect();
     fragments.sort_by(|a, b| a.top.total_cmp(&b.top).then_with(|| a.left.total_cmp(&b.left)));
     let mut rows: Vec<Vec<LayoutLine>> = Vec::new();
     for fragment in fragments {
-        if let Some(row) = rows.last_mut() && (row[0].top - fragment.top).abs() <= 2.5 {
-            row.push(fragment);
-        } else {
-            rows.push(vec![fragment]);
-        }
+        let same_row = rows.last().and_then(|row| row.last()).is_some_and(|prev| {
+            let gap = fragment.left - prev.right;
+            let limit = f64::from(prev.size.max(fragment.size).max(10.0)) * 4.5;
+            (prev.top - fragment.top).abs() <= 2.5 && gap >= -6.0 && gap <= limit
+        });
+        if same_row { rows.last_mut().expect("row").push(fragment); } else { rows.push(vec![fragment]); }
     }
-    rows.into_iter().map(|mut row| {
-        row.sort_by(|a, b| a.left.total_cmp(&b.left));
-        let text = row.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
-        LayoutLine { text: clean_cjk_whitespace(&text), size: row.iter().map(|l| l.size).fold(0.0, f32::max),
-            top: row.iter().map(|l| l.top).fold(f64::INFINITY, f64::min), left: row[0].left }
-    }).collect()
+    rows.into_iter().map(merge_visual_row).collect()
+}
+
+/// 合并同一视觉行片段并按字符权重选取代表字号。
+fn merge_visual_row(mut row: Vec<LayoutLine>) -> LayoutLine {
+    row.sort_by(|a, b| a.left.total_cmp(&b.left));
+    let text = row.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
+    let mut weighted: Vec<(f32, usize)> = row.iter().map(|l| (l.size, l.weight.max(1))).collect();
+    weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: usize = weighted.iter().map(|(_, w)| *w).sum();
+    let (mut acc, mut size) = (0, weighted[0].0);
+    for (s, w) in weighted {
+        acc += w;
+        if acc * 2 >= total { size = s; break; }
+    }
+    LayoutLine {
+        text: clean_cjk_whitespace(&text), size, weight: total,
+        top: row.iter().map(|l| l.top).fold(f64::INFINITY, f64::min),
+        left: row[0].left, right: row.iter().map(|l| l.right).fold(0.0, f64::max),
+    }
 }
 
 /// 判断字符是否处于基本汉字区间。
 pub(super) fn is_cjk(c: char) -> bool { ('\u{4e00}'..='\u{9fff}').contains(&c) }
-
-/// 首发说明、期刊封面、投稿指南等常见非标题行。
-pub(super) fn front_matter(text: &str) -> bool {
-    let compact = text.split_whitespace().collect::<String>();
-    let lower = compact.to_ascii_lowercase();
-    ["网络首发", "首发论文", "录用定稿", "排版定稿", "整期汇编定稿", "出版确认", "出版管理条例",
-        "期刊出版管理规定", "征稿简则", "投稿须知", "稿约", "目次", "目录", "引用格式", "基金项目",
-        "作者简介", "通信作者", "通讯作者", "收稿日期", "修回日期", "中图分类号", "文献标志码", "文献标识码"]
-        .iter().any(|signal| compact.contains(signal))
-        || ["研究与设计", "研究与开发", "研究论文", "技术研究", "技术应用", "综述栏目", "参考文献"].contains(&compact.as_str())
-        || ["issn", "isbn", "cn"].iter().any(|label| lower.strip_prefix(label).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit() || c == ':' || c == '：')))
-        || lower.starts_with("doi:") || lower.starts_with("doi：")
-        || (compact.starts_with('《') && compact.ends_with('》') && compact.chars().count() <= 30)
-        || ["tableofcontents", "callforpapers", "submissionguidelines", "copyrightnotice", "acceptedmanuscript",
-            "references", "introduction", "abstract", "keywords"].contains(&lower.as_str())
-        || ["引言", "前言", "结论", "摘要", "关键词"].contains(&compact.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.'))
-}
-
-/// 清理标题中的汉字间空白及末尾脚注标记。
-pub(super) fn clean_title(text: &str) -> String {
-    clean_cjk_whitespace(text).trim_end_matches(['∗', '*', '†', '‡']).trim().to_owned()
-}
 
 pub(super) struct TitleCandidate {
     pub(super) text: String,
@@ -67,29 +84,55 @@ pub(super) struct TitleCandidate {
     pub(super) reliable: bool,
 }
 
-/// 从前五页选取最大字号的连续标题行；同字号页面保留首个可用正文行。
+/// 从前五页选取标题；首页已有可靠标题时不跨页被正文大字号抢占。
 pub(super) fn guess_title(pages: &[Vec<LayoutLine>]) -> Option<TitleCandidate> {
+    if let Some(first) = pages.first().and_then(|lines| title_from_page(0, lines))
+        && first.reliable {
+        return Some(first);
+    }
     pages.iter().enumerate().filter_map(|(page, lines)| title_from_page(page, lines))
         .max_by(|a, b| a.score.total_cmp(&b.score).then_with(|| b.page.cmp(&a.page)))
 }
 
-/// 依据页面字号和版面筛选标题候选并计算可信度。
+/// 按字符权重 30% 分位统计页面正文字号基准（兼顾稀疏标题页与页码干扰）。
+fn body_font_size(lines: &[LayoutLine]) -> f32 {
+    let mut weighted: Vec<(f32, usize)> = lines.iter().filter(|l| l.size > 0.0).map(|l| (l.size, l.weight.max(1))).collect();
+    if weighted.is_empty() { return 0.0; }
+    weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: usize = weighted.iter().map(|(_, w)| *w).sum();
+    let mut acc = 0;
+    for (s, w) in weighted {
+        acc += w;
+        if acc * 10 >= total * 3 { return s; }
+    }
+    0.0
+}
+
+/// 依据页面字号层级与正文字号基准筛选标题候选并计算可信度。
 fn title_from_page(page: usize, lines: &[LayoutLine]) -> Option<TitleCandidate> {
-    let max_size = lines.iter().filter(|l| l.text.chars().count() > 1).map(|l| l.size).fold(0.0, f32::max);
+    let raw_max = lines.iter().filter(|l| l.text.chars().count() > 1).map(|l| l.size).fold(0.0, f32::max);
+    if raw_max == 0.0 || lines.iter().filter(|l| l.size >= raw_max - 0.5).any(|l| cover_banner(&l.text)) { return None; }
+    let max_size = lines.iter().filter(|l| eligible_title(&l.text)).map(|l| l.size).fold(0.0, f32::max);
     if max_size == 0.0 { return None; }
-    let largest = |line: &LayoutLine| line.size >= max_size - 0.5;
-    let is_prominent_cover = lines.iter().filter(|l| largest(l)).any(|l| cover_banner(&l.text));
-    if is_prominent_cover { return None; }
-    let start = lines.iter().position(|line| largest(line) && eligible_title(&line.text))?;
-    let hierarchy = lines.iter().any(|line| line.size < max_size - 0.5);
+    let start = lines.iter().position(|line| line.size >= max_size - 0.5 && eligible_title(&line.text))?;
+    let body_size = body_font_size(lines);
+    let hierarchy = max_size >= body_size + 1.5;
     let (end, text) = collect_title_lines(lines, start, max_size, hierarchy);
     let text = clean_title(&text);
-    if !(4..=350).contains(&text.chars().count()) || front_matter(&text) { return None; }
+    if !(4..=350).contains(&text.chars().count()) || !eligible_title(&text) || text.ends_with(['。', '；', ';', '，', ',']) { return None; }
+    if !hierarchy && (page > 0 || start > 2 || text.contains(['。', '，', '“', '”']) || text.chars().count() > 80) { return None; }
     let score = score_title(&text, max_size, page, hierarchy);
-    let reliable = hierarchy && start <= 4 && score >= 40.0 && lines[end + 1..].iter().any(|line| {
-        line.size < max_size - 0.5 && label_value(&line.text, &["abstract", "summary", "摘要"]).is_some()
+    let reliable = hierarchy && start <= 6 && score >= 40.0 && lines[end + 1..].iter().any(|line| {
+        line.size < max_size - 0.5 && is_abstract_or_intro(&line.text)
     });
     Some(TitleCandidate { text, page, end, score, reliable })
+}
+
+/// 识别摘要或引言起始行，用于确认标题下方存在正文结构。
+fn is_abstract_or_intro(text: &str) -> bool {
+    label_value(text, &["abstract", "summary", "摘要"]).is_some()
+        || text.trim_start().to_ascii_lowercase().starts_with("i. introduction")
+        || text.trim_start().to_ascii_lowercase().starts_with("1. introduction")
 }
 
 /// 识别网络首发或投稿等封面说明文字。
@@ -127,30 +170,33 @@ fn score_title(text: &str, max_size: f32, page: usize, hierarchy: bool) -> f32 {
     score
 }
 
-/// 排除元数据、网址及无意义符号等非标题行。
-fn eligible_title(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    text.chars().count() >= 4 && !is_metadata_line(text) && !front_matter(text)
-        && !lower.starts_with("arxiv:") && !lower.starts_with("http://") && !lower.starts_with("https://")
-        && !text.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace())
-}
-
-/// 从标题末行与摘要之间找裸姓名行，过滤单位、脚注、通信作者、纯角标等行。
+/// 从标题末行与摘要之间收集 1–3 行作者行并过滤单位、脚注与角标。
 pub(super) fn authors_from_layout(pages: &[Vec<LayoutLine>], title: &TitleCandidate) -> Vec<String> {
     let Some(lines) = pages.get(title.page) else { return Vec::new(); };
     let band = &lines[title.end + 1..];
-    let Some(abstract_index) = band.iter().position(|line| label_value(&line.text, &["abstract", "summary", "摘要"]).is_some()) else { return Vec::new(); };
-    band[..abstract_index].iter().filter(|line| !author_band_noise(&line.text)).find_map(|line| {
+    let Some(end_idx) = band.iter().position(|line| is_abstract_or_intro(&line.text)) else { return Vec::new(); };
+    let mut found = Vec::new();
+    for line in band[..end_idx].iter().filter(|l| !author_band_noise(&l.text)) {
         let names = split_authors(&line.text);
-        (!names.is_empty() && names.iter().all(|n| plausible_name(n))).then_some(names)
-    }).unwrap_or_default()
+        if !names.is_empty() && names.iter().all(|n| plausible_name(n)) {
+            found.extend(names);
+            if found.len() >= 12 { break; }
+        } else if !found.is_empty() {
+            break;
+        }
+    }
+    found
 }
 
-/// 识别作者区域中的机构、脚注及其他非姓名行。
+/// 识别作者区域中的机构、脚注及其他非姓名行（国家名按整词匹配防误伤 Susan/Francesca）。
 pub(super) fn author_band_noise(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let compact = lower.split_whitespace().collect::<String>();
-    compact.starts_with(['(', '（']) || compact.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '，' | '.' | '．' | '、' | '*' | '†' | '‡'))
+    let has_country = lower.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
+        matches!(w, "china" | "usa" | "switzerland" | "germany" | "france" | "canada" | "singapore" | "netherlands")
+    }) || lower.contains("united states");
+    compact.starts_with(['(', '（']) || compact.contains('@') || has_country
+        || compact.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '，' | '.' | '．' | '、' | '*' | '†' | '‡'))
         || ["大学", "学院", "研究院", "研究所", "实验室", "公司", "医院", "机构", "收稿日期", "修回日期",
             "基金项目", "作者简介", "通信作者", "通讯作者", "中图分类号", "文献标志码", "doi", "school", "college",
             "institute", "university", "laborator", "department", "academy", "hospital", "correspondingauthor"]
@@ -203,13 +249,27 @@ pub(super) fn publication_edges(page: &[LayoutLine]) -> impl Iterator<Item = &La
     front.iter().take(3).chain(front.iter().skip(tail_start))
 }
 
-/// 英文重复页眉去除卷期和页码后缀。
+/// 从首页顶部刊头补提单页出现的期刊名（如中文刊头或 IEEE 顶栏）。
+pub(super) fn front_page_venue(pages: &[Vec<LayoutLine>], title: &str, authors: &[String]) -> String {
+    let Some(first) = pages.first() else { return String::new(); };
+    for line in first.iter().take(4) {
+        let compact = line.text.split_whitespace().collect::<String>();
+        if is_chinese_journal_masthead(&compact) && !title.contains(&compact) { return compact; }
+        if let Some(name) = english_venue_candidate(&line.text, title, authors) { return name; }
+    }
+    String::new()
+}
+
+/// 英文重复页眉去除卷期和页码后缀，排除 LaTeX 模板占位。
 fn english_venue_candidate(line: &str, title: &str, authors: &[String]) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("doi") || lower.contains("http") || line.contains(['[', ']']) { return None; }
-    let end = [" vol.", " vol ", " volume ", " no.", " no ", " pp.", " pp "].iter()
-        .filter_map(|marker| lower.find(marker)).min().unwrap_or(line.len());
-    let name = line[..end].trim().trim_end_matches([',', ';', '，', '；']).trim();
+    if lower.contains("doi") || lower.contains("http") || lower.contains("latex class files")
+        || line.contains(['[', ']']) { return None; }
+    let trimmed = line.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace());
+    let t_lower = trimmed.to_ascii_lowercase();
+    let end = [" vol.", " vol ", " volume ", " no.", " no ", " pp.", " pp ", ", vol"]
+        .iter().filter_map(|marker| t_lower.find(marker)).min().unwrap_or(trimmed.len());
+    let name = trimmed[..end].trim().trim_end_matches([',', ';', '，', '；']).trim();
     let name_lower = name.to_ascii_lowercase();
     if !["journal", "transactions", "proceedings", "bulletin", "letters", "review"].iter()
         .any(|keyword| name_lower.split(|c: char| !c.is_ascii_alphabetic()).any(|word| word == *keyword)) { return None; }

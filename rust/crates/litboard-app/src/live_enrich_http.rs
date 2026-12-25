@@ -9,8 +9,10 @@ use litboard_model::{JournalRankSnapshot, PaperSnapshot};
 mod metadata;
 #[path = "enrich_lookup.rs"]
 mod lookup;
-pub(crate) use lookup::{lookup_by_doi, lookup_by_doi_for_paper, lookup_by_title_matching};
-use lookup::{lookup_by_arxiv, lookup_by_isbn, lookup_by_pmid, detect_isbn, detect_pmid};
+pub(crate) use lookup::{lookup_by_arxiv, lookup_by_doi, lookup_by_doi_for_paper, lookup_by_title_matching};
+#[cfg(test)]
+pub(crate) use metadata::clean_remote_title;
+use lookup::{lookup_by_isbn, lookup_by_pmid, detect_isbn, detect_pmid};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -42,20 +44,36 @@ impl Default for UreqHttpClient {
 }
 
 impl EnrichHttpClient for UreqHttpClient {
+    /// 发起 GET 文本请求并按需复用内置代理兜底。
     fn get_text(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String), String> {
-        let mut req = self.agent.get(url);
-        for &(k, v) in headers {
-            req = req.set(k, v);
-        }
-        decode_ureq_result(req.call())
+        self.send_text("GET", url, headers, None)
     }
 
+    /// 发起 POST 文本请求并按需复用内置代理兜底。
     fn post_text(&self, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, String), String> {
-        let mut req = self.agent.post(url);
-        for &(k, v) in headers {
-            req = req.set(k, v);
+        self.send_text("POST", url, headers, Some(body))
+    }
+}
+
+impl UreqHttpClient {
+    /// 内置官方服务强制走安全通道与 DoH/直连回退（代理配置错误不降级到无保护通道）。
+    fn send_text(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<(u16, String), String> {
+        let run = |req: ureq::Request| -> Result<ureq::Response, Box<ureq::Error>> {
+            let req = headers.iter().fold(req, |r, &(k, v)| r.set(k, v));
+            match body { Some(bytes) => req.send_bytes(bytes), None => req.call() }.map_err(Box::new)
+        };
+        if litboard_net::is_builtin_url(url) {
+            let req = litboard_net::builtin_request(method, url, 15)?;
+            let res = run(req);
+            if res.as_ref().is_err_and(|e| matches!(**e, ureq::Error::Transport(_)))
+                && litboard_net::builtin_uses_proxy(url)
+                && let Ok(direct) = litboard_net::builtin_request_direct(method, url, 15)
+            {
+                return decode_ureq_result(run(direct).map_err(|e| *e));
+            }
+            return decode_ureq_result(res.map_err(|e| *e));
         }
-        decode_ureq_result(req.send_bytes(body))
+        decode_ureq_result(run(self.agent.request(method, url)).map_err(|e| *e))
     }
 }
 
@@ -169,6 +187,7 @@ pub fn query_journal_rank_with_cooldown(
         return Ok(None);
     }
     if let Some(checked) = paper.journal_rank_checked_at
+        && paper.journal_rank.as_ref().is_some_and(litboard_integrations::has_journal_rank_data)
         && now_ms.saturating_sub(checked) < JOURNAL_RANK_SKIP_MS
     {
         return Ok(None);

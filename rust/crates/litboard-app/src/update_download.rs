@@ -90,11 +90,11 @@ fn get(url: &str, local: bool) -> Result<ureq::Response, String> {
             || (hop == 0 && !next.starts_with(&format!("{ROOT}/")))) {
             return Err("更新地址不属于官方发布源".into());
         }
-        let request = if local { client(true, 300).get(&next) } else { litboard_net::builtin_request("GET", &next, 300)? };
-        let resp = request.call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("下载失败 HTTP {code}"),
-            ureq::Error::Transport(t) => format!("下载连接失败：{}", t.kind()),
-        })?;
+        let resp = if local {
+            client(true, 300).get(&next).call().map_err(super::update_fallback::format_ureq_err)?
+        } else {
+            super::update_fallback::call_builtin(&next, None, 300)?
+        };
         match resp.status() {
             200 => return Ok(resp),
             301 | 302 | 303 | 307 | 308 if !local => {

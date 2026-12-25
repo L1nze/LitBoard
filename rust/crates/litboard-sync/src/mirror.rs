@@ -92,8 +92,11 @@ fn sync_mirror_assets<T: WebDavTransport>(transport: &mut T, opts: &WebDavOption
     inventory: &mut BTreeMap<String, String>, now_ms: i64) -> Result<(), SyncError> {
     let remote_workspace = plan.baseline.envelope.to_workspace();
     let mut created = BTreeSet::new();
-    let mut ctx = AssetSyncContext { opts, config_dir, known_remote: inventory, remote_workspace: Some(&remote_workspace),
-        ledger, created_dirs: &mut created, now_ms: now_ms.max(0) as u64 };
+    let mut ctx = AssetSyncContext {
+        opts, config_dir, known_remote: inventory, remote_workspace: Some(&remote_workspace),
+        ledger, created_dirs: &mut created, now_ms: now_ms.max(0) as u64,
+        ledger_dirty: 0, pacer_state: None, on_progress: None,
+    };
     let report = sync_workspace_assets(transport, workspace, &mut ctx)?;
     if let Some(failure) = report.failures.first() {
         return Err(SyncError::GuardBlocked(format!("附件核验失败（{} 项）：{}；已保留原库，请重新预览", report.failures.len(), failure.message)));

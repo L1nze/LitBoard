@@ -155,8 +155,7 @@ pub fn check_github_release_sync(
 fn fetch_release(client: Option<&dyn EnrichHttpClient>) -> Result<(u16, String), String> {
     let accept = "application/vnd.github+json";
     if let Some(mock) = client { return mock.get_text(GITHUB_LATEST_RELEASE_URL, &[("Accept", accept)]); }
-    let resp = litboard_net::builtin_request("GET", GITHUB_LATEST_RELEASE_URL, 20)?.set("Accept", accept)
-        .call().map_err(update_fallback::format_ureq_err)?;
+    let resp = update_fallback::call_builtin(GITHUB_LATEST_RELEASE_URL, Some(accept), 12)?;
     let status = resp.status();
     let mut text = String::new();
     resp.into_reader().take(4_194_305).read_to_string(&mut text).map_err(|e| e.to_string())?;
@@ -181,12 +180,21 @@ fn release_check(client: Option<&dyn EnrichHttpClient>, current: &str, portable:
         Err(err) => err,
     };
     if client.is_none() {
-        match update_fallback::fetch_via_web_fallback(current, portable) {
-            Ok(ok) => return ok,
-            Err(web_err) => return (UpdateStatus::Error(format!("{api_err}；备用发布页也失败：{web_err}")), None, String::new()),
-        }
+        return match update_fallback::fetch_via_web_fallback(current, portable) {
+            Ok(ok) => ok,
+            Err(web_err) => (UpdateStatus::Error(merge_check_errors(&api_err, &web_err)), None, String::new()),
+        };
     }
     (UpdateStatus::Error(api_err), None, String::new())
+}
+
+/// 合并主接口与备用发布页错误，避免相同原因重复拼接。
+fn merge_check_errors(api_err: &str, web_err: &str) -> String {
+    if api_err == web_err {
+        format!("{api_err}（主接口与备用发布页均不可达）")
+    } else {
+        format!("{api_err}；备用发布页也失败：{web_err}")
+    }
 }
 
 /// 提取并截断 GitHub Release 更新说明 Markdown。

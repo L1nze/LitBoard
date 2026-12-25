@@ -206,3 +206,73 @@ fn query_excludes_following_unlabeled_lines() {
     let doc = InspectedDocument { layout: vec![layout::visual_lines(&lines)], ..Default::default() };
     assert_eq!(doc.lookup_title().as_deref(), Some("The confirmed public title"));
 }
+
+/// 首字下沉、版权页脚和 LaTeX 模板页眉不得污染标题与期刊。
+#[test]
+fn dropcap_copyright_and_latex_header_are_filtered() {
+    let dropcap = RawTextLine {
+        text: "A UTONOMOUS driving and intelligent vehicles".into(),
+        sizes: [vec![32.0], vec![10.0; 43]].concat(),
+        bbox: [40.0, 260.0, 280.0, 272.0], quads: Vec::new(), font: String::new(),
+    };
+    let ieee = vec![
+        row("JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021", 8.0, 20.0),
+        row("Milestones in Autonomous Driving and Intelligent Vehicles", 22.0, 70.0),
+        row("Long Chen, Senior Member, IEEE, Yuchen Li, Fellow, IEEE", 11.0, 110.0),
+        row("Abstract—We survey autonomous driving.", 9.0, 160.0),
+        dropcap,
+        row("978-1-7281-6207-2/21/$31.00 ©2021 IEEE", 26.0, 760.0),
+    ];
+    let paper = inspect(&[ieee.clone(), ieee]);
+    assert_eq!(paper.title, "Milestones in Autonomous Driving and Intelligent Vehicles");
+    assert_eq!(paper.authors, ["Long Chen", "Yuchen Li"]);
+    assert!(paper.venue.is_empty());
+    assert_eq!(super::rules::clean_title("Hybrid Control in <italic>n</italic>-Dimensional Spaces"), "Hybrid Control in n-Dimensional Spaces");
+    assert_eq!(super::rules::extract_arxiv_id("arXiv:2305.02705v1 [cs.RO]"), Some("2305.02705".into()));
+}
+
+/// 中文艺术字刊头应识别为期刊而非标题，占位作者 CNKI 须被过滤。
+#[test]
+fn chinese_masthead_becomes_venue_and_placeholder_author_is_skipped() {
+    let cnki = vec![
+        row("航 空 学 报", 32.0, 20.0),
+        row("Jun. 15 2023 Vol. 44 No. 11", 9.0, 45.0),
+        row("基于强化学习的禁飞区绕飞智能制导技术", 20.0, 90.0),
+        row("惠俊鹏1，*，汪韧2，郭继峰1", 12.0, 125.0),
+        row("摘 要：提出一种强化学习绕飞方法。", 9.0, 160.0),
+    ];
+    let doc = InspectedDocument { layout: vec![layout::visual_lines(&cnki)], author: "CNKI".into(), ..Default::default() };
+    let mut zh: PaperSnapshot = serde_json::from_str(r#"{"id":"zh"}"#).unwrap();
+    doc.fill_new_paper(&mut zh, Path::new("paper.pdf"), "pdf");
+    assert_eq!((zh.title.as_str(), zh.venue.as_str(), zh.year), ("基于强化学习的禁飞区绕飞智能制导技术", "航空学报", Some(2023)));
+    assert_eq!(zh.authors, ["惠俊鹏", "汪韧", "郭继峰"]);
+}
+
+/// 行内 IEEE DOI、超链接 DOI/arXiv 及无层级正文通知应准确识别与回退。
+#[test]
+fn inline_doi_links_and_non_academic_notice_fallback() {
+    assert_eq!(super::rules::extract_inline_doi("Digital Object Identifier 10.1109/TCST.2023.3312798").as_deref(), Some("10.1109/TCST.2023.3312798"));
+    assert_eq!(super::rules::extract_inline_doi("978-1-7281-6207-2/21/$31.00 ©2021 IEEE | DOI: 10.1109/ICPS49255.2021.9468222").as_deref(), Some("10.1109/ICPS49255.2021.9468222"));
+    assert_eq!(super::rules::extract_doi_from_uri("https://doi.org/10.1109/TCST.2023.3312798 ").as_deref(), Some("10.1109/TCST.2023.3312798"));
+    assert_eq!(super::rules::extract_doi_from_uri("https://doi.org/中文 "), None);
+    assert_eq!(super::rules::extract_arxiv_id("https://arxiv.org/pdf/2305.02705v2.pdf").as_deref(), Some("2305.02705"));
+    assert_eq!(super::rules::extract_arxiv_id("arXiv: preprint arXiv:2305.02705.").as_deref(), Some("2305.02705"));
+    assert_eq!(super::rules::extract_arxiv_id("arXiv:2305.02705v"), None);
+    assert!(!super::layout::author_band_noise("Susan Smith, Francesca Rossi"));
+    assert!(!super::rules::is_chinese_journal_masthead("数据科学"));
+    assert!(super::rules::is_chinese_journal_masthead("航空学报"));
+    let notice = vec![
+        row("（保密处 2026", 12.0, 40.0),
+        row("年 12 月发布）", 12.0, 40.0),
+        row("近年来，境外间谍情报机关频繁通过网络渠道实施勾连渗透，科研人员需严守保密底线。", 12.0, 90.0),
+        row("相关典型案例警示我们要提高警惕，严禁在互联网终端处理涉密数据。", 12.0, 115.0),
+        row("1", 9.0, 790.0),
+    ];
+    let notice_p2 = vec![row("经国家安全机关核查，“小卓”实为境外某国间谍情报", 12.0, 60.0)];
+    let doc = InspectedDocument { layout: vec![layout::visual_lines(&notice), layout::visual_lines(&notice_p2)], ..Default::default() };
+    let mut paper: PaperSnapshot = serde_json::from_str(r#"{"id":"notice"}"#).unwrap();
+    doc.fill_new_paper(&mut paper, Path::new("案例警示教育之认清网络勾连陷阱.pdf"), "pdf");
+    assert_eq!(paper.title, "案例警示教育之认清网络勾连陷阱");
+    assert_eq!(crate::live_enrich_http::clean_remote_title("Control in\n  <i>n</i>\n  -Dimensional Spaces"), "Control in n-Dimensional Spaces");
+    assert_eq!(crate::live_enrich_http::clean_remote_title("<i>n</i> - a review\nNext"), "n - a review Next");
+}

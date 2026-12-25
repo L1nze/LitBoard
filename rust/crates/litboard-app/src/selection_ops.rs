@@ -65,6 +65,7 @@ impl AppState {
         self.view.folder_selection_anchor = self.view.selected_folder.clone();
         self.view.folder_focus_id = self.view.selected_folder.clone();
         self.finish_folder_selection();
+        self.maybe_auto_refresh_visible_ranks();
     }
 
     /// 清空目录选区、主目录、选择锚点及焦点。

@@ -263,3 +263,29 @@ fn exact_doi_corrects_the_new_record_only() {
     assert!(row.authors.contains("Reader"));
     assert_eq!(row.year, Some(2025));
 }
+
+/// 在隔离临时库对外部目录执行文件夹导入与后台补全实测。
+#[test]
+#[ignore = "requires LITBOARD_REAL_PDF_TEST_DIR"]
+fn real_folder_import_isolated_smoke() {
+    let dir = std::path::PathBuf::from(std::env::var_os("LITBOARD_REAL_PDF_TEST_DIR").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let mut app = AppState::open_library(root.path(), root.path()).unwrap();
+    app.enable_pdf_import_enrichment();
+    app.start_folder_import(vec![dir], None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while app.view.integrations.folder_import_running && Instant::now() < deadline {
+        app.poll_folder_import();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let wait_end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < wait_end {
+        app.poll_background_integrations();
+        let pool = app.integrations.enrich.pdf.as_ref().unwrap();
+        if pool.active == 0 && pool.queue.is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for p in &app.workspace_ref().papers {
+        println!("PAPER | title={} | authors={:?} | year={:?} | venue={} | doi={}", p.title, p.authors, p.year, p.venue, p.doi);
+    }
+}

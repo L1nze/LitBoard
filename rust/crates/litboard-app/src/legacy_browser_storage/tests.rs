@@ -50,6 +50,35 @@ fn truncated_or_corrupt_log_does_not_revive_table_value() {
     assert!(snapshot::open(&corrupt).is_err());
 }
 
+/// 接受合法空写入批次，仍拒绝倒退、零序号或带尾随字节的空批次。
+#[test]
+fn empty_write_batches_replay_and_reject_malformed_variants() {
+    let (mut db, options, root) = memory_db();
+    db.put(KEY, b"\x01[\"before\"]").unwrap();
+    db.flush().unwrap();
+    let mut files = dump(&options, &root);
+    let log_name = files.keys().rev().find(|name| name.ends_with(".log")).unwrap().clone();
+    let log = files.get_mut(&log_name).unwrap();
+    append_log_record(log, &empty_batch(3));
+    append_log_record(log, &empty_batch(3));
+    append_log_record(log, &put_batch(3, KEY, b"\x01[\"after\"]"));
+    append_log_record(log, &empty_batch(4));
+    assert_eq!(ids(&files), [paper("after")].into());
+    let mut stale = files.clone();
+    append_log_record(stale.get_mut(&log_name).unwrap(), &empty_batch(3));
+    assert!(snapshot::open(&stale).is_err());
+    let mut trailing = files.clone();
+    let mut dirty = empty_batch(4);
+    dirty.push(0);
+    append_log_record(trailing.get_mut(&log_name).unwrap(), &dirty);
+    assert!(snapshot::open(&trailing).is_err());
+    let mut zero_seq = files;
+    let zero_log = zero_seq.get_mut(&log_name).unwrap();
+    zero_log.clear();
+    append_log_record(zero_log, &empty_batch(0));
+    assert!(snapshot::open(&zero_seq).is_err());
+}
+
 /// 缺少当前表或损坏数据块时停止迁移。
 #[test]
 fn corrupted_or_missing_table_is_rejected() {
@@ -215,6 +244,33 @@ fn ids(files: &snapshot::Files) -> BTreeSet<PaperId> {
     let mut db = snapshot::open(files).unwrap();
     prefs::validate_version(&mut db).unwrap();
     browser_ids(&mut db).unwrap()
+}
+
+/// 构造空 LevelDB 写入批次字节。
+fn empty_batch(start: u64) -> Vec<u8> {
+    [start.to_le_bytes().as_slice(), &0_u32.to_le_bytes()].concat()
+}
+
+/// 构造单条写入的 LevelDB 批次字节。
+fn put_batch(start: u64, key: &[u8], val: &[u8]) -> Vec<u8> {
+    let mut out = [start.to_le_bytes().as_slice(), &1_u32.to_le_bytes(), &[1]].concat();
+    for part in [key, val] {
+        let mut n = part.len();
+        while n >= 128 { out.push((n as u8 & 127) | 128); n >>= 7; }
+        out.push(n as u8);
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// 向日志缓冲区追加完整 LevelDB 记录帧。
+fn append_log_record(log: &mut Vec<u8>, payload: &[u8]) {
+    let mut body = Vec::with_capacity(1 + payload.len());
+    body.push(1);
+    body.extend_from_slice(payload);
+    log.extend_from_slice(&framing::masked_crc(&body));
+    log.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    log.extend_from_slice(&body);
 }
 
 /// 生成合成文献 ID。
