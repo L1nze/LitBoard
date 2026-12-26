@@ -49,6 +49,7 @@ pub fn run_headless_smoke() -> Result<SmokeReport, String> {
     verify_dark_theme_pixels(&light_pixels)?;
     workspace::verify_workspace_tabs()?;
     verify_deep_link_and_close_guard(&mut ctx, &mut target, &mut app)?;
+    verify_reload_dialog()?;
     let (large_50k_first_frame_ms, large_50k_scroll_frame_ms) = benchmark_50k_table()?;
     Ok(SmokeReport {
         first_frame_ms, warm_frame_ms, large_50k_first_frame_ms, large_50k_scroll_frame_ms,
@@ -56,6 +57,43 @@ pub fn run_headless_smoke() -> Result<SmokeReport, String> {
         remaining_papers: app.state.view.visible_papers.len(),
         interactions_ok: true,
     })
+}
+
+/// 用隔离库验证重载弹窗的键盘取消和明确确认。
+fn verify_reload_dialog() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = LitBoardApp::open_library(dir.path(), dir.path())?;
+    let mut ctx = Context::new(litboard_light_theme());
+    let mut target = Offscreen::new(1280.0, 820.0, 1.0).map_err(|e| format!("{e:?}"))?;
+    app.state.view.language = UiLanguage::ZhCn;
+    app.state.view.new_note_content = "unsaved note".into();
+    app.state.view.status_banner = Some("LITBOARD_CONFLICT".into());
+    for key in [Key::Enter, Key::Escape] {
+        open_reload_prompt(&mut ctx, &mut target, &mut app)?;
+        ctx.input.push_key(key);
+        ctx.frame(&mut target, &mut app);
+        if app.state.view.reload_confirm_open || app.state.view.new_note_content != "unsaved note" {
+            return Err(format!("{key:?} did not cancel reload and preserve the draft"));
+        }
+    }
+    open_reload_prompt(&mut ctx, &mut target, &mut app)?;
+    let (x, y) = workspace::label_position(&ctx, "放弃修改并重新加载")?;
+    click_at(&mut ctx, &mut target, &mut app, x, y);
+    let view = &app.state.view;
+    if view.reload_confirm_open || !view.new_note_content.is_empty() || view.status_banner.is_some() {
+        return Err("confirmed reload did not clear the draft and conflict".into());
+    }
+    Ok(())
+}
+
+/// 从冲突提示条打开重载确认。
+fn open_reload_prompt(ctx: &mut Context, target: &mut Offscreen, app: &mut LitBoardApp) -> Result<(), String> {
+    ctx.frame(target, app);
+    let (x, y) = workspace::label_position(ctx, "重新加载数据库")?;
+    click_at(ctx, target, app, x, y);
+    ctx.frame(target, app);
+    if !app.state.view.reload_confirm_open { return Err("reload confirmation did not open".into()); }
+    Ok(())
 }
 
 /// 测量首帧耗时并确认离屏画布非空白，返回首帧像素供主题切换对比。

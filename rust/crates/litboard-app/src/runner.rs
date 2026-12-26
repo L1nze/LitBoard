@@ -192,6 +192,7 @@ impl LitBoardApp {
 
     /// 输入停止后防抖提交笔记，并请求下一帧。
     fn poll_note_autosave(&mut self, ui: &mut Ui<'_>) {
+        if self.state.view.reload_confirm_open { return; }
         self.poll_paper_form_autosave(ui);
         let Some(at) = self.state.view.reader_workbench.note_input_at else { return };
         let delay = std::time::Duration::from_millis(500).saturating_sub(at.elapsed());

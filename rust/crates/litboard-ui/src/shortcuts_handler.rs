@@ -38,6 +38,7 @@ pub(crate) fn dialog_open(ui: &Ui<'_>, state: &UiViewState) -> bool {
         || state.search_help_open
         || state.bridge_dialog_open
         || state.close_confirm_open
+        || state.reload_confirm_open
         || state.integrations.word.open
         || state.integrations.graph.open
         || state.sync_dialogs.remote_plan_open

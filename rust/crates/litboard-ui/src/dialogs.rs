@@ -1,4 +1,4 @@
-//! 模态抽屉、设置弹窗、删除确认与退出保护弹窗渲染。
+//! 模态抽屉、设置弹窗、删除确认、重载与退出保护弹窗渲染。
 //! 所有浮层均经 `ui.key(...)` 隔离独立 ID 作用域，根除 CPUI 0.4.1 Overlay 序号漂移缺陷。
 
 use crate::dialogs_extra::render_tool_dialogs;
@@ -96,6 +96,7 @@ pub(crate) fn render_dialogs(
     render_tool_dialogs(ui, state, palette, actions);
     render_delete_alert(ui, state, palette, actions);
     render_json_restore_alert(ui, state, palette, actions);
+    render_reload_alert(ui, state, palette, actions);
     render_close_alert(ui, state, palette, actions);
 }
 
@@ -154,7 +155,7 @@ fn render_close_alert(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPale
     ui.key("overlay-close-alert", |ui| {
         sync_dialog_flag(ui, "confirm-close", state.close_confirm_open);
         let copy = close_copy(state, palette);
-        let (cancelled, confirmed) = render_close_contents(ui, copy).unwrap_or_default();
+        let (cancelled, confirmed) = render_discard_contents(ui, "confirm-close", copy).unwrap_or_default();
         if confirmed {
             state.close_confirm_open = false;
             actions.push(UiAction::ConfirmQuit);
@@ -165,11 +166,33 @@ fn render_close_alert(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPale
     });
 }
 
+/// 提醒重载会放弃草稿，默认返回编辑。
+fn render_reload_alert(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    ui.key("overlay-reload-alert", |ui| {
+        let key = "confirm-reload-library";
+        sync_dialog_flag(ui, key, state.reload_confirm_open);
+        if !state.reload_confirm_open { return; }
+        let copy = (
+            palette.t("重新加载数据库", "Reload Library"),
+            palette.t("重新加载会放弃未保存的修改。你可以返回复制草稿，再重新加载。",
+                "Reloading discards unsaved changes. You can go back and copy your drafts before reloading."),
+            palette.t("放弃修改并重新加载", "Discard changes and reload"),
+            palette.t("返回并保留草稿", "Go back and keep drafts"),
+        );
+        let (cancelled, confirmed) = render_discard_contents(ui, key, copy).unwrap_or_default();
+        if confirmed {
+            actions.push(UiAction::ConfirmReloadLibrary);
+        } else if cancelled || ui.dialog_dismissed(key) {
+            actions.push(UiAction::CancelReloadLibrary);
+        }
+    });
+}
+
 /// 让长错误可滚动，并保持返回按钮优先。
-fn render_close_contents(ui: &mut Ui<'_>, (title, description, confirm, cancel): (&str, &str, &str, &str)) -> Option<(bool, bool)> {
+fn render_discard_contents(ui: &mut Ui<'_>, key: &str, (title, description, confirm, cancel): (&str, &str, &str, &str)) -> Option<(bool, bool)> {
     let width = (ui.window_size().0 - 72.0).clamp(240.0, 500.0);
     let height = (ui.window_size().1 * 0.42).clamp(90.0, 290.0);
-    ui.dialog("confirm-close").title(title).children(|ui| {
+    ui.dialog(key).title(title).children(|ui| {
         ui.column().w(width).gap(14).children(|ui| {
             ui.scroll().w_fill().max_h(height).pr(6).gap(6).children(|ui| {
                 for paragraph in description.lines().filter(|line| !line.trim().is_empty()) {
@@ -179,9 +202,8 @@ fn render_close_contents(ui: &mut Ui<'_>, (title, description, confirm, cancel):
             ui.flow().w_fill().gap(8).justify_end().children(|ui| {
                 let back = ui.button(cancel).outline().response();
                 ui.focus_on_open(&back);
-                if back.clicked() { ui.close_dialog("confirm-close"); }
                 let discard = ui.button(confirm).danger().clicked();
-                if discard { ui.close_dialog("confirm-close"); }
+                if back.clicked() || discard { ui.close_dialog(key); }
                 (back.clicked(), discard)
             })
         })

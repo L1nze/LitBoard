@@ -65,6 +65,8 @@ pub struct ReaderWorkbenchState {
     pub editing_comment_id: Option<String>,
     /// 行内评论编辑草稿。
     pub editing_comment_draft: String,
+    /// 打开评论编辑时的原文。
+    pub editing_comment_base: String,
     /// 正在输入新标签的批注 ID。
     pub tag_input_id: Option<String>,
     /// 新增批注标签输入草稿。
@@ -87,6 +89,27 @@ pub struct ReaderWorkbenchState {
     pub note_new_open: bool,
     /// 新建笔记标题草稿。
     pub note_new_title: String,
+}
+
+impl ReaderWorkbenchState {
+    /// 记录评论原文并开始编辑。
+    pub fn begin_comment_edit(&mut self, id: &str, comment: &str) {
+        self.editing_comment_id = Some(id.into());
+        self.editing_comment_draft = comment.into();
+        self.editing_comment_base.clone_from(&self.editing_comment_draft);
+    }
+
+    /// 检查评论输入是否变动。
+    pub fn comment_draft_changed(&self) -> bool {
+        self.editing_comment_id.is_some() && self.editing_comment_draft != self.editing_comment_base
+    }
+
+    /// 结束评论编辑并清理临时文本。
+    pub fn clear_comment_draft(&mut self) {
+        self.editing_comment_id = None;
+        self.editing_comment_draft.clear();
+        self.editing_comment_base.clear();
+    }
 }
 
 /// 主界面持有的纯视图投影状态。
@@ -185,6 +208,7 @@ pub struct UiViewState {
     #[doc = "是否打开检索语法速查弹窗。"] pub search_help_open: bool,
     #[doc = "是否打开浏览器扩展状态弹窗。"] pub bridge_dialog_open: bool,
     #[doc = "是否打开退出确认弹窗。"] pub close_confirm_open: bool,
+    #[doc = "是否等待确认放弃草稿并重载。"] pub reload_confirm_open: bool,
     #[doc = "已本地化的退出保存失败或演示数据提示。"] pub close_notice: Option<String>,
     #[doc = "当前策展主题预设。"] pub theme_preset: ThemePreset,
     #[doc = "当前外观主题。"] pub appearance: UiAppearance,

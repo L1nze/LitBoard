@@ -9,7 +9,6 @@ use crate::state_types::{
 };
 use crate::theme::{ThemePreset, UiAppearance, UiLanguage};
 use litboard_types::PaperId;
-
 #[path = "state_actions/folder_drop.rs"]
 mod folder_drop;
 pub use folder_drop::FolderDropMode;
@@ -295,5 +294,7 @@ pub enum UiAction {
     Epub { #[doc = "标签 ID。"] tab_id: String, #[doc = "EPUB 意图动作。"] action: crate::epub_reader::EpubAction },
     #[doc = "放弃未保存修改并退出。"] ConfirmQuit,
     #[doc = "取消退出确认。"] CancelQuit,
-    #[doc = "从磁盘重新加载最新数据库。"] ReloadLibrary,
+    #[doc = "请求从磁盘重新加载数据库。"] ReloadLibrary,
+    #[doc = "确认放弃未保存修改并重载。"] ConfirmReloadLibrary,
+    #[doc = "取消重载并保留未保存修改。"] CancelReloadLibrary,
 }

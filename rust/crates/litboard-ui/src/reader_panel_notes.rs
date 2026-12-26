@@ -147,8 +147,7 @@ fn render_annot_comment_editor(
             ui.spacer();
             let lbl = if ann.comment.is_empty() { palette.t("添加评论", "Add comment") } else { palette.t("编辑评论", "Edit comment") };
             if ui.button(lbl).ghost().small().clicked() {
-                state.reader_workbench.editing_comment_id = Some(ann.id.clone());
-                state.reader_workbench.editing_comment_draft = ann.comment.clone();
+                state.reader_workbench.begin_comment_edit(&ann.id, &ann.comment);
             }
         });
         return;
@@ -161,9 +160,9 @@ fn render_annot_comment_editor(
                 paper_id: tab.paper_id.clone(), annotation_id: ann.id.clone(),
                 comment: state.reader_workbench.editing_comment_draft.clone(),
             });
-            state.reader_workbench.editing_comment_id = None;
+            state.reader_workbench.clear_comment_draft();
         }
-        if ui.button(palette.t("取消", "Cancel")).ghost().small().clicked() { state.reader_workbench.editing_comment_id = None; }
+        if ui.button(palette.t("取消", "Cancel")).ghost().small().clicked() { state.reader_workbench.clear_comment_draft(); }
     });
 }
 

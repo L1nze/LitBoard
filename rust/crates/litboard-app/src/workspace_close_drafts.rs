@@ -1,7 +1,7 @@
 //! 关闭前统一保存有效草稿，并保留需要手工处理的编辑。
 
 use crate::state::{AppState, DispatchEffects};
-use litboard_ui::{ReaderTabView, WorkspaceTab};
+use litboard_ui::WorkspaceTab;
 
 impl AppState {
     /// 先提交完整文献表单，再保存笔记草稿。
@@ -32,7 +32,7 @@ impl AppState {
         let tab = self.view.reader_tabs.iter().find(|tab| tab.id == id)?;
         let wb = &self.view.reader_workbench;
         let manual = self.view.active_tab_id.as_deref() == Some(id)
-            && (self.reader_comment_changed(tab)
+            && (wb.comment_draft_changed()
                 || (wb.note_new_open && !wb.note_new_title.trim().is_empty()));
         let epub = wb.epub_views.get(id).is_some_and(|view| view.popover_open && !view.popover_comment.trim().is_empty());
         if !manual && !epub && tab.excerpt_comment.trim().is_empty() { return None; }
@@ -41,17 +41,5 @@ impl AppState {
             &format!("「{title}」有未完成的批注或新笔记。请先保存或取消该草稿。"),
             &format!("“{title}” has an unfinished annotation or new note. Save or cancel the draft first."),
         ))
-    }
-
-    /// 只拦截确实改动的批注评论。
-    fn reader_comment_changed(&self, tab: &ReaderTabView) -> bool {
-        let wb = &self.view.reader_workbench;
-        let Some(id) = wb.editing_comment_id.as_deref() else { return false; };
-        let original = self.workspace_ref().papers.iter().find(|paper| paper.id == tab.paper_id)
-            .and_then(|paper| crate::reader_services::resolved_annotations(paper).find(|item| item.id == id));
-        original.map_or_else(
-            || !wb.editing_comment_draft.trim().is_empty(),
-            |annotation| annotation.comment != wb.editing_comment_draft,
-        )
     }
 }

@@ -74,6 +74,7 @@ fn soft_delete_conflict_rolls_back_and_reload_recovers() {
     assert!(!app.has_unsaved_library_changes());
     let fx = app.dispatch(UiAction::ReloadLibrary);
     assert_eq!(fx.toast.as_deref(), Some("已从数据库重新加载最新记录"));
+    assert!(!app.view.reload_confirm_open);
     assert!(!app.view.dirty && !app.lifecycle.dirty && app.view.status_banner.is_none());
     assert!(app.view.visible_papers.iter().any(|p| p.id.as_str() == "p1" && p.title == "Alpha Remote"));
 }
@@ -109,4 +110,99 @@ fn reload_library_is_blocked_while_sync_active() {
     let fx = app.dispatch(UiAction::ReloadLibrary);
     assert_eq!(fx.toast.as_deref(), Some("已从数据库重新加载最新记录"));
     assert!(app.workspace_ref().papers.iter().any(|p| p.id.as_str() == "p1" && p.title == "Alpha Synced"));
+}
+
+/// 验证笔记草稿在取消后保留，只在确认后丢弃。
+#[test]
+fn reload_request_keeps_unsaved_note() {
+    let (_dir, cfg, lib, mut app) = seeded_app();
+    mutate_externally(&cfg, &lib, "p1", "Alpha Remote");
+    app.dispatch(UiAction::ConfirmDeletePaper(PaperId::new("p1").unwrap()));
+    let conflict = app.view.status_banner.clone();
+    app.view.new_note_paper_id = Some(PaperId::new("p1").unwrap());
+    app.view.new_note_content = "unsaved note".into();
+    app.dispatch(UiAction::ConfirmReloadLibrary);
+    assert_eq!(app.view.new_note_content, "unsaved note");
+    app.dispatch(UiAction::ReloadLibrary);
+    assert_eq!(app.view.new_note_content, "unsaved note");
+    assert!(app.view.reload_confirm_open);
+    app.dispatch(UiAction::CancelReloadLibrary);
+    assert!(!app.view.reload_confirm_open);
+    assert_eq!(app.view.status_banner, conflict);
+    assert_eq!(app.view.new_note_content, "unsaved note");
+    assert_eq!(app.workspace_ref().papers[0].title, "Alpha");
+    app.dispatch(UiAction::ReloadLibrary);
+    let fx = app.dispatch(UiAction::ConfirmReloadLibrary);
+    assert_eq!(fx.toast.as_deref(), Some("已从数据库重新加载最新记录"));
+    assert!(!app.view.reload_confirm_open);
+    assert!(app.view.new_note_content.is_empty());
+    assert_eq!(app.workspace_ref().papers[0].title, "Alpha Remote");
+}
+
+/// 评论清空也是草稿，未修改的评论可直接重载。
+#[test]
+fn reload_checks_comment_only_when_edited() {
+    let (_dir, _cfg, _lib, mut app) = seeded_app();
+    let wb = &mut app.view.reader_workbench;
+    wb.begin_comment_edit("comment", "existing comment");
+    wb.editing_comment_draft.clear();
+    assert!(!app.has_note_drafts() && !app.has_unsaved_library_changes());
+
+    app.dispatch(UiAction::ReloadLibrary);
+    assert!(app.view.reload_confirm_open);
+    app.dispatch(UiAction::CancelReloadLibrary);
+    let wb = &mut app.view.reader_workbench;
+    assert_eq!(wb.editing_comment_id.as_deref(), Some("comment"));
+    assert!(wb.editing_comment_draft.is_empty());
+    wb.begin_comment_edit("comment", "existing comment");
+
+    let fx = app.dispatch(UiAction::ReloadLibrary);
+    assert_eq!(fx.toast.as_deref(), Some("已从数据库重新加载最新记录"));
+    assert!(!app.view.reload_confirm_open);
+}
+
+/// 验证确认时会复查任务并保留待写盘的记录。
+#[test]
+fn reload_checks_pending_library_changes_and_rechecks_sync() {
+    let (_dir, cfg, lib, mut app) = seeded_app();
+    let mut paper = app.workspace_ref().papers[0].clone();
+    mutate_externally(&cfg, &lib, paper.id.as_str(), "Alpha Remote");
+    paper.title = "Alpha Local".into();
+    assert!(app.persist_paper(paper).unwrap_err().contains("LITBOARD_CONFLICT"));
+    assert!(app.has_unsaved_library_changes());
+    assert!(!app.has_note_drafts());
+
+    app.dispatch(UiAction::ReloadLibrary);
+    assert!(app.view.reload_confirm_open);
+    app.settings_rt.bg.sync_revision = Some(app.workspace_revision().unwrap());
+    let fx = app.dispatch(UiAction::ConfirmReloadLibrary);
+    assert!(fx.toast.unwrap().contains("进行中"));
+    assert!(!app.view.reload_confirm_open);
+    assert!(app.has_unsaved_library_changes());
+    assert_eq!(app.workspace_ref().papers[0].title, "Alpha Local");
+}
+
+/// 验证读库失败后仍能从原冲突提示再次重载。
+#[test]
+fn reload_read_failure_keeps_the_draft_and_conflict_banner() {
+    let (_dir, cfg, lib, mut app) = seeded_app();
+    mutate_externally(&cfg, &lib, "p1", "Alpha Remote");
+    app.dispatch(UiAction::ConfirmDeletePaper(PaperId::new("p1").unwrap()));
+    let conflict = app.view.status_banner.clone();
+    app.view.selected_row = Some(0);
+    app.view.begin_inline_edit();
+    app.view.edit_draft.title = "unsaved title".into();
+    app.dispatch(UiAction::ReloadLibrary);
+    assert!(app.view.reload_confirm_open);
+
+    let conn = rusqlite::Connection::open(lib.join("litboard.sqlite")).unwrap();
+    conn.execute("UPDATE papers SET data = 'invalid JSON' WHERE id = 'p1'", []).unwrap();
+    let fx = app.dispatch(UiAction::ConfirmReloadLibrary);
+
+    assert!(fx.toast.unwrap().contains("重新加载失败"));
+    assert!(!app.view.reload_confirm_open);
+    assert_eq!(app.view.status_banner, conflict);
+    assert!(app.has_paper_form_edits());
+    assert_eq!(app.view.edit_draft.title, "unsaved title");
+    assert_eq!(app.workspace_ref().papers[0].title, "Alpha");
 }

@@ -99,6 +99,15 @@ impl AppState {
             || self.view.sync_dialogs.remote_plan_open
     }
 
+    /// 检查重载会放弃的未保存内容。
+    fn has_reload_edits(&self) -> bool {
+        self.has_unsaved_library_changes()
+            || self.has_note_drafts()
+            || self.has_paper_form_edits()
+            || !self.view.new_note_title.trim().is_empty()
+            || self.view.reader_workbench.comment_draft_changed()
+    }
+
     /// 重载后清空表单与笔记草稿。
     fn clear_reload_drafts(&mut self) {
         self.view.cancel_inline_edit();
@@ -109,8 +118,7 @@ impl AppState {
         wb.note_draft_failed = false;
         wb.note_draft_content.clone_from(&wb.note_draft_base);
         wb.note_input_at = None;
-        wb.editing_comment_id = None;
-        wb.editing_comment_draft.clear();
+        wb.clear_comment_draft();
         self.view.new_note_title.clear();
         self.view.new_note_content.clear();
         self.view.new_note_paper_id = None;
@@ -122,15 +130,28 @@ impl AppState {
         }
     }
 
-    /// 从磁盘重新加载并清理冲突。
-    pub(crate) fn handle_reload_library(&mut self, fx: &mut DispatchEffects) {
+    /// 有未保存内容时等待确认，执行前复查任务。
+    pub(crate) fn handle_reload_library(&mut self, confirmed: bool, fx: &mut DispatchEffects) {
+        if self.library.is_none() || confirmed != self.view.reload_confirm_open { return; }
+        self.view.reload_confirm_open = false;
         if self.reload_library_blocked() {
             fx.toast = Some("当前有同步、导入或恢复任务进行中，请稍后再重新加载".into());
             return;
         }
+        if !confirmed && self.has_reload_edits() {
+            self.view.reload_confirm_open = true;
+            return;
+        }
+        self.reload_library_from_disk(fx);
+    }
+
+    /// 读取成功后才清理草稿和冲突。
+    fn reload_library_from_disk(&mut self, fx: &mut DispatchEffects) {
         let Some(svc) = &mut self.library else { return };
         if let Err(err) = svc.reload_from_disk() {
+            let previous = self.view.status_banner.take();
             fx.toast = Some(self.report_library_error("重新加载", err));
+            if previous.is_some() { self.view.status_banner = previous; }
             return;
         }
         self.view.dirty = false;

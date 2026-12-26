@@ -279,7 +279,7 @@ fn tab_position(ctx: &Context, label: &str) -> Result<(f32, f32), String> {
 }
 
 /// 返回目录或菜单文本的可点击位置。
-fn label_position(ctx: &Context, label: &str) -> Result<(f32, f32), String> {
+pub(super) fn label_position(ctx: &Context, label: &str) -> Result<(f32, f32), String> {
     find_position(ctx, label, |_, _| true)
 }
 
