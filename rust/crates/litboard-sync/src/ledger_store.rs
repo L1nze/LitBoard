@@ -42,6 +42,9 @@ pub struct LedgerObject {
     /// 核实的完整对象地址。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_url: Option<String>,
+    /// 本机文件快速签名（供截图批注与笔记资产增量复用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_sig: Option<String>,
 }
 
 /// 单个云端同步目录对应的附件台账与限流窗口状态。
@@ -141,7 +144,7 @@ pub fn record_ledger_object(
 ) {
     let bucket = store.folders.entry(normalize_folder_key(folder_url)).or_default();
     bucket.objects.insert(cloud_name.to_owned(), LedgerObject { hash: hash.to_ascii_lowercase(), size,
-        updated_at: now_ms, etag: None, object_url: None });
+        updated_at: now_ms, etag: None, object_url: None, local_sig: None });
 }
 
 /// 查询历史摘要登记，不作为当前内容凭证。

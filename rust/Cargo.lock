@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "litboard-app"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
@@ -2055,6 +2055,7 @@ dependencies = [
  "litboard-model",
  "litboard-query",
  "litboard-types",
+ "rusqlite",
  "serde_json",
 ]
 

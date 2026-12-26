@@ -88,4 +88,63 @@ impl AppState {
         }
         true
     }
+
+    /// 判断是否存在阻断重载的任务。
+    fn reload_library_blocked(&self) -> bool {
+        self.settings_rt.bg.sync_revision.is_some()
+            || self.settings_rt.bg.webdav_read_busy
+            || self.view.integrations.folder_import_running
+            || self.integrations.folder_import.is_some()
+            || self.pending_json_restore.is_some()
+            || self.view.sync_dialogs.remote_plan_open
+    }
+
+    /// 重载后清空表单与笔记草稿。
+    fn clear_reload_drafts(&mut self) {
+        self.view.cancel_inline_edit();
+        self.clear_inline_note_edit();
+        let wb = &mut self.view.reader_workbench;
+        wb.detail_notes_failed = false;
+        wb.detail_notes_draft.clone_from(&wb.detail_notes_base);
+        wb.note_draft_failed = false;
+        wb.note_draft_content.clone_from(&wb.note_draft_base);
+        wb.note_input_at = None;
+        wb.editing_comment_id = None;
+        wb.editing_comment_draft.clear();
+        self.view.new_note_title.clear();
+        self.view.new_note_content.clear();
+        self.view.new_note_paper_id = None;
+        self.view.new_note_pending_id = None;
+        for note in self.view.workspace_notes.values_mut() {
+            note.title.clone_from(&note.base.title);
+            note.content.clone_from(&note.base.content);
+            note.problem = None;
+        }
+    }
+
+    /// 从磁盘重新加载并清理冲突。
+    pub(crate) fn handle_reload_library(&mut self, fx: &mut DispatchEffects) {
+        if self.reload_library_blocked() {
+            fx.toast = Some("当前有同步、导入或恢复任务进行中，请稍后再重新加载".into());
+            return;
+        }
+        let Some(svc) = &mut self.library else { return };
+        if let Err(err) = svc.reload_from_disk() {
+            fx.toast = Some(self.report_library_error("重新加载", err));
+            return;
+        }
+        self.view.dirty = false;
+        self.lifecycle.dirty = false;
+        self.view.status_banner = None;
+        self.view.sync_status = "本地 WAL 就绪".into();
+        self.clear_reload_drafts();
+        self.acknowledge_sync_edits();
+        self.sync_undo_flags(false, false);
+        self.rebuild_projection();
+        fx.toast = Some("已从数据库重新加载最新记录".into());
+    }
 }
+
+#[cfg(test)]
+#[path = "storage_hardening_tests.rs"]
+mod hardening_tests;

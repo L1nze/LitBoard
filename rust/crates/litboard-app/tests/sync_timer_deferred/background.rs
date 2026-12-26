@@ -85,6 +85,7 @@ fn concurrent_local_save_requeues_a_fresh_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let server = server();
     let mut app = device(root.path(), &server, false);
+    app.set_edit_debounce(Duration::from_millis(80));
     sync(&mut app);
     rate(&mut app, 2);
     assert!(app.next_auto_sync_delay().is_none());
@@ -110,6 +111,7 @@ fn concurrent_manual_retry_is_bounded() {
     let root = tempfile::tempdir().unwrap();
     let server = server();
     let mut app = device(root.path(), &server, false);
+    app.set_edit_debounce(Duration::from_millis(80));
     sync(&mut app);
     let (entered, release) = gate(&mut app, &server);
     act(&mut app, SettingsAction::RunSyncNow);
@@ -134,6 +136,7 @@ fn disabling_an_inflight_automatic_sync_cancels_writes() {
     let root = tempfile::tempdir().unwrap();
     let server = server();
     let mut app = device(root.path(), &server, true);
+    app.set_edit_debounce(Duration::from_millis(80));
     sync(&mut app);
     let writes = server.0.lock().unwrap().writes;
     let (entered, release) = gate(&mut app, &server);
@@ -165,6 +168,7 @@ fn stop_discards_edit_and_rate_limit_timers() {
     let root = tempfile::tempdir().unwrap();
     let server = server();
     let mut app = device(root.path(), &server, true);
+    app.set_edit_debounce(Duration::from_millis(80));
     sync(&mut app);
     let requests = server.0.lock().unwrap().requests;
     app.set_webdav_transport(Box::new(Limited));
@@ -183,4 +187,30 @@ fn stop_discards_edit_and_rate_limit_timers() {
     app.maybe_trigger_auto_sync();
     assert_eq!(server.0.lock().unwrap().requests, requests);
     assert!(app.next_auto_sync_delay().unwrap() > Duration::from_secs(30));
+}
+
+/// 自动同步期间连续多次编辑静默顺延，不产生错误通知或假冲突。
+#[test]
+fn consecutive_edits_during_auto_sync_reschedule_quietly() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server();
+    let mut app = device(root.path(), &server, true);
+    app.set_edit_debounce(Duration::from_millis(80));
+    sync(&mut app);
+    for (first, next) in [(1, 2), (3, 4)] {
+        let (entered, release) = gate(&mut app, &server);
+        if first == 1 { rate(&mut app, first); }
+        due(&mut app);
+        entered.recv_timeout(WAIT).unwrap();
+        rate(&mut app, next);
+        release.send(()).unwrap();
+        app.wait_for_background_jobs(WAIT);
+        assert!(app.view.gov.issues.is_empty(), "{:?}", app.view.gov.issues);
+        assert!(app.view.sync_status.contains("稍后自动同步"), "{}", app.view.sync_status);
+    }
+    app.set_webdav_transport(Box::new(server.clone()));
+    due(&mut app);
+    app.wait_for_background_jobs(WAIT);
+    assert!(app.view.gov.issues.is_empty(), "{:?}", app.view.gov.issues);
+    assert_eq!(cloud_rating(&server), 4);
 }

@@ -131,7 +131,6 @@ fn is_grouped_action(action: &GovAction) -> bool {
         GovAction::BulkAddTag(_)
             | GovAction::BulkAddToFolder(_)
             | GovAction::ApplyBulkEdit(_)
-            | GovAction::BulkSoftDelete
             | GovAction::BulkRestore
             | GovAction::MergeDedupeGroup { .. }
             | GovAction::MergeAllDedupe

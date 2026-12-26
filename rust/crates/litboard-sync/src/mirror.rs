@@ -94,7 +94,7 @@ fn sync_mirror_assets<T: WebDavTransport>(transport: &mut T, opts: &WebDavOption
     let mut ctx = AssetSyncContext {
         opts, config_dir, known_remote: inventory, known_sizes: None, remote_workspace: Some(&remote_workspace),
         ledger, created_dirs: &mut created, now_ms: now_ms.max(0) as u64,
-        ledger_dirty: 0, pacer_state: None, on_progress: None,
+        ledger_dirty: 0, pacer_state: None, on_progress: None, skip_verified: None,
     };
     let report = sync_workspace_assets(transport, workspace, &mut ctx)?;
     if let Some(failure) = report.failures.first() {

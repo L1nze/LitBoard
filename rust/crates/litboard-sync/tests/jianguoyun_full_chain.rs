@@ -228,7 +228,7 @@ fn object_first_invariant_and_zip_traversal_guard() {
     let (mut ws, opts) = (ws_with_papers(papers), StrictJianguoyunMock::nested_opts());
     let (mut ledger, mut created) = (load_asset_ledger(dir.path()), BTreeSet::new());
     let mut versions = BTreeMap::new();
-    let mut ctx = AssetSyncContext { opts: &opts, config_dir: dir.path(), known_remote: &mut versions, known_sizes: None, remote_workspace: None, ledger: &mut ledger, created_dirs: &mut created, now_ms: 100, ledger_dirty: 0, pacer_state: None, on_progress: None };
+    let mut ctx = AssetSyncContext { opts: &opts, config_dir: dir.path(), known_remote: &mut versions, known_sizes: None, remote_workspace: None, ledger: &mut ledger, created_dirs: &mut created, now_ms: 100, ledger_dirty: 0, pacer_state: None, on_progress: None, skip_verified: None };
     let rep = sync_workspace_assets(&mut dav, &mut ws, &mut ctx).expect("partial ok");
     assert!(rep.failures.len() == 1 && rep.uploaded == 2 && ws.papers[0].attachments[0].cloud_name.is_empty());
     assert!(sanitize_cloud_assets(&ws, &rep.verified_names, Some(&BTreeSet::new()), None).workspace.papers[0].attachments[0].cloud_name.is_empty());

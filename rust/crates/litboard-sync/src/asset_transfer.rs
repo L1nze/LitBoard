@@ -64,8 +64,11 @@ pub(crate) fn record_verified(ctx: &mut AssetSyncContext<'_>, name: &str, hash: 
     if let Some(sizes) = ctx.known_sizes.as_deref_mut() { sizes.insert(name.to_owned(), size); }
     if ctx.ledger.remote_key.as_deref() != Some(&remote_key(ctx.opts)) { return; }
     let bucket = ctx.ledger.folders.entry(ctx.opts.folder_url.trim().trim_end_matches('/').to_owned()).or_default();
+    let local_sig = bucket.objects.get(name)
+        .filter(|prev| prev.size == size && prev.hash.eq_ignore_ascii_case(hash))
+        .and_then(|prev| prev.local_sig.clone());
     bucket.objects.insert(name.to_owned(), LedgerObject { hash: hash.to_ascii_lowercase(), size,
-        updated_at: ctx.now_ms, etag, object_url: Some(join_url(&ctx.opts.attachments_url, name)) });
+        updated_at: ctx.now_ms, etag, object_url: Some(join_url(&ctx.opts.attachments_url, name)), local_sig });
     ctx.ledger_dirty += 1;
     if ctx.ledger_dirty >= 3 {
         ctx.ledger_dirty = 0;
@@ -77,6 +80,23 @@ pub(crate) fn record_verified(ctx: &mut AssetSyncContext<'_>, name: &str, hash: 
         }
         let _ = crate::ledger_store::save_asset_ledger(ctx.config_dir, ctx.ledger);
     }
+}
+
+/// 更新同源台账对象的本机文件快速签名。
+pub(crate) fn record_local_sig(ctx: &mut AssetSyncContext<'_>, name: &str, sig: &str) {
+    if ctx.ledger.remote_key.as_deref() != Some(&remote_key(ctx.opts)) { return; }
+    let folder = ctx.opts.folder_url.trim().trim_end_matches('/');
+    if let Some(obj) = ctx.ledger.folders.get_mut(folder).and_then(|b| b.objects.get_mut(name)) {
+        obj.local_sig = Some(sig.to_owned());
+    }
+}
+
+/// 检查同源台账中是否已记录匹配的本机文件签名。
+pub(crate) fn ledger_local_sig_matches(ctx: &AssetSyncContext<'_>, name: &str, sig: &str) -> bool {
+    if ctx.ledger.remote_key.as_deref() != Some(&remote_key(ctx.opts)) { return false; }
+    let folder = ctx.opts.folder_url.trim().trim_end_matches('/');
+    ctx.ledger.folders.get(folder).and_then(|b| b.objects.get(name))
+        .is_some_and(|obj| obj.local_sig.as_deref() == Some(sig))
 }
 
 /// 上传或核验对象，冲突时分配独立名称。

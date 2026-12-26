@@ -165,8 +165,9 @@ fn render_drag_preview(ui: &mut Ui<'_>, palette: &UiPalette) {
     }
 }
 /// 渲染可选顶部状态或深链提示条。
-fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
+fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let Some(banner) = state.status_banner.clone() else { return };
+    let show_reload = state.dirty || banner.contains("LITBOARD_CONFLICT");
     let border = ui.theme().border;
     ui.row()
         .w_fill()
@@ -179,6 +180,9 @@ fn render_status_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPa
         .children(|ui| {
             ui.text(banner).text_sm().text_color(palette.accent_text);
             ui.spacer();
+            if show_reload && ui.button(palette.t("重新加载数据库", "Reload Library")).outline().small().clicked() {
+                actions.push(UiAction::ReloadLibrary);
+            }
             if ui.button("×").ghost().small().clicked() {
                 state.status_banner = None;
             }
@@ -190,7 +194,7 @@ fn render_workspace_body(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiP
     ui.column().fill().bg(palette.shell_bg).children(|ui| {
         topbar::render_winc_titlebar(ui, state, palette, actions);
         dialogs_extra::render_update_banner(ui, state, palette, actions);
-        render_status_banner(ui, state, palette);
+        render_status_banner(ui, state, palette, actions);
         ui.row().fill().pb(8).children(|ui| {
             left_rail::render_left_action_rail(ui, state, palette, actions);
             workspace_layout::render_body(ui, state, palette, actions);
@@ -232,6 +236,7 @@ mod math_tests {
         assert_eq!(extract_math_block(&["$$", "unclosed"], 0), None);
     }
 
+    /// 解析二维分数、上下标和根号。
     #[test]
     fn latex_parser_builds_2d_frac_script_bigop_and_sqrt_ast() {
         let ast = parse_latex(r"\frac{T_{\text{old}}}{T_{\text{rust}}} + \sum_{i=1}^{N} \sqrt{x_i}");
@@ -239,5 +244,44 @@ mod math_tests {
         assert!(matches!(items[0], MathNode::Frac { .. }));
         assert!(matches!(items[2], MathNode::BigOp { ref sym, sup: Some(_), sub: Some(_) } if sym == "∑"));
         assert!(matches!(items[3], MathNode::Sqrt { .. }));
+    }
+
+    struct BannerApp {
+        view: crate::UiViewState,
+        actions: Vec<crate::UiAction>,
+    }
+
+    impl cpui::App for BannerApp {
+        /// 渲染测试用状态提示条。
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let palette = crate::UiPalette { language: self.view.language, ..crate::UiPalette::for_preset(self.view.theme_preset) };
+            crate::render_status_banner(ui, &mut self.view, &palette, &mut self.actions);
+        }
+    }
+
+    /// 检查辅助树中是否存在指定文案。
+    fn has_label(ctx: &cpui::Context, text: &str) -> bool {
+        ctx.accessibility().nodes.iter().any(|(_, n)| {
+            n.label().is_some_and(|l| l.contains(text)) || n.value().is_some_and(|v| v.contains(text))
+        })
+    }
+
+    /// 冲突或脏状态提示条显示重载按钮。
+    #[test]
+    fn status_banner_shows_reload_button_only_on_conflict_or_dirty() {
+        let mut ctx = cpui::Context::new(crate::litboard_light_theme());
+        let mut target = cpui::Offscreen::new(900.0, 120.0, 1.0).unwrap();
+        let mut app = BannerApp { view: crate::UiViewState::default(), actions: Vec::new() };
+        app.view.status_banner = Some("普通提示".into());
+        ctx.frame(&mut target, &mut app);
+        assert!(!has_label(&ctx, "重新加载数据库"));
+        app.view.status_banner = Some("移入回收站冲突 LITBOARD_CONFLICT".into());
+        ctx.frame(&mut target, &mut app);
+        assert!(has_label(&ctx, "重新加载数据库"));
+        app.view.status_banner = Some("未保存修改".into());
+        app.view.dirty = true;
+        app.view.language = crate::UiLanguage::EnUs;
+        ctx.frame(&mut target, &mut app);
+        assert!(has_label(&ctx, "Reload Library"));
     }
 }

@@ -33,6 +33,9 @@ impl WorkspaceService {
     /// 同时提交实际改名的文献，并登记一次可回放的历史。
     pub fn rename_pdf_paths(&mut self, moves: Vec<PdfPathMove>, now: i64) -> Result<Option<String>, DbError> {
         if moves.is_empty() { return Ok(None); }
+        if self.pdf_move_targets_dirty(&moves) {
+            self.save_incremental()?.into_result()?;
+        }
         let before = moves.iter().map(|operation| self.rename_source(operation)).collect::<Result<Vec<_>, _>>()?;
         let updated = before.iter().zip(&moves).map(|(paper, operation)| {
             update_paper_path(paper.clone(), operation, now)
@@ -58,6 +61,9 @@ impl WorkspaceService {
 
     /// 按当前文献回放路径，保留其余已更新字段。
     pub(super) fn replay_pdf_paths(&mut self, moves: &[PdfPathMove], expected: &Rows<PaperSnapshot>) -> Result<Option<String>, DbError> {
+        if self.pdf_move_targets_dirty(moves) {
+            self.save_incremental()?.into_result()?;
+        }
         let papers = moves.iter().map(|operation| {
             let paper = self.rename_source(operation)?;
             let now = expected.iter().find(|(id, _)| id == operation.paper_id.as_str())
@@ -65,6 +71,11 @@ impl WorkspaceService {
             Ok(update_paper_path(paper, operation, now))
         }).collect::<Result<_, DbError>>()?;
         self.commit_pdf_moves(papers, moves)
+    }
+
+    /// 检查本次改名涉及的文献或全库是否存在未提交改动。
+    fn pdf_move_targets_dirty(&self, moves: &[PdfPathMove]) -> bool {
+        self.dirty.full_dirty || moves.iter().any(|m| self.dirty.papers.contains(m.paper_id.as_str()))
     }
 
     /// 将文件和对应文献作为一次事务提交。

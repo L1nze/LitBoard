@@ -4,8 +4,8 @@ use crate::SyncError;
 #[path = "asset_transfer.rs"]
 mod asset_transfer;
 pub(crate) use asset_transfer::{
-    DownloadedObject, download_and_verify, ensure_uploaded, normalize_strong_etag, record_verified,
-    version_proven,
+    DownloadedObject, download_and_verify, ensure_uploaded, ledger_local_sig_matches,
+    normalize_strong_etag, record_local_sig, record_verified, version_proven,
 };
 #[path = "asset_identity.rs"]
 mod asset_identity;
@@ -86,6 +86,8 @@ pub struct AssetSyncContext<'a> {
     pub pacer_state: Option<std::sync::Arc<std::sync::Mutex<crate::pacer::PacerState>>>,
     /// 可选进度回调（用于向界面推送实时同步进度文本）。
     pub on_progress: Option<&'a dyn Fn(String)>,
+    /// 增量静默同步预核验通过的对象名集合（免读免查跳过）。
+    pub skip_verified: Option<&'a BTreeSet<String>>,
 }
 
 /// 单文件/截图附件的共享可变引用包。
@@ -193,6 +195,9 @@ fn sync_ann_snapshots<T: WebDavTransport>(
 fn sync_single_file<T: WebDavTransport>(
     transport: &mut T, f: &mut FileRef<'_>, ctx: &mut AssetSyncContext<'_>, report: &mut AssetSyncReport,
 ) -> Result<(), SyncError> {
+    if let Some(name) = safe_cloud_name(f.cloud_name) && ctx.skip_verified.is_some_and(|s| s.contains(&name)) {
+        report.verified_names.insert(name); report.verified += 1; report.reused += 1; return Ok(());
+    }
     if !f.local_path.is_empty() && Path::new(f.local_path.as_str()).is_file() {
         return upload_local_file(transport, f, ctx, report);
     }
@@ -211,22 +216,27 @@ fn upload_local_file<T: WebDavTransport>(
     let meta = fs::metadata(f.local_path.as_str()).map_err(|e| SyncError::Storage(e.to_string()))?;
     let (existing, exp_hash) = (safe_cloud_name(f.cloud_name), f.cloud_hash.as_deref().unwrap_or("").to_ascii_lowercase());
     let exp_size = f.cloud_size.flatten().and_then(|v| u64::try_from(v).ok());
-    if let (Some(name), Some(sig)) = (&existing, f.sync_signature.as_deref())
-        && exp_size == Some(meta.len()) && sig == &make_file_sig(&meta, &exp_hash)
-        && version_proven(ctx, name, &exp_hash, exp_size)
-    { report.verified_names.insert(name.clone()); report.verified += 1; report.reused += 1; return Ok(()); }
+    if let Some(name) = &existing && exp_size == Some(meta.len()) {
+        let sig = make_file_sig(&meta, &exp_hash);
+        let unchanged = f.sync_signature.as_deref().map_or_else(|| ledger_local_sig_matches(ctx, name, &sig), |s| *s == sig);
+        if unchanged && version_proven(ctx, name, &exp_hash, exp_size) {
+            record_local_sig(ctx, name, &sig);
+            report.verified_names.insert(name.clone()); report.verified += 1; report.reused += 1; return Ok(());
+        }
+    }
     let bytes = fs::read(f.local_path.as_str()).map_err(|e| SyncError::Storage(e.to_string()))?;
     let Some(cloud_name) = existing.or_else(|| safe_cloud_name(&f.default_cloud)) else {
-        push_failure(report, f.paper_id, f.asset_id, f.is_snapshot, "云端对象名非法");
-        return Ok(());
+        push_failure(report, f.paper_id, f.asset_id, f.is_snapshot, "云端对象名非法"); return Ok(());
     };
     let (actual_hash, size) = (sha256_hex(&bytes), bytes.len() as u64);
     let Some(cloud_name) = ensure_uploaded(transport, ctx, report, &cloud_name, &actual_hash,
         &exp_hash, &bytes, f.content_type, f.paper_id, f.asset_id, f.is_snapshot)? else { return Ok(()); };
+    let sig = make_file_sig(&meta, &actual_hash);
+    record_local_sig(ctx, &cloud_name, &sig);
     *f.cloud_name = cloud_name.clone();
-    *f.cloud_hash = Some(actual_hash.clone());
+    *f.cloud_hash = Some(actual_hash);
     *f.cloud_size = Some(Some(size as i64));
-    if let Some(sig) = f.sync_signature.as_deref_mut() { *sig = make_file_sig(&meta, &actual_hash); }
+    if let Some(dst) = f.sync_signature.as_deref_mut() { *dst = sig; }
     report.verified_names.insert(cloud_name);
     Ok(())
 }
@@ -250,6 +260,7 @@ fn download_remote_file<T: WebDavTransport>(
     if let Err(e) = atomic_install_file(&target, &downloaded.bytes) { return handle_asset_err(e, report, f.paper_id, f.asset_id, f.is_snapshot); }
     bind_file(f, &target, &downloaded.hash, downloaded.bytes.len() as u64);
     record_verified(ctx, cloud_name, &downloaded.hash, downloaded.bytes.len() as u64, downloaded.etag.as_deref());
+    if let Ok(meta) = fs::metadata(&target) { record_local_sig(ctx, cloud_name, &make_file_sig(&meta, &downloaded.hash)); }
     report.verified_names.insert(cloud_name.to_owned());
     report.downloaded += 1;
     report.metadata_changed = true;

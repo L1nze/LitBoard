@@ -13,7 +13,7 @@ pub(crate) fn render_update_banner(ui: &mut Ui<'_>, state: &mut UiViewState, pal
     let view = &mut state.integrations;
     let Some(ver) = view.update_available_version.clone() else { return };
     if view.update_banner_dismissed { return; }
-    let cur = if state.app_version.is_empty() { "v2.0.3" } else { state.app_version.as_str() };
+    let cur = if state.app_version.is_empty() { "v2.0.4" } else { state.app_version.as_str() };
     let msg = if view.install_ready && view.portable_update {
         format!("{ver} {}", t(state.language, "便携版已校验，关闭应用后可替换原文件", "Portable update verified. Close the app before replacing it."))
     } else if view.install_ready {
@@ -60,7 +60,7 @@ fn render_banner_actions(ui: &mut Ui<'_>, lang: crate::UiLanguage, ver: &str, vi
 
 /// 展示版本对比、更新日志、校验下载与跳过选项的应用更新弹窗。
 pub(super) fn render_update(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let (lang, cur) = (state.language, if state.app_version.is_empty() { "v2.0.3".to_owned() } else { state.app_version.clone() });
+    let (lang, cur) = (state.language, if state.app_version.is_empty() { "v2.0.4".to_owned() } else { state.app_version.clone() });
     ui.key("overlay-update", |ui| {
         let view = &mut state.integrations;
         sync_dialog_flag(ui, "update", view.update_open);

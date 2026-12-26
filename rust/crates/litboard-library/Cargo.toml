@@ -16,5 +16,8 @@ litboard-query = { path = "../litboard-query" }
 litboard-types = { path = "../litboard-types" }
 serde_json.workspace = true
 
+[dev-dependencies]
+rusqlite.workspace = true
+
 [lints]
 workspace = true

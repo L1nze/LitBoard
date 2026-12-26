@@ -120,14 +120,24 @@ impl LiveEnrichService {
     /// 替换底层 HTTP 客户端（供测试注入离线模拟 API）。
     pub fn set_client(&mut self, client: Arc<dyn EnrichHttpClient>) { self.client = client; }
 
-    /// 更新在线检索与期刊分区凭据（变更分区密钥时清空本轮跳过表并触发补查）。
+    /// 更新检索与分区凭据，变更密钥时触发补查。
     pub fn set_credentials(&mut self, creds: EnrichCredentials) {
+        self.apply_credentials(creds, true);
+    }
+
+    /// 静默水合凭据，不触发自动分区补查。
+    pub(crate) fn hydrate_credentials(&mut self, creds: EnrichCredentials) {
+        self.apply_credentials(creds, false);
+    }
+
+    /// 更新凭据并按参数决定是否排队分区补查。
+    fn apply_credentials(&mut self, creds: EnrichCredentials, refresh_ranks: bool) {
         let rank_changed = creds.journal_provider != self.credentials.journal_provider
             || creds.journal_api_key != self.credentials.journal_api_key;
         self.credentials = creds;
         if rank_changed {
             self.auto_rank_attempted_venues.clear();
-            if !self.credentials.journal_api_key.trim().is_empty() {
+            if refresh_ranks && !self.credentials.journal_api_key.trim().is_empty() {
                 self.pending_auto_rank_refresh = true;
             }
         }

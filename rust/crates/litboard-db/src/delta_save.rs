@@ -12,6 +12,11 @@ impl LibraryDb {
         self.save_delta_inner(delta, base, false, |_| Ok(()), || Ok(()))
     }
 
+    /// 严格增量写入，任一目标冲突时整批回滚。
+    pub fn save_delta_strict(&mut self, delta: &WorkspaceDelta, base: &WorkspaceSignatures) -> Result<SaveReceipt, DbError> {
+        self.save_delta_inner(delta, Some(base), true, |_| Ok(()), || Ok(()))
+    }
+
     /// 原子提交同一份文献表单影响的实体。
     pub fn save_paper_form(&mut self, paper_id: &str, delta: &WorkspaceDelta, base: &WorkspaceSignatures) -> Result<SaveReceipt, DbError> {
         self.save_delta_inner(delta, Some(base), true, |conn| {
@@ -63,14 +68,17 @@ impl LibraryDb {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(io)?;
         validate(&tx)?;
         let ver = read_data_version(&tx)?;
-        let mut cached = self.signatures_cache.take().and_then(|(v, s)| (v == ver).then_some(s));
-        apply_delta_tx(&tx, delta, base, cached.as_mut(), &mut rcpt, now_ms())?;
+        let mut cached = match self.signatures_cache.take() {
+            Some((v, sigs)) if v == ver => sigs,
+            _ => crate::load_signatures(&tx)?,
+        };
+        apply_delta_tx(&tx, delta, base, Some(&mut cached), &mut rcpt, now_ms())?;
         rcpt.check_deletions()?;
         if strict && !rcpt.conflicts.is_empty() { return rcpt.into_result(); }
         finalize()?;
         tx.commit().map_err(io)?;
         self.commit_revision += 1;
-        self.signatures_cache = cached.map(|s| (ver, s));
+        self.signatures_cache = Some((ver, cached));
         Ok(rcpt)
     }
 }

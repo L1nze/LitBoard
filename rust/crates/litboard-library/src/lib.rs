@@ -157,6 +157,19 @@ impl WorkspaceService {
         Ok(())
     }
 
+    /// 从磁盘重新加载工作区并清空冲突与本地历史。
+    pub fn reload_from_disk(&mut self) -> Result<(), DbError> {
+        let (workspace, base_signatures) = self.db_mut()?.load_state_with_signatures()?;
+        self.workspace = workspace;
+        self.base_signatures = base_signatures;
+        self.dirty.clear_all();
+        self.undo = UndoStack::default();
+        self.history_group = None;
+        self.fresh_pdf_sources.clear();
+        self.changes = PaperChanges::Initial;
+        Ok(())
+    }
+
     /// 单独记录阅读时间，保留现有待保存编辑与撤销记录。
     pub fn record_read_at(&mut self, paper_id: &str, at: i64) -> Result<bool, DbError> {
         let saved = self.db_ref()?.record_read_at(paper_id, at)?;

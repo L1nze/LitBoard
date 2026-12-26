@@ -33,6 +33,8 @@ pub(crate) struct HousekeepingState {
     pub(crate) pending_install_after_sync: bool,
     /// 更新安装器校验与启动进行中。
     pub(crate) installing_update: bool,
+    /// 测试可覆盖的编辑防抖时长（默认 5 秒）。
+    pub(crate) edit_debounce: Option<std::time::Duration>,
 }
 
 impl AppState {
@@ -170,7 +172,7 @@ impl AppState {
         self.sync_session_root();
         self.sync_undo_flags(false, false);
         self.sync_settings_ai_to_agent_bridge();
-        self.sync_settings_integrations_to_runtime();
+        self.sync_settings_integrations_to_runtime_quiet();
         self.rebuild_projection();
     }
 

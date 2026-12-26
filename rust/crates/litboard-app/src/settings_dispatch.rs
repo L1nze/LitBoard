@@ -88,7 +88,7 @@ impl AppState {
         self.view.appearance = appearance_for_theme_id(theme_id);
         self.view.language = language_from_id(&self.settings.language);
         self.sync_settings_ai_to_agent_bridge();
-        self.sync_settings_integrations_to_runtime();
+        self.sync_settings_integrations_to_runtime_quiet();
         self.permission_mode = match self.settings.permission_mode.as_str() {
             "ask" => PermissionMode::Ask,
             "full" => PermissionMode::Full,

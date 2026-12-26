@@ -113,7 +113,7 @@ impl AppState {
         if permanent {
             self.purge_targets(ids, fx);
         } else {
-            self.with_history_group("library_delete", |app| app.soft_delete_targets(ids, fx));
+            self.soft_delete_targets(ids, fx);
         }
     }
 
@@ -127,10 +127,37 @@ impl AppState {
     fn soft_delete_targets(&mut self, ids: &[PaperId], fx: &mut DispatchEffects) {
         let ids: Vec<_> = self.batch_papers(ids, false).map(|p| p.id.clone()).collect();
         let now = now_millis();
-        let count = ids.iter().filter(|pid| self.soft_delete_quiet(pid, now)).count();
-        if !self.commit_governance(fx) { return; }
+        let count = if let Some(svc) = &mut self.library {
+            let id_strs: Vec<&str> = ids.iter().map(PaperId::as_str).collect();
+            match svc.soft_delete_papers_committed(&id_strs, now) {
+                Ok(count) => {
+                    let (undo, redo) = svc.history_flags();
+                    self.sync_undo_flags(undo, redo);
+                    self.rebuild_projection();
+                    count
+                }
+                Err(err) => {
+                    let msg = self.report_library_error("移入回收站", err);
+                    fx.toast = Some(msg);
+                    self.rebuild_projection();
+                    return;
+                }
+            }
+        } else {
+            self.soft_delete_memory_targets(&ids, now, fx)
+        };
         self.view.gov.checked_ids.retain(|id| !ids.contains(id));
         fx.toast = Some(format!("已批量移入回收站：{count} 篇"));
+    }
+
+    /// 内存模式下按单次历史组批量软删除。
+    fn soft_delete_memory_targets(&mut self, ids: &[PaperId], now: i64, fx: &mut DispatchEffects) -> usize {
+        let mut count = 0;
+        self.with_history_group("library_delete", |app| {
+            count = ids.iter().filter(|pid| app.soft_delete_quiet(pid, now)).count();
+            app.commit_governance(fx);
+        });
+        count
     }
 
     /// 沿用当前勾选集合执行兼容恢复动作。

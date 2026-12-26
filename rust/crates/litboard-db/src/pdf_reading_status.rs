@@ -14,7 +14,10 @@ impl LibraryDb {
         let Some(mut disk) = read_paper_by_id(&tx, id)? else { return Ok(None) };
         normalize_paper(&mut disk);
         let version = read_data_version(&tx)?;
-        let cached = self.signatures_cache.as_ref().filter(|(v, _)| *v == version).and_then(|(_, sigs)| sigs.papers.get(id));
+        if !self.signatures_cache.as_ref().is_some_and(|(v, _)| *v == version) {
+            self.signatures_cache = Some((version, crate::load_signatures(&tx)?));
+        }
+        let cached = self.signatures_cache.as_ref().and_then(|(_, sigs)| sigs.papers.get(id));
         verify_reading_base(expected, &disk, cached.map(String::as_str))?;
         if disk.deleted_at.is_some() || disk.status != "unread"
             || !disk.attachments.iter().any(|a| a.id.as_str() == attachment_id && a.kind == "pdf")

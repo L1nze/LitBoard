@@ -85,22 +85,18 @@ impl AppState {
     fn reject_sync_result(&mut self, msg: &BgJobResult, expected: Option<Revision>, cancelled: bool, stale: bool, fx: &mut DispatchEffects) -> bool {
         use BgJobResult::*;
         if cancelled && self.housekeeping.pending_install_after_sync {
-            self.clear_sync_for_install();
+            self.clear_sync_quiet("云同步已停止，正在准备安装更新…");
             return false;
         }
-        let rejection = if cancelled {
-            "同步已取消，请重新同步".into()
-        } else if !self.sync_target_current() {
-            "云端账号或目录已变化，请重新同步".into()
-        } else {
+        let rejection = if cancelled { "同步已取消，请重新同步".into() }
+        else if !self.sync_target_current() { "云端账号或目录已变化，请重新同步".into() }
+        else {
             match self.sync_revision() {
-                Ok(rev) if Some(rev) == expected && !stale => {
-                    self.settings_rt.bg.plan_revision = expected;
-                    return true;
-                }
+                Ok(rev) if Some(rev) == expected && !stale => { self.settings_rt.bg.plan_revision = expected; return true; }
                 Ok(rev) if expected.is_some_and(|old| old.1 == rev.1)
                     && matches!(msg, RunSyncDone { result, .. } if stale || result.is_ok()) && self.requeue_concurrent_sync() => {
                     self.schedule_sync_resume();
+                    if !self.settings_rt.bg.sync_manual { self.clear_sync_quiet("检测到新编辑，稍后自动同步"); return false; }
                     "同步期间已保存新编辑，已重新排队，稍后重新同步".into()
                 }
                 Ok(_) => CONFLICT.into(),
@@ -112,15 +108,14 @@ impl AppState {
         false
     }
 
-    /// 为安装更新安全收尾已中止的同步状态，不记作错误通知。
-    fn clear_sync_for_install(&mut self) {
+    /// 静默收尾同步状态，不写入错误通知。
+    fn clear_sync_quiet(&mut self, msg: &str) {
         self.settings_rt.active_sync_plan = None;
         self.settings_rt.active_mirror_plan = None;
         self.view.settings.sync_running = false;
         self.view.sync_dialogs.remote_plan_open = false;
-        let msg = "云同步已停止，正在准备安装更新…".to_owned();
-        self.view.settings.remote_status = msg.clone();
-        self.view.sync_status = msg;
+        self.view.settings.remote_status = msg.to_owned();
+        self.view.sync_status = msg.to_owned();
     }
 
     /// 同步失败时清除过期计划并提示用户。
@@ -152,14 +147,23 @@ impl AppState {
         } else if changed {
             self.memory_ws = applied.local_workspace;
         }
-        self.acknowledge_sync_edits();
+        self.suppress_sync_writeback_echo();
         if changed { self.rebuild_projection(); }
         if let Some(merged) = commit.portable_merged {
             self.persist_sync_config(&merged)?;
         }
         let pending = self.persist_deferred_sync(&applied.pins)?;
         self.save_bound_sync_state(applied.cloud_workspace, applied.pins)?;
+        self.suppress_sync_writeback_echo();
         Ok(pending)
+    }
+
+    /// 写回后推进观察版本并清除非手动防抖。
+    pub(crate) fn suppress_sync_writeback_echo(&mut self) {
+        self.acknowledge_sync_edits();
+        if self.settings_rt.bg.sync_edit.as_ref().is_some_and(|(_, _, manual, _)| !manual) {
+            self.settings_rt.bg.sync_edit = None;
+        }
     }
 
     /// 基线推进前持久化暂存的双侧原文。
@@ -181,7 +185,7 @@ impl AppState {
         persist_portable_config(&self.settings_rt.config_dir, &mut self.settings, self.credentials.as_ref(), merged)?;
         self.view.settings = project_settings_view(&self.settings, self.credentials.as_ref(), &self.view.settings);
         self.sync_settings_ai_to_agent_bridge();
-        self.sync_settings_integrations_to_runtime();
+        self.sync_settings_integrations_to_runtime_quiet();
         self.invalidate_reader_translations();
         Ok(())
     }
@@ -233,9 +237,11 @@ impl AppState {
                 svc.verify_sync_base(version).map_err(|e| e.to_string())?;
             }
         } else if changed { self.memory_ws = result.local_workspace.clone(); }
-        self.acknowledge_sync_edits();
+        self.suppress_sync_writeback_echo();
         if changed { self.rebuild_projection(); }
-        self.save_bound_sync_state(result.cloud_workspace.clone(), Default::default())
+        self.save_bound_sync_state(result.cloud_workspace.clone(), Default::default())?;
+        self.suppress_sync_writeback_echo();
+        Ok(())
     }
 
     /// 提交成功后显示同步统计。

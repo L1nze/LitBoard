@@ -188,7 +188,7 @@ pub(crate) fn apply_incremental(
 ) -> Result<(), DbError> {
     if let Some(known) = base {
         let removed = crate::removals::missing(known, next);
-        crate::removals::apply(conn, &removed, base, rcpt)?;
+        crate::removals::apply(conn, &removed, base, Some(current), rcpt)?;
         crate::forget(result_sigs, &rcpt.removed);
     }
     apply_incremental_papers(conn, ws, base, current, next, result_sigs, rcpt, now)?;

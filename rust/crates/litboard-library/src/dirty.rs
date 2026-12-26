@@ -68,18 +68,19 @@ impl DirtyTracker {
         delta
     }
 
-    /// 保留所有未成功提交的冲突标记。
+    /// 保留所有未成功提交的冲突标记并重置全量脏标志。
     pub fn clear_committed(&mut self, rcpt: &SaveReceipt) {
-        if rcpt.conflicts.is_empty() {
-            self.clear_all();
-            return;
+        self.clear_all();
+        for conflict in &rcpt.conflicts {
+            match conflict.collection {
+                "papers" => { self.papers.insert(conflict.id.clone()); }
+                "notes" => { self.notes.insert(conflict.id.clone()); }
+                "folders" => { self.folders.insert(conflict.id.clone()); }
+                "savedSearches" => { self.saved_searches.insert(conflict.id.clone()); }
+                "tagColorRecords" => { self.tag_colors.insert(conflict.id.clone()); }
+                _ => { self.full_dirty = true; }
+            }
         }
-        let conflicted: HashSet<(&str, &str)> = rcpt.conflicts.iter().map(|c| (c.collection, c.id.as_str())).collect();
-        self.papers.retain(|id| conflicted.contains(&("papers", id.as_str())));
-        self.notes.retain(|id| conflicted.contains(&("notes", id.as_str())));
-        self.folders.retain(|id| conflicted.contains(&("folders", id.as_str())));
-        self.saved_searches.retain(|id| conflicted.contains(&("savedSearches", id.as_str())));
-        self.tag_colors.retain(|id| conflicted.contains(&("tagColorRecords", id.as_str())));
     }
 }
 
@@ -209,5 +210,37 @@ fn reassign_keys(ws: &mut WorkspaceSnapshot, idx: usize, dirty: &mut DirtyTracke
             dirty.papers.insert(p.id.as_str().into());
             undo.push((p.id.as_str().into(), Some(PaperSnapshot { key, ..p.clone() })));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DirtyTracker;
+    use litboard_db::{SaveConflict, SaveReceipt};
+
+    /// 验证部分冲突时重置 full_dirty 并保留各集合冲突 ID。
+    #[test]
+    fn clear_committed_resets_full_dirty_and_keeps_conflicted_ids() {
+        let mut dirty = DirtyTracker::default();
+        dirty.mark_full();
+        dirty.papers.insert("p_saved".into());
+        dirty.folders.insert("f_saved".into());
+        let rcpt = SaveReceipt {
+            conflicts: vec![
+                SaveConflict { collection: "papers", id: "p_conflict".into() },
+                SaveConflict { collection: "notes", id: "n_conflict".into() },
+                SaveConflict { collection: "folders", id: "f_conflict".into() },
+                SaveConflict { collection: "savedSearches", id: "s_conflict".into() },
+                SaveConflict { collection: "tagColorRecords", id: "t_conflict".into() },
+            ],
+            ..Default::default()
+        };
+        dirty.clear_committed(&rcpt);
+        assert!(!dirty.full_dirty);
+        assert_eq!(dirty.papers.iter().map(String::as_str).collect::<Vec<_>>(), vec!["p_conflict"]);
+        assert_eq!(dirty.notes.iter().map(String::as_str).collect::<Vec<_>>(), vec!["n_conflict"]);
+        assert_eq!(dirty.folders.iter().map(String::as_str).collect::<Vec<_>>(), vec!["f_conflict"]);
+        assert_eq!(dirty.saved_searches.iter().map(String::as_str).collect::<Vec<_>>(), vec!["s_conflict"]);
+        assert_eq!(dirty.tag_colors.iter().map(String::as_str).collect::<Vec<_>>(), vec!["t_conflict"]);
     }
 }

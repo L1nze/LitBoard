@@ -178,18 +178,34 @@ impl AppState {
         self.record_command("library:delete-paper", id.as_str());
         let now = now_millis();
         if let Some(svc) = &mut self.library {
-            if !svc.soft_delete_paper(id.as_str(), now) { fx.toast = Some("文献不存在".into()); return; }
-            if !self.persist_action(fx) { return; }
-        } else {
-            self.push_memory_undo();
-            if let Some(p) = self.memory_ws.papers.iter_mut().find(|p| &p.id == id) {
-                p.deleted_at = Some(now);
-                p.updated_at = now;
+            match svc.soft_delete_papers_committed(&[id.as_str()], now) {
+                Ok(0) => { fx.toast = Some("文献不存在".into()); return; }
+                Ok(_) => {
+                    let (undo, redo) = svc.history_flags();
+                    self.sync_undo_flags(undo, redo);
+                }
+                Err(err) => {
+                    let msg = self.report_library_error("移入回收站", err);
+                    fx.toast = Some(msg);
+                    self.rebuild_projection();
+                    return;
+                }
             }
-            self.mark_memory_dirty();
+        } else {
+            self.soft_delete_memory_paper(id, now);
         }
         self.rebuild_projection();
         fx.toast = Some(format!("已移入回收站：{}", id.as_str()));
+    }
+
+    /// 内存模式下标记单篇文献进入回收站。
+    fn soft_delete_memory_paper(&mut self, id: &PaperId, now: i64) {
+        self.push_memory_undo();
+        if let Some(p) = self.memory_ws.papers.iter_mut().find(|p| &p.id == id) {
+            p.deleted_at = Some(now);
+            p.updated_at = now;
+        }
+        self.mark_memory_dirty();
     }
 
     /// 仅恢复仍在保留期内的文献。

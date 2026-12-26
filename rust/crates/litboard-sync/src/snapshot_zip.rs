@@ -200,6 +200,11 @@ pub(crate) fn sync_snapshot_dir<T: crate::webdav::WebDavTransport>(
     ctx: &mut crate::assets_sync::AssetSyncContext<'_>,
     report: &mut crate::assets_sync::AssetSyncReport,
 ) -> Result<(), SyncError> {
+    if let Some(name) = crate::sanitize::safe_cloud_name(&att.cloud_name)
+        && ctx.skip_verified.is_some_and(|s| s.contains(&name))
+    {
+        report.verified_names.insert(name); report.verified += 1; report.reused += 1; return Ok(());
+    }
     if !att.path.is_empty() && Path::new(&att.path).is_dir() {
         return upload_snapshot_dir(transport, pid, att, ctx, report);
     }

@@ -60,12 +60,8 @@ fn tab_key(tab: &ReaderTabView) -> String {
     format!("{prefix}:{}:{}", tab.paper_id.as_str(), tab.attachment_id)
 }
 
-/// 读取指定键并转换旧版比例与页码。
-fn read_key(dir: Option<&Path>, memory: &HashMap<String, SavedReadPos>, key: &str) -> Option<SavedReadPos> {
-    if let Some(pos) = memory.get(key) { return Some(pos.clone()); }
-    let conn = Connection::open_with_flags(dir?.join("litboard.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let raw: String = conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+/// 解析阅读进度并兼容旧版比例与页码。
+fn parse_readpos_value(json: serde_json::Value) -> Option<SavedReadPos> {
     let mut saved: SavedReadPos = serde_json::from_value(json.clone()).ok()?;
     if let Some(scale) = json.get("scale").and_then(|n| n.as_f64()) {
         saved.legacy_pdf_scroll = json.get("zoom").is_none();
@@ -74,6 +70,24 @@ fn read_key(dir: Option<&Path>, memory: &HashMap<String, SavedReadPos>, key: &st
     }
     if saved.zoom == 0 { saved.zoom = 100; }
     Some(saved)
+}
+
+/// 序列化阅读进度，PDF 兼容旧版字段。
+fn serialize_readpos_value(pos: &SavedReadPos, pdf: bool) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(pos).map_err(|error| error.to_string())?;
+    if pdf {
+        value["page"] = pos.page.saturating_add(1).into();
+        value["scale"] = (f64::from(pos.zoom) / 100.0).into();
+    }
+    Ok(value)
+}
+
+/// 读取指定键并转换旧版比例与页码。
+fn read_key(dir: Option<&Path>, memory: &HashMap<String, SavedReadPos>, key: &str) -> Option<SavedReadPos> {
+    if let Some(pos) = memory.get(key) { return Some(pos.clone()); }
+    let conn = Connection::open_with_flags(dir?.join("litboard.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let raw: String = conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).ok()?;
+    parse_readpos_value(serde_json::from_str(&raw).ok()?)
 }
 
 /// 读取旧版文献进度。
@@ -89,11 +103,7 @@ fn write_key(
     let Some(dir) = dir else { return Ok(()) };
     let conn = Connection::open_with_flags(dir.join("litboard.sqlite"), OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|error| error.to_string())?;
-    let mut value = serde_json::to_value(&pos).map_err(|error| error.to_string())?;
-    if pdf {
-        value["page"] = pos.page.saturating_add(1).into();
-        value["scale"] = (f64::from(pos.zoom) / 100.0).into();
-    }
+    let value = serialize_readpos_value(&pos, pdf)?;
     conn.execute("INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value.to_string()])
         .map(|_| ()).map_err(|error| error.to_string())
 }
@@ -105,11 +115,29 @@ pub fn save_readpos(dir: Option<&Path>, memory: &mut HashMap<String, SavedReadPo
 }
 
 impl AppState {
+    /// 读取指定键并优先复用主库连接。
+    fn read_tab_key(&self, key: &str) -> Option<SavedReadPos> {
+        if let Some(pos) = self.memory_readpos.get(key) { return Some(pos.clone()); }
+        if let Some(svc) = &self.library {
+            return svc.get_read_position(key).ok().flatten().and_then(parse_readpos_value);
+        }
+        read_key(self.library_dir.as_deref(), &self.memory_readpos, key)
+    }
+
+    /// 写入内存并优先复用主库连接落盘。
+    fn write_tab_key(&mut self, key: String, pos: SavedReadPos, pdf: bool) -> Result<(), String> {
+        if let Some(svc) = &self.library {
+            self.memory_readpos.insert(key.clone(), pos.clone());
+            let value = serialize_readpos_value(&pos, pdf)?;
+            return svc.set_read_position(&key, &value).map_err(|error| error.to_string());
+        }
+        write_key(self.library_dir.as_deref(), &mut self.memory_readpos, key, pos, pdf)
+    }
+
     /// 优先恢复附件进度，缺失时读旧键。
     pub(crate) fn tab_position(&self, tab: &ReaderTabView) -> Option<SavedReadPos> {
-        let (dir, memory) = (self.library_dir.as_deref(), &self.memory_readpos);
-        read_key(dir, memory, &tab_key(tab)).or_else(|| {
-            (tab.kind == "PDF").then(|| load_readpos(dir, memory, &tab.paper_id)).flatten()
+        self.read_tab_key(&tab_key(tab)).or_else(|| {
+            (tab.kind == "PDF").then(|| self.read_tab_key(&readpos_key(&tab.paper_id))).flatten()
         })
     }
 
@@ -121,6 +149,7 @@ impl AppState {
     /// 保存阅读位置并报告关闭时的写入错误。
     pub(crate) fn save_tab_position_checked(&mut self, tab_id: &str) -> Result<(), String> {
         let Some(tab) = self.view.reader_tabs.iter().find(|t| t.id == tab_id) else { return Ok(()) };
+        let (key, pdf, title) = (tab_key(tab), tab.kind == "PDF", tab.title.clone());
         let mut pos = SavedReadPos { page: tab.page_index, zoom: tab.zoom_pct, updated_at: now_millis(), ..Default::default() };
         if let Some(view) = self.view.reader_workbench.epub_views.get(tab_id) {
             pos.cfi.clone_from(&view.reading_cfi);
@@ -132,15 +161,14 @@ impl AppState {
                 litboard_ui::epub_reader::EpubTheme::Original => "light", litboard_ui::epub_reader::EpubTheme::Sepia => "sepia",
                 litboard_ui::epub_reader::EpubTheme::Night => "dark",
             }.into());
-        } else if tab.kind == "PDF" {
+        } else if pdf {
             if tab.page_count == 0 { return Ok(()); }
             pos.capture_pdf(tab);
         }
-        write_key(self.library_dir.as_deref(), &mut self.memory_readpos, tab_key(tab), pos, tab.kind == "PDF")
-            .map_err(|error| self.workspace_message(
-                &format!("「{}」的阅读位置保存失败。{error}", tab.title),
-                &format!("Could not save the reading position for “{}”. {error}", tab.title),
-            ))
+        self.write_tab_key(key, pos, pdf).map_err(|error| self.workspace_message(
+            &format!("「{title}」的阅读位置保存失败。{error}"),
+            &format!("Could not save the reading position for “{title}”. {error}"),
+        ))
     }
 
     /// 跳转到电子书章节或 CFI。

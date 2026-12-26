@@ -3,9 +3,19 @@
 use super::*;
 use litboard_sync::{get_folder_pacer_state, unix_now_ms, ledger_store::load_remote_ledger};
 
-const EDIT_DEBOUNCE: Duration = Duration::from_millis(1200);
+const EDIT_DEBOUNCE: Duration = Duration::from_secs(5);
 
 impl AppState {
+    /// 获取当前生效的编辑防抖时长。
+    pub(super) fn edit_debounce(&self) -> Duration {
+        self.housekeeping.edit_debounce.unwrap_or(EDIT_DEBOUNCE)
+    }
+
+    /// 调整编辑防抖时长（生产默认 5 秒，供测试加速验证）。
+    pub fn set_edit_debounce(&mut self, delay: Duration) {
+        self.housekeeping.edit_debounce = Some(delay);
+    }
+
     /// 获取本机已成功提交的库版本。
     pub(super) fn sync_commit_revision(&self) -> Option<u64> {
         self.library.as_ref().and_then(|svc| svc.commit_revision().ok())
@@ -25,7 +35,8 @@ impl AppState {
             && let Some(stale) = &self.settings_rt.bg.sync_stale { stale.cancel(); }
         if self.settings.auto_sync && revision > previous
             && let Ok(opts) = build_webdav_options(&self.settings, self.credentials.as_ref()) {
-            self.settings_rt.bg.sync_edit = Some((remote_key(&opts), Instant::now() + EDIT_DEBOUNCE, false, false));
+            let delay = self.edit_debounce();
+            self.settings_rt.bg.sync_edit = Some((remote_key(&opts), Instant::now() + delay, false, false));
         }
     }
 
@@ -34,18 +45,19 @@ impl AppState {
         self.settings_rt.bg.sync_observed_commit = self.sync_commit_revision();
     }
 
-    /// 并发保存后最多强制重排队一次。
+    /// 并发保存后按来源重新排队：手动最多一次，自动持续顺延。
     pub(super) fn requeue_concurrent_sync(&mut self) -> bool {
         let bg = &self.settings_rt.bg;
-        if bg.sync_retry || (!bg.sync_manual && !self.settings.auto_sync)
+        if (!bg.sync_manual && !self.settings.auto_sync) || (bg.sync_manual && bg.sync_retry)
             || self.has_unsaved_library_changes() || bg.sync_start_commit == self.sync_commit_revision() {
             return false;
         }
         let Some(key) = bg.sync_target.clone() else { return false };
         let manual = bg.sync_manual;
+        let delay = self.edit_debounce();
         self.acknowledge_sync_edits();
-        self.settings_rt.bg.sync_edit = Some((key, Instant::now() + EDIT_DEBOUNCE, manual, true));
-        self.settings_rt.bg.sync_retry = true;
+        self.settings_rt.bg.sync_edit = Some((key, Instant::now() + delay, manual, manual));
+        self.settings_rt.bg.sync_retry = manual;
         true
     }
 
@@ -228,5 +240,42 @@ mod tests {
         assert!(app.next_auto_sync_delay().unwrap() <= Duration::from_secs(2));
         app.settings_rt.bg.sync_resume = Some(("k".into(), unix_now_ms() + 60_000, true, false));
         assert!(app.next_auto_sync_delay().unwrap() >= Duration::from_secs(55));
+    }
+
+    /// 持久化分区密钥重开后不排队自动补查，显式保存新密钥后才排队。
+    #[test]
+    fn startup_hydration_sets_credentials_without_auto_rank_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, lib) = (dir.path().join("cfg"), dir.path().join("lib"));
+        let mut first = AppState::open_library(&cfg, &lib).unwrap();
+        first.view.settings.rank_provider = "easyscholar".into();
+        first.view.settings.rank_key_draft = "persisted_key".into();
+        let mut fx = DispatchEffects::default();
+        assert!(first.save_settings_checked(&mut fx));
+        assert!(first.integrations.enrich.pending_auto_rank_refresh);
+        drop(first);
+
+        let mut reopened = AppState::open_library(&cfg, &lib).unwrap();
+        assert_eq!(reopened.integrations.enrich.credentials().journal_api_key, "persisted_key");
+        assert!(!reopened.integrations.enrich.pending_auto_rank_refresh);
+        assert_eq!(reopened.sync_commit_revision(), Some(0));
+        assert_eq!(reopened.settings_rt.bg.sync_observed_commit, Some(0));
+        reopened.view.settings.rank_key_draft = "explicit_new_key".into();
+        assert!(reopened.save_settings_checked(&mut fx));
+        assert!(reopened.integrations.enrich.pending_auto_rank_refresh);
+    }
+
+    /// 写回抑制应推进观察版本并清除非手动防抖，保留手动重试。
+    #[test]
+    fn writeback_echo_suppression_clears_auto_edit_and_keeps_manual() {
+        let mut app = test_state(Duration::from_secs(60));
+        let soon = Instant::now() + Duration::from_secs(1);
+        app.settings_rt.bg.sync_edit = Some(("k".into(), soon, false, false));
+        app.suppress_sync_writeback_echo();
+        assert!(app.settings_rt.bg.sync_edit.is_none());
+        assert_eq!(app.settings_rt.bg.sync_observed_commit, app.sync_commit_revision());
+        app.settings_rt.bg.sync_edit = Some(("k".into(), soon, true, true));
+        app.suppress_sync_writeback_echo();
+        assert!(app.settings_rt.bg.sync_edit.is_some());
     }
 }

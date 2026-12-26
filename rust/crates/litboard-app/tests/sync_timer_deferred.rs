@@ -90,7 +90,11 @@ fn edits_debounce_and_do_not_reschedule_sync() {
     rate(&mut app, 4);
     app.maybe_trigger_auto_sync();
     assert!(!app.view.settings.sync_running);
-    assert!(app.next_auto_sync_delay().unwrap() <= Duration::from_secs(2));
+    let default_delay = app.next_auto_sync_delay().unwrap();
+    assert!(default_delay > Duration::from_secs(3) && default_delay <= Duration::from_secs(5), "{default_delay:?}");
+    app.set_edit_debounce(Duration::from_millis(80));
+    rate(&mut app, 5);
+    app.maybe_trigger_auto_sync();
     due(&mut app);
     assert!(app.view.settings.sync_running);
     app.wait_for_background_jobs(WAIT);
@@ -234,6 +238,7 @@ fn changed_sides_reopen_skips_without_auto_decisions() {
     let (mut local, mut other, id) = seed_skipped(root.path(), &server);
     local.view.settings.auto_sync = true;
     act(&mut local, SettingsAction::SaveNow);
+    local.set_edit_debounce(Duration::from_millis(80));
     local.set_auto_sync_interval(Duration::ZERO);
     let writes = server.0.lock().unwrap().writes;
     local.maybe_trigger_auto_sync();

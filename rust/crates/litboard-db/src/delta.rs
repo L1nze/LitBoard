@@ -51,7 +51,7 @@ pub(crate) fn apply_delta_tx(
     rcpt: &mut SaveReceipt,
     now: i64,
 ) -> Result<(), DbError> {
-    crate::removals::apply(conn, &delta.removed, base, rcpt)?;
+    crate::removals::apply(conn, &delta.removed, base, cache.as_deref(), rcpt)?;
     if let Some(sigs) = cache.as_deref_mut() { crate::forget(sigs, &rcpt.removed); }
     apply_delta_papers(conn, &delta.papers, base, cache.as_deref_mut(), rcpt, now)?;
     apply_delta_notes(conn, &delta.notes, base, cache.as_deref_mut(), rcpt)?;

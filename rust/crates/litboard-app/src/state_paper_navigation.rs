@@ -5,7 +5,7 @@ use litboard_ui::{SelectionAction, UiAction, WorkspaceAction};
 /// 由专用关闭流程处理草稿，或忽略后台渲染动作。
 pub(super) fn bypass_draft_guard(action: &UiAction) -> bool {
     use litboard_ui::ReaderAction;
-    matches!(action, UiAction::ConfirmQuit | UiAction::CancelQuit | UiAction::CancelJsonRestore | UiAction::CloseReaderTab(_)
+    matches!(action, UiAction::ConfirmQuit | UiAction::CancelQuit | UiAction::ReloadLibrary | UiAction::CancelJsonRestore | UiAction::CloseReaderTab(_)
         | UiAction::Epub { action: litboard_ui::epub_reader::EpubAction::CloseTab, .. }
         | UiAction::Workspace(WorkspaceAction::SaveNote { .. } | WorkspaceAction::DiscardNoteDraft { .. }
             | WorkspaceAction::DropPapersIntoNote { .. } | WorkspaceAction::Close(_) | WorkspaceAction::CloseFocused

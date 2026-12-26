@@ -18,6 +18,7 @@ mod write;
 mod restore_fulltext;
 #[path = "fresh_pdf_merge.rs"]
 mod fresh_pdf_merge;
+mod replace_diff;
 
 use litboard_core::{WorkspaceSignatures, workspace_signatures};
 use litboard_model::{WorkspaceSnapshot, normalize_workspace};
@@ -29,7 +30,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use write::{apply_incremental, delete_paper_cascade, write_folder, write_note, write_paper, write_saved_search, write_tag_color};
+use write::{apply_incremental, delete_paper_cascade, write_paper};
 
 pub use delta::WorkspaceDelta;
 pub use migrate::DB_VERSION;
@@ -78,11 +79,7 @@ impl LibraryDb {
 
     /// 读取并归一化完整工作区快照。
     pub fn load_state(&self) -> Result<WorkspaceSnapshot, DbError> {
-        Ok(normalize_workspace(WorkspaceSnapshot {
-            papers: read_papers(&self.conn)?, notes: read_notes(&self.conn)?,
-            folders: read_folders(&self.conn)?, saved_searches: read_saved_searches(&self.conn)?,
-            tag_colors: BTreeMap::new(), tag_color_records: read_tag_colors(&self.conn)?,
-        }))
+        load_state_conn(&self.conn)
     }
 
     /// 在同一读快照内加载工作区和签名基线。
@@ -173,21 +170,15 @@ impl LibraryDb {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(io)?;
         let ver = read_data_version(&tx)?;
         if let Some((base, version, stale)) = expected {
-            if ver != version || &workspace_signatures(&self.load_state()?) != base {
+            let current = load_state_conn(&tx)?;
+            if ver != version || &workspace_signatures(&current) != base {
                 return Err(io("恢复确认期间文献库已变化，请重新打开文献库后重试"));
             }
             restore_fulltext::prune(&tx, stale)?;
+            replace_diff::apply(&tx, &current, &ws, now)?;
+        } else {
+            replace_diff::overwrite(&tx, &ws, now)?;
         }
-        tx.execute_batch(
-            "DELETE FROM papers; DELETE FROM authors; DELETE FROM tags; DELETE FROM folder_items;
-             DELETE FROM attachments; DELETE FROM annotations; DELETE FROM notes;
-             DELETE FROM folders; DELETE FROM saved_searches; DELETE FROM tag_colors;",
-        ).map_err(io)?;
-        for p in &ws.papers { write_paper(&tx, p, now).map_err(io)?; }
-        for n in &ws.notes { write_note(&tx, n).map_err(io)?; }
-        for f in &ws.folders { write_folder(&tx, f, now).map_err(io)?; }
-        for s in &ws.saved_searches { write_saved_search(&tx, s).map_err(io)?; }
-        for r in &ws.tag_color_records { write_tag_color(&tx, r).map_err(io)?; }
         tx.commit().map_err(io)?;
         self.commit_revision += 1;
         let sigs = workspace_signatures(&ws);
@@ -261,4 +252,18 @@ fn copy_connection(db: &Connection, destination: &Path) -> Result<(), DbError> {
 /// 读取当前毫秒时间戳。
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// 从指定连接读取并归一化完整工作区快照。
+pub(crate) fn load_state_conn(conn: &Connection) -> Result<WorkspaceSnapshot, DbError> {
+    Ok(normalize_workspace(WorkspaceSnapshot {
+        papers: read_papers(conn)?, notes: read_notes(conn)?,
+        folders: read_folders(conn)?, saved_searches: read_saved_searches(conn)?,
+        tag_colors: BTreeMap::new(), tag_color_records: read_tag_colors(conn)?,
+    }))
+}
+
+/// 从指定连接计算归一化工作区的签名表。
+pub(crate) fn load_signatures(conn: &Connection) -> Result<WorkspaceSignatures, DbError> {
+    Ok(workspace_signatures(&load_state_conn(conn)?))
 }

@@ -3,6 +3,7 @@
 use super::{AssetLedgerStore, FullSyncCommitParams};
 #[path = "commit_fast_path.rs"]
 mod fast_path;
+use fast_path::{DirtyScope, IncrementalPlan};
 #[path = "commit_scope.rs"]
 mod scope;
 use scope::{active_scope, pending_parents};
@@ -31,10 +32,7 @@ pub(super) fn run_commit_steps<T: WebDavTransport>(
         return Err(SyncError::RemoteChanged("云端库已变化，请重新生成同步计划".into()));
     }
     let mut created = BTreeSet::new();
-    let assets = match fast_path::try_skip_unchanged_assets(p, applied, &baseline, ledger, same_envelope) {
-        Some(fast) => fast,
-        None => run_full_asset_sync(paced, p, applied, &baseline, ledger, &mut created, on_progress)?,
-    };
+    let assets = dispatch_asset_sync(paced, p, applied, &baseline, ledger, &mut created, on_progress)?;
     if let Some(cb) = on_progress { cb("正在写入云端文献库…".into()); }
     let backed = write_verified_envelope(paced, p, applied, &assets.verified_names, &baseline)?;
     let portable = match p.portable_local {
@@ -44,22 +42,47 @@ pub(super) fn run_commit_steps<T: WebDavTransport>(
     Ok((assets, portable, backed))
 }
 
-/// 完整执行目录补建、远端版本收集与附件双向核验。
-fn run_full_asset_sync<T: WebDavTransport>(
+/// 按增量脏集计划分派全跳过、局部脏集核验或全量附件同步。
+fn dispatch_asset_sync<T: WebDavTransport>(
     paced: &mut PacedTransport<T>, p: &FullSyncCommitParams<'_>, applied: &mut AppliedSyncPlan,
     baseline: &RemoteLibraryState, ledger: &mut AssetLedgerStore,
     created: &mut BTreeSet<String>, on_progress: Option<&dyn Fn(String)>,
+) -> Result<AssetSyncReport, SyncError> {
+    match fast_path::plan_incremental_sync(p, applied, baseline, ledger) {
+        IncrementalPlan::SkipAll(fast) => {
+            inherit_verified_paper_assets(&mut applied.pins, &applied.local_workspace, &fast.verified_names);
+            Ok(fast)
+        }
+        IncrementalPlan::Partial(dirty) => {
+            run_asset_sync(paced, p, applied, baseline, ledger, created, on_progress, Some(&dirty))
+        }
+        IncrementalPlan::Full => {
+            run_asset_sync(paced, p, applied, baseline, ledger, created, on_progress, None)
+        }
+    }
+}
+
+/// 执行目录补建、远端版本收集（全量或增量脏集）与附件双向核验。
+#[allow(clippy::too_many_arguments)]
+fn run_asset_sync<T: WebDavTransport>(
+    paced: &mut PacedTransport<T>, p: &FullSyncCommitParams<'_>, applied: &mut AppliedSyncPlan,
+    baseline: &RemoteLibraryState, ledger: &mut AssetLedgerStore,
+    created: &mut BTreeSet<String>, on_progress: Option<&dyn Fn(String)>, dirty: Option<&DirtyScope>,
 ) -> Result<AssetSyncReport, SyncError> {
     if !baseline.exists {
         ensure_remote_folder_chain(paced, p.base_url, p.relative_folder, &p.opts.headers, created)?;
     }
     let remote_workspace = baseline.envelope.to_workspace();
     let pacer_state = Some(paced.shared_pacer_state());
-    let mut scoped = verified_remote_versions(paced, p.opts, applied, on_progress)?;
+    let mut scoped = match dirty {
+        Some(d) => query_remote_versions(paced, p.opts, &d.dirty_candidates, &d.dirty_pending, on_progress)?,
+        None => verified_remote_versions(paced, p.opts, applied, on_progress)?,
+    };
     let mut ctx = AssetSyncContext {
         opts: p.opts, config_dir: p.config_dir, known_remote: &mut scoped.files,
         known_sizes: Some(&mut scoped.sizes), remote_workspace: Some(&remote_workspace),
         ledger, created_dirs: created, now_ms: p.now_ms, ledger_dirty: 0, pacer_state, on_progress,
+        skip_verified: dirty.map(|d| &d.pre_verified),
     };
     sync_verified_assets(paced, applied, &mut ctx)
 }
@@ -87,12 +110,20 @@ fn verified_remote_versions<T: WebDavTransport>(
 ) -> Result<crate::webdav::ScopedVersions, SyncError> {
     let mut candidates = collect_registered_cloud_names(&applied.local_workspace);
     candidates.extend(collect_registered_cloud_names(&applied.cloud_workspace));
+    query_remote_versions(transport, opts, &candidates, &pending_parents(&applied.local_workspace), on_progress)
+}
+
+/// 按给定候选集合与待补父目录探测远端版本并上报进度。
+fn query_remote_versions<T: WebDavTransport>(
+    transport: &mut T, opts: &WebDavOptions, candidates: &BTreeSet<String>,
+    pending: &BTreeMap<String, usize>, on_progress: Option<&dyn Fn(String)>,
+) -> Result<crate::webdav::ScopedVersions, SyncError> {
     let dir_progress = |done: usize, total: usize| {
         if let Some(cb) = on_progress && total > 1 {
             cb(format!("正在核验云端附件目录（{done}/{total}）…"));
         }
     };
-    scoped_asset_versions(transport, opts, &candidates, &pending_parents(&applied.local_workspace), Some(&dir_progress))
+    scoped_asset_versions(transport, opts, candidates, pending, Some(&dir_progress))
 }
 
 /// 仅内容实际变化时备份和写入，稳态仍执行无缓存核读。

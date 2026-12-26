@@ -98,23 +98,33 @@ impl AppState {
         }
     }
 
-    /// 将设置中心落盘的学术检索与期刊分区凭据同步至在线补全和 OA PDF 运行时。
-    pub(crate) fn sync_settings_integrations_to_runtime(&mut self) {
+    /// 组装当前设置对应的在线补全凭据。
+    fn build_enrich_credentials(&self) -> EnrichCredentials {
         let is_easy = self.settings.rank_provider.eq_ignore_ascii_case("easyscholar");
-        let journal_provider = if is_easy {
-            JournalRankProvider::EasyScholar
+        let (journal_provider, rank_key_name) = if is_easy {
+            (JournalRankProvider::EasyScholar, CRED_RANK_EASYSCHOLAR)
         } else {
-            JournalRankProvider::SciGreat
+            (JournalRankProvider::SciGreat, CRED_RANK_SCIGREAT)
         };
-        let rank_key_name = if is_easy { CRED_RANK_EASYSCHOLAR } else { CRED_RANK_SCIGREAT };
-        let creds = EnrichCredentials {
+        EnrichCredentials {
             openalex_email: self.settings.openalex_email.clone(),
             openalex_api_key: self.credentials.get(CRED_OPENALEX).ok().flatten().unwrap_or_default(),
             s2_api_key: self.credentials.get(CRED_S2).ok().flatten().unwrap_or_default(),
             journal_provider,
             journal_api_key: self.credentials.get(rank_key_name).ok().flatten().unwrap_or_default(),
-        };
+        }
+    }
+
+    /// 同步学术检索与分区凭据并按需触发补查。
+    pub(crate) fn sync_settings_integrations_to_runtime(&mut self) {
+        let creds = self.build_enrich_credentials();
         self.set_enrich_credentials(creds);
+    }
+
+    /// 静默水合学术检索与分区凭据，不触发补查。
+    pub(crate) fn sync_settings_integrations_to_runtime_quiet(&mut self) {
+        let creds = self.build_enrich_credentials();
+        self.integrations.enrich.hydrate_credentials(creds);
     }
 
     /// 分发 AI 助手与会话交互动作。

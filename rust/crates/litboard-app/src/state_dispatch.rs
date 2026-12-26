@@ -279,11 +279,8 @@ impl AppState {
             UiAction::Agent(cmd) => self.dispatch_agent_action(cmd, fx),
             UiAction::Governance(act) => self.dispatch_governance(act, fx),
             UiAction::ConfirmQuit => self.confirm_quit(fx),
-            UiAction::CancelQuit => {
-                self.lifecycle.cancel_close();
-                self.view.close_confirm_open = false;
-                self.view.close_notice = None;
-            }
+            UiAction::CancelQuit => { self.lifecycle.cancel_close(); self.view.close_confirm_open = false; self.view.close_notice = None; }
+            UiAction::ReloadLibrary => self.handle_reload_library(fx),
             other => self.dispatch_p1_or_attachment(other, fx),
         }
     }

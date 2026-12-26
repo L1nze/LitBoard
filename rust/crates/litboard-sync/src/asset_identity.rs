@@ -58,6 +58,10 @@ fn verify_ref<T: WebDavTransport>(transport: &mut T, ctx: &mut AssetSyncContext<
     name: &str, hash: &str, size: Option<i64>, legacy: bool) -> Result<(), SyncError> {
     if name.is_empty() { return Ok(()); }
     let name = safe_cloud_name(name).ok_or_else(|| SyncError::InvalidPayload("保留项云端对象名非法".into()))?;
+    if ctx.skip_verified.is_some_and(|s| s.contains(&name)) {
+        report.verified_names.insert(name);
+        return Ok(());
+    }
     let size = size.and_then(|v| u64::try_from(v).ok());
     if !version_proven(ctx, &name, hash, size) {
         let remote = download_and_verify(transport, ctx.opts, &name, hash, size, legacy)?;

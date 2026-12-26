@@ -112,7 +112,7 @@ fn seed_active(dav: &mut ScopeDav, opts: &WebDavOptions, root: &Path, count: usi
         let url = format!("{}/{name}", opts.attachments_url);
         let etag = dav.server.seed_file(&url, body.to_vec());
         objects.insert(name.clone(), LedgerObject { hash: hash.clone(), size: body.len() as u64,
-            etag: Some(etag), object_url: Some(url), updated_at: 1 });
+            etag: Some(etag), object_url: Some(url), updated_at: 1, local_sig: None });
         serde_json::json!({"id":format!("a{i}"), "kind":"pdf", "path":path,
             "cloudName":name, "cloudHash":hash, "cloudSize":body.len(), "fileName":format!("{i}.pdf")})
     }).collect();
