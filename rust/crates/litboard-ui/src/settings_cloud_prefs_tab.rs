@@ -132,6 +132,10 @@ fn render_theme_and_lang_card(
     settings_card(ui, t(state.language, "界面与外观", "Appearance"), palette, |ui| {
         theme_controls(ui, state, actions);
         language_controls(ui, state, actions);
+        let mut reduced = state.settings.reduce_motion;
+        if ui.checkbox(&mut reduced, palette.t("减少动态效果", "Reduce motion")).changed() {
+            actions.push(UiAction::Settings(SettingsAction::SetReduceMotion(reduced)));
+        }
     });
 }
 

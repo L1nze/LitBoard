@@ -1,11 +1,10 @@
 //! 顶栏同步按钮：同步中按顺时针平滑旋转双箭头，空闲时静止且不触发重绘。
 
-use crate::theme::{UiLanguage, UiPalette};
+use crate::theme::{UiLanguage, UiPalette, feedback_motion};
 use crate::UiViewState;
 use cpui::{Color, CursorIcon, LineCap, Painter, Path, StrokeStyle, Ui};
 use std::f32::consts::TAU;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SYNC_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const ARC_SEGMENTS: usize = 12;
@@ -14,9 +13,9 @@ const ARC_SPAN: f32 = 2.15;
 /// 渲染顶栏同步按钮，同步中启用旋转动画与停止提示。
 pub(super) fn render(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette) -> bool {
     let syncing = state.settings.sync_running;
-    let angle = if syncing {
+    let angle = if syncing && feedback_motion(ui) {
         ui.request_repaint_after(SYNC_FRAME_INTERVAL);
-        current_sync_angle()
+        sync_angle_radians(ui.elapsed())
     } else {
         0.0
     };
@@ -40,12 +39,6 @@ pub(super) fn sync_tooltip(status: &str, syncing: bool, language: UiLanguage) ->
         UiLanguage::ZhCn => format!("{status}（点击停止同步）"),
         UiLanguage::EnUs => format!("{status} (Click to stop sync)"),
     }
-}
-
-/// 获取当前单调时钟对应的旋转角度（约每秒一圈）。
-fn current_sync_angle() -> f32 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    sync_angle_radians(START.get_or_init(Instant::now).elapsed())
 }
 
 /// 将经过时长换算为顺时针旋转弧度。
@@ -82,6 +75,31 @@ fn draw_arrow_head(p: &mut Painter<'_>, cx: f32, cy: f32, r: f32, end: f32, colo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cpui::{App, Context, MotionEffect, Offscreen};
+
+    struct SyncButton(UiViewState);
+
+    impl App for SyncButton {
+        /// 单独渲染同步图标并检查刷新请求。
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            render(ui, &self.0, &UiPalette::for_preset(self.0.theme_preset));
+        }
+    }
+
+    /// 空闲、背景窗口及减弱模式均不循环唤醒。
+    #[test]
+    fn only_focused_sync_with_motion_requests_another_frame() {
+        let base = crate::litboard_light_theme();
+        for (syncing, focused, motion) in [(false, true, true), (true, false, true), (true, true, false), (true, true, true)] {
+            let mut state = UiViewState::default();
+            state.settings.sync_running = syncing;
+            let mut ctx = Context::new(base.with_motion_effect(MotionEffect::Feedback, motion));
+            ctx.set_window_focused(focused);
+            let mut target = Offscreen::new(64.0, 64.0, 1.0).unwrap();
+            let frame = ctx.frame(&mut target, &mut SyncButton(state));
+            assert_eq!(frame.wake.is_some(), syncing && focused && motion);
+        }
+    }
 
     /// 验证仅在同步中追加停止提示文案。
     #[test]

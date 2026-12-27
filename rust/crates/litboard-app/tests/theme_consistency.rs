@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[path = "theme_consistency/detail.rs"]
 mod detail;
+#[path = "theme_consistency/motion.rs"]
+mod motion;
 
 struct ProbedApp {
     inner: LitBoardApp,

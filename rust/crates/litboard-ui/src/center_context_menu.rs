@@ -6,7 +6,7 @@ use crate::state::{PaperRowView, UiAction};
 use crate::state_types::{CitationStyle, FolderItemView};
 use cpui::{IconName, Response, Ui};
 use litboard_types::PaperId;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// 主行右键菜单可用的文献与目录。
 pub(crate) struct RowMenuSource<'a> {
@@ -16,7 +16,6 @@ pub(crate) struct RowMenuSource<'a> {
     pub(crate) folders: &'a [FolderItemView],
 }
 
-#[derive(Clone)]
 struct Targets {
     primary: PaperId,
     ids: Vec<PaperId>,
@@ -59,11 +58,9 @@ pub(crate) fn render_row_context_menu(
     source: &RowMenuSource<'_>, actions: &mut Vec<UiAction>,
 ) {
     ui.context_menu(response).children(|ui| {
-        let targets = ui.local_mut("paper-context-targets", || Targets::capture(paper, source), |targets| {
-            if response.secondary_clicked() {
-                *targets = Targets::capture(paper, source);
-            }
-            targets.clone()
+        let targets = ui.local_mut("paper-context-targets", || None, |targets| {
+            if response.secondary_clicked() { *targets = None; }
+            Arc::clone(targets.get_or_insert_with(|| Arc::new(Targets::capture(paper, source))))
         });
         if paper.id != targets.primary {
             return;
@@ -108,7 +105,7 @@ fn render_active_menu(
             targets.ids.iter().map(ToString::to_string).collect(),
         )));
     }
-    crate::export_target::export_menu(ui, crate::ExportTarget::Papers(targets.ids.clone()), actions);
+    crate::export_target::export_menu(ui, palette.language, || crate::ExportTarget::Papers(targets.ids.clone()), actions);
     render_enrich_items(ui, targets, palette, actions);
     ui.menu_separator();
 }

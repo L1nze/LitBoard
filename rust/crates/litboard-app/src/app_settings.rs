@@ -119,6 +119,8 @@ pub struct AppSettings {
     pub language: String,
     /// 界面字体缩放百分比（85–150，100 为 1.2 倍基线）。
     pub font_scale_pct: u16,
+    /// 关闭界面装饰性动效。
+    pub reduce_motion: bool,
     /// 字体缩放基线版本（100 为旧基线，120 为当前基线，用于自动迁移旧配置）。
     #[serde(default = "legacy_font_scale_baseline")]
     pub font_scale_baseline: u16,
@@ -165,7 +167,7 @@ impl Default for AppSettings {
             allow_steering: true, context_tokens: 256_000, max_output_tokens: 12_800,
             openalex_email: String::new(),
             theme_preset: ThemePreset::DEFAULT_LIGHT.theme_id().into(), appearance: "light".into(),
-            language: "zh-CN".into(), font_scale_pct: litboard_ui::settings_state::DEFAULT_FONT_SCALE,
+            language: "zh-CN".into(), font_scale_pct: litboard_ui::settings_state::DEFAULT_FONT_SCALE, reduce_motion: false,
             font_scale_baseline: 120,
             shortcut_pdf_only: "Ctrl+Shift+P".into(), shortcut_bibkey: "Ctrl+Shift+B".into(),
             citation_style: litboard_ui::WordStyleOption::Gbt7714.id().into(), custom_csl_styles: BTreeMap::new(),

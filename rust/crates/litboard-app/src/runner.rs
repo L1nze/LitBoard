@@ -113,7 +113,7 @@ impl LitBoardApp {
 
     /// 桥接单次动作产生的界面副作用。
     fn apply_effects(&mut self, ui: &mut Ui<'_>, mut fx: DispatchEffects) {
-        apply_appearance(ui, &fx);
+        apply_appearance(ui, &fx, self.state.settings.reduce_motion);
         if let Some(lang) = fx.language {
             ui.set_language(lang.tag());
         }

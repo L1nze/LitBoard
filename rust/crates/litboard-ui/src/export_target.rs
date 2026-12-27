@@ -1,7 +1,7 @@
 //! 文献导出入口共享的目标与文件格式。
 
 use crate::state_types::{ExportFormat, LibraryScope};
-use crate::UiAction;
+use crate::{UiAction, UiLanguage, research_view::t};
 use cpui::Ui;
 use litboard_types::PaperId;
 
@@ -23,15 +23,18 @@ pub enum ExportTarget {
     Scope(LibraryScope),
 }
 
-/// 目录、视图和文献行使用同一组文件操作。
-pub(crate) fn export_menu(ui: &mut Ui<'_>, target: ExportTarget, actions: &mut Vec<UiAction>) {
+/// 点击导出时才复制冻结的目标。
+pub(crate) fn export_menu(ui: &mut Ui<'_>, language: UiLanguage, target: impl Fn() -> ExportTarget, actions: &mut Vec<UiAction>) {
     use crate::IntegrationAction::RequestScopedExport;
-    for (label, format) in [("导出 BibTeX…", ExportFormat::Bibtex), ("导出 RIS…", ExportFormat::Ris)] {
+    for (label, format) in [
+        (t(language, "导出 BibTeX…", "Export BibTeX…"), ExportFormat::Bibtex),
+        (t(language, "导出 RIS…", "Export RIS…"), ExportFormat::Ris),
+    ] {
         if ui.menu_item(label).clicked() {
-            actions.push(UiAction::Integration(RequestScopedExport(target.clone(), Some(format))));
+            actions.push(UiAction::Integration(RequestScopedExport(target(), Some(format))));
         }
     }
-    if ui.menu_item("导出 PDF…").clicked() {
-        actions.push(UiAction::Integration(RequestScopedExport(target, None)));
+    if ui.menu_item(t(language, "导出 PDF…", "Export PDFs…")).clicked() {
+        actions.push(UiAction::Integration(RequestScopedExport(target(), None)));
     }
 }

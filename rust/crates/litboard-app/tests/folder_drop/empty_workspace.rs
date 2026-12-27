@@ -67,7 +67,9 @@ fn demo_folder_drop_imports_nested_files_for_the_session() {
     desktop.drop_at(std::slice::from_ref(&source), (x, top + 300.0));
     assert_eq!(desktop.app.state.view.stats.total_active, 3, "{:?}", desktop.app.state.view.status_banner);
     assert!(matches!(desktop.app.state.view.workspace.active(), Some(WorkspaceTab::Library(_))));
-    desktop.drop_at(std::slice::from_ref(&source), (520.0, 450.0));
+    desktop.render();
+    let blank = desktop.library_blank_point();
+    desktop.drop_at(std::slice::from_ref(&source), blank);
     let view = &desktop.app.state.view;
     assert_eq!(view.visible_papers.len(), 3);
     assert!(view.status_banner.as_deref().unwrap().contains("新增 0 篇、匹配 3 篇"));

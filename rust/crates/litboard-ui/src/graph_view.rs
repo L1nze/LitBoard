@@ -7,7 +7,7 @@ use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
 use cpui::{CursorIcon, IconName, Ui};
 
-/// 渲染全工作区三栏引文网络视图（左本图文献、中交互矢量画布、右选中节点学术详情）。
+/// 渲染全工作区引文网络及详情。
 pub(crate) fn render_citation_graph_view(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
@@ -22,11 +22,22 @@ pub(crate) fn render_citation_graph_view(
         }
         ui.row().fill().children(|ui| {
             render_graph_left_list(ui, &mut state.graph_view, palette);
-            ui.column().fill().children(|ui| {
-                render_graph_canvas(ui, &mut state.graph_view, palette, is_dark);
+            ui.column().fill().overflow_hidden().children(|ui| {
+                ui.column().fill().overflow_hidden().children(|ui| {
+                    render_graph_canvas(ui, &mut state.graph_view, palette, is_dark);
+                });
+                render_canvas_hint(ui, palette);
             });
             render_graph_right_detail(ui, &mut state.graph_view, palette, actions);
         });
+    });
+}
+
+/// 在画布底部标出两种指针操作。
+fn render_canvas_hint(ui: &mut Ui<'_>, palette: &UiPalette) {
+    ui.row().w_fill().px(12).py(5).bg(palette.surface_2).children(|ui| {
+        ui.text(palette.t("滚轮缩放 · 拖动画布", "Scroll to zoom · Drag to pan"))
+            .text_sm().text_color(palette.text_secondary);
     });
 }
 
@@ -66,12 +77,10 @@ fn render_graph_header(ui: &mut Ui<'_>, graph: &mut CitationGraphViewState, pale
 
 /// 渲染缩放和平移重置按钮。
 fn render_zoom_controls(ui: &mut Ui<'_>, graph: &mut CitationGraphViewState, palette: &UiPalette) {
-    if ui.button("−").outline().small().tooltip(palette.t("缩小画布", "Zoom out")).clicked() { graph.zoom = (graph.zoom - 0.18).max(0.55); }
-    if ui.button("+").outline().small().tooltip(palette.t("放大画布", "Zoom in")).clicked() { graph.zoom = (graph.zoom + 0.18).min(2.4); }
+    if ui.button("−").outline().small().tooltip(palette.t("缩小画布", "Zoom out")).clicked() { graph.set_zoom(graph.zoom - 0.18); }
+    if ui.button("+").outline().small().tooltip(palette.t("放大画布", "Zoom in")).clicked() { graph.set_zoom(graph.zoom + 0.18); }
     if ui.button(palette.t("重置视图", "Reset view")).ghost().small().clicked() {
-        graph.zoom = 1.0;
-        graph.pan_x = 0.0;
-        graph.pan_y = 0.0;
+        graph.reset_viewport();
     }
 }
 

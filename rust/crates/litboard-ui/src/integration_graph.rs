@@ -239,7 +239,8 @@ fn render_graph_legend(ui: &mut Ui<'_>, graph: &CitationGraphViewState, palette:
             });
         }
         ui.spacer();
-        ui.text(palette.t("金环=关键桥节点 · 白环=种子", "Gold ring: key bridge · White ring: seed")).text_sm().text_color(palette.text_secondary);
+        ui.text(palette.t("金环=关键桥节点 · 正文色细环=种子", "Gold ring: key bridge · Text-colored ring: seed"))
+            .text_sm().text_color(palette.text_secondary);
     });
 }
 

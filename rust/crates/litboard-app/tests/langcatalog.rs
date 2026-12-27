@@ -1,7 +1,9 @@
 //! 同一合成会话的文献库双语切换与离屏点击。
 #![forbid(unsafe_code)]
 
-use cpui::{Context, Offscreen, accesskit::Rect};
+use std::time::{Duration, Instant};
+
+use cpui::{Context, Key, Offscreen, accesskit::Rect};
 use litboard_app::LitBoardApp;
 use litboard_library::WorkspaceService;
 use litboard_ui::{BulkField, GovAction, PaperBatchChange, UiAction, UiLanguage, install_translations, litboard_light_theme};
@@ -17,11 +19,16 @@ struct Desktop {
 impl Desktop {
     /// 准备含同名界面文字的合成文献。
     fn new() -> Self {
+        Self::with_abstract("删除")
+    }
+
+    /// 创建使用指定摘要的隔离工作区。
+    fn with_abstract(abstract_text: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let mut service = WorkspaceService::open(root.path(), root.path()).unwrap();
         service.replace_all(serde_json::from_value(json!({
             "folders":[{"id":"root", "name":"整理目录"}],
-            "papers":[{"id":"a", "title":"论文标题", "abstract":"删除", "tags":["添加标签"],
+            "papers":[{"id":"a", "title":"论文标题", "abstract":abstract_text, "tags":["添加标签"],
                 "folderIds":["root"], "year":2024, "authors":["作者甲"]}]
         })).unwrap()).unwrap();
         drop(service);
@@ -37,7 +44,11 @@ impl Desktop {
 
     /// 推进布局及弹层状态。
     fn render(&mut self) {
-        for _ in 0..4 { self.ctx.frame(&mut self.target, &mut self.app); }
+        let start = self.ctx.input.time.unwrap_or_else(Instant::now);
+        for pass in 1..=4 {
+            self.ctx.input.time = Some(start + Duration::from_millis(pass * 400));
+            self.ctx.frame(&mut self.target, &mut self.app);
+        }
     }
 
     /// 切换语言并验证真实控件和正文。
@@ -70,6 +81,16 @@ impl Desktop {
         self.ctx.input.released = true;
         self.ctx.frame(&mut self.target, &mut self.app);
         self.ctx.input.released = false;
+        self.render();
+    }
+
+    /// 从真实控件打开右键菜单。
+    fn context_menu(&mut self, label: &str) {
+        let rect = self.rect(label);
+        self.ctx.input.pointer = Some(((rect.x0 + rect.x1) as f32 / 2., (rect.y0 + rect.y1) as f32 / 2.));
+        self.ctx.input.secondary = true;
+        self.ctx.frame(&mut self.target, &mut self.app);
+        self.ctx.input.secondary = false;
         self.render();
     }
 }
@@ -121,6 +142,33 @@ fn catalog_query_preview() {
     ui.show(UiLanguage::EnUs, &["Query preview", "Apply to search", "title:论文标题"]);
     ui.click("Apply to search");
     assert_eq!(ui.app.state.view.search_query, "title:论文标题");
+}
+
+/// 文献、目录与内置视图的导出菜单可切换语种。
+#[test]
+fn scoped_export_menus_follow_ui_language() {
+    let mut ui = Desktop::new();
+    for (lang, scope, names) in [
+        (UiLanguage::ZhCn, "全部文献", ["导出 BibTeX…", "导出 RIS…", "导出 PDF…"]),
+        (UiLanguage::EnUs, "All papers", ["Export BibTeX…", "Export RIS…", "Export PDFs…"]),
+    ] {
+        ui.show(lang, &[scope]);
+        for entry in ["论文标题", "整理目录", scope] {
+            ui.context_menu(entry);
+            for name in names { ui.rect(name); }
+            ui.ctx.input.push_key(Key::Escape);
+            ui.render();
+        }
+    }
+}
+
+/// 快捷详情抽屉的阅读操作和空摘要随语种变化。
+#[test]
+fn detail_drawer_localizes_reader_action_and_empty_abstract() {
+    let mut ui = Desktop::with_abstract("");
+    ui.app.state.dispatch(UiAction::ToggleDetailDrawer(true));
+    ui.show(UiLanguage::ZhCn, &["打开阅读", "暂无摘要"]);
+    ui.show(UiLanguage::EnUs, &["Open in reader", "No abstract"]);
 }
 
 /// 切换语种不能绕过整库清空确认，取消后清除输入。

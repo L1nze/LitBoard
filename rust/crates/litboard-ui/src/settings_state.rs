@@ -232,6 +232,8 @@ pub struct SettingsViewState {
     pub language_id: String,
     /// 界面字体缩放百分比（85–150）。
     pub font_scale_pct: u16,
+    /// 关闭界面装饰性动效。
+    pub reduce_motion: bool,
     /// 全局快捷键：切换仅搜索含 PDF 附件。
     pub shortcut_pdf_only: String,
     /// 全局快捷键：打开按 bibkey 检索弹窗。
@@ -275,7 +277,7 @@ impl Default for SettingsViewState {
             has_openalex_key: false, openalex_key_draft: String::new(), has_wanfang_key: false, wanfang_key_draft: String::new(),
             has_s2_key: false, s2_key_draft: String::new(), has_elsevier_key: false, elsevier_key_draft: String::new(),
             sources_test_status: String::new(),
-            theme_id: crate::ThemePreset::DEFAULT_LIGHT.theme_id().into(), language_id: "zh-CN".into(), font_scale_pct: DEFAULT_FONT_SCALE,
+            theme_id: crate::ThemePreset::DEFAULT_LIGHT.theme_id().into(), language_id: "zh-CN".into(), font_scale_pct: DEFAULT_FONT_SCALE, reduce_motion: false,
             new_library_tab_location: Default::default(), tab_title_format: Default::default(),
             open_reader_in_window: false, open_note_in_window: false,
             shortcut_pdf_only: "Ctrl+Shift+P".into(), shortcut_bibkey: "Ctrl+Shift+B".into(),

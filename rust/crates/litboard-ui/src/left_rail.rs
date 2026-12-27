@@ -1,11 +1,11 @@
-//! 左侧 42px 竖向核心工作流与快捷设置图标轨（疏朗克制，与右侧 42px 面板轨左右对称）。
+//! 左侧工具轨，提供文献操作、工具菜单和设置入口。
 
 use crate::research_view::t;
 use crate::governance_types::{GovAction, PaperBatchChange};
 use crate::integration_state::IntegrationAction;
 use crate::state::{UiAction, UiViewState};
 use crate::state_types::ExportFormat;
-use crate::theme::UiPalette;
+use crate::theme::{UiPalette, rail_button};
 use crate::workspace_layout::RAIL_WIDTH;
 use cpui::{Color, IconName, Ui};
 
@@ -21,12 +21,12 @@ pub(crate) fn render_left_action_rail(
         render_left_drawer_toggle(ui, state, palette, actions);
         rail_divider(ui, border);
         let label = t(state.language, "文献发现", "Discovery");
-        if rail_icon_btn(ui, label, IconName::Search, label, state.integrations.discovery.open, palette) {
+        if rail_button(ui, "discovery", label, IconName::Search, label, state.integrations.discovery.open, palette).clicked() {
             state.integrations.discovery.open = !state.integrations.discovery.open;
             state.graph_view.open = false;
         }
         render_workflow_icons(ui, state, palette, actions);
-        if state.integrations.folder_import_running && rail_icon_btn(ui, palette.t("取消目录导入", "Cancel folder import"), IconName::Stop, palette.t("取消目录导入（保留已提交文献）", "Cancel folder import and keep imported papers"), true, palette) {
+        if state.integrations.folder_import_running && rail_button(ui, "folder-import", palette.t("取消目录导入", "Cancel folder import"), IconName::Stop, palette.t("取消目录导入（保留已提交文献）", "Cancel folder import and keep imported papers"), true, palette).clicked() {
             actions.push(UiAction::Integration(IntegrationAction::CancelFolderImport));
         }
         ui.spacer();
@@ -47,7 +47,7 @@ fn render_left_drawer_toggle(
     } else {
         (IconName::Sidebar, palette.t("收起左侧文献库", "Hide library sidebar"))
     };
-    if rail_icon_btn(ui, tip, icon, tip, false, palette) {
+    if rail_button(ui, "library-sidebar", tip, icon, tip, !state.left_sidebar_collapsed, palette).clicked() {
         actions.push(UiAction::ToggleLeftSidebar);
     }
 }
@@ -59,14 +59,14 @@ fn render_workflow_icons(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    if rail_icon_btn(ui, t(state.language, "添加", "Add"), IconName::Plus, palette.t("添加文献（DOI / arXiv / 标题 / 手动）", "Add a paper by DOI, arXiv, title, or manually"), true, palette) {
+    if rail_button(ui, "add-paper", t(state.language, "添加", "Add"), IconName::Plus, palette.t("添加文献（DOI / arXiv / 标题 / 手动）", "Add a paper by DOI, arXiv, title, or manually"), state.add_dialog_open, palette).clicked() {
         state.add_dialog_open = true;
     }
     enrich_button(ui, state, palette, actions);
-    if rail_icon_btn(ui, t(state.language, "引文", "Citations"), IconName::Quote, palette.t("Word 写作（插引文 / 刷新 / 参考文献表）", "Word: insert or refresh citations and bibliography"), state.integrations.word.open, palette) {
+    if rail_button(ui, "citations", t(state.language, "引文", "Citations"), IconName::Quote, palette.t("Word 写作（插引文 / 刷新 / 参考文献表）", "Word: insert or refresh citations and bibliography"), state.integrations.word.open, palette).clicked() {
         actions.push(UiAction::Integration(IntegrationAction::OpenWordDialog));
     }
-    if rail_icon_btn(ui, t(state.language, "网络", "Graph"), IconName::Share, palette.t("引文网络图（度 / PageRank / 关键桥 / 社区）", "Citation graph: degree, PageRank, bridges, and communities"), state.integrations.graph.open || state.graph_view.open, palette) {
+    if rail_button(ui, "graph", t(state.language, "网络", "Graph"), IconName::Share, palette.t("引文网络图（度 / PageRank / 关键桥 / 社区）", "Citation graph: degree, PageRank, bridges, and communities"), state.integrations.graph.open || state.graph_view.open, palette).clicked() {
         actions.push(UiAction::Integration(IntegrationAction::OpenCitationGraph));
     }
     let bridge_tip = if state.integrations.bridge.running {
@@ -74,7 +74,7 @@ fn render_workflow_icons(
     } else {
         palette.t("浏览器扩展：接收服务状态与令牌", "Browser extension service and token").into()
     };
-    if rail_icon_btn(ui, t(state.language, "扩展", "Extension"), IconName::Package, &bridge_tip, state.integrations.bridge.running, palette) {
+    if rail_button(ui, "extension", t(state.language, "扩展", "Extension"), IconName::Package, &bridge_tip, state.integrations.bridge.running, palette).clicked() {
         state.bridge_dialog_open = true;
     }
 }
@@ -98,11 +98,11 @@ fn render_bottom_tools_and_settings(
         if clicked { state.integrations.update_open = true; }
     } else {
         let tip = format!("{} ({})", palette.t("检查更新", "Check for updates"), state.update_status_text);
-        if rail_icon_btn(ui, t(state.language, "更新", "Updates"), IconName::Refresh, &tip, false, palette) {
+        if rail_button(ui, "check-update", palette.t("检查更新", "Check for updates"), IconName::Refresh, &tip, false, palette).clicked() {
             actions.push(UiAction::CheckUpdates);
         }
     }
-    if rail_icon_btn(ui, t(state.language, "设置", "Settings"), IconName::Settings, t(state.language, "设置中心", "Settings"), state.settings_open, palette) {
+    if rail_button(ui, "settings", t(state.language, "设置", "Settings"), IconName::Settings, t(state.language, "设置中心", "Settings"), state.settings_open, palette).clicked() {
         actions.push(UiAction::OpenSettings);
     }
 }
@@ -114,10 +114,8 @@ fn render_export_menu_icon(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let resp = ui
-        .row().size(30, 30).center().rounded(7)
-        .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
-        .children(|ui| ui.button(t(state.language, "导出", "Export")).icon(IconName::Upload).icon_only().ghost().small().tooltip(palette.t("导出数据与文献库治理工具", "Export data and manage the library")).response());
+    let resp = rail_button(ui, "export", t(state.language, "导出", "Export"), IconName::Upload,
+        palette.t("导出数据与文献库治理工具", "Export data and manage the library"), false, palette);
     ui.key("left-rail-export-menu", |ui| {
         ui.dropdown_menu(&resp).children(|ui| {
             export_items(ui, state, palette, actions);
@@ -132,24 +130,13 @@ fn render_more_menu_icon(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let resp = ui
-        .row().size(30, 30).center().rounded(7)
-        .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
-        .children(|ui| ui.button(t(state.language, "更多", "More")).icon(IconName::More).icon_only().ghost().small().tooltip(palette.t("更多操作（粘贴 BibTeX / 文件夹导入 / 快捷键）", "More actions: paste BibTeX, import folders, and view shortcuts")).response());
+    let resp = rail_button(ui, "more", t(state.language, "更多", "More"), IconName::More,
+        palette.t("更多操作（粘贴 BibTeX / 文件夹导入 / 快捷键）", "More actions: paste BibTeX, import folders, and view shortcuts"), false, palette);
     ui.key("left-rail-more-menu", |ui| {
         ui.dropdown_menu(&resp).children(|ui| {
             more_items(ui, state, palette, actions);
         });
     });
-}
-
-/// 绘制统一尺寸（30×30）的侧轨磨砂图标按钮（激活态呈现半透明玻璃质感 + 微光边缘）。
-fn rail_icon_btn(ui: &mut Ui<'_>, label: &str, icon: IconName, tip: &str, active: bool, palette: &UiPalette) -> bool {
-    let bg = if active { palette.glass_panel } else { Color::hex(0).alpha(0.0) };
-    let rim = if active { palette.glass_rim } else { Color::hex(0).alpha(0.0) };
-    ui.row().size(30, 30).center().rounded(8).bg(bg).border(1, rim)
-        .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
-        .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(tip).clicked())
 }
 
 /// 绘制 20×1 细分割线以区分左侧轨的功能组。
@@ -234,14 +221,14 @@ fn enrich_button(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, 
     if enrich.running {
         let label = if enrich.paused { palette.t("继续补全", "Resume enrichment") } else { palette.t("暂停补全", "Pause enrichment") };
         let tip = format!("{label} · {}/{}", enrich.done, enrich.total);
-        if rail_icon_btn(ui, label, IconName::Sparkle, &tip, !enrich.paused, palette) {
+        if rail_button(ui, "enrich", label, IconName::Sparkle, &tip, !enrich.paused, palette).clicked() {
             actions.push(UiAction::Integration(IntegrationAction::ToggleEnrichPause));
         }
         let tip = format!("{} {}/{}", palette.t("中断补全并保留已补结果", "Stop enrichment and keep completed results"), enrich.done, enrich.total);
-        if rail_icon_btn(ui, palette.t("中断", "Stop"), IconName::Stop, &tip, true, palette) {
+        if rail_button(ui, "stop-enrichment", palette.t("中断", "Stop"), IconName::Stop, &tip, true, palette).clicked() {
             actions.push(UiAction::Integration(IntegrationAction::CancelBatchEnrich));
         }
-    } else if rail_icon_btn(ui, t(state.language, "补全", "Enrich"), IconName::Sparkle, palette.t("一键补全缺失摘要、DOI、期刊与年份", "Fill missing abstracts, DOIs, venues, and years"), false, palette) {
+    } else if rail_button(ui, "enrich", t(state.language, "补全", "Enrich"), IconName::Sparkle, palette.t("一键补全缺失摘要、DOI、期刊与年份", "Fill missing abstracts, DOIs, venues, and years"), false, palette).clicked() {
         actions.push(UiAction::Integration(IntegrationAction::StartBatchEnrich));
     }
 }

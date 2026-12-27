@@ -144,7 +144,8 @@ impl LitBoardApp {
         let english = view.language == litboard_ui::UiLanguage::EnUs;
         let (id, native) = self.register_workspace_window(view);
         let config = WindowConfig { title: window_name(id, english), ..WindowConfig::default() };
-        let mut options = Self::window_options_for_theme(&config, &self.state.view.settings.theme_id);
+        let prefs = &self.state.view.settings;
+        let mut options = Self::window_options_for_preferences(&config, &prefs.theme_id, self.state.settings.reduce_motion);
         if let Some((left, top)) = ui.window_position() {
             let offset = if at_pointer { ui.pointer().unwrap_or((35.0, 35.0)) } else { (35.0, 35.0) };
             options = options.position(left + offset.0, top + offset.1);

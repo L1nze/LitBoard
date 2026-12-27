@@ -209,7 +209,7 @@ fn attachment_subrow_distinguishes_availability_and_manages_links() {
     let mut desktop = Desktop::new();
     desktop.seed_attachments();
     desktop.click("Synthetic Alpha", false);
-    desktop.click("›", false);
+    desktop.click("展开/收起附件列表", false);
     desktop.point("本地");
     desktop.point("缺文件");
     desktop.point("云端");

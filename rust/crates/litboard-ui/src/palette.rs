@@ -1,10 +1,10 @@
-//! 磨砂玻璃质感多层次表面语义色板、环境渐变与柔和标签色彩派生（对标 Winc / Orca 视觉工艺）。
+//! 派生工作区表面、语义强调和分类标记配色。
 
 use crate::theme::ThemePreset;
 use crate::theme_specs::{ThemeColorSpec, spec_for};
 use cpui::{Color, Gradient};
 
-/// 补充 CPUI `Theme` 之外的磨砂玻璃材质、环境渐变与语义微色令牌。
+/// 补充 CPUI 主题的工作区表面与语义色。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiPalette {
     /// 当前帧的标签语种。
@@ -13,11 +13,11 @@ pub struct UiPalette {
     pub shell_gradient: Gradient,
     /// 全窗口底层预混合不透明基色（启用 CPUI `plain` 零重绘快路径）。
     pub shell_bg: Color,
-    /// 主内容磨砂面（预混合不透明层次，保留磨砂色阶同时开启滚动 blit）。
+    /// 主内容不透明阅读面。
     pub glass_panel: Color,
-    /// 轻度磨砂侧栏面（预混合不透明层次，避免每帧全屏 alpha 合成）。
+    /// 不透明导航与次级表面。
     pub glass_sidebar: Color,
-    /// 玻璃边缘 1px 微光高光描边（替代生硬灰线）。
+    /// 表面之间的低对比分界。
     pub glass_rim: Color,
     /// 悬浮磨砂卡片的柔和环境投影色。
     pub glass_shadow: Color,
@@ -67,7 +67,7 @@ impl UiPalette {
         crate::research_view::t(self.language, zh, en)
     }
 
-    /// 根据当前主题预设生成配套磨砂玻璃材质色板。
+    /// 从当前主题预设生成工作区配色。
     pub fn for_preset(preset: ThemePreset) -> Self {
         palette_from_spec(spec_for(preset))
     }
@@ -77,30 +77,29 @@ impl UiPalette {
 fn palette_from_spec(s: ThemeColorSpec) -> UiPalette {
     let (base, accent) = (Color::hex(s.page), Color::hex(s.accent));
     let surface = Color::hex(s.surface);
-    let (shell_from, shell_mid, shell_to) = gradient_colors(&s, base, accent);
-    let shell_bg = shell_from.mix(shell_mid, 0.55);
-    let (panel_a, side_a, rim, shadow) = surface_colors(s.is_dark);
-    let glass_panel = shell_bg.mix(surface, panel_a);
-    let glass_sidebar = shell_bg.mix(surface, side_a);
+    let rail = Color::hex(s.rail);
+    let sidebar = Color::hex(s.sidebar);
+    let shell_bg = rail.mix(base, 0.26);
+    let border = Color::hex(s.border_rgb);
     let soft_a = if s.is_dark { 0.16 } else { 0.11 };
     let row_a = if s.is_dark { 0.032 } else { 0.026 };
     UiPalette {
         language: crate::UiLanguage::ZhCn,
-        shell_gradient: Gradient::linear(135.0, shell_from, shell_to).via(shell_mid),
-        shell_bg, glass_panel,
-        glass_sidebar, glass_rim: rim,
-        glass_shadow: shadow, topbar_bg: Color::hex(s.topbar),
-        tabbar_bg: Color::hex(s.tabbar), sidebar_bg: Color::hex(s.sidebar),
-        rail_bg: Color::hex(s.rail), page_bg: base,
+        shell_gradient: Gradient::linear(135.0, rail, base).via(sidebar),
+        shell_bg, glass_panel: surface,
+        glass_sidebar: sidebar, glass_rim: border.alpha(0.17),
+        glass_shadow: Color::hex(0x0f172a).alpha(if s.is_dark { 0.24 } else { 0.065 }),
+        topbar_bg: Color::hex(s.topbar), tabbar_bg: Color::hex(s.tabbar), sidebar_bg: sidebar,
+        rail_bg: rail, page_bg: base,
         card_bg: surface,
-        surface_2: glass_panel.mix(Color::hex(s.surface_2), if s.is_dark { 0.74 } else { 0.80 }),
+        surface_2: Color::hex(s.surface_2),
         accent_soft: accent.alpha(soft_a), accent_text: Color::hex(s.accent_text),
         green_soft: Color::hex(s.success).alpha(0.12), green_text: Color::hex(s.success),
         amber_soft: Color::hex(s.warning).alpha(0.13), amber_text: Color::hex(s.warning),
         danger_soft: Color::hex(s.danger).alpha(0.13),
         bar_fill: accent, bar_dim: Color::hex(s.bar_dim),
         gridline: Color::hex(s.gridline),
-        row_alt: Color::hex(s.border_rgb).alpha(row_a),
+        row_alt: border.alpha(row_a),
         text_secondary: Color::hex(s.fg_secondary),
     }
 }
@@ -143,32 +142,47 @@ pub fn rank_chip_colors(rank: &str, is_dark: bool) -> (Color, Color, Color) {
     };
     let (base_hex, fg_hex) = if is_dark { dark } else { light };
     let base = Color::hex(base_hex);
-    let (bg_a, bd_a) = if is_dark { (0.15, 0.26) } else { (0.11, 0.24) };
+    let (bg_a, bd_a) = if is_dark { (0.12, 0.17) } else { (0.08, 0.14) };
     (base.alpha(bg_a), base.alpha(bd_a), Color::hex(fg_hex))
 }
 
-/// 计算工作区渐变颜色。
-fn gradient_colors(s: &ThemeColorSpec, base: Color, accent: Color) -> (Color, Color, Color) {
-    if s.is_dark {
-        (
-            Color::hex(s.rail).mix(accent, 0.08),
-            Color::hex(s.sidebar).mix(Color::hex(s.surface), 0.28),
-            Color::hex(s.tabbar).mix(Color::hex(s.success), 0.05),
-        )
-    } else {
-        (
-            Color::hex(s.tabbar).mix(accent, 0.075),
-            base.mix(Color::hex(0xffffff), 0.22),
-            Color::hex(s.sidebar).mix(accent, 0.055),
-        )
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::theme_for_preset;
 
-/// 计算面板透明度与阴影。
-fn surface_colors(dark: bool) -> (f32, f32, Color, Color) {
-    if dark {
-        (0.76, 0.44, Color::hex(0xffffff).alpha(0.085), Color::hex(0x000000).alpha(0.30))
-    } else {
-        (0.84, 0.52, Color::hex(0xffffff).alpha(0.82), Color::hex(0x0f172a).alpha(0.065))
+    /// 核对六套主题及选中加勾选态的文字对比。
+    #[test]
+    fn featured_theme_text_reaches_aa_contrast() {
+        for preset in ThemePreset::ALL {
+            let palette = UiPalette::for_preset(preset);
+            let theme = theme_for_preset(preset);
+            let selected = palette.card_bg.mix(theme.accent, 0.14);
+            let checked = selected.mix(theme.accent, palette.accent_soft.a);
+            for surface in [palette.shell_bg, palette.card_bg, palette.sidebar_bg, palette.surface_2, selected, checked] {
+                for text in [theme.foreground, palette.text_secondary, theme.muted_foreground, palette.accent_text] {
+                    let ratio = contrast_ratio(text, surface);
+                    assert!(ratio >= 4.5, "{preset:?}: {text:?} on {surface:?} = {ratio:.2}:1");
+                }
+            }
+            for fill in [theme.accent, theme.accent_hover, theme.accent_active] {
+                assert!(contrast_ratio(theme.accent_foreground, fill) >= 4.5, "{preset:?} primary button");
+            }
+        }
+    }
+
+    /// 计算不透明 sRGB 颜色的文字对比度。
+    fn contrast_ratio(first: Color, second: Color) -> f32 {
+        let a = luminance(first);
+        let b = luminance(second);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// 将 sRGB 颜色转换成相对亮度。
+    fn luminance(color: Color) -> f32 {
+        let [r, g, b] = [color.r, color.g, color.b].map(|c| {
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 }

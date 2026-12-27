@@ -1,6 +1,9 @@
 //! 用窗口拖放事件验证文献建条和 AI 附件的分流及落盘。
 #![forbid(unsafe_code)]
 
+#[path = "pdf_drop/layout.rs"]
+mod layout;
+
 use cpui::{Context, Offscreen};
 use litboard_app::LitBoardApp;
 use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
@@ -257,35 +260,4 @@ fn all_papers_drop_ignores_the_selected_folder() {
     assert!(d.app.state.view.visible_papers.is_empty());
     d.app.state.dispatch(UiAction::SelectFolder(None));
     assert_eq!(d.app.state.view.visible_papers.len(), 1);
-}
-
-/// 侧栏和助手同时打开时，保留可点击排序的标题宽度。
-#[test]
-fn title_is_legible_beside_the_assistant() {
-    let mut d=Desktop::open(true);
-    let articles=[d.pdf("A paper with a long title"),d.pdf("Another paper with details")];
-    d.drop_at(&articles, Some((500.,500.)));
-    let tree=d.ctx.accessibility();
-    let rect=tree.nodes.iter().filter(|(_,n)|n.label()==Some("标题"))
-        .filter_map(|(_,n)|n.bounds()).find(|r|r.x0>240. && r.x0<900.).expect("title header");
-    assert!(rect.x1-rect.x0>=150., "narrow title: {rect:?}");
-    d.ctx.input.pointer=Some((((rect.x0+rect.x1)*0.5) as f32,((rect.y0+rect.y1)*0.5) as f32));
-    let prev=d.app.state.view.table_sort;
-    d.ctx.input.pressed=true;
-    d.ctx.input.down=true;
-    d.ctx.frame(&mut d.target,&mut d.app);
-    d.ctx.input.released=true;
-    d.ctx.input.down=false;
-    d.render();
-    assert_ne!(d.app.state.view.table_sort,prev);
-    d.ctx.input.pointer=Some((520.,290.));
-    for _ in 0..4 {
-        d.ctx.input.scroll_x = 600.;
-        d.ctx.frame(&mut d.target,&mut d.app);
-    }
-    d.ctx.input.scroll_x = 0.;
-    d.render();
-    let tree=d.ctx.accessibility();
-    assert!(tree.nodes.iter().filter(|(_,n)|n.label()==Some("评分"))
-        .filter_map(|(_,n)|n.bounds()).any(|r|r.x0>240. && r.x1<=930. && r.y0<250.));
 }

@@ -1,6 +1,7 @@
 //! 标签栏、菜单、标签列表以及文献和目录拖放。
 
 use crate::state::{UiAction, UiViewState};
+use crate::theme::{selection_progress, tab_fill, tab_mark};
 use crate::workspace_tabs::Pane;
 use crate::{DragFolder, DragPaper, LibraryLocation, TabDrop, UiPalette, WorkspaceAction, WorkspaceTab};
 use cpui::{Color, CursorIcon, IconName, Rect, Response, Ui};
@@ -21,8 +22,9 @@ pub(super) enum TabDropHint { Allowed(TabDrop), OnlyTab }
 /// 渲染可横滚的标签及常驻新建按钮。
 pub(super) fn render(ui: &mut Ui<'_>, pane: &Pane, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     let reveal = reveal_changed_tab(ui, pane, state);
+    let border = ui.theme().border;
     ui.row().w_fill().h(TAB_HEIGHT).items_center().gap(2).px(3)
-        .bg(palette.glass_sidebar).border(1, palette.glass_rim).children(|ui| {
+        .bg(palette.tabbar_bg).border(1, border).children(|ui| {
             let (_, strip) = ui.scroll().both_axes().w_fill().h(TAB_HEIGHT - 2.0)
                 .children_with_response(|ui| {
                     let min_width = (TAB_WIDTH + 3.0) * pane.tabs.len() as f32 + 26.0;
@@ -70,13 +72,17 @@ fn render_tab(ui: &mut Ui<'_>, pane: &Pane, (index, reveal): (usize, bool), stat
     let focused = selected && state.workspace.focused == pane.id;
     let pinned = state.workspace.is_pinned(tab);
     let (title, icon) = tab_label(tab, state, palette);
-    let bg = if focused { palette.glass_panel } else if selected { palette.surface_2 } else { palette.glass_sidebar };
+    let progress = selection_progress(ui, focused);
+    let bg = tab_fill(selected && !focused, progress, palette);
     let fg = if focused { ui.theme().foreground } else { palette.text_secondary };
+    let hover = palette.surface_2.mix(palette.accent_text, 0.04 + 0.06 * progress);
+    let pressed = palette.surface_2.mix(palette.accent_text, 0.14);
     let (_, area) = ui.row().w(TAB_WIDTH).h(26).pl(6).gap(4).items_center().rounded(6).bg(bg)
-        .hover(|s| s.bg(palette.glass_panel)).children_with_response(|ui| {
+        .hover(|s| s.bg(hover)).active(|s| s.bg(pressed)).children_with_response(|ui| {
             ui.icon(if pinned { IconName::Pin } else { icon }).size(13).text_color(fg);
             ui.text(&title).w_fill().truncate().text_sm().text_color(fg).when(selected, |t| t.font_semibold());
             if !pinned && close_button(ui, palette) { actions.push(UiAction::Workspace(WorkspaceAction::Close(tab.clone()))); }
+            tab_mark(ui, progress, palette);
         });
     if reveal { ui.scroll_into_view(&area); }
     ui.tooltip(&area, &title);

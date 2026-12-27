@@ -1,6 +1,10 @@
 //! LitBoard 精选现代主题（Linear / Cursor / Everforest / Tokyo Night / Rosé Pine）与兼容主题集。
 
+#[path = "selection_motion.rs"]
+mod selection_motion;
+
 pub use crate::palette::{UiPalette, rank_chip_colors, tag_tint};
+pub(crate) use selection_motion::{feedback_motion, navigation_mark, rail_button, selection_fill, selection_progress, tab_fill, tab_mark};
 use crate::theme_specs::spec_for;
 use cpui::i18n::Translations;
 use cpui::{Appearance, Color, MotionEffect, Theme};

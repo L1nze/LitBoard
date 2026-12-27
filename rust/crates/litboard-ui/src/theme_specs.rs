@@ -1,4 +1,4 @@
-//! 精选现代主题（Linear Frost / Cursor Obsidian / Everforest / Rosé Pine / Tokyo Night）与经典主题色彩规格表。
+//! 定义现代与经典主题的表面、文字及语义配色。
 
 use crate::theme::ThemePreset;
 
@@ -57,38 +57,38 @@ pub(crate) const fn spec_for(preset: ThemePreset) -> ThemeColorSpec {
 const SPEC_LINEAR_LIGHT: ThemeColorSpec = ThemeColorSpec {
     is_dark: false, page: 0xf4f5f8, surface: 0xffffff, surface_2: 0xedeff4, surface_3: 0xe3e6ed,
     sidebar: 0xecedf2, topbar: 0xffffff, tabbar: 0xe7e9ef, rail: 0xe2e5ec,
-    fg: 0x111318, fg_secondary: 0x525866, fg_muted: 0x7a8191, border_rgb: 0x111318,
-    accent: 0x5e6ad2, accent_hover: 0x4f5bc4, accent_active: 0x424db3, accent_text: 0x4b56c2,
+    fg: 0x111318, fg_secondary: 0x525866, fg_muted: 0x566071, border_rgb: 0x111318,
+    accent: 0x5e6ad2, accent_hover: 0x4f5bc4, accent_active: 0x424db3, accent_text: 0x4953ba,
     on_accent: 0xffffff, success: 0x16a34a, warning: 0xd97706, danger: 0xdc2626,
     bar_dim: 0xc9cef2, gridline: 0xebedf0,
 };
 
-/// Cursor Obsidian：纯净中性曜石深灰 + 柔和靛蓝，通过表面色阶自然区分区块，告别刺眼格子线。
+/// Cursor Obsidian 使用曜石灰表面与柔和靛蓝。
 const SPEC_OBSIDIAN_DARK: ThemeColorSpec = ThemeColorSpec {
-    is_dark: true, page: 0x13151b, surface: 0x1a1d25, surface_2: 0x222631, surface_3: 0x2c303d,
-    sidebar: 0x0f1116, topbar: 0x1a1d25, tabbar: 0x0c0d12, rail: 0x0a0b0f,
-    fg: 0xedeff3, fg_secondary: 0x9ea4b0, fg_muted: 0x6b7180, border_rgb: 0xe5e7eb,
-    accent: 0x6e7bf2, accent_hover: 0x808cf5, accent_active: 0x5c69e3, accent_text: 0x8d98f7,
-    on_accent: 0xffffff, success: 0x34d399, warning: 0xfbbf24, danger: 0xf87171,
-    bar_dim: 0x303652, gridline: 0x23252c,
+    is_dark: true, page: 0x171b20, surface: 0x20252c, surface_2: 0x272e37, surface_3: 0x303944,
+    sidebar: 0x1b2027, topbar: 0x171b20, tabbar: 0x1a1f26, rail: 0x14181d,
+    fg: 0xe9eff2, fg_secondary: 0xb7c1cb, fg_muted: 0xb6c0ca, border_rgb: 0x9baab5,
+    accent: 0xa5acf5, accent_hover: 0xb7bdf8, accent_active: 0x9099e8, accent_text: 0xb8beff,
+    on_accent: 0x191e24, success: 0x85c4a4, warning: 0xedc582, danger: 0xf39d99,
+    bar_dim: 0x5e6896, gridline: 0x343d48,
 };
 
-/// Everforest Mist：清润林雾鼠尾草浅色，长时间阅读极度护眼。
+/// Everforest Mist 使用雾白纸面、冷灰绿和深松绿。
 const SPEC_EVERFOREST_LIGHT: ThemeColorSpec = ThemeColorSpec {
-    is_dark: false, page: 0xf1f5ef, surface: 0xfcfdfb, surface_2: 0xe8eee5, surface_3: 0xdce4d7,
-    sidebar: 0xe9efe6, topbar: 0xfcfdfb, tabbar: 0xe2e9de, rail: 0xdce4d8,
-    fg: 0x27322d, fg_secondary: 0x55645d, fg_muted: 0x76857d, border_rgb: 0x27322d,
-    accent: 0x3a7d5c, accent_hover: 0x2f6b4e, accent_active: 0x265940, accent_text: 0x2e6b4d,
-    on_accent: 0xffffff, success: 0x3a8559, warning: 0xc28121, danger: 0xc94a4a,
-    bar_dim: 0xb9d7c6, gridline: 0xe4eae0,
+    is_dark: false, page: 0xf2f4f2, surface: 0xfdfdfb, surface_2: 0xeff2ef, surface_3: 0xe3e9e5,
+    sidebar: 0xecf0ed, topbar: 0xeef1ef, tabbar: 0xecf0ed, rail: 0xe8ecea,
+    fg: 0x242d2a, fg_secondary: 0x4e5b56, fg_muted: 0x505e57, border_rgb: 0x637069,
+    accent: 0x2d614f, accent_hover: 0x254f40, accent_active: 0x1e4235, accent_text: 0x285947,
+    on_accent: 0xffffff, success: 0x35684c, warning: 0x835a1b, danger: 0xa44141,
+    bar_dim: 0x94b3a5, gridline: 0xdde5e0,
 };
 
 /// Rosé Pine Dawn：优雅柔瓷玫瑰浅色，微暖而不发黄，高口碑阅读风格。
 const SPEC_ROSE_PINE_DAWN: ThemeColorSpec = ThemeColorSpec {
     is_dark: false, page: 0xf7f0e8, surface: 0xfffaf4, surface_2: 0xefe6dc, surface_3: 0xe5d9ce,
     sidebar: 0xf0e7de, topbar: 0xfffaf4, tabbar: 0xeae0d6, rail: 0xe4d9ce,
-    fg: 0x3a344c, fg_secondary: 0x6b657e, fg_muted: 0x8f89a1, border_rgb: 0x463d5c,
-    accent: 0xb4637a, accent_hover: 0x9e5167, accent_active: 0x894257, accent_text: 0xa14d65,
+    fg: 0x3a344c, fg_secondary: 0x5e5670, fg_muted: 0x5e586e, border_rgb: 0x463d5c,
+    accent: 0x9d4d67, accent_hover: 0x8f435e, accent_active: 0x7e3751, accent_text: 0x8c4059,
     on_accent: 0xfffaf3, success: 0x286983, warning: 0xd7827e, danger: 0xb4637a,
     bar_dim: 0xe2c1ca, gridline: 0xede4dc,
 };
@@ -97,8 +97,8 @@ const SPEC_ROSE_PINE_DAWN: ThemeColorSpec = ThemeColorSpec {
 const SPEC_ROSE_PINE_MOON: ThemeColorSpec = ThemeColorSpec {
     is_dark: true, page: 0x232136, surface: 0x2b2841, surface_2: 0x35314e, surface_3: 0x403c5c,
     sidebar: 0x1d1b2d, topbar: 0x2b2841, tabbar: 0x181626, rail: 0x141220,
-    fg: 0xe0def4, fg_secondary: 0xa9a5c4, fg_muted: 0x7c7897, border_rgb: 0xe0def4,
-    accent: 0xc4a7e7, accent_hover: 0xd2baf0, accent_active: 0xea9a97, accent_text: 0xc4a7e7,
+    fg: 0xe0def4, fg_secondary: 0xcdc5e2, fg_muted: 0xc9c1df, border_rgb: 0xe0def4,
+    accent: 0xc4a7e7, accent_hover: 0xd2baf0, accent_active: 0xea9a97, accent_text: 0xdcc7f1,
     on_accent: 0x1d1b2d, success: 0x9ccfd8, warning: 0xf6c177, danger: 0xeb6f92,
     bar_dim: 0x4b436b, gridline: 0x332f4a,
 };
@@ -187,8 +187,8 @@ const SPEC_DRACULA: ThemeColorSpec = ThemeColorSpec {
 const SPEC_TOKYO_NIGHT: ThemeColorSpec = ThemeColorSpec {
     is_dark: true, page: 0x16161e, surface: 0x1a1b26, surface_2: 0x24283b, surface_3: 0x2f354d,
     sidebar: 0x0f0f15, topbar: 0x1a1b26, tabbar: 0x0f0f15, rail: 0x0b0b10,
-    fg: 0xd5dcf8, fg_secondary: 0xb4bbdd, fg_muted: 0x565f89, border_rgb: 0xc0caf5,
-    accent: 0x7aa2f7, accent_hover: 0x8eb2fc, accent_active: 0xbb9af7, accent_text: 0x7aa2f7,
+    fg: 0xd5dcf8, fg_secondary: 0xb4bbdd, fg_muted: 0xa6afce, border_rgb: 0xc0caf5,
+    accent: 0x7aa2f7, accent_hover: 0x8eb2fc, accent_active: 0xbb9af7, accent_text: 0xa6bdff,
     on_accent: 0x15161e, success: 0x9ece6a, warning: 0xe0af68, danger: 0xf7768e,
     bar_dim: 0x364466, gridline: 0x24283b,
 };

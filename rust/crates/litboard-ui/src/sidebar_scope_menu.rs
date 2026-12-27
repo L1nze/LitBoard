@@ -36,7 +36,7 @@ fn render_trash_items(ui: &mut Ui<'_>, state: &UiViewState, actions: &mut Vec<Ui
 /// 活跃视图提供图谱、根级新建和导入。
 fn render_active_items(ui: &mut Ui<'_>, scope: LibraryScope, state: &mut UiViewState, actions: &mut Vec<UiAction>) {
     let language = state.language;
-    crate::export_target::export_menu(ui, crate::ExportTarget::Scope(scope), actions);
+    crate::export_target::export_menu(ui, language, || crate::ExportTarget::Scope(scope), actions);
     if ui.menu_item(t(language, "构建引文网络", "Build citation network")).clicked() {
         actions.push(UiAction::Selection(SelectionAction::OpenScopeGraph(scope)));
     }

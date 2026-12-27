@@ -7,6 +7,9 @@ use litboard_ui::{ReaderAction, SettingsAction, SettingsTab, UiAction, UiLanguag
 use std::path::Path;
 use litboard_app::reader_services::{TranslateClient, TranslateRequest};
 
+#[path = "reader_layout/toolbar.rs"]
+mod toolbar;
+
 struct Translator;
 
 impl TranslateClient for Translator {
@@ -73,6 +76,11 @@ fn shot(app: &mut LitBoardApp, ctx: &mut Context, target: &mut Offscreen, name: 
         ctx.frame(target, app);
     }
     assert_eq!(ctx.text_scale(), TextScale::Fixed(1.2));
+    capture(target, name);
+}
+
+/// 按需保存离屏画面。
+fn capture(target: &Offscreen, name: &str) {
     let Some(dir) = std::env::var_os("LITBOARD_LAYOUT_SHOTS") else { return; };
     let dir = std::path::PathBuf::from(dir);
     std::fs::create_dir_all(&dir).unwrap();

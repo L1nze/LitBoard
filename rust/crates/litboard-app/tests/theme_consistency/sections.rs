@@ -120,16 +120,29 @@ fn narrow_english_detail_actions_do_not_toggle_their_sections() {
     );
     desk.click_section("Information", true);
     assert_eq!(desk.folded(), &BTreeSet::from(["info".to_owned()]));
-    desk.scroll_detail_down();
     let copy = desk.detail_bounds("Copy abstract", true);
     let abstract_text = desk.app.inner.state.view.selected_paper().unwrap().abstract_text.clone();
     assert_eq!(desk.click_capture(copy).as_deref(), Some(abstract_text.as_str()));
     assert_eq!(desk.folded(), &BTreeSet::from(["info".to_owned()]));
     desk.click_section("Abstract", false);
     assert_eq!(desk.folded(), &BTreeSet::from(["abstract".to_owned(), "info".to_owned()]));
-    desk.scroll_detail_down();
     assert_eq!(desk.click_capture(desk.detail_bounds("Copy abstract", true)).as_deref(), Some(abstract_text.as_str()));
     assert_eq!(desk.folded(), &BTreeSet::from(["abstract".to_owned(), "info".to_owned()]));
     desk.click_section("Abstract", true);
     assert_eq!(desk.folded(), &BTreeSet::from(["info".to_owned()]));
+}
+
+/// 在此前滚至下部时选新文献，仍可立即查看题名。
+#[test]
+fn selecting_another_paper_reveals_its_title() {
+    let (_dir, mut desk) = detail_window(
+        ThemePreset::EverforestLight, UiLanguage::ZhCn, 100, (1280.0, 720.0), true,
+    );
+    desk.scroll_detail_down();
+    desk.detail_bounds("阅读笔记", true);
+    select_different_paper(&mut desk);
+    let title = desk.app.inner.state.view.selected_paper().unwrap().title.clone();
+    let copy = desk.detail_bounds("复制标题", true);
+    assert!(copy.y0 < 135.0);
+    assert_eq!(desk.click_capture(copy).as_deref(), Some(title.as_str()));
 }

@@ -107,12 +107,26 @@ pub struct CitationGraphViewState {
     pub color_mode: GraphColorMode,
     /// 左侧文献清单过滤词。
     pub filter_query: String,
-    /// 画布缩放倍率（0.5..=2.5）。
+    /// 画布缩放倍率（0.55..=2.4）。
     pub zoom: f32,
     /// 画布平移偏移 X（像素）。
     pub pan_x: f32,
     /// 画布平移偏移 Y（像素）。
     pub pan_y: f32,
+}
+
+impl CitationGraphViewState {
+    /// 为按钮和滚轮应用同一缩放范围。
+    pub(crate) fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.55, 2.4);
+    }
+
+    /// 恢复初始缩放和平移。
+    pub(crate) fn reset_viewport(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+    }
 }
 
 impl Default for CitationGraphViewState {

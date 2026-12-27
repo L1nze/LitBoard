@@ -48,6 +48,7 @@ impl AppState {
             SettingsAction::SelectThemeId(id) => self.handle_select_theme_id(id, fx),
             SettingsAction::SelectLanguageId(id) => self.handle_select_language_id(id, fx),
             SettingsAction::SetFontScale(pct) => self.handle_set_font_scale(pct, fx),
+            SettingsAction::SetReduceMotion(reduced) => self.set_reduce_motion(reduced, fx),
             cloud => self.dispatch_cloud_settings_action(cloud, fx),
         }
     }
@@ -204,6 +205,18 @@ impl AppState {
         fx.theme_preset = (self.view.appearance != UiAppearance::System).then_some(preset);
         fx.appearance = Some(self.view.appearance);
         self.save_settings_now(fx);
+    }
+
+    /// 保存动效偏好后刷新各窗口的主题。
+    fn set_reduce_motion(&mut self, reduced: bool, fx: &mut DispatchEffects) {
+        self.view.settings.reduce_motion = reduced;
+        if self.save_settings_checked(fx) {
+            let appearance = self.startup_effects();
+            fx.appearance = appearance.appearance;
+            fx.theme_preset = appearance.theme_preset;
+        } else {
+            self.view.settings.reduce_motion = self.settings.reduce_motion;
+        }
     }
 
     /// 应用界面语言 ID 并落盘。

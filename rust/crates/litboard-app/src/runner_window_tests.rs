@@ -57,6 +57,26 @@ fn new_window_library_tabs_are_unpinned() {
     }
 }
 
+/// 新窗口的明暗主题都读取保存的动效偏好。
+#[test]
+fn new_workspace_window_uses_saved_motion_preference() {
+    for reduced in [true, false] {
+        let mut app = LitBoardApp::with_synthetic_count(4);
+        app.state.view.settings.theme_id = "auto".into();
+        app.state.settings.reduce_motion = reduced;
+        let mut command = WindowCommand { app, action: Some(UiAction::Workspace(WorkspaceAction::NewWindow)) };
+        let mut ctx = cpui::Context::new(litboard_ui::litboard_light_theme());
+        let mut target = cpui::Offscreen::new(900.0, 700.0, 1.0).unwrap();
+        let frame = ctx.frame(&mut target, &mut command);
+        let [(_, options)] = frame.open_windows.as_slice() else { panic!("应请求新工作区窗口") };
+        assert_eq!(options.appearance, cpui::Appearance::System);
+        for theme in [&options.themes.0, &options.themes.1] {
+            assert_eq!(theme.motion == 0.0, reduced);
+            assert!(!theme.motion_enabled(cpui::MotionEffect::Scroll));
+        }
+    }
+}
+
 /// 拖出标签后的窗口请求带走原标签和固定状态。
 #[test]
 fn dropping_outside_requests_detached_native_window() {

@@ -1,6 +1,6 @@
 //! 隔离窗口与合成文档样本。
 
-use cpui::{Context, Offscreen, Shortcut};
+use cpui::{Context, Offscreen, Shortcut, accesskit::Role};
 use litboard_app::LitBoardApp;
 use litboard_pdf_sys::{SamplePageSpec, build_sample_pdf};
 use litboard_reader_epub::{SampleEpubChapter, build_sample_epub};
@@ -83,6 +83,21 @@ impl Desktop {
             .find(|r| r.x0 > 42.0 && r.x0 < 320.0)
             .unwrap_or_else(|| panic!("missing sidebar folder: {label}"));
         ((rect.x0 + rect.x1) as f32 / 2.0, (rect.y0 + rect.y1) as f32 / 2.0)
+    }
+
+    /// 获取实际表格中位于文献行下方的空白落点。
+    pub(super) fn library_blank_point(&self) -> (f32, f32) {
+        let tree = self.ctx.accessibility();
+        let table = tree.nodes.iter().find_map(|(_, node)| {
+            (node.role() == Role::Table).then(|| node.bounds()).flatten()
+        }).expect("visible paper table");
+        let x = (table.x0 + table.x1) / 2.0;
+        let bottom = tree.nodes.iter().filter(|(_, node)| node.role() == Role::Row)
+            .filter_map(|(_, node)| node.bounds())
+            .filter(|row| row.x0 <= x && x <= row.x1 && row.y0 >= table.y0 && row.y1 <= table.y1)
+            .map(|row| row.y1).fold(table.y0, f64::max);
+        assert!(bottom > table.y0 && table.y1 - bottom > 30.0, "table {table:?}, last row y={bottom}");
+        (x as f32, ((bottom + table.y1) / 2.0) as f32)
     }
 
     /// 创建顶层文件夹并取回标识。

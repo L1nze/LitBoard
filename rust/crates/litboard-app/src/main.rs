@@ -48,7 +48,7 @@ fn startup_window_options(paths: Option<&litboard_app::data_bootstrap::StartupDa
     let config = WindowConfig::default();
     let Some(paths) = paths else { return LitBoardApp::window_options(&config) };
     let settings = litboard_app::app_settings::load_settings(&paths.config_dir, &paths.library_dir);
-    LitBoardApp::window_options_for_theme(&config, &settings.theme_preset)
+    LitBoardApp::window_options_for_preferences(&config, &settings.theme_preset, settings.reduce_motion)
 }
 
 /// 初始化桌面集成及用户明确选取的导入。
@@ -185,7 +185,23 @@ mod theme_tests {
         let options = startup_window_options(Some(&paths));
         assert_eq!(options.appearance, cpui::Appearance::Light);
         assert_eq!(options.themes.0.background, theme_for_preset(ThemePreset::DEFAULT_LIGHT).background);
+        assert!(options.themes.0.motion > 0.0 && options.themes.1.motion > 0.0);
         assert_eq!(std::fs::read(settings).unwrap(), bytes);
+        assert!(!paths.library_dir.exists());
+    }
+
+    /// 原生窗口首帧即采用减少动态效果偏好。
+    #[test]
+    fn startup_window_reads_reduce_motion_for_both_appearances() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = StartupDataPaths {
+            bootstrap_dir: PathBuf::new(), config_dir: root.path().to_owned(),
+            library_dir: root.path().join("unopened"), legacy_backup_dir: None,
+        };
+        std::fs::write(root.path().join("settings.json"), br#"{"themePreset":"auto","reduceMotion":true}"#).unwrap();
+        let options = startup_window_options(Some(&paths));
+        assert_eq!(options.appearance, cpui::Appearance::System);
+        assert_eq!((options.themes.0.motion, options.themes.1.motion), (0.0, 0.0));
         assert!(!paths.library_dir.exists());
     }
 }

@@ -50,7 +50,9 @@ impl LitBoardApp {
             let Some(entry) = self.windows.entries.get(&id) else { continue };
             let english = self.state.view.language == litboard_ui::UiLanguage::EnUs;
             let config = WindowConfig { title: super::window_name(id, english), ..WindowConfig::default() };
-            let mut options = Self::window_options_for_theme(&config, &self.state.view.settings.theme_id).focused(active == Some(id));
+            let prefs = &self.state.view.settings;
+            let mut options = Self::window_options_for_preferences(&config, &prefs.theme_id, self.state.settings.reduce_motion)
+                .focused(active == Some(id));
             if let Some((x, y)) = ui.window_position() {
                 let offset = 32.0 * (id % 8) as f32;
                 options = options.position(x + offset, y + offset);

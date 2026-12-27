@@ -71,6 +71,7 @@ fn project_preferences(cfg: &AppSettings, v: &mut SettingsViewState) {
     v.theme_id = canonical_theme_id(&cfg.theme_preset).into();
     v.language_id = cfg.language.clone();
     v.font_scale_pct = litboard_ui::settings_state::font_scale(cfg.font_scale_pct);
+    v.reduce_motion = cfg.reduce_motion;
     v.new_library_tab_location = cfg.new_library_tab_location;
     v.tab_title_format = cfg.tab_title_format;
     v.open_reader_in_window = cfg.open_reader_in_window;
@@ -172,6 +173,7 @@ fn sync_preferences(cfg: &mut AppSettings, v: &SettingsViewState) {
     cfg.set_theme_id(&v.theme_id);
     cfg.language = v.language_id.clone();
     cfg.font_scale_pct = litboard_ui::settings_state::font_scale(v.font_scale_pct);
+    cfg.reduce_motion = v.reduce_motion;
     cfg.new_library_tab_location = v.new_library_tab_location;
     cfg.tab_title_format = v.tab_title_format;
     cfg.open_reader_in_window = v.open_reader_in_window;

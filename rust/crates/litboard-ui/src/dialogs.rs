@@ -60,17 +60,17 @@ fn render_drawer_paper_card(
             ui.text(format_args!("{}: {}", t!("detail-tags"), paper.tags.join(" · "))).muted();
         }
         ui.column().w_fill().p(8).rounded(7).bg(palette.surface_2).children(|ui| {
-            let abs = if paper.abstract_text.is_empty() { "暂无摘要" } else { &paper.abstract_text };
+            let abs = if paper.abstract_text.trim().is_empty() { palette.t("暂无摘要", "No abstract") } else { &paper.abstract_text };
             ui.text(abs).text_sm();
         });
-        render_drawer_paper_actions(ui, paper, actions);
+        render_drawer_paper_actions(ui, paper, palette, actions);
     });
 }
 
 /// 渲染文献详情抽屉中的操作。
-fn render_drawer_paper_actions(ui: &mut Ui<'_>, paper: &PaperRowView, actions: &mut Vec<UiAction>) {
+fn render_drawer_paper_actions(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     ui.row().gap(8).children(|ui| {
-        if ui.button("打开阅读").icon(IconName::FileOpen).primary().small().clicked() {
+        if ui.button(palette.t("打开阅读", "Open in reader")).icon(IconName::FileOpen).primary().small().clicked() {
             ui.close_dialog("detail");
             actions.push(UiAction::ToggleDetailDrawer(false));
             actions.push(UiAction::OpenPaperReader(paper.id.clone()));

@@ -20,8 +20,8 @@ pub(crate) fn render_winc_titlebar(ui: &mut Ui<'_>, state: &mut UiViewState, pal
     ui.row().w_fill().h(40).items_center().drag_window().children(|ui| {
         render_brand_logo(ui, state, palette, actions);
         if let Some(left) = left {
-            render_left_sidebar_header_slot(ui, state, left.shown, palette, actions);
-        } else { render_compact_history_nav(ui, state, palette, actions); }
+            render_left_sidebar_header_slot(ui, state, left.shown, palette);
+        } else { render_compact_history_nav(ui, state, palette); }
         render_center_tabs_zone(ui, state, palette, actions);
         render_right_titlebar_zone(ui, state, right.map(|pane| pane.shown), palette, border, actions);
     });
@@ -49,47 +49,37 @@ fn render_brand_logo(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalet
             ui.image(bmp).size(26, 26);
         }
     });
-    ui.tooltip(&resp, format!("LitBoard {} · {}", state.app_version, palette.t("纯 Rust 文献看板（点击回到文献库）", "Return to library")));
+    ui.tooltip(&resp, format!("LitBoard {} · {}", state.app_version, palette.t("返回文献库", "Return to library")));
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     if resp.clicked() { state.graph_view.open = false; actions.push(UiAction::SelectTab(None)); }
 }
 
 /// 对齐左栏与顶部品牌入口。
-fn render_left_sidebar_header_slot(ui: &mut Ui<'_>, state: &mut UiViewState, width: f32, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+fn render_left_sidebar_header_slot(ui: &mut Ui<'_>, state: &mut UiViewState, width: f32, palette: &UiPalette) {
     let compact = width < 212.0 || (width < 228.0 && state.settings.font_scale_pct > 115);
     ui.row().w(width).h(40).pl(8).pr(6).gap(4).items_center().children(|ui| {
-        render_brand_version_and_update(ui, state, compact, palette, actions);
+        render_brand_version_and_update(ui, state, compact, palette);
     });
     ui.row().w(SPLIT_HANDLE).h(38);
 }
 
-/// 侧栏收起时在左上角保留品牌、版本号与检查更新入口。
-fn render_compact_history_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+/// 侧栏收起时保留品牌和版本信息。
+fn render_compact_history_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
     ui.row().h(40).px(6).gap(4).items_center().children(|ui| {
-        render_brand_version_and_update(ui, state, false, palette, actions);
+        render_brand_version_and_update(ui, state, false, palette);
     });
 }
 
-/// 绘制品牌标题、版本号标签及带红点高亮的检查更新入口。
-fn render_brand_version_and_update(ui: &mut Ui<'_>, state: &mut UiViewState, compact: bool, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let ver = if state.app_version.is_empty() { "v2.0.4" } else { state.app_version.as_str() };
-    ui.text("LitBoard").text_sm().font_semibold().text_color(palette.text_secondary);
-    ui.row().px(5).py(1).rounded(5).bg(palette.surface_2).children(|ui| {
-        ui.text(ver).text_size(10.5).text_color(palette.text_secondary).tabular_nums(true);
-    });
+/// 突出品牌名称，仅在有新版时提示更新。
+fn render_brand_version_and_update(ui: &mut Ui<'_>, state: &mut UiViewState, compact: bool, palette: &UiPalette) {
+    ui.text("LitBoard").text_size(14).font_bold();
+    if !state.app_version.is_empty() {
+        ui.text(&state.app_version).text_size(10.5).text_color(palette.text_secondary).tabular_nums(true);
+    }
     ui.spacer();
     if let Some(new_ver) = state.integrations.update_available_version.clone() {
         render_new_version_pill(ui, state, compact, &new_ver, palette);
-        return;
     }
-    let tip = format!("{}（{}）", t(state.language, "检查更新", "Check for updates"), state.update_status_text);
-    let label = if state.integrations.update_checking { t(state.language, "检查中…", "Checking…") } else { t(state.language, "检查更新", "Updates") };
-    let clicked = if compact {
-        bar_icon_btn(ui, label, IconName::Refresh, &tip, false, state.integrations.update_checking, palette)
-    } else {
-        ui.button(label).icon(IconName::Refresh).ghost().small().disabled(state.integrations.update_checking).tooltip(tip).clicked()
-    };
-    if clicked { actions.push(UiAction::CheckUpdates); }
 }
 
 /// 发现新版本时在左上角渲染带醒目红点的高对比胶囊入口。
@@ -119,11 +109,11 @@ fn render_center_tabs_zone(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.row().w_fill().h(40).pl(6).pr(6).gap(4).items_center().overflow_hidden().children(|ui| {
+    ui.row().w_fill().h(40).pl(8).pr(6).gap(5).items_center().overflow_hidden().children(|ui| {
+        render_import_button(ui, state, palette, actions);
         if state.graph_view.open && render_winc_tab_item(ui, t(state.language, "引文网络", "Citation graph"), IconName::Share, true, true, palette).1 {
             state.graph_view.open = false;
         }
-        render_quick_add_tab_btn(ui, state, palette);
         let list = palette.t("标签页列表", "Tab list");
         if bar_icon_btn(ui, list, IconName::List, list, false, false, palette) {
             ui.open_dialog(crate::workspace_view::LIST_DIALOG);
@@ -187,7 +177,6 @@ fn render_top_right_quick_tools(
     ui.row().h(38).pr(4).gap(2).items_center().children(|ui| {
         if bar_icon_btn(ui, t(state.language, "撤销", "Undo"), IconName::Undo, palette.t("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"), false, !state.can_undo, palette) { actions.push(UiAction::Undo); }
         if bar_icon_btn(ui, t(state.language, "重做", "Redo"), IconName::Redo, palette.t("前进 / 重做 (Ctrl+Y)", "Redo (Ctrl+Y)"), false, !state.can_redo, palette) { actions.push(UiAction::Redo); }
-        if bar_icon_btn(ui, t(state.language, "导入", "Import"), IconName::FolderOpen, palette.t("导入 .bib / .ris / .pdf / .json 文件", "Import .bib, .ris, .pdf, or .json files"), false, false, palette) { actions.push(UiAction::RequestImportDialog); }
         ui.row().w(1).h(14).mx(2).bg(border);
         if sync_button::render(ui, state, palette) {
             actions.push(UiAction::TriggerSyncCheck);
@@ -261,14 +250,15 @@ fn render_inline_tab_close(ui: &mut Ui<'_>, palette: &UiPalette) -> bool {
     resp.clicked()
 }
 
-/// 显示快速添加按钮。
-fn render_quick_add_tab_btn(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette) {
-    let (_, resp) = ui.row().size(26, 26).ml(2).center().rounded(7)
-        .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
-        .children_with_response(|ui| { ui.icon(IconName::Plus).size(13).text_color(palette.text_secondary); });
-    ui.tooltip(&resp, t(state.language, "添加文献", "Add paper"));
-    if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
-    if resp.clicked() { state.add_dialog_open = true; }
+/// 把导入文献作为可读的顶栏入口。
+fn render_import_button(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    let label = palette.t("导入文献", "Import papers");
+    let tip = palette.t("导入 BibTeX、RIS、PDF 或 JSON 文件", "Import BibTeX, RIS, PDF, or JSON files");
+    let compact = ui.window_size().0 < 920.0 && state.settings.font_scale_pct > 120;
+    let button = ui.button(label).icon(IconName::FolderOpen).primary().small().tooltip(tip);
+    if (if compact { button.icon_only() } else { button }).clicked() {
+        actions.push(UiAction::RequestImportDialog);
+    }
 }
 
 /// 渲染标题栏通用 26×26 静谧图标按钮。

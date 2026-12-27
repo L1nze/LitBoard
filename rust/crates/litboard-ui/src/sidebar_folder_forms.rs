@@ -55,7 +55,7 @@ fn render_folder_content_items(ui: &mut Ui<'_>, folder: &FolderItemView, state: 
     if ui.menu_item(t(state.language, "在此导入文件夹…", "Import folder here…")).icon(IconName::Folder).clicked() {
         actions.push(UiAction::Selection(SelectionAction::ImportFolderInto(Some(folder.id.clone()))));
     }
-    crate::export_target::export_menu(ui, crate::ExportTarget::Folder(folder.id.clone()), actions);
+    crate::export_target::export_menu(ui, state.language, || crate::ExportTarget::Folder(folder.id.clone()), actions);
     if ui.menu_item(t(state.language, "构建引文网络", "Build citation network")).clicked() {
         actions.push(UiAction::Integration(IntegrationAction::OpenCitationGraphForFolder(folder.id.clone())));
     }

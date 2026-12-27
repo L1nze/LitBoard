@@ -1,29 +1,21 @@
-//! Electron 对齐的 PDF 悬浮划词弹层：五色高亮/下划线/内联批注、异步学术翻译与一键摘录。
+//! PDF 划词弹层，提供标注、学术翻译和摘录操作。
 
 use crate::reader_types::{ReaderAction, ReaderTabView, ReaderTranslationSource};
 use crate::state::UiAction;
 use crate::theme::UiPalette;
-use cpui::{Color, Rect, Ui};
-
-const HIGHLIGHT_SWATCHES: [(u32, &str, &str); 5] = [
-    (0xffd400, "黄色高亮", "Yellow highlight"),
-    (0x4ade80, "绿色高亮", "Green highlight"),
-    (0x60a5fa, "蓝色高亮", "Blue highlight"),
-    (0xf472b6, "粉色高亮", "Pink highlight"),
-    (0xc084fc, "紫色高亮", "Purple highlight"),
-];
+use cpui::{Rect, Ui};
 
 /// 在视口内显示可滚动的划词弹层。
 pub(crate) fn render_selection_popover(ui: &mut Ui<'_>, tab: &mut ReaderTabView, host_rect: Rect, palette: &UiPalette, actions: &mut Vec<UiAction>) {
     if !tab.popover.open || tab.excerpt_text.trim().is_empty() || host_rect.w < 220.0 || host_rect.h < 140.0 { return; }
     let has_tr = !tab.translate_result.is_empty() || !tab.translate_status.is_empty();
     let (left, top, pop_w, max_h) = compute_clamped_popover_frame(host_rect, tab.popover.anchor_vp, tab.popover.note_open, has_tr);
-    let border = ui.theme().accent;
+    let border = ui.theme().border_strong;
     ui.scroll().absolute().left(left).top(top).w(pop_w).max_h(max_h).p(10).gap(6)
         .rounded(10).bg(palette.card_bg).border(1, border).shadow_lg().children(|ui| {
             render_source_header(ui, tab, palette);
             render_action_buttons_row(ui, tab, palette, actions);
-            render_colors_and_auto_row(ui, tab, palette, border, actions);
+            render_colors_and_auto_row(ui, tab, palette, actions);
             if tab.popover.note_open { render_inline_note_composer(ui, tab, palette, actions); }
             if tab.translation_request.as_ref().is_none_or(|r| r.source != ReaderTranslationSource::Formula) {
                 render_inline_translation_panel(ui, tab, palette, actions);
@@ -88,24 +80,9 @@ fn render_action_buttons_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: 
 }
 
 /// 显示高亮色点和自动翻译开关。
-fn render_colors_and_auto_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, accent: Color, actions: &mut Vec<UiAction>) {
-    ui.row().w_fill().gap(6).items_center().children(|ui| {
-        for (hex, zh, en) in HIGHLIGHT_SWATCHES {
-            let active = tab.annot_color_hex == hex;
-            let ring = if active { accent } else { Color::hex(hex) };
-            let (_, resp) = ui.row()
-                .w(16)
-                .h(16)
-                .rounded(999)
-                .bg(Color::hex(hex))
-                .border(if active { 2 } else { 1 }, ring)
-                .children_with_response(|_| {});
-            ui.tooltip(&resp, palette.t(zh, en));
-            if resp.clicked() {
-                tab.annot_color_hex = hex;
-            }
-        }
-        ui.spacer();
+fn render_colors_and_auto_row(ui: &mut Ui<'_>, tab: &mut ReaderTabView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    ui.row().w_fill().flex_wrap().gap(6).items_center().children(|ui| {
+        super::reader_swatches::render(ui, &mut tab.annot_color_hex, palette, 0x4ade80);
         let mut auto = tab.auto_translate;
         if ui.checkbox(&mut auto, palette.t("自动翻译", "Auto-translate")).changed() {
             tab.auto_translate = auto;

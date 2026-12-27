@@ -110,6 +110,8 @@ pub enum SecretField {
 pub enum SettingsAction {
     /// 即时落盘当前设置视图与非空凭据草稿。
     SaveNow,
+    /// 切换并保存减少动态效果的偏好。
+    SetReduceMotion(bool),
     /// 按标识复制已保存的本机凭据。
     CopySecret(SecretField),
     /// 先提交原服务商的凭据再切换翻译服务。

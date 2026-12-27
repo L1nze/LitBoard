@@ -1,61 +1,73 @@
-//! 纯 Rust CPUI 高颜值引文网络矢量画布：微点阵底纹、社区光晕、二次贝塞尔弧线、双色模式与交互高亮。
+//! 绘制引文网络并处理画布上的缩放、拖动和选点。
+
+#[path = "graph_gestures.rs"]
+mod gestures;
 
 use crate::graph_types::{CitationGraphViewState, GraphColorMode, GraphNodeView};
 use crate::theme::UiPalette;
 use cpui::{Color, CursorIcon, FillRule, Font, LineCap, Painter, Path, Rect, Sizing, StrokeStyle, Ui};
+use gestures::{GraphGesture, projection_center, projection_height};
 use std::collections::{HashMap, HashSet};
 
 /// 社区低饱和学术调色板（莫兰迪蓝、琥珀、松绿、绛紫、陶红、青灰）。
 const COMMUNITY_HEX: &[u32] = &[0x3B6EA5, 0xC8833B, 0x3D8B74, 0x7C5BA6, 0xB85A5A, 0x5B7D8C];
 
-/// 渲染中间交互式纯 Rust 引文图矢量画布（支持悬停一跳邻域高亮与点击选点）。
+/// 渲染可缩放、拖动及选点的引文画布。
 pub(crate) fn render_graph_canvas(
     ui: &mut Ui<'_>,
     graph: &mut CitationGraphViewState,
     palette: &UiPalette,
     is_dark: bool,
 ) {
-    let pointer = ui.pointer();
-    let (zoom, pan_x, pan_y) = (graph.zoom, graph.pan_x, graph.pan_y);
-    let (nodes, edges) = (graph.nodes.clone(), graph.edges.clone());
-    let (selected, color_mode) = (graph.selected_node_id.clone(), graph.color_mode);
-    let mut next_hover: Option<String> = None;
-    let mut clicked_id: Option<String> = None;
-
-    let resp = ui.canvas(Sizing::FILL, Sizing::FILL).track_pointer().paint(|p| {
+    let (pointer, scroll) = (ui.pointer(), ui.input().scroll);
+    let mut gesture = ui.local("citation-graph-input", GraphGesture::default);
+    let mut dragged = false;
+    let canvas = ui.canvas(Sizing::FILL, Sizing::FILL).track_pointer()
+        .aria_label(palette.t("引文画布", "Citation canvas"));
+    let response = canvas.paint(|p| {
         let (w, h) = p.size();
         if w <= 16.0 || h <= 16.0 { return; }
-        let coords = project_node_coords(&nodes, w, h, zoom, pan_x, pan_y);
-        let rect = p.response().rect();
-        if p.response().hovered() && let Some((px, py)) = pointer {
-            next_hover = hit_test_node(&nodes, &coords, px - rect.x, py - rect.y);
-        }
-        let hover_dim = next_hover.is_some();
-        let focus = next_hover.as_deref().or(selected.as_deref());
-        let focus_set = build_focus_neighborhood(focus, &edges);
-        let (min_yr, max_yr) = year_bounds(&nodes);
-        draw_dot_backdrop(p, w, h, palette, is_dark);
-        draw_community_auras(p, &nodes, &coords, is_dark);
-        draw_curved_edges(p, &edges, &coords, focus, hover_dim, is_dark);
-        draw_graph_nodes(p, &nodes, &coords, focus, &focus_set, selected.as_deref(), hover_dim, color_mode, min_yr, max_yr, is_dark);
-        draw_node_labels(p, &nodes, &coords, focus, &focus_set, hover_dim, palette, is_dark);
-        draw_canvas_legend(p, w, h, min_yr, max_yr, graph.community_count, color_mode, palette, is_dark);
+        dragged = gesture.update(graph, p.response(), pointer, scroll);
+        paint_graph(p, graph, if dragged { None } else { pointer }, palette, is_dark);
     });
-    if resp.hovered() && next_hover.is_some() {
-        ui.set_cursor(CursorIcon::Pointer);
-    }
-    if resp.clicked() {
-        clicked_id = next_hover.clone();
-    }
-    graph.hovered_node_id = next_hover;
-    if let Some(id) = clicked_id {
-        graph.selected_node_id = Some(id);
+    ui.local_mut("citation-graph-input", GraphGesture::default, |state| *state = gesture);
+    if dragged && response.pressed() { ui.set_cursor(CursorIcon::Grabbing); }
+    else if response.hovered() {
+        let cursor = if graph.hovered_node_id.is_some() { CursorIcon::Pointer } else { CursorIcon::Grab };
+        ui.set_cursor(cursor);
     }
 }
 
-/// 将归一化节点坐标按当前缩放与平移映射到画布像素坐标（底部预留图例安全区）。
+/// 用应用手势后的视口投影、绘制并点选。
+fn paint_graph(p: &mut Painter<'_>, graph: &mut CitationGraphViewState, pointer: Option<(f32, f32)>, palette: &UiPalette, dark: bool) {
+    let (w, h) = p.size();
+    let nodes = &graph.nodes;
+    let edges = &graph.edges;
+    let coords = project_node_coords(nodes, w, h, graph.zoom, graph.pan_x, graph.pan_y);
+    let response = p.response();
+    let rect = response.rect();
+    graph.hovered_node_id = pointer.filter(|_| response.hovered())
+        .and_then(|(x, y)| hit_test_node(nodes, &coords, x - rect.x, y - rect.y));
+    if response.clicked() && let Some(id) = &graph.hovered_node_id {
+        graph.selected_node_id = Some(id.clone());
+    }
+    let selected = graph.selected_node_id.as_deref();
+    let focus = graph.hovered_node_id.as_deref().or(selected);
+    let dim = graph.hovered_node_id.is_some();
+    let neighbors = build_focus_neighborhood(focus, edges);
+    let (min, max) = year_bounds(nodes);
+    draw_dot_backdrop(p, w, h, palette, dark);
+    draw_community_auras(p, nodes, &coords, dark);
+    draw_curved_edges(p, edges, &coords, focus, dim, dark);
+    draw_graph_nodes(p, nodes, &coords, focus, &neighbors, selected, dim, graph.color_mode, min, max, dark);
+    draw_node_labels(p, nodes, &coords, focus, &neighbors, dim, palette, dark);
+    draw_canvas_legend(p, w, h, min, max, graph.community_count, graph.color_mode, palette, dark);
+}
+
+/// 将归一化节点映射到缩放平移后的画布。
 fn project_node_coords(nodes: &[GraphNodeView], w: f32, h: f32, zoom: f32, pan_x: f32, pan_y: f32) -> HashMap<String, (f32, f32)> {
-    let (usable_h, cx, cy) = ((h - 84.0).max(80.0), w * 0.5, (h - 84.0).max(80.0) * 0.5 + 8.0);
+    let usable_h = projection_height(h);
+    let (cx, cy) = projection_center(w, h);
     nodes.iter().map(|n| {
         let x = cx + (n.norm_x * w - cx) * zoom + pan_x;
         let y = cy + (n.norm_y * usable_h + 8.0 - cy) * zoom + pan_y;

@@ -1,4 +1,4 @@
-//! 升级版右侧 AI 助手面板：顶栏、历史会话搜索与批量删除、流式消息与工具/推理折叠卡片。
+//! 渲染助手会话、配置提示、工具过程及建议问题。
 
 #[path = "ai_context_chips.rs"]
 mod ai_context_chips;
@@ -94,7 +94,6 @@ fn render_active_plan(
 
 /// 给助手标题和会话操作分配宽度。
 fn render_ai_header(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let border = ui.theme().border;
     let active_title = state.agent.active_session_id.as_ref()
         .and_then(|id| state.agent.sessions.iter().find(|s| &s.id == id))
         .map(|s| s.title.as_str()).unwrap_or(palette.t("AI 调研助手", "Research assistant")).to_owned();
@@ -102,7 +101,7 @@ fn render_ai_header(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalett
         palette.t("AI 调研助手", "AI assistant")
     } else { &active_title };
     let compact = ui.available_width() < 320.0 + f32::from(state.settings.font_scale_pct.saturating_sub(100));
-    ui.row().w_fill().px(10).py(8).gap(6).items_center().bg(palette.surface_2).border(1, border).children(|ui| {
+    ui.row().w_fill().px(12).py(8).gap(7).items_center().children(|ui| {
         ui.icon(IconName::Sparkle).size(14).text_color(palette.accent_text);
         let title = ui.text(heading).w_fill().font_semibold().truncate().response();
         ui.tooltip(&title, &active_title);
@@ -148,7 +147,7 @@ fn render_ai_messages(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPale
         scroll.children_with_response(|ui| {
             if !state.agent.api_key_configured { render_missing_key_banner(ui, state, palette, actions); }
             if messages.is_empty() && !streaming && state.agent.show_suggestions {
-                render_empty_suggestions(ui, state, palette, actions);
+                render_empty_suggestions(ui, palette, actions);
             }
             for (idx, msg) in messages.iter().enumerate() {
                 ui.key(("agent-message", idx), |ui| render_message_card(ui, state, idx, msg, palette, actions));
@@ -164,37 +163,41 @@ fn render_ai_messages(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPale
     crate::ai_state::ai_message_scroll::update(ui, &area, &mut state.agent);
 }
 
-/// 提示配置密钥。
+/// 提供缺少模型配置时的下一步。
 fn render_missing_key_banner(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let border = ui.theme().border;
-    ui.column().w_fill().p(9).gap(6).rounded(8).bg(palette.amber_soft).border(1, border).children(|ui| {
+    ui.column().w_fill().p(10).gap(5).rounded(7).bg(palette.surface_2).children(|ui| {
         ui.row().gap(6).items_center().children(|ui| {
-            ui.icon(IconName::Alert).size(14).text_color(palette.amber_text);
-            ui.text(palette.t("尚未配置 LLM API Key","No API key configured")).text_sm().font_semibold().text_color(palette.amber_text);
+            ui.icon(IconName::Info).size(14).text_color(palette.text_secondary);
+            ui.text(palette.t("尚未配置 API 密钥", "No API key configured")).text_sm().font_semibold();
         });
-        ui.text(palette.t("填入 OpenAI / Anthropic / DeepSeek 密钥，或切换本机 Ollama 本地模型即可开始对话。","Add a provider key or select a local Ollama model to start.")).text_sm();
-        ui.row().gap(6).children(|ui| {
-            if ui.button(t(state.language, "打开设置", "Settings")).icon(IconName::Settings).primary().small().clicked() { actions.push(UiAction::OpenSettings); }
-            if ui.button(t(state.language, "快捷配置", "Quick setup")).outline().small().clicked() { state.agent.provider_picker_open = true; }
+        ui.text(palette.t("填入服务商密钥，或选择本地 Ollama 模型。", "Add a provider key or select a local Ollama model."))
+            .w_fill().text_sm().text_color(palette.text_secondary);
+        ui.flow().w_fill().gap(6).children(|ui| {
+            if ui.button(palette.t("打开设置", "Settings")).icon(IconName::Settings).outline().small().clicked() {
+                actions.push(UiAction::OpenSettings);
+            }
+            if ui.button(palette.t("快捷配置", "Quick setup")).link().small().clicked() {
+                state.agent.provider_picker_open = true;
+            }
         });
     });
 }
 
-/// 渲染空会话时的可点击引导建议芯片。
-fn render_empty_suggestions(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let focus = state.focused_paper().map(|p| p.title.as_str()).unwrap_or(t(state.language, "当前文献库", "Library"));
-    ui.column().w_fill().p(10).gap(6).rounded(8).bg(palette.surface_2).children(|ui| {
-        ui.text(palette.t("AI 文献调研工作台","Research assistant")).font_semibold();
-        ui.text(format_args!("{}  {focus}", palette.t("当前焦点","Current focus"))).text_sm().muted();
-        let width = ui.available_width() - 20.0;
-        ui.flow().w_fill().gap(4).children(|ui| {
-            for chip in [palette.t("总结当前文献的核心方法与公式","Summarize methods and equations"), palette.t("检索库内相关主题文献并做对比表","Compare related papers"), palette.t("检查当前文献标签并补充阅读笔记","Review tags and notes")] {
-                let label = fit_label(ui, chip, width);
-                if ui.button(label).outline().small().tooltip(chip).clicked() {
-                    actions.push(UiAction::SendAgentPrompt(chip.into()));
-                }
+/// 在空会话提供可点击的研究问题。
+fn render_empty_suggestions(ui: &mut Ui<'_>, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    ui.column().w_fill().px(2).py(3).gap(2).children(|ui| {
+        ui.text(palette.t("建议问题", "Suggested questions")).text_sm().font_semibold().text_color(palette.text_secondary);
+        let width = ui.available_width() - ui.theme().text_size(32.0);
+        for prompt in [
+            palette.t("总结当前文献的核心方法与公式", "Summarize methods and equations"),
+            palette.t("检索库内相关主题文献并做对比表", "Compare related papers"),
+            palette.t("检查当前文献标签并补充阅读笔记", "Review tags and notes"),
+        ] {
+            let label = fit_label(ui, prompt, width);
+            if ui.button(label).icon(IconName::ChevronRight).ghost().small().tooltip(prompt).clicked() {
+                actions.push(UiAction::SendAgentPrompt(prompt.into()));
             }
-        });
+        }
     });
 }
 

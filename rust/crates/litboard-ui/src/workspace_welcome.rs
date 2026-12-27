@@ -6,19 +6,20 @@ use std::sync::OnceLock;
 
 /// 居中呈现标志及工作区入口。
 pub(super) fn render(ui: &mut Ui<'_>, state: &UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let width = (ui.available_width() - 24.0).clamp(0.0, 366.0);
+    let width = (ui.available_width() - 24.0).clamp(0.0, 344.0);
     let height = ui.window_size().1;
     let compact = height < 560.0;
-    let mark_width = ((height - 275.0) * 0.43).clamp(0.0, 186.0).min(width * 0.63);
+    let mark_width = ((height - 245.0) * 0.35).clamp(0.0, 104.0).min(width * 0.55);
     let can_reopen = state.workspace.can_reopen() || state.workspace_has_closed_window;
     let dark = ui.theme().is_dark();
     ui.column().fill().center().overflow_hidden().children(|ui| {
-        ui.column().w(width).items_center().gap(if compact { 10 } else { 28 }).children(|ui| {
+        ui.column().w(width).items_center().gap(if compact { 10 } else { 19 }).children(|ui| {
             if mark_width >= 48.0 && let Some(mark) = silhouette(dark) {
                 let (w, h) = mark.size();
                 ui.image(mark).size(mark_width, mark_width * h as f32 / w as f32);
             }
-            render_commands(ui, palette, can_reopen, width >= 316.0, actions);
+            let key_width = 288.0 + f32::from(state.settings.font_scale_pct.saturating_sub(100)) * 2.0;
+            render_commands(ui, palette, can_reopen, width >= key_width, actions);
             ui.text(palette.t("将文件或文件夹拖到这里导入", "Drop files or folders here to import"))
                 .text_sm().text_align(Align::Center).w_fill().text_color(palette.text_secondary);
         });
@@ -33,12 +34,12 @@ fn render_commands(ui: &mut Ui<'_>, palette: &UiPalette, can_reopen: bool, keys_
         (IconName::FolderOpen, palette.t("导入文件夹", "Import folder"), &[][..], UiAction::RequestImportFolderDialog),
     ];
     ui.column().w_fill().gap(3).children(|ui| {
-        for (icon, label, keys, action) in commands {
-            if render_command(ui, palette, icon, label, keys, keys_visible) { actions.push(action); }
+        for (index, (icon, label, keys, action)) in commands.into_iter().enumerate() {
+            if render_command(ui, palette, icon, label, keys, keys_visible, index == 0) { actions.push(action); }
         }
         if can_reopen {
             let label = palette.t("恢复已关闭的标签页或窗口", "Reopen closed tab or window");
-            if render_command(ui, palette, IconName::RotateCcw, label, &["Ctrl", "Shift", "T"], keys_visible) {
+            if render_command(ui, palette, IconName::RotateCcw, label, &["Ctrl", "Shift", "T"], keys_visible, false) {
                 actions.push(UiAction::Workspace(WorkspaceAction::ReopenClosed));
             }
         }
@@ -46,9 +47,10 @@ fn render_commands(ui: &mut Ui<'_>, palette: &UiPalette, can_reopen: bool, keys_
 }
 
 /// 绘制可聚焦命令和低对比按键提示。
-fn render_command(ui: &mut Ui<'_>, palette: &UiPalette, icon: IconName, label: &str, keys: &[&str], keys_visible: bool) -> bool {
+fn render_command(ui: &mut Ui<'_>, palette: &UiPalette, icon: IconName, label: &str, keys: &[&str], keys_visible: bool, primary: bool) -> bool {
     ui.row().w_fill().items_center().gap(6).children(|ui| {
-        let button = ui.button(label).icon(icon).ghost().small();
+        let button = ui.button(label).icon(icon).small();
+        let button = if primary { button.primary() } else { button.ghost() };
         let activated = if !keys_visible && !keys.is_empty() { button.tooltip(keys.join("+")).clicked() }
             else { button.clicked() };
         if keys_visible {
@@ -67,7 +69,7 @@ fn render_command(ui: &mut Ui<'_>, palette: &UiPalette, icon: IconName, label: &
 fn silhouette(dark: bool) -> Option<&'static Bitmap> {
     static LIGHT: OnceLock<Option<Bitmap>> = OnceLock::new();
     static DARK: OnceLock<Option<Bitmap>> = OnceLock::new();
-    let (cache, tone, alpha) = if dark { (&DARK, 242, 39) } else { (&LIGHT, 21, 35) };
+    let (cache, tone, alpha) = if dark { (&DARK, 242, 54) } else { (&LIGHT, 21, 48) };
     cache.get_or_init(|| make_silhouette(tone, alpha)).as_ref()
 }
 

@@ -83,6 +83,7 @@ impl<'a> PaperTableRows<'a> {
             self.in_trash,
             self.is_dark,
             self.checked_ids.contains(&p.id),
+            self.selected_row == Some(pi),
         );
         if row_resp.clicked() || (row_resp.secondary_clicked() && !flags.3) {
             self.clicked_main = Some((p.id.clone(), row_resp.secondary_clicked()));

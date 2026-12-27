@@ -1,9 +1,9 @@
-//! 右侧常驻多面板侧栏（可拖拽调宽）、最右 42px 竖向图标轨与面板 1（文献详情+Markdown 预览）。
+//! 渲染右侧工具轨、文献详情和助手面板。
 
 use crate::research_view::t;
 use crate::governance_bars::render_related_papers_block;
 use crate::right_detail_meta::{
-    render_inline_abstract_and_notes, render_inline_tags_block, render_paper_metadata, render_paper_title,
+    render_abstract, render_inline_notes, render_inline_tags_block, render_paper_metadata, render_paper_title, render_publication,
 };
 use crate::right_detail_parts::{render_attachments_block, render_inline_edit_form};
 #[path = "right_detail_folders.rs"]
@@ -17,7 +17,7 @@ pub(crate) use detail_layout::DetailSection;
 use crate::right_panels_extra::{render_ai_panel, render_annotations_notes_panel};
 use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::state_types::RightPanelTab;
-use crate::theme::{UiPalette, rank_chip_colors};
+use crate::theme::{UiPalette, rail_button, rank_chip_colors};
 use crate::workspace_layout::RAIL_WIDTH;
 use cpui::{Color, IconName, Ui};
 
@@ -33,18 +33,21 @@ pub(crate) fn note_open_actions(ui: &mut Ui<'_>, palette: &UiPalette, paper: Opt
     }
 }
 
-/// 渲染右侧常驻多面板主体（填充 `ui.resizable` 第二栏）。
+/// 给可调宽的右栏提供独立阅读面。
 pub(crate) fn render_right_panel_body(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
+    let empty = state.right_panel == RightPanelTab::Detail && state.focused_paper().is_none();
+    let bg = if empty { palette.glass_sidebar } else { palette.card_bg };
+    let border = if empty { ui.theme().border } else { palette.glass_rim };
     ui.column()
         .fill()
-        .rounded(12)
-        .bg(palette.glass_panel)
-        .border(1, palette.glass_rim)
+        .rounded(8)
+        .bg(bg)
+        .border(1, border)
         .overflow_hidden()
         .children(|ui| match state.right_panel {
             RightPanelTab::Detail => render_detail_panel(ui, state, palette, actions),
@@ -66,27 +69,17 @@ pub(crate) fn render_right_icon_rail(ui: &mut Ui<'_>, state: &UiViewState, palet
         let notes = if state.active_tab_id.is_some() {
             palette.t("阅读工作台（批注 / 摘录 / 划词翻译）", "Reading workbench")
         } else { palette.t("批注与笔记", "Notes") };
-        for (tab, icon, label) in [
-            (RightPanelTab::Detail, IconName::Info, palette.t("文献详情", "Details")),
-            (RightPanelTab::AiAssistant, IconName::Sparkle, palette.t("AI 助手", "AI assistant")),
-            (RightPanelTab::AnnotationsNotes, IconName::PenTool, notes),
+        for (id, tab, icon, label) in [
+            ("right-detail", RightPanelTab::Detail, IconName::Info, palette.t("文献详情", "Details")),
+            ("right-assistant", RightPanelTab::AiAssistant, IconName::Sparkle, palette.t("AI 助手", "AI assistant")),
+            ("right-notes", RightPanelTab::AnnotationsNotes, IconName::PenTool, notes),
         ] {
             let active = !state.right_sidebar_collapsed && state.right_panel == tab;
-            if rail_tab(ui, palette, icon, label, active) {
+            if rail_button(ui, id, label, icon, label, active, palette).clicked() {
                 actions.push(UiAction::SetRightPanel(tab));
             }
         }
     });
-}
-
-/// 显示一个可点击的侧轨面板入口。
-fn rail_tab(ui: &mut Ui<'_>, palette: &UiPalette, icon: IconName, label: &str, active: bool) -> bool {
-    let transparent = Color::hex(0).alpha(0.0);
-    let bg = if active { palette.glass_panel } else { transparent };
-    let rim = if active { palette.glass_rim } else { transparent };
-    ui.row().size(30, 30).center().rounded(8).bg(bg).border(1, rim)
-        .hover(|s| s.bg(palette.glass_sidebar)).active(|s| s.opacity(0.84))
-        .children(|ui| ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked())
 }
 
 /// 渲染右侧栏收起和展开按钮。
@@ -101,11 +94,7 @@ fn render_right_drawer_toggle(
     } else {
         (IconName::PanelRight, palette.t("收起右侧栏", "Hide right sidebar"))
     };
-    let clicked = ui
-        .row().size(30, 30).center().rounded(7)
-        .hover(|s| s.bg(palette.surface_2)).active(|s| s.opacity(0.84))
-        .children(|ui| ui.button(tip).icon(icon).icon_only().ghost().small().tooltip(tip).clicked());
-    if clicked {
+    if rail_button(ui, "right-toggle", tip, icon, tip, !state.right_sidebar_collapsed, palette).clicked() {
         actions.push(UiAction::ToggleRightSidebar);
     }
 }
@@ -119,44 +108,42 @@ pub(crate) fn render_detail_panel(
 ) {
     state.reader_workbench.inline_text_focused = false;
     let Some(paper) = state.focused_paper().cloned() else {
-        ui.column().fill().center().p(20).gap(6).children(|ui| {
-            ui.icon(IconName::Info).size(24).text_color(palette.accent_text);
-            ui.text(t(state.language, "选择一篇文献", "Select a paper")).font_semibold();
+        ui.column().fill().center().p(20).gap(7).children(|ui| {
+            ui.icon(IconName::FileText).size(18).text_color(palette.text_secondary);
+            ui.text(palette.t("选择一篇文献", "Select a paper")).text_sm().text_color(palette.text_secondary);
         });
         return;
     };
-    render_detail_header(ui, state, &paper, palette, actions);
-    if !state.detail_editing {
-        ui.column().w_fill().px(12).pt(4).pb(9).children(|ui| render_paper_title(ui, &paper, palette, actions));
-    }
-    ui.separator();
-    ui.scroll().fill().p(12).gap(10).children(|ui| {
-        if state.detail_editing {
-            render_inline_edit_form(ui, state, actions);
-        } else {
-            render_detail_readonly(ui, state, &paper, palette, actions);
-        }
+    render_detail_header(ui, state, &paper, actions);
+    ui.key(("detail-paper", &paper.id, state.detail_editing), |ui| {
+        ui.scroll().fill().px(14).py(6).gap(9).children(|ui| {
+            if state.detail_editing {
+                render_inline_edit_form(ui, state, actions);
+            } else {
+                render_paper_title(ui, &paper, palette, actions);
+                render_detail_readonly(ui, state, &paper, palette, actions);
+            }
+        });
     });
 }
 
-/// 渲染文献详情标题。
+/// 提供阅读状态与详情操作。
 fn render_detail_header(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     paper: &PaperRowView,
-    _palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
     ui.row()
         .w_fill()
-        .px(12)
+        .px(14)
         .py(6)
         .gap(4)
         .items_center()
         .children(|ui| {
             let next_status = if paper.status == "reading" { "unread" } else { "reading" };
             let status_lbl = if paper.status == "reading" { t(state.language, "◐ 在读", "◐ Reading") } else { t(state.language, "○ 未读", "○ Unread") };
-            if ui.button(status_lbl).outline().small().tooltip(t(state.language, "点击切换阅读状态", "Toggle reading status")).clicked() {
+            if ui.button(status_lbl).ghost().small().tooltip(t(state.language, "点击切换阅读状态", "Toggle reading status")).clicked() {
                 actions.push(UiAction::SetPaperStatus(paper.id.clone(), next_status.into()));
             }
             ui.spacer();
@@ -172,6 +159,7 @@ fn render_detail_readonly(
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
+    render_publication(ui, paper, palette);
     let section = DetailSection::Info;
     let open = section.is_open(state);
     section.group(ui, |ui| {
@@ -183,13 +171,14 @@ fn render_detail_readonly(
         }
     });
     render_attachments_block(ui, state, paper, palette, actions);
+    render_abstract(ui, paper, palette, DetailSection::Abstract.is_open(state), actions);
     render_inline_tags_block(ui, state, paper, palette, actions);
     detail_folders::render(ui, state, paper, palette, actions);
     render_related_papers_block(ui, state, paper, palette, actions);
-    render_inline_abstract_and_notes(ui, state, paper, palette, actions);
+    render_inline_notes(ui, state, paper, palette, actions);
 }
 
-/// 分开显示期刊分区（与主表一致的分级配色）与个人评分。
+/// 分开显示期刊分区与个人评分。
 fn render_assessment(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, is_dark: bool, actions: &mut Vec<UiAction>) {
     if !paper.journal_rank.trim().is_empty() {
         let (text_tone, tone_mix) = if is_dark { (Color::hex(0xffffff), 0.12) } else { (Color::hex(0x000000), 0.24) };
@@ -198,7 +187,7 @@ fn render_assessment(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette,
             ui.flow().w_fill().gap(4).children(|ui| {
                 for chip in paper.journal_rank.split(" | ").map(str::trim).filter(|s| !s.is_empty()) {
                     let (bg, border, fg) = rank_chip_colors(chip, is_dark);
-                    ui.row().px(6).py(2).rounded(4).bg(bg.alpha(bg.a * 0.75)).border(1, border).children(|ui| {
+                    ui.row().px(6).py(2).rounded(4).bg(bg).border(1, border).children(|ui| {
                         ui.text(chip).text_size(11).text_color(fg.mix(text_tone, tone_mix)).font_semibold();
                     });
                 }

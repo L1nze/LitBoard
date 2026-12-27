@@ -1,4 +1,4 @@
-//! 右侧文献详情可选中/可复制元数据区、原地标签增删与原地 Markdown 阅读笔记编辑器（对齐发布版）。
+//! 显示可复制的详情题录，并提供标签和阅读笔记编辑。
 
 use crate::markdown::render_markdown_interactive;
 use crate::reader_types::ReaderAction;
@@ -7,25 +7,21 @@ use crate::state::{PaperRowView, UiAction, UiViewState};
 use crate::theme::{UiPalette, tag_tint};
 use cpui::{IconName, Ui};
 
-/// 在固定标题区显示和复制完整题名。
+/// 让完整题名随详情滚动并可复制。
 pub(crate) fn render_paper_title(
     ui: &mut Ui<'_>,
     paper: &PaperRowView,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    let height = (ui.window_size().1 * 0.30).clamp(60.0, 250.0);
     ui.row().w_fill().gap(4).items_start().children(|ui| {
-        ui.scroll().w_fill().max_h(height).children(|ui| {
-            ui.text(&paper.title).text_size(18).line_height(23).font_bold().selectable().w_fill().tooltip(&paper.title);
-        });
+        ui.text(&paper.title).text_size(18).line_height(22).font_semibold().selectable().w_fill().tooltip(&paper.title);
         copy_value(ui, palette.t("复制标题", "Copy title"), &paper.title, actions);
     });
 }
 
-/// 渲染作者、出版信息及可复制的标识符。
+/// 渲染可复制的标识符。
 pub(crate) fn render_paper_metadata(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    render_publication(ui, paper, palette);
     for (label, value, copy) in [
         ("DOI", &paper.doi, palette.t("复制 DOI", "Copy DOI")),
         ("bibkey", &paper.citekey, palette.t("复制 bibkey", "Copy citekey")),
@@ -34,20 +30,23 @@ pub(crate) fn render_paper_metadata(ui: &mut Ui<'_>, paper: &PaperRowView, palet
     }
 }
 
-/// 显示作者及合并排版的期刊和年份。
-fn render_publication(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette) {
-    if !paper.authors.trim().is_empty() {
-        ui.text(&paper.authors).line_height(19).selectable().w_fill();
-    }
+/// 紧接题名展示作者及期刊年份。
+pub(crate) fn render_publication(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette) {
     let venue = paper.venue.trim();
     let publication = match (venue.is_empty(), paper.year) {
         (false, Some(year)) => format!("{venue} · {year}"),
         (true, Some(year)) => year.to_string(),
         (_, None) => venue.to_owned(),
     };
-    if !publication.is_empty() {
-        ui.text(publication).text_sm().line_height(18).selectable().w_fill().text_color(palette.text_secondary);
-    }
+    if paper.authors.trim().is_empty() && publication.is_empty() { return; }
+    ui.column().w_fill().pb(4).gap(3).children(|ui| {
+        if !paper.authors.trim().is_empty() {
+            ui.text(&paper.authors).line_height(19).selectable().w_fill();
+        }
+        if !publication.is_empty() {
+            ui.text(publication).text_sm().line_height(18).selectable().w_fill().text_color(palette.text_secondary);
+        }
+    });
 }
 
 /// 显示单行标识符、完整提示与复制。
@@ -113,15 +112,14 @@ fn render_tags_body(ui: &mut Ui<'_>, state: &mut UiViewState, paper: &PaperRowVi
     add_tag(ui, state, paper, actions);
 }
 
-/// 渲染摘要和阅读笔记。
-pub(crate) fn render_inline_abstract_and_notes(
+/// 渲染选中文献或当前阅读文献的笔记。
+pub(crate) fn render_inline_notes(
     ui: &mut Ui<'_>,
     state: &mut UiViewState,
     paper: &PaperRowView,
     palette: &UiPalette,
     actions: &mut Vec<UiAction>,
 ) {
-    render_abstract(ui, paper, palette, DetailSection::Abstract.is_open(state), actions);
     if state.selected_paper().is_some_and(|selected| selected.id == paper.id) {
         render_inline_notes_card(ui, state, paper, palette, actions);
     } else {
@@ -148,7 +146,7 @@ fn render_focused_note(
 }
 
 /// 渲染摘要正文与复制入口。
-fn render_abstract(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, open: bool, actions: &mut Vec<UiAction>) {
+pub(crate) fn render_abstract(ui: &mut Ui<'_>, paper: &PaperRowView, palette: &UiPalette, open: bool, actions: &mut Vec<UiAction>) {
     let section = DetailSection::Abstract;
     let has_abstract = !paper.abstract_text.trim().is_empty();
     section.group(ui, |ui| {

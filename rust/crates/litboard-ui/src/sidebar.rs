@@ -1,4 +1,4 @@
-//! 左侧文献库导航栏（磨砂悬浮卡片）：顶层导航、支持拖动排序/嵌套/根级落区的目录树、右键菜单与标签胶囊。
+//! 左侧文献库导航，包含内置范围、可拖放目录树和标签筛选。
 
 #[path = "sidebar_folder_forms.rs"]
 mod folder_forms;
@@ -17,13 +17,14 @@ pub(crate) use folder_keys::handle_folder_keys;
 use crate::{governance_types::GovAction, research_view::t};
 use crate::state::{UiAction, UiViewState};
 use crate::state_actions::SelectionAction;
-use crate::{state_types::LibraryScope, theme::{UiPalette, tag_tint}};
+use crate::{state_types::LibraryScope, theme::{UiPalette, navigation_mark, selection_fill, selection_progress, tag_tint}};
 use crate::{DragPaper, LibraryLocation, WorkspaceAction};
 use cpui::{Color, CursorIcon, IconName, Response, Ui};
 
 /// 渲染展开态左侧文献库主体（填充 `ui.resizable` 第一栏）。
 pub(crate) fn render_left_sidebar_body(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalette, actions: &mut Vec<UiAction>) {
-    let (_, sidebar_resp) = ui.column().fill().p(10).gap(8).rounded(12).bg(palette.glass_sidebar).border(1, palette.glass_rim).children_with_response(|ui| {
+    let border = ui.theme().border;
+    let (_, sidebar_resp) = ui.column().fill().p(10).gap(8).rounded(8).bg(palette.sidebar_bg).border(1, border).children_with_response(|ui| {
         render_library_header(ui, state);
         render_scope_nav(ui, state, palette, actions);
         ui.separator();
@@ -70,7 +71,7 @@ fn render_scope_nav(ui: &mut Ui<'_>, state: &mut UiViewState, palette: &UiPalett
         for (scope, count) in items {
             let (label, icon) = scope_label(scope, palette);
             let active = state.mounted_library().is_some() && state.scope == scope && state.selected_folder.is_none();
-            let resp = render_nav_row(ui, label, icon, count, active, palette);
+            let resp = ui.key(("library-scope", icon), |ui| render_nav_row(ui, label, icon, count, active, palette));
             if scope == LibraryScope::All { crate::file_drop::folder(ui, &resp, "", state, actions); }
             if resp.clicked() { actions.push(navigate_scope(scope)); }
             handle_scope_drop(ui, &resp, scope, actions);
@@ -108,17 +109,20 @@ fn handle_scope_drop(ui: &mut Ui<'_>, resp: &Response, scope: LibraryScope, acti
 }
 /// 渲染可点击的分类行。
 fn render_nav_row(ui: &mut Ui<'_>, label: &str, icon: IconName, count: usize, active: bool, palette: &UiPalette) -> cpui::Response {
-    let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
-    let hover_bg = if active { palette.accent_soft } else { palette.surface_2 };
+    let progress = selection_progress(ui, active);
+    let bg = selection_fill(palette.accent_soft, progress);
+    let hover = palette.surface_2.mix(palette.accent_text, 0.04 + 0.06 * progress);
+    let pressed = palette.surface_2.mix(palette.accent_text, 0.14);
     let icon_fg = if active { palette.accent_text } else { palette.text_secondary };
     let (_, resp) = ui
-        .row().w_fill().h(30).px(8).gap(6).items_center().rounded(7).bg(bg)
-        .hover(|s| s.bg(hover_bg)).active(|s| s.opacity(0.86))
+        .row().w_fill().h(30).px(8).gap(6).items_center().rounded(6).bg(bg)
+        .hover(|s| s.bg(hover)).active(|s| s.bg(pressed))
         .children_with_response(|ui| {
             ui.icon(icon).size(14).text_color(icon_fg);
             ui.text(label).text_sm().when(active, |t| t.font_semibold());
             ui.spacer();
             ui.text(count).text_sm().text_color(palette.text_secondary).tabular_nums(true);
+            navigation_mark(ui, 9.0, progress, palette);
         });
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     resp

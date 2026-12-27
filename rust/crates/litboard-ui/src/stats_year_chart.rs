@@ -41,10 +41,10 @@ impl Chart {
     }
 
     /// 按展示区间响应悬停和实际柱点击。
-    pub(super) fn render(&self, ui: &mut Ui<'_>, selected: Option<i64>, palette: &UiPalette, actions: &mut Vec<UiAction>) {
+    pub(super) fn render(&self, ui: &mut Ui<'_>, selected: Option<i64>, palette: &UiPalette, actions: &mut Vec<UiAction>, height: i32) {
         let pointer = ui.pointer();
         let count = self.years.len() + usize::from(self.earlier > 0);
-        let response = ui.canvas(Sizing::FILL, 42).track_pointer().paint(|p| {
+        let response = ui.canvas(Sizing::FILL, height).track_pointer().paint(|p| {
             let hovered = pointer.filter(|_| p.response().hovered())
                 .and_then(|(x, _)| bucket_index(x, p.response().rect(), count));
             self.draw(p, hovered, selected, palette);
@@ -67,13 +67,13 @@ impl Chart {
         if width <= 8.0 || self.years.is_empty() { return; }
         let offset = usize::from(self.earlier > 0);
         let step = width / (self.years.len() + offset) as f32;
-        let baseline = height - 16.0;
+        let baseline = height - 13.0;
         let max = self.peak().unwrap().1.max(1);
-        let stride = (16.0 / step).ceil().max(1.0) as usize;
-        p.line((0.0, baseline), (width, baseline), 1.0, palette.gridline);
+        let stride = (21.0 / step).ceil().max(1.0) as usize;
+        p.line((0.0, baseline), (width, baseline), 1.0, palette.gridline.alpha(0.60));
         if offset > 0 {
             let center = step / 2.0;
-            draw_bar(p, center, step, baseline, 14.0, palette.bar_dim);
+            draw_bar(p, center, step, baseline, 10.0, palette.bar_dim);
             p.text(Font::ui(9.5), ((center - 9.0).max(0.0), baseline + 1.5), palette.t("更早", "Old"), palette.text_secondary);
         }
         for (i, bucket) in self.years.iter().enumerate() {
@@ -101,8 +101,8 @@ fn bucket_index(x: f32, rect: Rect, count: usize) -> Option<usize> {
 
 /// 绘制单个柱形。
 fn draw_bar(p: &mut Painter<'_>, center: f32, step: f32, baseline: f32, height: f32, color: Color) {
-    let width = (step * 0.65).min(24.0);
-    p.rounded(Rect::new(center - width * 0.5, baseline - height, width, height), [3.0, 3.0, 0.0, 0.0], color);
+    let width = (step * 0.55).min(20.0);
+    p.rounded(Rect::new(center - width * 0.5, baseline - height, width, height), [2.0, 2.0, 0.0, 0.0], color);
 }
 
 /// 区分选中、悬停与空年份的柱色。

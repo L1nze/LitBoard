@@ -74,14 +74,14 @@ pub(crate) fn render_context_chips(
     if chips.is_empty() {
         return;
     }
-    let border = ui.theme().border;
-    ui.column().w_fill().px(10).py(6).gap(4).bg(palette.page_bg).border(1, border).children(|ui| {
+    ui.column().w_fill().px(12).pb(5).gap(4).children(|ui| {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
             ui.icon(IconName::Layers).size(11).text_color(palette.text_secondary);
-            ui.text(palette.t("当前上下文", "Context")).text_sm().muted();
+            ui.text(palette.t("当前上下文", "Context")).text_sm().text_color(palette.text_secondary);
             ui.spacer();
             let active_n = chips.iter().filter(|c| !c.muted).count();
-            ui.text(format_args!("{active_n}/{} {}", chips.len(), palette.t("已附带", "attached"))).text_sm().muted();
+            ui.text(format_args!("{active_n}/{} {}", chips.len(), palette.t("已附带", "attached")))
+                .text_sm().text_color(palette.text_secondary);
         });
         let width = ui.available_width() - 42.0;
         ui.flow().w_fill().gap(4).children(|ui| {

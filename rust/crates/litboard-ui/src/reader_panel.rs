@@ -5,9 +5,7 @@ use crate::reader_panel_notes::{render_embedded_note_panel, render_workbench_ann
 use crate::reader_types::{ReaderAction, ReaderTabView, ReaderTranslationSource};
 use crate::state::{UiAction, UiViewState};
 use crate::theme::UiPalette;
-use cpui::{Color, IconName, Ui};
-
-const ANNOT_COLORS: [u32; 5] = [0xffd400, 0x34d399, 0x60a5fa, 0xf472b6, 0xc084fc];
+use cpui::{IconName, Ui};
 
 /// 渲染阅读器右侧完整工作台（含批注全生命周期管理与内嵌多笔记编辑/预览面板）。
 pub fn render_reader_workbench_with_notes(
@@ -106,8 +104,10 @@ fn render_excerpt_annot_card(
                 ui.text(format_args!("{count} {label}")).text_sm().text_color(palette.accent_text);
             }
         });
-        let text = ui.textarea(&mut tab.excerpt_text).placeholder(palette.t("在左侧 PDF 页面拖动划词，或手动输入摘录…", "Select text in the PDF or type an excerpt…")).w_fill().multiline(3).response();
-        let comment = ui.text_input(&mut tab.excerpt_comment).placeholder(palette.t("补充批注评论（可选）…", "Optional comment…")).w_fill().small().response();
+        let text = ui.textarea(&mut tab.excerpt_text).placeholder(palette.t("摘录…", "Excerpt…")).w_fill().multiline(3)
+            .tooltip(palette.t("在 PDF 划词或手动输入摘录", "Select text in the PDF or type an excerpt")).response();
+        let comment = ui.text_input(&mut tab.excerpt_comment).placeholder(palette.t("备注（可选）…", "Comment (optional)…"))
+            .w_fill().small().tooltip(palette.t("补充批注评论", "Add an annotation comment")).response();
         tab.pdf_input_focused |= text.focused() || text.lost_focus() || comment.focused() || comment.lost_focus();
         render_annot_kind_and_colors(ui, palette, tab);
         ui.checkbox(&mut tab.write_back_pdf, palette.t("同步写回本地 PDF 批注", "Write changes to the PDF"));
@@ -117,19 +117,19 @@ fn render_excerpt_annot_card(
 
 /// 渲染批注类型与颜色选择。
 fn render_annot_kind_and_colors(ui: &mut Ui<'_>, palette: &UiPalette, tab: &mut ReaderTabView) {
-    ui.row().w_fill().gap(4).items_center().children(|ui| {
+    ui.row().w_fill().flex_wrap().gap(4).items_center().children(|ui| {
+        render_annotation_kinds(ui, palette, tab);
+        crate::reader::reader_swatches::render(ui, &mut tab.annot_color_hex, palette, 0x34d399);
+    });
+}
+
+/// 将三类批注按钮作为一组布局。
+fn render_annotation_kinds(ui: &mut Ui<'_>, palette: &UiPalette, tab: &mut ReaderTabView) {
+    ui.row().gap(4).items_center().children(|ui| {
         for (kind, label) in [("highlight", palette.t("高亮", "Highlight")), ("underline", palette.t("下划线", "Underline")), ("note", palette.t("笔记", "Note"))] {
             let active = tab.annot_kind == kind;
             if (if active { ui.button(label).primary().small() } else { ui.button(label).ghost().small() }).clicked() {
                 tab.annot_kind = kind.to_owned();
-            }
-        }
-        ui.spacer();
-        for hex in ANNOT_COLORS {
-            let bd = if tab.annot_color_hex == hex { ui.theme().foreground } else { Color::hex(hex) };
-            let (_, resp) = ui.row().size(13, 13).rounded(999).bg(Color::hex(hex)).border(1, bd).children_with_response(|_| {});
-            if resp.clicked() {
-                tab.annot_color_hex = hex;
             }
         }
     });
@@ -180,7 +180,8 @@ fn render_translate_card(
     ui.column().w_fill().p(9).gap(6).rounded(8).bg(palette.surface_2).border(1, border).children(|ui| {
         translation_language(ui, tab, palette, provider_tag);
         tab.invalidate_stale_translation();
-        ui.checkbox(&mut tab.auto_translate, palette.t("划词后自动翻译（同步设置中心）", "Translate selections automatically"));
+        ui.checkbox(&mut tab.auto_translate, palette.t("自动翻译", "Auto-translate"))
+            .tooltip(palette.t("划词后自动翻译，偏好对所有阅读标签生效", "Translate selected text automatically in all reader tabs"));
         translate_button(ui, tab, palette, actions);
         if !tab.translate_status.is_empty() {
             ui.scroll().w_fill().max_h(100).children(|ui| { ui.text(&tab.translate_status).w_fill().text_sm().muted(); });

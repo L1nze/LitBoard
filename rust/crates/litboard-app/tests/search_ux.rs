@@ -9,6 +9,8 @@ use serde_json::json;
 
 #[path = "search_ux/queries.rs"]
 mod queries;
+#[path = "search_ux/library_controls.rs"]
+mod library_controls;
 
 struct Desktop {
     app: LitBoardApp,
@@ -89,11 +91,7 @@ impl Desktop {
     /// 从标题和范围按钮定位年份画布。
     fn chart(&mut self, ratio: f32) {
         let title = self.rect("发表年份分布");
-        let header = if self.app.state.view.stats.year_buckets.len() == 1 {
-            self.rect("峰值 2024 (3)")
-        } else if self.app.state.view.chart_all_years {
-            self.rect("只看近 20 年")
-        } else { self.rect("查看全部年份") };
+        let header = self.rect("收起统计");
         let x = title.x0 as f32 + ratio * (header.x1 - title.x0) as f32;
         self.click((x, header.y1 as f32 + 14.));
     }

@@ -1,11 +1,11 @@
 //! AI 调研全链路与纯 Rust 引文图端到端测试（含离屏视觉渲染验证、计划证据校验、图谱构建与会话分叉）。
 
-use cpui::{Context, Offscreen};
+use cpui::{Context, Locale, Offscreen, TextScale};
 use litboard_agent::ApiDialect;
 use litboard_app::LitBoardApp;
 use litboard_research::{AuthorEntry, ResearchWork};
 use litboard_ui::{
-    AgentAction, GraphColorMode, RightPanelTab, ThemePreset, UiAction, install_translations,
+    AgentAction, GraphColorMode, RightPanelTab, ThemePreset, UiAction, UiLanguage, install_translations,
     theme_for_preset,
 };
 use std::collections::HashSet;
@@ -90,6 +90,47 @@ fn render_and_maybe_export(app: &mut LitBoardApp, preset: ThemePreset, file_name
     uniq.len()
 }
 
+/// 导出同一合成引文图的中文和大字英文界面。
+fn capture_graph_widths(app: &mut LitBoardApp) {
+    let Some(dir) = std::env::var_os("LITBOARD_RESEARCH_SHOT_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let view = &app.state.view;
+    let saved = (view.language, view.settings.language_id.clone(), view.settings.font_scale_pct);
+    let original_title = view.graph_view.title.clone();
+    for (language, scale, (w, h), file) in [
+        (UiLanguage::ZhCn, 100, (1600.0, 900.0), "citation-graph-1600-zh.png"),
+        (UiLanguage::EnUs, 125, (1120.0, 640.0), "citation-graph-1120-en-125.png"),
+    ] {
+        let view = &mut app.state.view;
+        view.language = language;
+        view.settings.language_id = language.tag().into();
+        view.settings.font_scale_pct = scale;
+        let (locale, title) = match language {
+            UiLanguage::ZhCn => (Locale::zh_cn(), "引文网络 · 测试文献"),
+            UiLanguage::EnUs => (Locale::en(), "Citation graph · test papers"),
+        };
+        view.graph_view.title = title.into();
+        capture_graph_window(app, locale, scale, (w, h), &dir.join(file));
+    }
+    let view = &mut app.state.view;
+    (view.language, view.settings.language_id, view.settings.font_scale_pct) = saved;
+    view.graph_view.title = original_title;
+}
+
+/// 以明确的字号和地区设置渲染一张引文图。
+fn capture_graph_window(app: &mut LitBoardApp, locale: Locale, scale: u16, (w, h): (f32, f32), file: &Path) {
+    let mut target = Offscreen::new(w, h, 1.0).unwrap();
+    let mut ctx = Context::new(theme_for_preset(ThemePreset::EverforestLight));
+    ctx.set_locale(locale);
+    let text_scale = TextScale::Fixed(litboard_ui::settings_state::effective_text_scale(scale));
+    ctx.set_text_scale(text_scale);
+    ctx.frame(&mut target, app);
+    ctx.frame(&mut target, app);
+    assert_eq!(ctx.text_scale(), text_scale);
+    let shot = target.snapshot();
+    save_snapshot_png(file, shot.width, shot.height, &shot.pixels);
+}
+
 /// 向调研库插入一篇尚未收入主库的外部候选论文，并建立跨节点引文边。
 fn seed_external_research_work(app: &LitBoardApp, cited_id: &str) {
     let Some(db) = &app.state.research_db else { return };
@@ -108,6 +149,7 @@ fn seed_external_research_work(app: &LitBoardApp, cited_id: &str) {
     db.with_db_mut(|d| d.upsert_works(&[ext])).expect("upsert external work");
 }
 
+/// 验证引用图渲染、配色切换和文献入库。
 #[test]
 fn open_citation_graph_renders_vector_canvas_toggles_color_and_collects_work() {
     install_translations();
@@ -122,6 +164,7 @@ fn open_citation_graph_renders_vector_canvas_toggles_color_and_collects_work() {
 
     let light_colors = render_and_maybe_export(&mut app, ThemePreset::AcademicSlate, "citation_graph_light_year.png");
     assert!(light_colors > 24, "light citation graph canvas should render rich vector colors");
+    capture_graph_widths(&mut app);
 
     app.state.dispatch(UiAction::SetThemePreset(ThemePreset::CatppuccinMocha));
     app.state.view.graph_view.color_mode = GraphColorMode::ByCommunity;

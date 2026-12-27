@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use cpui::accesskit::{Node, Rect, Role};
-use cpui::{Context, Offscreen};
+use cpui::{Appearance, Context, Offscreen};
 use litboard_app::LitBoardApp;
-use litboard_ui::{RightPanelTab, UiLanguage, install_translations, litboard_light_theme};
+use litboard_ui::{RightPanelTab, ThemePreset, UiAction, UiLanguage, UiPalette, install_translations, litboard_light_theme, theme_for_preset};
 
 struct Desktop {
     app: LitBoardApp,
@@ -129,7 +129,7 @@ fn search_and_ai_controls_follow_actual_pane_width() {
         ] {
             for count in [0, 12] {
                 let desk = Desktop::open(size, scale, lang, count);
-                check_three_panes(&desk, names);
+                check_three_panes(&desk, names, count > 0);
                 if count == 12 {
                     desk.capture(&format!("{}x{}-{scale}-{}", size.0, size.1, lang.tag()));
                 }
@@ -139,23 +139,102 @@ fn search_and_ai_controls_follow_actual_pane_width() {
 }
 
 /// 检查搜索栏与两侧按钮之间的边界。
-fn check_three_panes(desk: &Desktop, names: [&str; 8]) {
+fn check_three_panes(desk: &Desktop, names: [&str; 8], populated: bool) {
     let [detail, history, new_chat, send, semantic, compact, search, years] = names;
     let rail = desk.control(Role::Button, detail);
     let textarea = desk.bounds("composer", |n| n.role() == Role::MultilineTextInput);
     let search_box = desk.bounds(search, |n| n.role() == Role::TextInput && n.placeholder().is_some_and(|p| p.starts_with(search)));
-    let chart_title = desk.bounds(years, |n| n.value() == Some(years) || n.label() == Some(years));
     for label in [history, new_chat, send, semantic, compact] {
         let rect = desk.control(Role::Button, label);
         desk.visible(label, rect);
         assert!(rect.x0 >= textarea.x0 - 12.0 && rect.x1 < rail.x0, "{label} {rect:?} overlaps another pane");
     }
-    for (label, rect) in [(detail, rail), (search, search_box), (years, chart_title), ("composer", textarea)] {
+    for (label, rect) in [(detail, rail), (search, search_box), ("composer", textarea)] {
         desk.visible(label, rect);
     }
     assert!(search_box.x0 > 180.0 && search_box.width() >= 115.0 && search_box.x1 < textarea.x0, "{search_box:?}");
-    assert!(chart_title.x1 < textarea.x0 && chart_title.width() > 85.0, "{chart_title:?}");
     assert!(textarea.x1 < rail.x0 && textarea.width() > 220.0, "{textarea:?}");
+    if populated {
+        let chart_title = desk.bounds(years, |n| n.value() == Some(years) || n.label() == Some(years));
+        desk.visible(years, chart_title);
+        assert!(chart_title.x1 < textarea.x0 && chart_title.width() > 85.0, "{chart_title:?}");
+    } else {
+        check_empty_library(desk, search_box, textarea);
+    }
+}
+
+/// 空库显示主导入按钮且省去零值统计。
+fn check_empty_library(desk: &Desktop, search_box: Rect, textarea: Rect) {
+    let zh = desk.app.state.view.language == UiLanguage::ZhCn;
+    let label = if zh { "导入文献文件" } else { "Import files" };
+    let onboarding = desk.bounds(label, |n| n.role() == Role::Button && n.label() == Some(label)
+        && n.bounds().is_some_and(|r| r.y0 > search_box.y1));
+    desk.visible(label, onboarding);
+    assert!(onboarding.x0 > search_box.x0 && onboarding.x1 < textarea.x0, "{onboarding:?}");
+    assert!(!desk.ctx.accessibility().nodes.iter().any(|(_, n)| {
+        matches!(n.value(), Some("字段齐全" | "Complete" | "发表年份分布" | "Publications by year"))
+    }));
+}
+
+/// 以最大字号检查暗色窄栏与文献表首列。
+#[test]
+fn dark_library_at_maximum_zoom_keeps_search_and_title_usable() {
+    let mut desk = Desktop::open((1120., 640.), 150, UiLanguage::EnUs, 12);
+    desk.app.state.dispatch(UiAction::SetThemePreset(ThemePreset::ObsidianDark));
+    desk.ctx.set_themes(litboard_light_theme(), theme_for_preset(ThemePreset::ObsidianDark));
+    desk.ctx.set_appearance(Appearance::Dark);
+    desk.render();
+    check_dark_paint(&desk);
+    let search = desk.bounds("Search papers", |n| n.placeholder() == Some("Search papers…"));
+    let title = desk.control(Role::ColumnHeader, "Title");
+    let table = desk.bounds("paper table", |n| n.role() == Role::Table);
+    let first = desk.bounds("first paper status", |n| n.label() == Some("Reading")
+        && n.bounds().is_some_and(|r| r.y0 > title.y1));
+    for (label, rect) in [("Search papers", search), ("Title", title), ("Reading", first)] {
+        desk.visible(label, rect);
+    }
+    assert!(search.width() >= 160.0 && title.width() >= 165.0 && title.x1 < table.x1);
+    assert!(first.x0 >= title.x1 && first.x1 < table.x1, "{first:?}");
+    desk.capture("1120x640-150-en-dark");
+}
+
+/// 检查暗色控件色板和实际绘制的窗口像素。
+fn check_dark_paint(desk: &Desktop) {
+    let dark = theme_for_preset(ThemePreset::ObsidianDark);
+    let theme = desk.ctx.theme();
+    assert!(theme.is_dark());
+    assert_eq!(theme.foreground, dark.foreground);
+    assert_eq!(theme.background, dark.background);
+    let snapshot = desk.target.snapshot();
+    let shell = UiPalette::for_preset(ThemePreset::ObsidianDark).shell_bg;
+    let [r, g, b] = [shell.r, shell.g, shell.b].map(|channel| (channel * 255.0).round() as u32);
+    assert_eq!(snapshot.pixels[(10 * snapshot.width + 700) as usize] & 0x00ff_ffff, (r << 16) | (g << 8) | b);
+}
+
+/// 高缩放附件入口与多选框各有独立落点。
+#[test]
+fn zoomed_attachment_and_check_controls_do_not_overlap() {
+    for scale in [125, 150] {
+        let mut desk = Desktop::open((1120., 640.), scale, UiLanguage::EnUs, 12);
+        check_attachment_controls(&mut desk);
+    }
+}
+
+/// 通过控件无障碍位置验证同一行的两个动作。
+fn check_attachment_controls(desk: &mut Desktop) {
+    let arrow = desk.control(Role::Button, "Toggle files");
+    let y = (arrow.y0 + arrow.y1) / 2.0;
+    let on_row = |n: &Node| n.bounds().is_some_and(|r| r.y0 <= y && y <= r.y1);
+    let checkbox = desk.bounds("paper checkbox", |n| n.role() == Role::CheckBox && on_row(n));
+    let icon = desk.bounds("paper PDF", |n| n.label() == Some("Local PDF") && on_row(n));
+    assert!(checkbox.x1 < arrow.x0 && arrow.x1 < icon.x0, "{checkbox:?} {arrow:?} {icon:?}");
+    desk.click(checkbox);
+    let checked = desk.app.state.view.gov.checked_ids.clone();
+    assert_eq!(checked.len(), 1);
+    assert!(desk.app.state.view.expanded_paper_ids.is_empty());
+    desk.click(desk.control(Role::Button, "Toggle files"));
+    assert_eq!(desk.app.state.view.gov.checked_ids, checked);
+    assert_eq!(desk.app.state.view.expanded_paper_ids, checked);
 }
 
 /// 折叠与恢复侧栏，窗口变化不覆盖偏好。
@@ -179,6 +258,23 @@ fn narrow_window_does_not_replace_user_pane_widths() {
     assert_eq!((view.left_sidebar_width, view.right_sidebar_width), (310.0, 450.0));
 }
 
+/// 默认题名列响应侧栏宽度，手工值仍优先。
+#[test]
+fn paper_title_reflows_without_overwriting_column_preferences() {
+    let mut desk = Desktop::open((1280., 820.), 100, UiLanguage::EnUs, 12);
+    let title = |desktop: &Desktop| desktop.control(Role::ColumnHeader, "Title").width();
+    let initial = title(&desk);
+    desk.click(desk.control(Role::Button, "Hide right sidebar"));
+    assert!(title(&desk) > initial + 25.0);
+    desk.app.state.view.column_layout.widths.insert("title".into(), 280);
+    desk.render();
+    let manual = title(&desk);
+    desk.click(desk.control(Role::Button, "AI assistant"));
+    desk.resize((1120., 640.));
+    assert!((title(&desk) - manual).abs() < 1.0);
+    assert_eq!(desk.app.state.view.column_layout.widths.get("title"), Some(&280));
+}
+
 /// 核对详情、年份峰值与分区评分区域。
 #[test]
 fn detail_rail_year_peak_and_rank_have_room() {
@@ -194,7 +290,8 @@ fn detail_rail_year_peak_and_rank_have_room() {
     let rank = desk.bounds("JCR Q1", |n| n.value() == Some("JCR Q1") && n.bounds().is_some_and(|r| r.x0 > divider.x1));
     desk.visible("JCR Q1", rank);
     desk.visible("★", rating);
-    assert!(rank.x1 < rating.x0 && rating.x1 < rail.x0, "{rank:?} {rating:?} {rail:?}");
+    assert!(rank.y1 < rating.y0 && rank.x0 > divider.x1 && rating.x0 > divider.x1
+        && rank.x1 < rail.x0 && rating.x1 < rail.x0, "{rank:?} {rating:?} {rail:?}");
     desk.capture("1280x820-100-zh-detail");
     let table = desk.bounds("paper table", |n| n.role() == Role::Table);
     let table_rank = desk.bounds("visible table rank", |n| n.value() == Some("JCR Q1")

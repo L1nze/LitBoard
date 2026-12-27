@@ -4,6 +4,7 @@ use super::drag::{attach_folder_drop_targets, expand_after_hover, handle_root_fo
 use super::drop_cue::{DropCue, folder_indent};
 use super::folder_forms::attach_folder_context_menu;
 use crate::state_types::FolderItemView;
+use crate::theme::{navigation_mark, selection_fill, selection_progress};
 use crate::{DragFolder, FolderDropMode, LibraryLocation, SelectionAction, UiAction, UiPalette, UiViewState, WorkspaceAction};
 use cpui::{Color, CursorIcon, IconName, Rect, Response, Ui};
 
@@ -99,28 +100,37 @@ fn render_single_folder_row(
 ) -> (cpui::Response, bool) {
     let primary = state.selected_folder.as_deref() == Some(folder.id.as_str());
     let active = primary || state.selected_folders.contains(&folder.id);
+    let progress = selection_progress(ui, active);
     let indent = folder_indent(depth);
     let is_source = ui.drag_payload::<DragFolder>().is_some_and(|drag| drag.folder_ids.contains(&folder.id));
-    let bg = if active { palette.accent_soft } else { Color::hex(0).alpha(0.0) };
-    let hover_bg = if active { palette.accent_soft } else { palette.surface_2 };
+    let bg = selection_fill(palette.accent_soft, progress);
+    let hover = palette.surface_2.mix(palette.accent_text, 0.04 + 0.06 * progress);
+    let pressed = palette.surface_2.mix(palette.accent_text, 0.14);
     let icon_fg = if active { palette.accent_text } else { palette.text_secondary };
     let focused = state.folder_has_focus && state.folder_focus_id.as_ref() == Some(&folder.id);
     let border = if focused { palette.accent_text } else { Color::hex(0).alpha(0.) };
-    let mut toggled = false;
-    let (_, resp) = ui
+    let (toggled, resp) = ui
         .row().w_fill().h(29).pl(indent).pr(8).gap(4).items_center().rounded(6)
-        .bg(bg).border(1, border).hover(|s| s.bg(hover_bg)).active(|s| s.opacity(0.85))
+        .bg(bg).border(1, border).hover(|s| s.bg(hover)).active(|s| s.bg(pressed))
         .opacity(if is_source { 0.64 } else { 1.0 })
         .children_with_response(|ui| {
-            toggled = render_folder_caret(ui, has_children, open, icon_fg, palette);
-            let icon = if has_children && open { IconName::FolderOpen } else { IconName::Folder };
-            ui.icon(icon).size(13).text_color(icon_fg);
-            ui.text(&folder.name).text_sm().when(primary, |text| text.font_semibold()).truncate();
-            ui.spacer();
-            ui.text(folder.count).text_sm().text_color(palette.text_secondary).tabular_nums(true);
+            let toggled = render_folder_label(ui, folder, (has_children, open), primary, icon_fg, palette);
+            navigation_mark(ui, 8.5, progress, palette);
+            toggled
         });
     if resp.hovered() { ui.set_cursor(CursorIcon::Pointer); }
     (resp, toggled)
+}
+
+/// 展示名称、计数与展开按钮。
+fn render_folder_label(ui: &mut Ui<'_>, folder: &FolderItemView, (has_children, open): (bool, bool), primary: bool, icon_fg: Color, palette: &UiPalette) -> bool {
+    let toggled = render_folder_caret(ui, has_children, open, icon_fg, palette);
+    let icon = if has_children && open { IconName::FolderOpen } else { IconName::Folder };
+    ui.icon(icon).size(13).text_color(icon_fg);
+    ui.text(&folder.name).text_sm().when(primary, |text| text.font_semibold()).truncate();
+    ui.spacer();
+    ui.text(folder.count).text_sm().text_color(palette.text_secondary).tabular_nums(true);
+    toggled
 }
 /// 渲染展开箭头或等宽占位，返回箭头点击状态。
 fn render_folder_caret(ui: &mut Ui<'_>, has_children: bool, open: bool, icon_fg: Color, palette: &UiPalette) -> bool {
