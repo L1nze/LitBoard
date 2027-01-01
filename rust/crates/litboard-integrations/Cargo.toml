@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-aes = "0.8"
+aes = "0.9"
 base64.workspace = true
 hmac = "0.13"
 litboard-types = { path = "../litboard-types" }
